@@ -201,7 +201,7 @@ def harness_executable(messages: Path) -> Path:
 
 
 def stage(triple: str, release: Path, messages: Path, out: Path) -> None:
-    """Copy one target's core, fake CLI and conformance harness to `out`."""
+    """Copy one target's core, test fakes and conformance harness to `out`."""
     spec = target(triple)
     core = release / spec.executable(CORE)
     check_core(triple, core)
@@ -209,6 +209,7 @@ def stage(triple: str, release: Path, messages: Path, out: Path) -> None:
     for source, name in (
         (core, CORE),
         (release / spec.executable("fake-cli"), "fake-cli"),
+        (release / spec.executable("fake-core"), "fake-core"),
         (harness_executable(messages), "conformance"),
     ):
         shutil.copy2(source, out / spec.executable(name))
@@ -372,12 +373,14 @@ def smoke(harness: Path) -> None:
     """Check an installed platform wheel on this host without Rust."""
     core = launch()
     suffix = ".exe" if os.name == "nt" else ""
-    fake, conformance = harness / f"fake-cli{suffix}", harness / f"conformance{suffix}"
-    for path in (fake, conformance):
+    fake, fake_core = harness / f"fake-cli{suffix}", harness / f"fake-core{suffix}"
+    conformance = harness / f"conformance{suffix}"
+    for path in (fake, fake_core, conformance):
         path.chmod(path.stat().st_mode | 0o111)
     env = {
         **os.environ,
         "AGENT_SUBPROCESS_FAKE_CLI": str(fake.resolve()),
+        "AGENT_SUBPROCESS_FAKE_CORE": str(fake_core.resolve()),
         "AGENT_SUBPROCESS_EXPECT_CORE": "1",
     }
     commands = (

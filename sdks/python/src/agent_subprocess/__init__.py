@@ -1,6 +1,6 @@
 """Run and observe local Codex and Claude Code sessions."""
 
-from ._bundle import core_path as _core_path
+from ._core import core_path as _core_path
 from ._client import Client, Session
 from ._models import (
     AuthStatus,

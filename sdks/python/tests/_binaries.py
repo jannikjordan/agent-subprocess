@@ -10,30 +10,53 @@ from pathlib import Path
 from _repository import REPOSITORY
 
 FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
-_fake_cli: Path | None = None
+FAKE_CORE_VARIABLE = "AGENT_SUBPROCESS_FAKE_CORE"
+# Set by the release smoke tests, which install a platform wheel and have no
+# Rust: the test binaries must then be staged, never skipped.
+EXPECT_CORE = os.environ.get("AGENT_SUBPROCESS_EXPECT_CORE") == "1"
+_built: dict[str, Path] = {}
 
 
 def fake_cli() -> Path:
-    """Locate or build the fake CLI once per test process.
+    """The fake CLI: AGENT_SUBPROCESS_FAKE_CLI, else built with cargo, else skipped."""
+    return _binary("fake-cli", FAKE_CLI_VARIABLE)
 
-    Set AGENT_SUBPROCESS_FAKE_CLI to an absolute path to use a prebuilt binary.
-    Without it and without cargo, the test is skipped.
+
+def fake_core() -> Path:
+    """The fake core: AGENT_SUBPROCESS_FAKE_CORE, else built with cargo, else skipped."""
+    return _binary("fake-core", FAKE_CORE_VARIABLE)
+
+
+def _binary(name: str, variable: str) -> Path:
+    """Use the absolute path in `variable`, or build the fake-cli package once.
+
+    Without either, the test is skipped, unless the release smoke expects the
+    binaries to be staged.
     """
-    global _fake_cli
-    if _fake_cli is not None:
-        return _fake_cli
-    if configured := os.environ.get(FAKE_CLI_VARIABLE):
+    if name in _built:
+        return _built[name]
+    if configured := os.environ.get(variable):
         path = Path(configured)
         if not path.is_absolute() or not path.is_file():
-            raise RuntimeError(f"{FAKE_CLI_VARIABLE} must name an existing absolute file.")
-        _fake_cli = path.resolve()
-        return _fake_cli
+            raise RuntimeError(f"{variable} must name an existing absolute file.")
+        _built[name] = path.resolve()
+        return _built[name]
+    if EXPECT_CORE:
+        raise RuntimeError(f"The release smoke must stage {name} and set {variable}.")
     cargo = shutil.which("cargo")
     if cargo is None:
         raise unittest.SkipTest(
-            f"cargo is not on PATH. Install Rust or set {FAKE_CLI_VARIABLE} "
-            "to a built fake-cli binary to run the tests that need the fake CLI."
+            f"cargo is not on PATH. Install Rust or set {variable} "
+            f"to a built {name} binary to run the tests that need it."
         )
+    _build_fakes(cargo)
+    if name not in _built:
+        raise RuntimeError(f"cargo did not report the {name} executable.")
+    return _built[name]
+
+
+def _build_fakes(cargo: str) -> None:
+    """Build both binaries of the fake-cli package and remember where they are."""
     build = subprocess.run(
         [cargo, "build", "--locked", "--quiet", "--package", "fake-cli", "--message-format", "json"],
         cwd=REPOSITORY / "core",
@@ -45,11 +68,5 @@ def fake_cli() -> Path:
         raise RuntimeError(f"Building fake-cli failed:\n{build.stderr}")
     for line in build.stdout.splitlines():
         message = json.loads(line)
-        if (
-            message.get("reason") == "compiler-artifact"
-            and message["target"]["name"] == "fake-cli"
-            and message.get("executable")
-        ):
-            _fake_cli = Path(message["executable"]).resolve()
-            return _fake_cli
-    raise RuntimeError("cargo did not report the fake-cli executable.")
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            _built.setdefault(message["target"]["name"], Path(message["executable"]).resolve())
