@@ -92,6 +92,23 @@ def is_finished(line: bytearray) -> bool:
         return False
 
 
+async def remove_when_free(binary: Path) -> None:
+    """Remove the core's copy once no process runs it.
+
+    Windows refuses to delete a running image, and a released `spawn` holder
+    (a copy of fake-core) may still be exiting when the case ends.
+    """
+    give_up = time.monotonic() + CLOSE_BOUND
+    while True:
+        try:
+            binary.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() > give_up:
+                raise
+            await asyncio.sleep(0.05)
+
+
 class RunnerTrace(_core.Trace):
     """The transport's private trace, timed, plus the runner's own controls."""
 
@@ -195,6 +212,7 @@ class TransportConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return path
         binary = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
         install_sidecar(self.fake_core, binary, with_run_id(spec["scenario"], run_id), CORE_OBSERVATIONS)
+        self.addAsyncCleanup(remove_when_free, binary)
         return binary
 
     def operation(self, case: dict, run_id: str, executables: dict) -> _core.Operation:
