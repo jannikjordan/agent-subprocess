@@ -5,7 +5,7 @@ use crate::compat::Installation;
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
-use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
+use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
@@ -22,7 +22,8 @@ const MAX_ANSWER_BYTES: usize = 4_194_304;
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The operation deadline, counted from receipt of the operation frame.
+/// The operation deadline, counted from `start`, the receipt of the request
+/// frame whose budget the SDK measured at its write.
 pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     let budget = Duration::try_from_secs_f64(seconds).unwrap_or(LONGEST_DEADLINE);
     start + budget.min(LONGEST_DEADLINE)
@@ -171,6 +172,7 @@ async fn execute(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    check_deadline(deadline)?;
     let platform = check_platform()?;
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
@@ -376,6 +378,7 @@ async fn probe_provider(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    check_deadline(deadline)?;
     let platform = check_platform()?;
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;

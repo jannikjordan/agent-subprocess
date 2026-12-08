@@ -4,6 +4,36 @@
 
 ### Changed
 
+- Run every Python operation on the bundled `agent-subprocess-core`
+  through protocol version 1. The pure Python provider runtime is
+  removed; the public API is unchanged. Results now report `core_error`
+  when the core is missing, breaks the protocol or misses the 30 s
+  watchdog. `AGENT_SUBPROCESS_CORE_PATH` names a built core instead of
+  the bundled one; an empty or relative value raises `ValueError`. A
+  relative or empty `cwd` resolves against the host's working directory.
+  The core process has one owner from launch until it is reaped and its
+  pipes are closed, an SDK thread that reaps it whether or not the event
+  loop still runs and closes the pipes of a loop the caller closed. After a
+  watchdog expiry on POSIX, cleanup stays with the core and is not
+  awaited, and no operation state stays alive. On Windows the SDK kills
+  the core at expiry and waits for the exit; a core the OS refuses to
+  kill is left to its owner thread as on POSIX. Requests the wire
+  cannot carry settle before the core starts; an unknown provider and a
+  permission profile that is not text stay `unsupported_setting`, and a
+  directly built `Session` still resolves a relative program against the
+  host's working directory when its operation is prepared. A valid
+  `finished` returns while the core may
+  still be exiting. A shut-down event loop counts as a cancel: the SDK
+  serves the core until it exits or the watchdog expires, and a session
+  nobody awaited still publishes its result. The SDK sends the budget left at
+  its write, and the core counts it from the receipt of the complete
+  request frame, so only pipe transit goes uncounted. A request still
+  being written at the deadline is aborted, and a request whose budget ran
+  out in transit times out before any setting is checked. A run whose CLI
+  exited and sent its terminal record within the budget succeeds even when
+  its cleanup ends past the deadline.
+  The core's own output cap can give
+  `stream_truncated` while the SDK queue has room.
 - Move the Python package to `sdks/python`. Git installs of revisions
   that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
   in the URL.
@@ -27,7 +57,7 @@
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
-  the `core_error` code, which the Python package does not report yet.
+  the `core_error` code.
 - Add a shared conformance suite in `protocol/conformance` and a Rust fake
   CLI in `core/crates/fake-cli`. The Python test suite runs the cases that
   apply to its host against the current package; the process cases need
@@ -36,13 +66,12 @@
   the conformance cases on pull requests into `dev` and `main`.
 - Add the `agent-subprocess-core` binary in `core/crates/core`. It speaks
   protocol version 1 and matches the Python package's adapters, discovery,
-  subscription checks and process cleanup. No SDK uses it yet. Its tests
+  subscription checks and process cleanup. Its tests
   run the conformance cases and fault tests on Linux, macOS and Windows.
   The fake CLI can run `before` steps in account probes.
 - Build release assets for six targets: macOS arm64 and x64, Linux x64 and
   arm64 (static musl) and Windows x64 and arm64. Each Python wheel bundles
-  the core at `agent_subprocess/_core/`; the runtime stays pure Python and
-  does not use it yet. Smoke tests install each wheel on a clean runner of
+  the core at `agent_subprocess/_core/`. Smoke tests install each wheel on a clean runner of
   its platform and run the conformance cases against the bundled core.
   Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
   become public only after every uploaded file matches by SHA-256. The

@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -12,10 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _binaries
+import _scenarios
 import agent_subprocess
 from _binaries import EXPECT_CORE
 from _repository import PACKAGE_SCRIPT
-from agent_subprocess import Prompt, RunRequest, _core, _core_path
+from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _core_path
 from agent_subprocess._wire import MAX_OUTBOUND_FRAME_BYTES, WireError
 
 # The release scripts check a launched core the same way.
@@ -25,9 +27,15 @@ SPEC.loader.exec_module(package)
 
 
 class CorePathTest(unittest.TestCase):
+    """The package-data core, whatever the override says for the other tests."""
+
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop(_core.CORE_PATH_VARIABLE, None)
+
     def test_core_is_package_data_or_absent(self):
-        if _core.CORE_PATH_VARIABLE in os.environ:
-            self.skipTest(f"{_core.CORE_PATH_VARIABLE} chooses the core")
         path = _core_path()
         if path is None:
             self.assertFalse(EXPECT_CORE, "the installed wheel bundles no core")
@@ -131,14 +139,13 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         operation = _core.RunOperation(
             "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
         )
-        loop = asyncio.get_running_loop()
         release = asyncio.Event()
 
-        async def blocked(*args, **kwargs):
+        async def blocked(transport):
             await release.wait()
             raise OSError("launch failed late")
 
-        with patch.object(loop, "subprocess_exec", blocked):
+        with patch.object(_core.CoreTransport, "_open", blocked):
             transport = _core.CoreTransport(Path(sys.executable), operation, lambda value: None)
             await interrupt(transport)
             release.set()
@@ -155,6 +162,39 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_launch_failing_after_the_deadline_stays_timed_out(self):
         self.assertEqual(await self.blocked_launch(lambda _: asyncio.sleep(0.3), deadline=0.1), "timeout")
+
+
+class PublicWiringTest(unittest.IsolatedAsyncioTestCase):
+    """`Client` and a directly built `Session` both resolve the core through `resolve_core`."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=5)
+
+    def core(self, value: str):
+        return patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: value})
+
+    async def test_a_malformed_override_raises_from_both_constructors(self):
+        for value in ("", "relative/core"):
+            with self.subTest(value=value), self.core(value):
+                with self.assertRaises(ValueError):
+                    Client()
+                with self.assertRaises(ValueError):
+                    Session(self.request, None)
+
+    async def test_a_core_that_cannot_launch_is_a_core_error_from_both(self):
+        missing = str(self.root / "missing" / _core.CORE_NAME)
+        with self.core(missing):
+            client = Client()
+            session = Session(self.request, None)
+        for result in (await client.run(self.request), await session.wait()):
+            self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
+            self.assertIn(missing, result.error.message)
+        for info in await client.list_providers():
+            self.assertEqual(info.error.code, "core_error")
+            self.assertIn(missing, info.error.message)
 
 
 class TestBinaryLookupTest(unittest.TestCase):
@@ -178,6 +218,40 @@ class TestBinaryLookupTest(unittest.TestCase):
                         for name in order:
                             expected = built["override"] if name == overridden else built[name]
                             self.assertEqual(lookups[name](), expected, name)
+
+    def test_a_staged_fake_cli_does_not_stand_in_for_the_core(self):
+        # A checkout with a staged fake and no core override still requires
+        # the core: the shared fixture entry point `install_fake` asks
+        # `real_core`, which builds the debug core instead of returning with
+        # the fake.
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory, "fake-cli").resolve()
+            staged.write_bytes(b"")
+            built = Path(directory, "core").resolve()
+            environment = {
+                key: value for key, value in os.environ.items() if key != _binaries.DEBUG_CORE_VARIABLE
+            }
+            environment[_binaries.FAKE_CLI_VARIABLE] = str(staged)
+            builds = []
+
+            def build(cargo):
+                builds.append(cargo)
+                _binaries._built["agent-subprocess-core"] = built
+                os.environ.setdefault(_binaries.DEBUG_CORE_VARIABLE, str(built))
+
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch.dict(_binaries._built, {}, clear=True),
+                patch.object(_binaries, "EXPECT_CORE", False),
+                patch.object(_binaries.shutil, "which", return_value="cargo"),
+                patch.object(_binaries, "_build", build),
+            ):
+                self.assertEqual(_binaries.fake_cli(), staged)
+                self.assertEqual(builds, [], "the staged fake needs no build")
+                launcher = _scenarios.install_fake(Path(directory), "codex", {})
+                self.assertEqual(launcher[0], str(staged))
+                self.assertEqual(len(builds), 1, "the fixture did not require the core")
+                self.assertEqual(os.environ[_binaries.DEBUG_CORE_VARIABLE], str(built))
 
 
 class RequestFrameTest(unittest.TestCase):
@@ -205,11 +279,13 @@ class RequestFrameTest(unittest.TestCase):
 
             def __fspath__(self):
                 Changing.calls += 1
-                return f"/opt/codex-{Changing.calls}"
+                # Absolute on every platform, so it reaches the frame as given.
+                return os.path.join(os.path.abspath(os.sep), "opt", f"codex-{Changing.calls}")
 
         _, frame = self.request("Synthetic.", Changing())
         self.assertEqual(Changing.calls, 1)
-        self.assertIn(b"/opt/codex-1", _core.with_deadline(frame, 2.5))
+        executable = json.loads(_core.with_deadline(frame, 2.5))["executable"]
+        self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
 
 if __name__ == "__main__":
