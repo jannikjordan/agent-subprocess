@@ -77,13 +77,17 @@ Rules:
   the handshake count against the caller's deadline.
 - The core enforces the budget on the provider process and confirms
   provider cleanup before it sends `finished` and exits, as the 0.3 runner
-  does. After the deadline or a cancel, the SDK waits for `finished` and
-  the core's exit.
+  does. A validated `finished` settles the public result at once. The SDK
+  reaps the core process separately and never makes the caller wait for
+  its exit.
 - A core that has not sent `finished` 30 seconds after the deadline or the
   cancel is treated as a core defect. Watchdog expiry takes precedence over
   every other outcome: the SDK reports one `failed` result with
   `core_error` and closes the core's stdin. On POSIX the SDK never kills a
   live core, so the core stays the cleanup owner until it exits on its own.
+  The synthetic result is final, and any later terminal frame is
+  discarded. Tests cover `finished` before a hung exit and a late
+  `finished` after the watchdog.
   On Windows the SDK kills the core, which is safe because the job ends the
   provider tree.
 - The core reads stdin and writes stdout on separate tasks. Cancellation,
@@ -188,7 +192,7 @@ each with conformance cases:
 | --- | --- |
 | Core binary missing, not executable or wrong platform | Failed result with `core_error` and an actionable message. No provider process starts. |
 | Core failure during `list_providers` | The usual two entries, `codex` then `claude`, each with `error.code` `core_error`. |
-| `hello` missing within the budget, malformed or incompatible | `core_error`. The SDK kills the core process. |
+| `hello` missing within the budget, malformed or incompatible | `core_error`. No provider process has started, so the SDK kills the core on every platform. |
 | Core exits without `finished` | The SDK synthesizes the terminal result described under deadlines and cancellation. Provider cleanup follows [process containment](#process-containment), including its residual risk. |
 | Oversized or unterminated frame | `core_error`, then cleanup. |
 | SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
