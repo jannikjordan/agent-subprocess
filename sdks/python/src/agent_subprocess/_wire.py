@@ -11,6 +11,7 @@ every `WireError` is raised outside the `except` block that caught the
 underlying exception, so no traceback or exception chain carries them.
 """
 
+import decimal
 import json
 import os
 import re
@@ -36,6 +37,8 @@ from ._models import (
 PROTOCOL_VERSION = 1
 MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
 MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
+# Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
+MAX_COUNT = 2**64 - 1
 CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = ("codex", "claude")
@@ -293,20 +296,20 @@ def _skip_value(text: str, pos: int) -> int:
             raise _Syntax
         pos = match.end()
         kind = match.lastindex  # string, scalar, "[" run, "]" run, other
-        token = match.group(kind)
+        punct = text[match.start(5)] if kind == 5 else ""
         opening = state in ("value", "array_start")
         if state == "colon":
-            if token != ":":
+            if punct != ":":
                 raise _Syntax
             state = "value"
         elif state in ("key", "object_start") and kind == 1:
             state = "colon"
-        elif state == "after" and token == ",":
+        elif state == "after" and punct == ",":
             state = "key" if stack.endswith(b"{") else "value"
         elif opening and kind == 3:
-            stack += b"[" * token.count("[")
+            stack += b"[" * text.count("[", match.start(3), match.end(3))
             state = "array_start"
-        elif opening and token == "{":
+        elif opening and punct == "{":
             stack += b"{"
             state = "object_start"
         elif opening and kind in (1, 2):
@@ -314,7 +317,7 @@ def _skip_value(text: str, pos: int) -> int:
                 return pos
             state = "after"
         elif kind == 4 and state in ("array_start", "after"):
-            count = token.count("]")
+            count = text.count("]", match.start(4), match.end(4))
             if not stack.endswith(b"[" * count):
                 raise _Syntax
             del stack[-count:]
@@ -322,7 +325,7 @@ def _skip_value(text: str, pos: int) -> int:
                 return pos
             state = "after"
         elif (
-            token == "}" and state in ("object_start", "after") and stack.endswith(b"{")
+            punct == "}" and state in ("object_start", "after") and stack.endswith(b"{")
         ):
             stack.pop()
             if not stack:
@@ -332,10 +335,23 @@ def _skip_value(text: str, pos: int) -> int:
             raise _Syntax
 
 
+# Parsing never signals, so the caller's traps cannot raise from here.
+_QUIET = decimal.Context(traps=[])
+
+
+def _parse_decimal(token: str) -> Decimal:
+    """An exact Decimal, or ValueError for an exponent no Decimal can hold."""
+    with decimal.localcontext(_QUIET):
+        value = Decimal(token)
+    if not value.is_finite():
+        raise ValueError("number out of range")
+    return value
+
+
 def _parse_int(token: str) -> int | Decimal:
     # Python caps int(str) at 4300 digits. A longer integer stays exact as a
     # Decimal, which the field checks then reject by range.
-    return int(token) if len(token) <= 18 else Decimal(token)
+    return int(token) if len(token) <= 18 else _parse_decimal(token)
 
 
 def _reject_constant(name: str) -> None:
@@ -344,7 +360,7 @@ def _reject_constant(name: str) -> None:
 
 # Decimals keep every number exact, so no check runs after a lossy float.
 _DECODER = json.JSONDecoder(
-    parse_constant=_reject_constant, parse_int=_parse_int, parse_float=Decimal
+    parse_constant=_reject_constant, parse_int=_parse_int, parse_float=_parse_decimal
 )
 
 
@@ -352,10 +368,6 @@ def _check_text(value: Any) -> None:
     """Reject lone surrogates, which no UTF-8 consumer can encode."""
     if isinstance(value, str):
         value.encode("utf-8")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            _check_text(key)
-            _check_text(item)
 
 
 Check = Callable[[object], bool]
@@ -408,23 +420,34 @@ def _at(text: str, pos: int, token: str) -> bool:
     return text.startswith(token, _skip_space(text, pos))
 
 
+def _key(text: str, pos: int) -> tuple[str, int]:
+    """Read a member name and its colon."""
+    pos = _skip_space(text, pos)
+    if not text.startswith('"', pos):
+        raise _Syntax
+    key, pos = _DECODER.raw_decode(text, pos)
+    return key, _expect(text, pos, ":")[1]
+
+
+def _store(
+    text: str, pos: int, key: str, field: Field | None, members: dict[str, Any]
+) -> int:
+    """Decode a known member into `members`, or skip an unknown one."""
+    if field is None:
+        return _skip_value(text, _skip_space(text, pos))
+    _check_text(key)
+    members[key], pos = _value(text, pos, field)
+    return pos
+
+
 def _members(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[dict, int]:
     members: dict[str, Any] = {}
     _, pos = _expect(text, pos, "{")
     if _at(text, pos, "}"):
         return members, _expect(text, pos, "}")[1]
     while True:
-        pos = _skip_space(text, pos)
-        if not text.startswith('"', pos):
-            raise _Syntax
-        key, pos = _DECODER.raw_decode(text, pos)
-        _, pos = _expect(text, pos, ":")
-        field = fields.get(key)
-        if field is None:
-            pos = _skip_value(text, _skip_space(text, pos))
-        else:
-            _check_text(key)
-            members[key], pos = _value(text, pos, field)
+        key, pos = _key(text, pos)
+        pos = _store(text, pos, key, fields.get(key), members)
         token, pos = _expect(text, pos, ",", "}")
         if token == "}":
             return members, pos
@@ -447,11 +470,38 @@ def _items(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[list, int]
             return items, pos
 
 
-def _read(text: str, fields: Mapping[str, Field]) -> dict[str, Any] | None:
-    """Decode the known members of the JSON object in `text`, or None."""
+def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
+    """Decode the known members of the frame in `text`, or None.
+
+    `tables` maps each frame type to its fields. Members that precede `type`
+    are syntax-checked once and decoded after it, so the order of members
+    never changes the outcome. The members of other frame types are unknown.
+    """
+    members: dict[str, Any] = {}
     try:
-        members, end = _members(text, _skip_space(text, 0), fields)
-        if _skip_space(text, end) != len(text):
+        _, pos = _expect(text, _skip_space(text, 0), "{")
+        fields: Mapping[str, Field] | None = None  # None until `type` is read
+        before: list[tuple[str, int]] = []  # members seen before `type`
+        while True:
+            key, pos = _key(text, pos)
+            if key == "type" and fields is None:
+                pos = _store(text, pos, key, _TYPE, members)
+                kind = members["type"]
+                fields = tables.get(kind, {}) if isinstance(kind, str) else {}
+                for name, start in before:
+                    _store(text, start, name, fields.get(name), members)
+            elif fields is None:
+                start = _skip_space(text, pos)
+                pos = _skip_value(text, start)
+                before.append((key, start))
+            elif key == "type":
+                raise _Syntax  # two types
+            else:
+                pos = _store(text, pos, key, fields.get(key), members)
+            token, pos = _expect(text, pos, ",", "}")
+            if token == "}":
+                break
+        if "type" not in members or _skip_space(text, pos) != len(text):
             return None
     except (_Syntax, ValueError, RecursionError):
         return None
@@ -502,8 +552,8 @@ def _matches(pattern: re.Pattern[str]) -> Check:
 
 
 def _whole(minimum: int) -> Check:
-    """A mathematical integer from `minimum` below 2**64, as JSON Schema counts
-    them: 1.0 is one. The test is exact and runs before any conversion."""
+    """A mathematical integer from `minimum` to `MAX_COUNT`, as JSON Schema
+    counts them: 1.0 is one. The test is exact and runs before any conversion."""
 
     def check(value: object) -> bool:
         if type(value) is int:
@@ -512,7 +562,7 @@ def _whole(minimum: int) -> Check:
             whole = value == value.to_integral_value()
         else:
             return False
-        return whole and minimum <= value < 2**64  # type: ignore[operator]
+        return whole and minimum <= value <= MAX_COUNT  # type: ignore[operator]
 
     return check
 
@@ -521,17 +571,15 @@ def _is_percent(value: object) -> bool:
     return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
 
 
-def _is_usage(value: object) -> bool:
-    return value is None or (
-        isinstance(value, dict) and all(map(_whole(0), value.values()))
-    )
-
-
 class _EveryMember(dict):
-    """Fields for an object whose member names are not known in advance."""
+    """Fields of an object with free member names, which all share `field`."""
+
+    def __init__(self, field: Field):
+        super().__init__()
+        self._field = field
 
     def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
-        return Field(lambda value: True, required=False)
+        return self._field
 
 
 _FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
@@ -549,7 +597,9 @@ _RESULT = {
     "error": _OPTIONAL_ERROR,
     "native_session_id": Field(_is_optional_str, required=False),
     "actual_model": Field(_is_optional_str, required=False),
-    "usage": Field(_is_usage, required=False, inner=_EveryMember()),
+    "usage": Field(
+        _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
+    ),
 }
 _WINDOW = {
     "kind": Field(_one_of(*_LIMIT_KINDS)),
@@ -594,12 +644,12 @@ _FINISHED = {
         "result": _FORBIDDEN,
     },
 }
-# Every member any frame of an operation may carry, decoded in one pass. The
-# frame's type then picks the table that validates it.
-_FRAME_FIELDS = {
-    operation: {"type": Field(_is_str), **_HELLO, **_EVENT, **finished}
+# The tables of each operation, by frame type.
+_TABLES = {
+    operation: {"hello": _HELLO, "event": _EVENT, "finished": finished}
     for operation, finished in _FINISHED.items()
 }
+_TYPE = Field(_is_str)
 
 
 def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
@@ -607,11 +657,12 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
     if not isinstance(values, dict):
         raise _bad_frame(f"The core sent an invalid {label}.")
     for name, field in fields.items():
-        if name not in values:
-            if field.required:
-                raise _bad_frame(f"The core sent an invalid {label} ({name}).")
+        if field.required and name not in values:
+            raise _bad_frame(f"The core sent an invalid {label} ({name}).")
+    for name, value in values.items():
+        field = fields.get(name)
+        if field is None:
             continue
-        value = values[name]
         if not field.check(value):
             raise _bad_frame(f"The core sent an invalid {label} ({name}).")
         if isinstance(field.inner, Mapping) and isinstance(value, dict):
@@ -624,15 +675,15 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
 def parse_frame(line: bytes | bytearray, operation: str = "run") -> dict[str, Any]:
     """Decode one line: strict UTF-8 JSON object with a string `type`.
 
-    The result holds the members that frames of `operation` ("run" or
-    "inventory") know. Their values are decoded but not yet validated.
+    The result holds the members that the frame's type knows in `operation`
+    ("run" or "inventory"). Their values are decoded but not yet validated.
     """
     try:
         text: str | None = line.decode("utf-8")
     except UnicodeDecodeError:
         text = None
-    frame = None if text is None else _read(text, _FRAME_FIELDS[operation])
-    if frame is None or not isinstance(frame.get("type"), str):
+    frame = None if text is None else _read(text, _TABLES[operation])
+    if frame is None or not isinstance(frame["type"], str):
         raise _bad_frame("The core sent a frame that is not a typed UTF-8 JSON object.")
     return frame
 
@@ -756,12 +807,7 @@ class InboundFrames:
         expected = ("event", "finished") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        tables = {
-            "hello": _HELLO,
-            "event": _EVENT,
-            "finished": _FINISHED[self._operation],
-        }
-        _validate(frame, kind, tables[kind])
+        _validate(frame, kind, _TABLES[self._operation][kind])
         handler = {"hello": self._hello, "event": self._event, "finished": self._finish}
         return handler[kind](frame)
 

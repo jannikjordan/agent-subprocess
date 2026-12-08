@@ -161,6 +161,10 @@ override the core runs discovery on its own trusted environment.
   after writing it.
 - `event` frames carry `sequence` numbers that start at 1 and have no gaps
   among the frames the core actually wrote.
+- Counts are unsigned 64-bit integers: `sequence`, the `usage` values and
+  `window_minutes` range up to 18446744073709551615. A reader rejects a
+  larger value, and the schemas carry the same maximum. JSON numbers that
+  equal an integer, such as `1.0`, are accepted for these fields.
 - If stdin closes before the operation message arrives, the core starts
   nothing and exits without `finished`.
 

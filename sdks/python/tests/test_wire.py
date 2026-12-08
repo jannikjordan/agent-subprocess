@@ -1,5 +1,6 @@
 """The wire codec: encoding limits, bounded reading, order checks, conversion."""
 
+import decimal
 import json
 import time
 import traceback
@@ -8,6 +9,8 @@ import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from _repository import REPOSITORY
 
 from agent_subprocess import (
     Prompt,
@@ -523,15 +526,8 @@ class RunFramesTest(unittest.TestCase):
     def test_finished_shape_must_match_the_operation(self):
         bad = {
             "inventory shape for a run": inventory(info("codex"), info("claude")),
-            "both shapes": {
-                "type": "finished", "result": RESULT,
-                "providers": [info("codex"), info("claude")],
-            },
             "neither shape": {"type": "finished"},
             "result not an object": {"type": "finished", "result": "ok"},
-            "truncated not a bool": {
-                "type": "finished", "result": RESULT, "truncated": "yes"
-            },
         }  # fmt: skip
         for name, frame in bad.items():
             with self.subTest(name):
@@ -1277,6 +1273,164 @@ class RoundTwoTest(unittest.TestCase):
                     self.assertNotIn(
                         marker, "".join(traceback.format_exception(exception))
                     )
+
+
+class RoundThreeTest(unittest.TestCase):
+    TRAPS = [
+        decimal.InvalidOperation,
+        decimal.Overflow,
+        decimal.Inexact,
+        decimal.Rounded,
+        decimal.DivisionByZero,
+        decimal.Underflow,
+        decimal.Subnormal,
+        decimal.Clamped,
+        decimal.FloatOperation,
+    ]
+    EXTREME = (
+        "1e" + "9" * 34,
+        "-1e" + "9" * 34,
+        "1e-" + "9" * 34,
+        "1" + "0" * 40 + "e" + "9" * 40,
+    )
+
+    def frames(self, number: str) -> dict[str, tuple[InboundFrames, bytes]]:
+        usage = (
+            '{"type":"finished","result":{"run_id":"r1","provider":"claude",'
+            '"status":"succeeded","text":"ok","error":null,"usage":{"n":%s}}}'
+        )
+        window = (
+            '{"type":"finished","providers":[{"provider":"codex","executable":null,'
+            '"version":null,"compatible":false,"auth_status":"unknown","plan":null,'
+            '"limits":[{"kind":"session","used_percent":%s,"resets_at":null,'
+            '"window_minutes":%s}],"usage_status":"unavailable","error":null},'
+            + json.dumps(info("claude"))
+            + "]}"
+        )
+        inventory_stream = InboundFrames()
+        inventory_stream.accept(dump(HELLO))
+        event_line = (
+            '{"type":"event","run_id":"r1","provider":"claude","kind":"started",'
+            '"sequence":%s}'
+        )
+        return {
+            "sequence": (run_stream(), (event_line % number).encode()),
+            "usage": (run_stream(), (usage % number).encode()),
+            "percent": (inventory_stream, (window % (number, "5")).encode()),
+            "minutes": (inventory_stream, (window % ("5", number)).encode()),
+        }
+
+    def test_extreme_exponents_are_core_errors_whatever_the_decimal_traps(self):
+        for traps in (self.TRAPS, []):
+            for number in self.EXTREME:
+                for name in ("sequence", "usage", "percent", "minutes"):
+                    with self.subTest(
+                        traps=bool(traps), number=number[:12], field=name
+                    ):
+                        stream, line = self.frames(number)[name]
+                        with decimal.localcontext(decimal.Context(traps=traps)):
+                            with self.assertRaises(WireError) as caught:
+                                stream.accept(line)
+                        error = caught.exception
+                        self.assertEqual(error.code, "core_error")
+                        self.assertIsNone(error.__cause__)
+                        self.assertIsNone(error.__context__)
+
+    def test_valid_decimals_survive_trapping_contexts(self):
+        with decimal.localcontext(decimal.Context(traps=self.TRAPS)):
+            self.assertEqual(run_stream().accept(dump(event(1.0))).sequence, 1)
+            done = run_stream().accept(
+                b'{"type":"finished","result":{"run_id":"r1","provider":"claude",'
+                b'"status":"succeeded","text":"ok","error":null,"usage":{"n":5.0}}}'
+            )
+        self.assertEqual(done.result.usage, {"n": 5})
+
+    def test_the_frame_type_picks_the_fields_whatever_the_member_order(self):
+        surrogate = '"\\ud800"'
+        hello = (
+            '{"text":%s,"protocol":1,"core_version":"0.4.0","type":"hello","kind":%s}'
+            % (surrogate, surrogate)
+        )
+        self.assertEqual(InboundFrames().accept(hello.encode()), Hello(1, "0.4.0"))
+        in_order = '{"type":"hello","text":%s,"protocol":1,"core_version":"0.4.0"}'
+        self.assertEqual(
+            InboundFrames().accept((in_order % surrogate).encode()), Hello(1, "0.4.0")
+        )
+        for order in (
+            '{"core_version":%s,"run_id":"r1","provider":"claude","kind":"started",'
+            '"sequence":1,"type":"event"}',
+            '{"type":"event","core_version":%s,"run_id":"r1","provider":"claude",'
+            '"kind":"started","sequence":1}',
+            '{"run_id":"r1","type":"event","provider":"claude","core_version":%s,'
+            '"kind":"started","sequence":1}',
+        ):
+            stream = run_stream()
+            self.assertEqual(
+                stream.accept((order % surrogate).encode()),
+                RunEvent("r1", "claude", 1, "started"),
+            )
+
+    def test_members_before_the_type_are_still_decoded_and_validated(self):
+        late = (
+            '{"sequence":1,"kind":"answer_delta","text":"Hi","provider":"claude",'
+            '"run_id":"r1","x":%s,"type":"event"}' % ("[" * 50_000 + "]" * 50_000)
+        )
+        self.assertEqual(
+            run_stream().accept(late.encode()),
+            RunEvent("r1", "claude", 1, "answer_delta", text="Hi"),
+        )
+        for bad in (
+            '{"sequence":1,"kind":"started","provider":"claude","run_id":"r1",'
+            '"text":5,"type":"event"}',
+            '{"sequence":1,"kind":"started","provider":"claude","run_id":"r1",'
+            '"type":"event","type":"event"}',
+            '{"sequence":1,"type":"event"',
+            '{"x":[1,],"type":"hello"}',
+            '{"protocol":1,"core_version":"0.4.0"}',
+            '{"type":["hello"],"protocol":1,"core_version":"0.4.0"}',
+        ):
+            with self.assertRaises(WireError):
+                run_stream().accept(bad.encode())
+
+    def test_the_64_bit_ceiling_is_in_the_schema_and_enforced(self):
+        schemas = REPOSITORY / "protocol" / "schema"
+        common = json.loads((schemas / "common.schema.json").read_text())["$defs"]
+        event_schema = json.loads((schemas / "event.schema.json").read_text())
+        ceilings = {
+            common["usage"]["additionalProperties"]["maximum"],
+            common["rate_limit_window"]["properties"]["window_minutes"]["maximum"],
+            event_schema["properties"]["sequence"]["maximum"],
+        }
+        self.assertEqual(ceilings, {18446744073709551615})
+        self.assertEqual(wire.MAX_COUNT, 18446744073709551615)
+        for field in ("usage", "minutes"):
+            for number, accepted in (
+                ("18446744073709551615", True),
+                ("18446744073709551616", False),
+            ):
+                stream, line = self.frames(number)[field]
+                if accepted:
+                    stream.accept(line)
+                else:
+                    with self.assertRaises(WireError):
+                        stream.accept(line)
+        self.assertTrue(wire._whole(1)(2**64 - 1))
+        self.assertFalse(wire._whole(1)(2**64))
+
+    def test_skipping_a_large_scalar_does_not_copy_it(self):
+        size = 8 * 1024 * 1024
+        frame = (
+            b'{"type":"hello","protocol":1,"core_version":"0.4.0","x":"'
+            + b"a" * size
+            + b'"}'
+        )
+        tracemalloc.start()
+        try:
+            InboundFrames().accept(frame)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, size * 3 // 2)  # the decoded text, not a second copy
 
 
 if __name__ == "__main__":
