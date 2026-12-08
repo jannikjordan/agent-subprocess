@@ -3,15 +3,16 @@
 ## Agent framework (Orchestrator)
 
 The maintainer may run a local Orchestrator kit in `.orchestrator/` (not in
-Git). These lines apply only when that folder exists in your checkout or your
-brief names an Orchestrator and gives absolute paths to it. Otherwise follow the
-rest of this file.
+Git). Most checkouts do not have it; then follow the rest of this file.
 
-- **Orchestrator**: read `.orchestrator/README.md` and follow it.
-- **Child session or subagent** (coder, planner, reviewer, researcher): read
-  your brief, the kit's `rules.md` and your role file in its `briefs/`. Ask the
-  Orchestrator your brief names instead of the owner. The owner decisions listed
-  under "Work and review" below still need the owner.
+- **Orchestrator**: only when the owner starts you as one. Read the kit's
+  `README.md` (in `.orchestrator/`, or at the path your start prompt gives) and
+  follow it.
+- **Child session or subagent** (coder, planner, reviewer, researcher): only
+  when your brief names an Orchestrator. Read your brief, the kit's `rules.md`
+  and your role file in its `briefs/`, at the paths the brief gives. Ask that
+  Orchestrator instead of the owner. The owner decisions listed under "Work and
+  review" below still need the owner.
 - The kit's `rules.md` adds owner rules on top of this file; quality and review
   criteria live in its `quality/`.
 
