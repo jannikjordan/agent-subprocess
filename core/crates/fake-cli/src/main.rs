@@ -15,7 +15,7 @@
 //! `protocol/schema/fake-cli-scenario.schema.json`.
 
 use serde_json::{Map, Value, json};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -495,6 +495,11 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         close_stdio();
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
         hold_lock(&context.path(path))?;
+    } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
+        context.record(json!({
+            "descriptor": descriptor,
+            "open": descriptor_open(descriptor),
+        }));
     } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
         File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
     } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
@@ -512,6 +517,13 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+/// True when this process has file descriptor `descriptor` open. POSIX only;
+/// Windows reports false.
+fn descriptor_open(descriptor: u64) -> bool {
+    // Linux links /dev/fd to /proc/self/fd; macOS serves it from fdesc.
+    cfg!(unix) && fs::symlink_metadata(format!("/dev/fd/{descriptor}")).is_ok()
 }
 
 /// Repeat text after checking the result size, so nothing large is allocated first.

@@ -38,8 +38,9 @@ pub const MAX_RECORD: usize = 1_048_576;
 const STDERR_SAMPLE: usize = 65_536;
 /// Time a process tree gets between the polite and the forced stop.
 pub const GRACE: Duration = Duration::from_millis(250);
-/// Upper bound for confirming that a stopped tree has left the system.
-const CONFIRM_LIMIT: Duration = Duration::from_secs(2);
+/// After this long without confirmation, cleanup retries less often.
+const BACKOFF_AFTER: Duration = Duration::from_secs(2);
+const SLOW_POLL: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(10);
 
 /// Why an operation was asked to stop.
@@ -416,20 +417,26 @@ async fn read_stderr(stderr: Option<ChildOutput>) -> String {
 
 /// Stop the tree, confirm it has left the system, and release it.
 ///
-/// Only a positive confirmation ends this: a failed stop or an unanswered
-/// query is retried, so no result is reported while a provider process may
-/// still run. An SDK whose watchdog expires stops waiting, but the core
-/// stays the cleanup owner until the tree is gone.
+/// The tree first gets a polite stop and the grace period. Every check
+/// after that follows a forced stop of the whole tree, and only a positive
+/// confirmation ends the loop: a failed stop or an unanswered query is
+/// retried, so no result is reported while a provider process may still
+/// run. The core's lifetime is therefore unbounded while a provider process
+/// cannot be ended. An SDK whose watchdog expires stops waiting, but the
+/// core stays the cleanup owner until the tree is gone.
 async fn cleanup(child: &mut Child) {
-    if !child.tree.wait_gone(Duration::ZERO).await && child.tree.stop(false).await {
-        child.tree.wait_gone(GRACE).await;
+    if !child.tree.wait_settled(Duration::ZERO).await && child.tree.stop(false).await {
+        child.tree.wait_settled(GRACE).await;
     }
     drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
-    while !child.tree.wait_gone(Duration::ZERO).await {
-        child.tree.stop(true).await;
-        if child.tree.wait_gone(CONFIRM_LIMIT).await {
-            break;
-        }
+    let started = Instant::now();
+    while !child.tree.kill_and_confirm().await {
+        let pause = if started.elapsed() < BACKOFF_AFTER {
+            POLL
+        } else {
+            SLOW_POLL
+        };
+        tokio::time::sleep(pause).await;
     }
     child.tree.release();
 }

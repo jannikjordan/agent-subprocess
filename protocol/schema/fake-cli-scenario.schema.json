@@ -294,6 +294,20 @@
           }
         },
         {
+          "description": "Record whether this process has the given file descriptor open (POSIX only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "record_descriptor"
+          ],
+          "properties": {
+            "record_descriptor": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": false,
           "required": [

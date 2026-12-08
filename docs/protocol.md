@@ -312,8 +312,8 @@ each invocation:
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
-stdio, hold a file lock, wait for a file and spawn a grandchild that shares
-the output pipes. An `account` section can run `before` steps ahead of its
+stdio, hold a file lock, wait for a file, record whether a file descriptor
+is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
 `expect_argv` checks the received arguments. The fake
 appends what it observed (arguments, working directory, parent PID, stdin,

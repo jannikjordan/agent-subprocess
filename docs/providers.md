@@ -150,21 +150,38 @@ protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
 aborts after signalling every live provider group.
 
 The core writes `finished` only after it has confirmed that the process tree
-is gone. If a stop or that check fails, it keeps retrying. The SDK watchdog
-may then report `core_error` first, but the core still owns the cleanup
-until it ends.
+is gone. After the grace period every check follows a forced stop of the
+whole tree, and a failed stop or check is retried. A provider process that
+cannot be ended therefore keeps the core running for as long as it lives.
+The SDK watchdog then reports `core_error`, but the core still owns the
+cleanup until it ends.
 
-On macOS and Linux every invocation, including version and account
-probes, runs in its own process group. The core starts the CLI with
-`execve`, which never searches PATH and never hands a file the OS refuses
-to execute to `/bin/sh`. The group leader stays unreaped until the last
-group signal, so its group ID cannot be reused while the core may still
-signal it. On Linux the direct CLI child also
-receives SIGKILL through `PR_SET_PDEATHSIG` when the core dies. If the core
-alone is killed with SIGKILL, for example by the OOM killer, the CLI's
-descendants on Linux and the whole CLI group on macOS can outlive it.
-Version 0.3 has the same exposure when its Python host is killed. The fault
-tests assert this residual so a change in behavior is noticed.
+On macOS and Linux every invocation, including version and account probes,
+runs in its own process group:
+
+- **Start:** the child creates its group and reports ready. The core
+  registers the group, then lets the child continue. The child marks every
+  inherited descriptor above stderr close-on-exec, so the CLI gets no
+  unrelated SDK handles. It then starts the CLI with `execve`, which never
+  searches PATH and never hands a file the OS refuses to execute to
+  `/bin/sh`. If the core dies before it lets the child continue, the child
+  exits without running the CLI.
+- **Visibility:** before the first provider starts, the core checks that it
+  can list the members of its own process group (`/proc` on Linux,
+  `proc_listpids` on macOS). Without that it fails with `provider_error`.
+- **Confirmation:** the group leader stays unreaped until the group is
+  confirmed empty, so its group ID cannot be reused while the core or its
+  panic hook may still signal it. On Linux a group SIGKILL and a fork
+  complete atomically, so after the SIGKILL the group is empty when only
+  zombies remain. On macOS a dying member can still finish a fork, so the
+  listing must show the leader and nothing else.
+
+On Linux the direct CLI child also receives SIGKILL through
+`PR_SET_PDEATHSIG` when the core dies. If the core alone is killed with
+SIGKILL, for example by the OOM killer, the CLI's descendants on Linux and
+the whole CLI group on macOS can outlive it. Version 0.3 has the same
+exposure when its Python host is killed. The fault tests assert this
+residual so a change in behavior is noticed.
 
 On Windows each invocation starts inside a non-inheritable Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through

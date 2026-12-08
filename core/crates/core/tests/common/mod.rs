@@ -312,6 +312,30 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// Hold stdout reads after `hello` until the gate opens.
     pub gate: Option<Gate>,
+    /// A file the core inherits as descriptor [`INHERITED_DESCRIPTOR`],
+    /// like an unrelated handle an SDK host leaks (POSIX only).
+    pub inherit: Option<fs::File>,
+}
+
+/// The descriptor number a launched core inherits from [`Launch::inherit`].
+pub const INHERITED_DESCRIPTOR: i32 = 200;
+
+/// Give the process `command` starts `file` as [`INHERITED_DESCRIPTOR`],
+/// without close-on-exec.
+#[cfg(unix)]
+pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let source = file.as_raw_fd();
+    // SAFETY: dup2 is async-signal-safe; the source stays open until spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(source, INHERITED_DESCRIPTOR) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 impl Core {
@@ -322,7 +346,12 @@ impl Core {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        if let Some(file) = &launch.inherit {
+            inherit_descriptor(&mut command, file);
+        }
         let mut child = command.spawn().expect("start the core");
+        drop(launch.inherit);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let mut stderr_pipe = child.stderr.take().unwrap();

@@ -205,6 +205,7 @@ impl Case<'_> {
         let core = Core::start(Launch {
             env: self.core_env(),
             gate: None,
+            inherit: None,
         });
         core.hello();
         core

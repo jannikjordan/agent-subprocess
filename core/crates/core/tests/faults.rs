@@ -86,7 +86,11 @@ impl Harness {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
         );
-        let core = Core::start(Launch { env, gate });
+        let core = Core::start(Launch {
+            env,
+            gate,
+            inherit: None,
+        });
         core.hello();
         core
     }
@@ -640,6 +644,35 @@ fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
 }
 
 #[test]
+fn cleanup_finds_a_member_whose_parent_exited_after_forking_it() {
+    let harness = Harness::new("orphaned-member");
+    let scenario = codex(json!([
+        { "read_stdin": {} },
+        { "spawn": { "steps": [
+            { "spawn": { "steps": [
+                { "ignore_sigterm": true },
+                { "hold_lock": "orphan.lock" },
+                { "touch": "orphan.started" },
+                { "sleep_ms": 60000 }
+            ] } },
+            { "wait_for_file": "orphan.started" }
+        ] } },
+        { "wait_for_file": "orphan.started" },
+        { "emit": { "type": "turn.started" } },
+        { "sleep_ms": 60000 }
+    ]));
+    let mut core = harness.running(&scenario, &[]);
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        !harness.held("orphan.lock"),
+        "a reparented member outlived finished"
+    );
+    assert_eq!(frame["result"]["status"], "cancelled");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
 fn the_tree_keeps_running_while_its_stop_fails() {
     // Guards the test above: the fault really withholds the stop.
     let harness = Harness::new("cleanup-fault-guard");
@@ -678,6 +711,83 @@ fn a_file_the_os_will_not_execute_never_runs_through_a_shell() {
     assert_eq!(
         finished["result"]["error"]["code"], "provider_error",
         "{finished}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_provider_does_not_inherit_unrelated_descriptors() {
+    use common::{INHERITED_DESCRIPTOR, inherit_descriptor};
+    let harness = Harness::new("inherited-descriptor");
+    let leaked = || std::fs::File::create(harness.path("leaked")).unwrap();
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "record_descriptor": INHERITED_DESCRIPTOR }),
+    ];
+    steps.extend(answer());
+    let scenario = codex(Value::Array(steps));
+    let descriptor_reports = |provider: &str| -> Vec<bool> {
+        harness
+            .observed(provider)
+            .iter()
+            .filter(|entry| entry.get("descriptor").is_some())
+            .map(|entry| entry["open"].as_bool().unwrap())
+            .collect()
+    };
+
+    // Guard: the fake sees the descriptor when it does inherit it.
+    let guard = fake_override(&harness.root.path, "guard", &scenario);
+    let mut command = std::process::Command::new(&guard[0]);
+    command
+        .args(&guard[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    let file = leaked();
+    inherit_descriptor(&mut command, &file);
+    assert!(command.status().unwrap().success());
+    assert_eq!(descriptor_reports("guard"), [true]);
+
+    let env = confined_env(&harness.root.path, None, &[]);
+    let core = Core::start(Launch {
+        env,
+        gate: None,
+        inherit: Some(leaked()),
+    });
+    core.hello();
+    let mut core = core;
+    core.send(&harness.run_frame(&scenario, "Hi", 10.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+    assert_eq!(descriptor_reports("codex"), [false]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_core_that_dies_before_the_exec_gate_opens_never_runs_the_cli() {
+    let harness = Harness::new("exec-gate");
+    let scenario = codex(json!([{ "touch": "run.started" }]));
+    let mut core = harness.launch(&[(hooks::GATE_DELAY, "run:3000")], None);
+    core.send(&harness.run_frame(&scenario, "Hi", 30.0));
+    // The run spawn follows the account probe and is now held at the gate.
+    assert!(eventually(PATIENCE, || harness
+        .observed("codex")
+        .iter()
+        .any(|entry| entry["kind"] == "account")));
+    std::thread::sleep(Duration::from_millis(1000));
+    core.child.kill().unwrap();
+    let _ = core.child.wait();
+    std::thread::sleep(Duration::from_millis(3000));
+    assert!(
+        !harness.path("run.started").exists(),
+        "the CLI ran after the core died"
+    );
+    assert!(
+        harness
+            .observed("codex")
+            .iter()
+            .all(|entry| entry["kind"] != "run"),
+        "the CLI started after the core died"
     );
 }
 
@@ -722,7 +832,11 @@ fn discovery_does_not_skip_a_candidate_whose_job_assignment_fails() {
         &[],
     );
     env.push((hooks::FAIL_ASSIGN.to_owned(), "1".to_owned()));
-    let core = Core::start(Launch { env, gate: None });
+    let core = Core::start(Launch {
+        env,
+        gate: None,
+        inherit: None,
+    });
     core.hello();
     let mut core = core;
     let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);

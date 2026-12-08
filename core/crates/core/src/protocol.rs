@@ -171,7 +171,18 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
 ///
 /// Other members are skipped without being built, so an unknown field
 /// with deep nesting or an out-of-range number cannot fail the frame.
-struct Members(&'static [&'static str]);
+struct Members(&'static [Field]);
+
+/// A known frame member. A `nested` member is an object whose own unknown
+/// members are skipped the same way.
+struct Field {
+    name: &'static str,
+    nested: Option<&'static [Field]>,
+}
+
+const fn plain(name: &'static str) -> Field {
+    Field { name, nested: None }
+}
 
 impl<'de> DeserializeSeed<'de> for Members {
     type Value = Map<String, Value>;
@@ -191,10 +202,20 @@ impl<'de> Visitor<'de> for Members {
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut members = Map::new();
         while let Some(key) = access.next_key::<String>()? {
-            if self.0.contains(&key.as_str()) {
-                members.insert(key, access.next_value()?);
-            } else {
-                access.next_value::<IgnoredAny>()?;
+            match self.0.iter().find(|field| field.name == key) {
+                Some(Field {
+                    nested: Some(inner),
+                    ..
+                }) => {
+                    let value = access.next_value_seed(Members(inner))?;
+                    members.insert(key, Value::Object(value));
+                }
+                Some(_) => {
+                    members.insert(key, access.next_value()?);
+                }
+                None => {
+                    access.next_value::<IgnoredAny>()?;
+                }
             }
         }
         Ok(members)
@@ -203,27 +224,35 @@ impl<'de> Visitor<'de> for Members {
 
 /// Parse the members of a frame named by `keys`. `None` for invalid JSON,
 /// a value other than an object, or an invalid known member.
-fn members(text: &str, keys: &'static [&'static str]) -> Option<Map<String, Value>> {
+fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let members = Members(keys).deserialize(&mut deserializer).ok()?;
+    let members = Members(fields).deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;
     Some(members)
 }
 
-const HEADER: &[&str] = &["type", "run_id", "provider"];
-const RUN: &[&str] = &[
-    "type",
-    "run_id",
-    "provider",
-    "cwd",
-    "prompt",
-    "model",
-    "effort",
-    "permissions",
-    "deadline_seconds",
-    "executable",
+const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const RUN: &[Field] = &[
+    plain("type"),
+    plain("run_id"),
+    plain("provider"),
+    plain("cwd"),
+    plain("prompt"),
+    plain("model"),
+    plain("effort"),
+    plain("permissions"),
+    plain("deadline_seconds"),
+    plain("executable"),
 ];
-const INVENTORY: &[&str] = &["type", "include_usage", "deadline_seconds", "executables"];
+const INVENTORY: &[Field] = &[
+    plain("type"),
+    plain("include_usage"),
+    plain("deadline_seconds"),
+    Field {
+        name: "executables",
+        nested: Some(&[plain("codex"), plain("claude")]),
+    },
+];
 
 /// Parse one SDK frame. `first` selects which frame types are in order.
 ///
@@ -586,6 +615,16 @@ mod tests {
             parse_frame(inventory.as_bytes(), true),
             Inbound::Inventory(_)
         ));
+        let nested = format!(
+            r#"{{"type":"list_providers","include_usage":false,"deadline_seconds":1,"executables":{{"codex":["/bin/codex"],"other":1e1000,"deep":{deep}}}}}"#
+        );
+        match parse_frame(nested.as_bytes(), true) {
+            Inbound::Inventory(inventory) => {
+                assert_eq!(inventory.codex, Some(vec!["/bin/codex".to_owned()]));
+                assert_eq!(inventory.claude, None);
+            }
+            other => panic!("expected an inventory, got {other:?}"),
+        }
         let cancel = format!(r#"{{"type":"cancel","deep":{deep}}}"#);
         assert!(matches!(
             parse_frame(cancel.as_bytes(), false),

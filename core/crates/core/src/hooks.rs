@@ -14,6 +14,9 @@ pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.
 pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";
+/// `<label>:<milliseconds>`: on POSIX, hold that invocation after its group
+/// is registered and before the exec gate opens, so the CLI has not run.
+pub const GATE_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_GATE_DELAY";
 /// Panic when the run decodes its first activity event.
 pub const PANIC_ON_ACTIVITY: &str = "AGENT_SUBPROCESS_CORE_TEST_PANIC_ON_ACTIVITY";
 /// Fail Windows job creation before any provider starts.
@@ -62,4 +65,9 @@ pub fn cleanup_fault(label: &str) -> bool {
 /// The spawn delay for an invocation label, if the hook names it.
 pub fn spawn_delay(label: &str) -> Option<std::time::Duration> {
     labeled_duration(SPAWN_DELAY, label)
+}
+
+/// The exec gate delay for an invocation label, if the hook names it.
+pub fn gate_delay(label: &str) -> Option<std::time::Duration> {
+    labeled_duration(GATE_DELAY, label)
 }

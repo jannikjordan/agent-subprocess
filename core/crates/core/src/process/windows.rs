@@ -13,18 +13,22 @@ use crate::hooks;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_BAD_FORMAT,
+    ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_EXE_MARKED_INVALID, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_EXE_SIGNATURE, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -372,19 +376,47 @@ fn job_accepts_processes(job: HANDLE) -> bool {
     }
     let process = Owned(information.hProcess);
     drop(Owned(information.hThread));
-    // SAFETY: the process handle is open.
+    // SAFETY: the process handle is open. If the probe cannot be ended or
+    // does not end in time, closing the job still ends it.
     unsafe {
-        TerminateProcess(process.0, 1);
+        if TerminateProcess(process.0, 1) != 0 {
+            WaitForSingleObject(process.0, PROBE_EXIT_MILLIS);
+        }
     }
     true
 }
 
+/// How long the job probe may take to end after it was terminated.
+const PROBE_EXIT_MILLIS: u32 = 5_000;
+
 /// Explain a failed `CreateProcessW`.
 ///
-/// When the job still takes a process, the executable is the cause and the
-/// OS error stays, so discovery can skip it. Otherwise the job assignment
-/// failed, which fails closed as `provider_error`.
-fn creation_error(error: io::Error, job: HANDLE) -> Error {
+/// Errors that name the executable or its image stay OS errors, so
+/// discovery can skip that candidate. So does access denied when the core
+/// cannot open the executable either. For any other error the job decides:
+/// if it still takes a process, the executable is the cause; otherwise the
+/// job assignment failed, which fails closed as `provider_error`.
+fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
+    const IMAGE: [u32; 7] = [
+        ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND,
+        ERROR_BAD_FORMAT,
+        ERROR_BAD_EXE_FORMAT,
+        ERROR_EXE_MACHINE_TYPE_MISMATCH,
+        ERROR_EXE_MARKED_INVALID,
+        ERROR_INVALID_EXE_SIGNATURE,
+    ];
+    let code = error.raw_os_error().map(|code| code as u32);
+    if code.is_some_and(|code| IMAGE.contains(&code)) {
+        return error.into();
+    }
+    if code == Some(ERROR_ACCESS_DENIED)
+        && let Err(open) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_EXECUTE)
+            .open(program)
+    {
+        return open.into();
+    }
     if job_accepts_processes(job) {
         error.into()
     } else {
@@ -441,7 +473,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
         )
     };
     if let Err(error) = check(created) {
-        return Err(creation_error(error, job_handle));
+        return Err(creation_error(error, program, job_handle));
     }
     drop(attributes);
     drop(assigned);
@@ -520,8 +552,14 @@ impl Tree {
 
     /// Wait until the job reports no active process, at most `limit`. A
     /// failed query is not a confirmation.
-    pub async fn wait_gone(&mut self, limit: Duration) -> bool {
+    pub async fn wait_settled(&mut self, limit: Duration) -> bool {
         poll_until(limit, || self.active_processes() == Some(0)).await
+    }
+
+    /// Terminate the job and check that it has no active process.
+    pub async fn kill_and_confirm(&mut self) -> bool {
+        self.stop(true).await;
+        self.active_processes() == Some(0)
     }
 
     /// Close the job, which also ends anything still inside it.
