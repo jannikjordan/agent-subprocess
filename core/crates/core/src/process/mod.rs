@@ -328,12 +328,13 @@ enum Input {
 /// Exchange records with the CLI until it exits and its streams end.
 ///
 /// The deadline bounds the CLI and the output that can decide its result.
-/// Readers check the clock before they accept a record or stderr bytes, so
-/// output that is ready only after the deadline never counts, even when the
-/// core runs late. An exit observed within the budget keeps its status;
-/// draining a stream a descendant still holds then ends at the deadline or
-/// after the forced stop, and [`Exit::output`] says which. A stop request
-/// interrupts every phase.
+/// Readers check the clock after every read, before they accept a record,
+/// stderr bytes or the end of a stream, so output that is ready only after
+/// the deadline never counts, even when the core runs late. An exit
+/// observed within the budget keeps its status; draining a stream a
+/// descendant still holds then ends at the deadline or after the forced
+/// stop, and [`Exit::output`] says which. A stop request interrupts every
+/// phase.
 async fn interact(
     child: &mut Child,
     invocation: Invocation<'_>,
@@ -430,7 +431,12 @@ async fn drain_after_exit(
             () = sleep_until(deadline) => return Ok(Output::CutOff),
         }
     }
-    Ok(Output::LeftOpen)
+    // A grace period that ran out with the deadline ends at the deadline.
+    Ok(if check_deadline(deadline).is_err() {
+        Output::CutOff
+    } else {
+        Output::LeftOpen
+    })
 }
 
 async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) {
@@ -464,12 +470,14 @@ async fn read_records(
     loop {
         // A read error on a closed pipe is the end of the stream.
         let available = reader.fill_buf().await.unwrap_or(&[]);
+        // Nothing read after the deadline counts: no record, no size
+        // violation and no end of the stream.
+        if check_deadline(deadline).is_err() {
+            return Ok(true);
+        }
         if available.is_empty() {
             // An empty buffer after the last newline is not a record.
             if !record.is_empty() && (blank_records || !is_blank(&record)) {
-                if check_deadline(deadline).is_err() {
-                    return Ok(true);
-                }
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             return Ok(false);
@@ -485,9 +493,6 @@ async fn read_records(
         reader.consume(take);
         if complete {
             if blank_records || !is_blank(&record) {
-                if check_deadline(deadline).is_err() {
-                    return Ok(true);
-                }
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             record.clear();
@@ -522,17 +527,18 @@ async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline
         return false;
     };
     let mut chunk = vec![0; 16_384];
-    while let Ok(size) = stderr.read(&mut chunk).await {
-        if size == 0 {
-            break;
-        }
+    loop {
+        // A read error on a closed pipe is the end of the stream.
+        let size = stderr.read(&mut chunk).await.unwrap_or(0);
         if check_deadline(deadline).is_err() {
             return true;
+        }
+        if size == 0 {
+            return false;
         }
         let room = STDERR_SAMPLE.saturating_sub(sample.len());
         sample.extend_from_slice(&chunk[..size.min(room)]);
     }
-    false
 }
 
 /// Stop the tree, confirm it has left the system, and release it.

@@ -541,20 +541,29 @@ fn a_probe_grandchild_holding_the_pipes_does_not_block_a_concurrent_probe() {
 const DRAIN_BUDGET: Duration = Duration::from_secs(8);
 
 /// A Codex run whose CLI sends `records`, starts a grandchild that keeps
-/// stdout open and runs `grandchild`, then exits.
-fn exiting_with_held_stdout(records: Vec<Value>, grandchild: Vec<Value>) -> Value {
+/// stdout open and runs `grandchild`, then exits. With `release`, the CLI
+/// first sends an activity record after `records` and exits only once the
+/// `release` file exists.
+fn exiting_with_held_stdout(records: Vec<Value>, grandchild: Vec<Value>, release: bool) -> Value {
     let mut steps = vec![json!({ "read_stdin": {} })];
     steps.extend(records);
     let mut held = vec![json!({ "touch": "grandchild.started" })];
     held.extend(grandchild);
     steps.push(json!({ "spawn": { "steps": held } }));
     steps.push(json!({ "wait_for_file": "grandchild.started" }));
+    if release {
+        steps.push(json!({ "emit": { "type": "turn.started" } }));
+        steps.push(json!({ "wait_for_file": "release", "timeout_ms": 30000 }));
+    }
     steps.push(json!({ "exit": 0 }));
     codex(Value::Array(steps))
 }
 
-/// Run `scenario` with the core held at the exit gate across its deadline,
-/// as if it were descheduled. The CLI's exit counts as observed in time;
+/// Run `scenario`, built with `release`, with the core held at the exit gate
+/// across its deadline, as if it were descheduled. The CLI exits only after
+/// the core forwarded the activity that follows its records, so every
+/// record before it was decoded. The gate opens only for an exit observed
+/// in time;
 /// `late` is created only after the deadline, and the core resumes once
 /// `late.sent` exists, so the deadline and any late output are ready
 /// together. Stop requests are suppressed, so the grandchild outlives the
@@ -570,20 +579,22 @@ fn deschedule_across_the_deadline(harness: &Harness, scenario: &Value) -> Value 
         ],
         None,
     );
-    let sent = Instant::now();
     core.send(&harness.run_frame(scenario, "Answer.", DRAIN_BUDGET.as_secs_f64()));
-    // The core counts the budget from its receipt of the frame, after
-    // `sent` and before it observes the exit.
+    loop {
+        match core.next_line(PATIENCE) {
+            Some(Line::Frame(frame)) if frame["kind"] == "activity" => break,
+            Some(Line::Frame(frame)) if frame["type"] == "event" => {}
+            other => panic!("expected activity, got {other:?}"),
+        }
+    }
+    std::fs::write(harness.path("release"), b"").unwrap();
     let exited = gate.join("exited");
     assert!(
-        eventually(DRAIN_BUDGET, || exited.exists()),
-        "the core did not observe the exit"
+        eventually(PATIENCE, || exited.exists()),
+        "the core did not observe the exit in time"
     );
-    let observed = Instant::now();
-    assert!(
-        observed < sent + DRAIN_BUDGET,
-        "the exit came after the deadline"
-    );
+    // The core received the frame before it observed the exit, so one
+    // budget from now its deadline has passed.
     std::thread::sleep(DRAIN_BUDGET);
     std::fs::write(harness.path("late"), b"").unwrap();
     let late_sent = harness.path("late.sent");
@@ -598,7 +609,8 @@ fn deschedule_across_the_deadline(harness: &Harness, scenario: &Value) -> Value 
 }
 
 /// A result the CLI completed within its budget stands while the drain of
-/// a descendant that holds stdout crosses the deadline.
+/// a descendant that holds stdout crosses the deadline, also when the
+/// descendant then sends an unfinished record over the size limit.
 #[test]
 fn a_completed_result_survives_a_drain_past_the_deadline() {
     let harness = Harness::new("drain-completed");
@@ -607,8 +619,10 @@ fn a_completed_result_survives_a_drain_past_the_deadline() {
         vec![
             json!({ "wait_for_file": "late", "timeout_ms": 30000 }),
             json!({ "touch": "late.sent" }),
+            json!({ "stdout": "x", "repeat": 1_100_000 }),
             json!({ "sleep_ms": 60000 }),
         ],
+        true,
     );
     let frame = deschedule_across_the_deadline(&harness, &scenario);
     assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
@@ -631,6 +645,7 @@ fn a_terminal_record_after_the_deadline_does_not_decide_the_run() {
             json!({ "touch": "late.sent" }),
             json!({ "exit": 0 }),
         ],
+        true,
     );
     let frame = deschedule_across_the_deadline(&harness, &scenario);
     assert_eq!(frame["result"]["status"], "timed_out", "{frame}");
@@ -642,7 +657,7 @@ fn a_terminal_record_after_the_deadline_does_not_decide_the_run() {
 #[test]
 fn a_completed_result_survives_a_stream_left_open() {
     let harness = Harness::new("drain-open");
-    let scenario = exiting_with_held_stdout(answer(), vec![json!({ "sleep_ms": 60000 })]);
+    let scenario = exiting_with_held_stdout(answer(), vec![json!({ "sleep_ms": 60000 })], false);
     let mut core = harness.launch(&[(hooks::CLEANUP_FAULT, "run:1500")], None);
     core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
     let (frame, _) = finished(&core, PATIENCE);
@@ -658,7 +673,7 @@ fn a_stream_left_open_without_a_result_is_a_protocol_error() {
     let harness = Harness::new("drain-open-empty");
     let mut records = answer();
     records.pop();
-    let scenario = exiting_with_held_stdout(records, vec![json!({ "sleep_ms": 60000 })]);
+    let scenario = exiting_with_held_stdout(records, vec![json!({ "sleep_ms": 60000 })], false);
     let mut core = harness.launch(&[(hooks::CLEANUP_FAULT, "run:1500")], None);
     core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
     let (frame, _) = finished(&core, PATIENCE);

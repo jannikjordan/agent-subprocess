@@ -56,7 +56,8 @@
   core kept decoding during cleanup, so a terminal record sent after the
   deadline could turn the run into a success. A terminal result completed
   in time now stands when the drain reaches the deadline or the stream is
-  left open, which the Python package reported as `protocol_error`.
+  left open. The Python package reported `timeout` when the deadline came
+  first and `protocol_error` when both grace periods ran out first.
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
   surfaced as `permission_denied`. The Python package now owns the provider
