@@ -1,0 +1,119 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A later usable candidate wins over earlier ones whose launch is denied or finds nothing.",
+  "operation": "run",
+  "setup": {
+    "path_executables": {
+      "provider": "codex",
+      "entries": [
+        {
+          "launch_error": "permission_denied"
+        },
+        {
+          "launch_error": "cli_missing"
+        },
+        {
+          "scenario": {
+            "version": "codex-cli 0.171.0",
+            "account": {
+              "result": {
+                "account": {
+                  "type": "chatgpt",
+                  "planType": "prolite"
+                },
+                "requiresOpenaiAuth": true
+              }
+            },
+            "run": {
+              "steps": [
+                {
+                  "read_stdin": {}
+                },
+                {
+                  "emit": {
+                    "type": "thread.started",
+                    "thread_id": "test-thread"
+                  }
+                },
+                {
+                  "emit": {
+                    "type": "turn.started"
+                  }
+                },
+                {
+                  "emit": {
+                    "type": "item.completed",
+                    "item": {
+                      "type": "reasoning",
+                      "text": "hidden"
+                    }
+                  }
+                },
+                {
+                  "emit": {
+                    "type": "item.completed",
+                    "item": {
+                      "type": "agent_message",
+                      "text": "Ready."
+                    }
+                  }
+                },
+                {
+                  "emit": {
+                    "type": "turn.completed",
+                    "usage": {
+                      "input_tokens": 2,
+                      "internal": 42
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_snapshot",
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    },
+    "observed_path": [
+      {
+        "invocations": []
+      },
+      {
+        "invocations": []
+      },
+      {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ],
+        "run_cwd": "workspace",
+        "run_stdin": "Follow the synthetic instructions."
+      }
+    ]
+  },
+  "tags": [
+    "posix_only"
+  ]
+}

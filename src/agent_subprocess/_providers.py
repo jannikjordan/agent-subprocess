@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +28,6 @@ _WINDOWS_ENV_KEYS = {
     "WINDIR",
 }
 _WORKSPACE_READ_SUPPORTED = sys.platform == "darwin"
-CLI_VERSIONS = {
-    "codex": b"codex-cli 0.171.0",
-    "claude": b"2.1.330 (Claude Code)",
-}
 _CLAUDE_READ_TOOLS = ("Read", "Glob", "Grep")
 
 _CODEX_CONFIG = (
@@ -88,6 +85,30 @@ class Failure(Exception):
         self.error = RunError(code, message)
 
 
+@dataclass(frozen=True, slots=True)
+class Launch:
+    """One CLI invocation. It drives both the argv and the options to verify."""
+
+    scope: tuple[str, ...]
+    args: tuple[str, ...]
+    global_args: tuple[str, ...] = ()
+
+    @property
+    def argv(self) -> list[str]:
+        return [*self.global_args, *self.scope, *self.args]
+
+    @property
+    def required(self) -> list[tuple[tuple[str, ...], set[str]]]:
+        """The options each subcommand's help has to declare."""
+        parts = [(self.scope, self.args)]
+        if self.global_args:
+            parts.insert(0, ((), self.global_args))
+        return [
+            (scope, {arg for arg in args if arg.startswith("-") and arg != "-"})
+            for scope, args in parts
+        ]
+
+
 def child_environment() -> dict[str, str]:
     keys = _ENV_KEYS | _WINDOWS_ENV_KEYS if os.name == "nt" else _ENV_KEYS
     env = {
@@ -119,16 +140,33 @@ def codex_config_options(cwd: Path, *extra: str) -> list[str]:
         f"projects={{{project_key}={{trust_level='untrusted'}}}}",
         *extra,
     ]
-    return [argument for setting in options for argument in ("-c", setting)]
+    return [argument for setting in options for argument in ("--config", setting)]
 
 
-def claude_command_options(
+def codex_account_launch(cwd: Path) -> Launch:
+    """Build the App Server launch that reads account status."""
+    location = json.dumps(str(cwd), ensure_ascii=False)
+    config = codex_config_options(
+        cwd,
+        "features.shell_tool=false",
+        f"sqlite_home={location}",
+        f"log_dir={location}",
+    )
+    return Launch(("app-server",), ("--listen", "stdio://", *config))
+
+
+def claude_status_launch() -> Launch:
+    """Build the Claude Code launch that reads account status."""
+    return Launch(("auth", "status"), ("--json",), ("--safe-mode", "--restricted"))
+
+
+def claude_launch(
     permissions: Permission,
     model: str | None,
     effort: str | None,
     *,
     input_format: str = "text",
-) -> list[str]:
+) -> Launch:
     """Build a restricted local Claude process for a prompt or control messages."""
     args = [
         "--print",
@@ -162,10 +200,46 @@ def claude_command_options(
         args.extend(["--model", model])
     if effort:
         args.extend(["--effort", effort])
-    return args
+    return Launch((), tuple(args))
 
 
-def command_options(request: RunRequest, cwd: Path) -> list[str]:
+def codex_run_launch(
+    permissions: Permission, model: str | None, effort: str | None, cwd: Path
+) -> Launch:
+    """Build a restricted `codex exec` process reading the prompt from stdin."""
+    config = []
+    if effort:
+        config.append(f"model_reasoning_effort={json.dumps(effort)}")
+    args = [
+        "--json",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--strict-config",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+    ]
+    if permissions == "workspace_read":
+        config.extend(
+            [
+                "features.shell_tool=true",
+                "default_permissions='provider-proxy'",
+                "permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read',"
+                " ':workspace_roots'={'.'='read'}, ':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'}",
+                "permissions.provider-proxy.network.enabled=false",
+                "shell_environment_policy.inherit='none'",
+            ]
+        )
+    else:
+        args.extend(["--sandbox", "read-only"])
+        config.append("features.shell_tool=false")
+    args.extend(codex_config_options(cwd, *config))
+    if model:
+        args.extend(["--model", model])
+    return Launch(("exec",), (*args, "-"))
+
+
+def run_launch(request: RunRequest, cwd: Path) -> Launch:
     for value in (request.model, request.effort):
         if value is not None and (
             not isinstance(value, str) or not _TOKEN.fullmatch(value)
@@ -186,41 +260,10 @@ def command_options(request: RunRequest, cwd: Path) -> list[str]:
                 "permission_denied",
                 "Choose a workspace without project Codex configuration.",
             )
-        config = []
-        if request.effort:
-            config.append(f"model_reasoning_effort={json.dumps(request.effort)}")
-        args = [
-            "exec",
-            "--json",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--skip-git-repo-check",
-            "--color",
-            "never",
-        ]
-        if request.permissions == "workspace_read":
-            config.extend(
-                [
-                    "features.shell_tool=true",
-                    "default_permissions='provider-proxy'",
-                    "permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read',"
-                    " ':workspace_roots'={'.'='read'}}",
-                    "permissions.provider-proxy.network.enabled=false",
-                    "shell_environment_policy.inherit='none'",
-                ]
-            )
-        else:
-            args.extend(["--sandbox", "read-only"])
-            config.append("features.shell_tool=false")
-        args.extend(codex_config_options(cwd, *config))
-        if request.model:
-            args.extend(["--model", request.model])
-        return [*args, "-"]
+        return codex_run_launch(request.permissions, request.model, request.effort, cwd)
 
     if request.provider == "claude":
-        return claude_command_options(
-            request.permissions, request.model, request.effort
-        )
+        return claude_launch(request.permissions, request.model, request.effort)
 
     raise Failure("unsupported_setting", "Choose the codex or claude provider.")
 
@@ -231,6 +274,7 @@ def recognized_error(diagnostic: str) -> RunError | None:
         phrase in message
         for phrase in (
             "unknown option",
+            "unknown configuration field",
             "unexpected argument",
             "invalid value",
             "invalid effort",

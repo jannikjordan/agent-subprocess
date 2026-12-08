@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An unsupported CLI version stops the run before any account probe or prompt.",
+  "description": "A failing help probe rejects the CLI before any account probe.",
   "operation": "run",
   "request": {
     "provider": "claude",
@@ -10,7 +10,7 @@
   },
   "fake": {
     "claude": {
-      "version": "",
+      "version": "9.0.0 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,
@@ -25,6 +25,9 @@
             "touch": "inference-started"
           }
         ]
+      },
+      "help": {
+        "exit_code": 1
       }
     }
   },
@@ -37,14 +40,15 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "unsupported_setting"
+        "code": "unsupported_setting",
+        "message_contains": "The CLI did not report readable help."
       },
       "text": null
     },
     "observed": {
       "claude": {
         "invocations": [
-          "version"
+          "help"
         ]
       }
     }

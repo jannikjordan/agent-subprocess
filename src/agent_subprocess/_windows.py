@@ -1,29 +1,45 @@
+import _winapi
 import ctypes
+import msvcrt
+import os
 import subprocess
 from ctypes import wintypes
 
 _EXTENDED_LIMIT_INFORMATION = 9
 _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_TERMINATE = 0x0001
+_PROCESS_DUP_HANDLE = 0x0040
 _PROCESS_SET_QUOTA = 0x0100
 
-# Consume only the start byte. The provider inherits the remaining stdin.
+# Consume only the start message: a start byte and the handle of the status pipe.
+# The provider inherits the remaining stdin, but not that pipe: its exit code is
+# its own, so a failed launch is reported there.
 _BOOTSTRAP = """
+import errno
 import msvcrt
 import os
 import subprocess
 import sys
 
 msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-if os.read(sys.stdin.fileno(), 1) != b'\\x01':
+start = b''
+while len(start) < 9:
+    chunk = os.read(sys.stdin.fileno(), 9 - len(start))
+    if not chunk:
+        sys.exit(1)
+    start += chunk
+if start[:1] != b'\\x01':
     sys.exit(1)
+status = msvcrt.open_osfhandle(int.from_bytes(start[1:], 'little'), 0)
 try:
     result = subprocess.run(
         sys.argv[1:], executable=sys.argv[1], stdin=sys.stdin, stdout=sys.stdout,
         stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW,
     )
-except OSError:
-    sys.exit(125)
+except OSError as error:
+    os.write(status, str(error.errno or errno.EIO).encode())
+    sys.exit(1)
+os.write(status, b'0')
 sys.exit(result.returncode)
 """
 
@@ -112,6 +128,57 @@ class WindowsJob:
         if self._job:
             _close_handle(self._job)
             self._job = None
+
+
+class LaunchStatus:
+    """A pipe on which only the bootstrap reports whether the CLI launched.
+
+    Neither end is inheritable: the write end is duplicated into the waiting
+    bootstrap, so no other launch of the host can hold the pipe open.
+    """
+
+    def __init__(self) -> None:
+        self._read, self._write = os.pipe()
+
+    def hand_over(self, bootstrap_pid: int) -> bytes:
+        """Move the write end into the bootstrap and return the start message."""
+        process = _winapi.OpenProcess(_PROCESS_DUP_HANDLE, False, bootstrap_pid)
+        try:
+            handle = _winapi.DuplicateHandle(
+                _winapi.GetCurrentProcess(),
+                msvcrt.get_osfhandle(self._write),
+                process,
+                0,
+                False,
+                _winapi.DUPLICATE_SAME_ACCESS,
+            )
+        finally:
+            _winapi.CloseHandle(process)
+        self._close_writer()
+        return b"\x01" + handle.to_bytes(8, "little")
+
+    def ready(self) -> bool:
+        """True when ``check`` will not block: a report arrived or none can."""
+        try:
+            available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(self._read))
+        except BrokenPipeError:
+            return True
+        return available > 0
+
+    def check(self) -> None:
+        """Raise the OSError of a failed launch. Call once ``ready``."""
+        errno = int(os.read(self._read, 16) or 0)
+        if errno:
+            raise OSError(errno, "The CLI could not be launched.")
+
+    def _close_writer(self) -> None:
+        if self._write is not None:
+            os.close(self._write)
+            self._write = None
+
+    def close(self) -> None:
+        self._close_writer()
+        os.close(self._read)
 
 
 def bootstrap_args(interpreter: str, command: list[str]) -> tuple[list[str], int]:

@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An unsupported CLI version stops the run before any account probe or prompt.",
+  "description": "A missing global flag is named from root help; the auth subcommand is probed bare, and an option named only in descriptions counts as missing.",
   "operation": "run",
   "request": {
     "provider": "claude",
@@ -10,7 +10,7 @@
   },
   "fake": {
     "claude": {
-      "version": "unknown version",
+      "version": "9.0.0 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,
@@ -25,6 +25,11 @@
             "touch": "inference-started"
           }
         ]
+      },
+      "help": {
+        "omit": [
+          "--restricted"
+        ]
       }
     }
   },
@@ -37,14 +42,16 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "unsupported_setting"
+        "code": "unsupported_setting",
+        "message_contains": "The CLI lacks required options: --restricted."
       },
       "text": null
     },
     "observed": {
       "claude": {
         "invocations": [
-          "version"
+          "help",
+          "help"
         ]
       }
     }

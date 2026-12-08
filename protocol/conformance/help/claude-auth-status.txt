@@ -1,0 +1,9 @@
+Synthetic help for tests.
+
+Usage: claude auth status
+
+Options:
+  --json
+      --restricted is mentioned in a wrapped description
+  --text
+      --restricted is mentioned in a wrapped description

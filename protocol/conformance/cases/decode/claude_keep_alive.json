@@ -1,0 +1,97 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude keep_alive stream-json lines (2.1.333 and later) are ignored before init, between events and before the result.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.339 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "keep_alive"
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "keep_alive"
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "Ready."
+                }
+              },
+              "parent_tool_use_id": null
+            }
+          },
+          {
+            "emit": {
+              "type": "keep_alive"
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_delta",
+        "answer_snapshot",
+        "finished"
+      ],
+      "texts": [
+        "Ready.",
+        "Ready."
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    }
+  }
+}

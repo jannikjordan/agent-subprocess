@@ -1,20 +1,16 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An outdated CLI version is refused for workspace_read before any prompt.",
-  "tags": [
-    "macos_only"
-  ],
+  "description": "Help without an Options block rejects the CLI before any account probe.",
   "operation": "run",
   "request": {
     "provider": "claude",
     "prompt": {
       "text": "Follow the synthetic instructions."
-    },
-    "permissions": "workspace_read"
+    }
   },
   "fake": {
     "claude": {
-      "version": "2.1.329 (Claude Code)",
+      "version": "9.0.0 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,
@@ -29,6 +25,9 @@
             "touch": "inference-started"
           }
         ]
+      },
+      "help": {
+        "raw": "Usage: claude\n  --print\n"
       }
     }
   },
@@ -41,14 +40,15 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "unsupported_setting"
+        "code": "unsupported_setting",
+        "message_contains": "The CLI did not report readable help."
       },
       "text": null
     },
     "observed": {
       "claude": {
         "invocations": [
-          "version"
+          "help"
         ]
       }
     }

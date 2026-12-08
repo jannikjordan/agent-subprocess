@@ -174,6 +174,14 @@ impl Case<'_> {
                 let script = format!("echo ran > '{}'\n", marker.display());
                 fs::write(&binary, script).unwrap();
                 make_executable(&binary);
+            } else if let Some(error) = entry.get("launch_error") {
+                // The kernel reports the interpreter's error for the launch.
+                let interpreter = directory.join("interpreter");
+                if error == "permission_denied" {
+                    fs::write(&interpreter, "not executable\n").unwrap();
+                }
+                fs::write(&binary, format!("#!{}\n", interpreter.display())).unwrap();
+                make_executable(&binary);
             } else {
                 fs::copy(fake_cli(), &binary).unwrap();
                 let sidecar = directory.join(format!("{name}.scenario.json"));
@@ -502,6 +510,13 @@ impl Case<'_> {
             let mut view = entry.clone();
             if view["executable"] == json!(fake) {
                 view["executable"] = json!("fake");
+            } else if let Some(entry) = view["executable"]
+                .as_str()
+                .and_then(|path| Path::new(path).parent())
+                .filter(|entry| entry.parent() == Some(&self.root.path))
+                .and_then(Path::file_name)
+            {
+                view["executable"] = json!(entry.to_string_lossy());
             }
             for (key, value) in expected.as_object().unwrap() {
                 if key == "error" {
@@ -807,9 +822,9 @@ fn release_core_ignores_test_hooks() {
         gate: None,
         inherit: None,
     });
-    let hello = core.hello();
+    core.hello();
     let scenario = json!({
-        "version": hello["cli_versions"]["codex"],
+        "version": "codex-cli 0.174.0",
         "account": { "result": {
             "account": { "type": "chatgpt", "planType": "prolite" },
             "requiresOpenaiAuth": true

@@ -163,7 +163,8 @@
     "observed": {
       "claude": {
         "invocations": [
-          "version",
+          "help",
+          "help",
           "account",
           "run"
         ],

@@ -1,17 +1,46 @@
 # Provider compatibility
 
-The adapters use the official binaries installed on the worker. The table
-records live smoke tests through the Python API on macOS 27.2 on 2026-11-23.
-Both CLIs used their existing signed-in accounts and synthetic inputs.
+The adapters use the official binaries installed on the worker and accept any
+CLI version. The table is evidence only: it records the last live smoke tests,
+through the Python API and the core, on macOS 27.2 on 2026-12-08. Both CLIs
+used their existing signed-in accounts and synthetic inputs.
 
 | Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
-| Codex | `0.171.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
-| Claude Code | `2.1.330` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
+| Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
+| Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
 
-Both permission profiles require the exact CLI versions in the table.
-The wrapper checks the version before sending the prompt so a CLI update
-cannot silently change the permission flags. `workspace_read` is available
+## Compatibility checks
+
+Before the account check and the prompt, each operation probes the binary:
+
+- Only help decides, and a run does not read the version. The provider
+  inventory reads `--version` after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when that probe gets no answer in time or the
+  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Every option the operation is about to pass must be declared in the `Options:`
+  block of the matching `--help` output. An option that is only mentioned in a
+  description does not count. Help is read from stdout, up to 256 KiB.
+- A candidate that fails returns `unsupported_setting`, naming the missing
+  options. Without an override, discovery tries the next candidate.
+- Results are not cached across operations.
+
+`ProviderInfo.compatible` means the account check and a `prompt_only` run can
+be launched. A run also checks the options of its own profile, model and
+effort. If only the usage read needs a missing option, usage is `unavailable`.
+
+### What this does not detect
+
+Permissions are set through CLI flags and configuration that the installed CLI
+is trusted to honour. `codex exec` runs with `--strict-config`, which rejects
+unknown top-level and `features.*` settings, not unknown nested settings such
+as those under `permissions.*`. A future CLI that silently ignores a renamed
+nested setting, or changes what a flag or setting means, is not detected yet.
+Claude Code ignores unknown `--settings` keys. Administrator-managed
+configuration, including its hooks, is trusted and is the administrator's
+responsibility.
+
+`workspace_read` is available
 on macOS. The `prompt_only` process runner also targets Windows and Linux.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
 task file. Local inference was exercised on macOS. Separate fixture runs
@@ -29,6 +58,8 @@ check the OS-specific startup, pipes and process cleanup.
   `.codex` configuration so it can avoid loading their hooks or tool servers.
 - `workspace_read` enables Codex's bounded shell profile. Agent commands may
   read the approved workspace and Codex's `:minimal` runtime system paths.
+  The temporary directories (`/tmp`, `/var/tmp` and `TMPDIR`) are denied,
+  except for a workspace inside them.
   The native sandbox probe allowed the workspace read and denied writes, a
   read outside the workspace, a symlink escape and a loopback connection.
 - `exec --json` emits structured work events and completed messages. To
@@ -52,6 +83,8 @@ check the OS-specific startup, pipes and process cleanup.
   fixture read returned only the approved workspace marker and a fixture
   project hook did not run. The live CLI reported `claude-haiku-5-5` for the
   `haiku` alias.
+- Stream-json output can contain `keep_alive` lines, which both decoders
+  ignore.
 - Leave login with the official binary. For hosted use, check the intended
   authentication and deployment model against Anthropic's terms.
 
@@ -116,7 +149,7 @@ changes still affect what the provider accepts when a job starts.
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
-version is compatible, sign-in status, and the plan when available.
+CLI is compatible, sign-in status, and the plan when available.
 
 ```python
 async def show_providers(client):
@@ -143,7 +176,7 @@ account ID or raw status response.
 ## Process containment in the Rust core
 
 The `agent-subprocess-core` binary in `core/crates/core` implements
-protocol version 1 with the same adapters, version pins and discovery as
+protocol version 1 with the same adapters, compatibility checks and discovery as
 the Python package. No SDK uses it yet. It cleans up every provider
 process on the paths it controls: completion, cancellation, deadline,
 protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
@@ -278,7 +311,7 @@ for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
 can run the library in a dedicated worker process.
 
-[Codex release binaries](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+[Codex release binaries](https://github.com/openai/codex/releases)
 [Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)
 [Python subprocess support](https://docs.python.org/3/library/asyncio-subprocess.html)
 

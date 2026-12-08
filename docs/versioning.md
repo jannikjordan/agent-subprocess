@@ -54,9 +54,10 @@ unsigned executables.
 `v0.3.0` stays the pure Python rollback pin: install it from its Git tag as
 shown above.
 
-The package version in `pyproject.toml` tracks the Python API. CLI
-compatibility is a separate pin in the [provider guide](providers.md).
-Check both when upgrading.
+The package version in `pyproject.toml` tracks the Python API. Provider CLI
+versions are not pinned. The library checks the options it needs against the
+installed CLI, and the [provider guide](providers.md#compatibility-checks)
+records what was tested.
 
 ## Report bugs and request changes
 

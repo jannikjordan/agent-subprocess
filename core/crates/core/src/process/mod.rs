@@ -119,7 +119,9 @@ pub struct Invocation<'a> {
     pub input: Vec<u8>,
     /// Keep stdin open for replies from the record handler.
     pub interactive: bool,
-    /// Names the invocation for test hooks: version, account, usage or run.
+    /// Pass blank lines to the handler too, so it can bound all output.
+    pub blank_records: bool,
+    /// Names the invocation for test hooks: version, help, account, usage or run.
     pub label: &'static str,
 }
 
@@ -257,9 +259,15 @@ pub async fn run_child(
         if let Some(started) = on_started {
             started();
         }
-        let interactive = invocation.interactive;
+        let (interactive, blank_records) = (invocation.interactive, invocation.blank_records);
         before_stop(
-            interact(&mut child, invocation.input, on_record, interactive),
+            interact(
+                &mut child,
+                invocation.input,
+                on_record,
+                interactive,
+                blank_records,
+            ),
             stop,
             deadline,
         )
@@ -280,6 +288,7 @@ async fn interact(
     input: Vec<u8>,
     on_record: &mut RecordHandler<'_>,
     interactive: bool,
+    blank_records: bool,
 ) -> Result<(i32, String)> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -295,7 +304,7 @@ async fn interact(
                 write_input(stdin, receiver).await;
                 Ok(())
             },
-            read_records(stdout, on_record, replies),
+            read_records(stdout, on_record, replies, blank_records),
             async { Ok(read_stderr(stderr).await) },
         )
     };
@@ -350,6 +359,7 @@ async fn read_records(
     stdout: Option<ChildOutput>,
     on_record: &mut RecordHandler<'_>,
     replies: Option<mpsc::UnboundedSender<Input>>,
+    blank_records: bool,
 ) -> Result<()> {
     let Some(stdout) = stdout else { return Ok(()) };
     let mut reader = BufReader::with_capacity(65_536, stdout);
@@ -359,7 +369,8 @@ async fn read_records(
         // A read error on a closed pipe is the end of the stream.
         let available = reader.fill_buf().await.unwrap_or(&[]);
         if available.is_empty() {
-            if !is_blank(&record) {
+            // An empty buffer after the last newline is not a record.
+            if !record.is_empty() && (blank_records || !is_blank(&record)) {
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             return Ok(());
@@ -374,7 +385,7 @@ async fn read_records(
         record.extend_from_slice(&available[..take]);
         reader.consume(take);
         if complete {
-            if !is_blank(&record) {
+            if blank_records || !is_blank(&record) {
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             record.clear();

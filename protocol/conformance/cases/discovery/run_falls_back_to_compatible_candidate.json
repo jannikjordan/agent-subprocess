@@ -27,6 +27,11 @@
                   "touch": "incompatible-inference"
                 }
               ]
+            },
+            "help": {
+              "omit": [
+                "--ephemeral"
+              ]
             }
           }
         },
@@ -118,12 +123,14 @@
       },
       {
         "invocations": [
-          "version"
+          "help",
+          "help"
         ]
       },
       {
         "invocations": [
-          "version",
+          "help",
+          "help",
           "account",
           "run"
         ],

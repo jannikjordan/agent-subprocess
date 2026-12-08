@@ -127,11 +127,17 @@ def result_view(result) -> dict:
     }
 
 
-def provider_view(info, fake: Path) -> dict:
+def provider_view(info, fake: Path, root: Path) -> dict:
     error = info.error
     executable = None
     if info.executable is not None:
-        executable = "fake" if Path(info.executable) == fake else str(info.executable)
+        path = Path(info.executable)
+        if path == fake:
+            executable = "fake"
+        elif path.parent.parent == root and path.parent.name.startswith("path-"):
+            executable = path.parent.name
+        else:
+            executable = str(path)
     return {
         "provider": info.provider,
         "executable": executable,
@@ -247,6 +253,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             binary = directory / name
             if "unusable" in entry:
                 binary.write_bytes(b"not an executable\n")
+                binary.chmod(0o700)
+            elif "launch_error" in entry:
+                interpreter = directory / "interpreter"
+                if entry["launch_error"] == "permission_denied":
+                    interpreter.write_bytes(b"not executable\n")
+                binary.write_bytes(f"#!{interpreter}\n".encode())
                 binary.chmod(0o700)
             else:
                 shutil.copy2(self.fake, binary)
@@ -438,7 +450,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
             )
         self.assert_observed(case, None)
-        views = [provider_view(info, self.fake) for info in providers]
+        views = [provider_view(info, self.fake, self.root) for info in providers]
         self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
         for view, expected in zip(views, expect["providers"]):
             for key, value in expected.items():

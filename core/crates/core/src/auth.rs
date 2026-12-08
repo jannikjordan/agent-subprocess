@@ -3,7 +3,9 @@
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
-use crate::providers::{Permission, Provider, claude_command_options, codex_config_options};
+use crate::providers::{
+    Launch, Permission, Provider, claude_launch, claude_status_launch, codex_account_launch,
+};
 use crate::time;
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -390,6 +392,7 @@ async fn run_control_probe(
         cwd,
         input: initial,
         interactive: true,
+        blank_records: false,
         label,
     };
     let (code, _) = run_child(invocation, &mut reply, stop, deadline, None).await?;
@@ -401,6 +404,31 @@ async fn run_control_probe(
 
 fn is_cancelled(error: &Error) -> bool {
     error.code() == Some("cancelled")
+}
+
+fn claude_usage_launch() -> Launch {
+    claude_launch(
+        Permission::PromptOnly,
+        Some("haiku"),
+        Some("low"),
+        "stream-json",
+    )
+}
+
+/// What reading the account status launches.
+pub fn account_launch(provider: Provider, cwd: &Path) -> Launch {
+    match provider {
+        Provider::Codex => codex_account_launch(cwd),
+        Provider::Claude => claude_status_launch(),
+    }
+}
+
+/// What reading usage launches beyond the account status.
+pub fn usage_launches(provider: Provider) -> Vec<Launch> {
+    match provider {
+        Provider::Codex => Vec::new(),
+        Provider::Claude => vec![claude_usage_launch()],
+    }
 }
 
 /// Read the selected CLI's account status without sending a user prompt.
@@ -436,19 +464,7 @@ async fn check_codex(
         plan: None,
         limits: Vec::new(),
     };
-    let directory = serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default();
-    let config = codex_config_options(
-        cwd,
-        &[
-            "features.shell_tool=false".to_owned(),
-            format!("sqlite_home={directory}"),
-            format!("log_dir={directory}"),
-        ],
-    );
-    let probe = command(
-        &command(argv, ["app-server", "--listen", "stdio://"]),
-        config,
-    );
+    let probe = command(argv, account_launch(Provider::Codex, cwd).argv());
     let code = match run_control_probe(&probe, cwd, &mut account, "account", stop, deadline).await {
         Ok(code) => code,
         Err(error) => {
@@ -493,15 +509,13 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let status_command = command(
-        argv,
-        ["--safe-mode", "--restricted", "auth", "status", "--json"],
-    );
+    let status_command = command(argv, claude_status_launch().argv());
     let invocation = Invocation {
         argv: &status_command,
         cwd,
         input: Vec::new(),
         interactive: false,
+        blank_records: false,
         label: "account",
     };
     let (exit_code, _) = run_child(invocation, &mut collect, stop, deadline, None).await?;
@@ -529,13 +543,7 @@ async fn check_claude(
             initialized: false,
             limits: Vec::new(),
         };
-        let options = claude_command_options(
-            Permission::PromptOnly,
-            Some("haiku"),
-            Some("low"),
-            "stream-json",
-        );
-        let usage = command(argv, options);
+        let usage = command(argv, claude_usage_launch().argv());
         match run_control_probe(&usage, cwd, &mut probe, "usage", stop, deadline).await {
             Ok(0) => limits = probe.limits,
             Ok(_) => {}

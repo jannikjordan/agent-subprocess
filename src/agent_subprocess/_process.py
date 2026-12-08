@@ -17,7 +17,7 @@ if os.name != "nt":
     from . import _posix
 
 if TYPE_CHECKING:
-    from ._windows import WindowsJob
+    from ._windows import LaunchStatus, WindowsJob
 
 _T = TypeVar("_T")
 _MAX_RECORD = 1_048_576
@@ -56,6 +56,12 @@ class _Tree:
     async def wait(self) -> int:
         """Wait for the exit code of the process the tree started."""
         raise NotImplementedError
+
+    async def check_launch(self) -> None:
+        """Raise the OSError of a launch that ``open`` could not report itself.
+
+        Call after ``wait``.
+        """
 
     def gone(self) -> bool:
         """True when every process of the tree has left the system."""
@@ -248,8 +254,9 @@ class _WindowsTree(_Tree):
     process transport cannot lose it, and closing the job ends every member.
     """
 
-    def __init__(self, protocol: _ProcessProtocol) -> None:
+    def __init__(self, protocol: _ProcessProtocol, status: LaunchStatus) -> None:
         self._protocol = protocol
+        self._status = status
         self.stdin = protocol.stdin
         self.stdout = protocol.stdout
         self.stderr = protocol.stderr
@@ -269,29 +276,41 @@ class _WindowsTree(_Tree):
             raise Failure(
                 "unsupported_setting", "Windows requires an absolute Python executable."
             )
-        from ._windows import bootstrap_args
+        from ._windows import LaunchStatus, bootstrap_args
 
         command, creationflags = bootstrap_args(interpreter, command)
-        _, protocol = await loop.subprocess_exec(
-            _ProcessProtocol,
-            *command,
-            cwd=cwd,
-            env=child_environment(),
-            creationflags=creationflags,
-        )
-        return cls(protocol)
+        status = LaunchStatus()
+        try:
+            _, protocol = await loop.subprocess_exec(
+                _ProcessProtocol,
+                *command,
+                cwd=cwd,
+                env=child_environment(),
+                creationflags=creationflags,
+            )
+        except BaseException:
+            status.close()
+            raise
+        return cls(protocol, status)
+
+    async def check_launch(self) -> None:
+        """Raise the launch error the bootstrap reported, if any."""
+        await _poll(self._status.ready)
+        self._status.check()
 
     def start(self, prompt: bytes) -> bytes:
         """Assign the bootstrap to the job and return the input that launches the CLI."""
         from ._windows import WindowsJob
 
+        pid = self._protocol.process.get_pid()
         try:
-            self._job = WindowsJob(self._protocol.process.get_pid())
+            self._job = WindowsJob(pid)
+            message = self._status.hand_over(pid)
         except OSError:
             raise Failure(
                 "provider_error", "Windows could not contain the provider process."
             ) from None
-        return b"\x01" + prompt
+        return message + prompt
 
     async def wait(self) -> int:
         """Wait for the bootstrap's exit code."""
@@ -312,8 +331,9 @@ class _WindowsTree(_Tree):
         return False
 
     async def release(self) -> None:
-        """Close the process transport."""
+        """Close the process transport and the status pipe."""
         self._protocol.process.close()
+        self._status.close()
 
 
 _PlatformTree = _WindowsTree if os.name == "nt" else _PosixTree
@@ -350,6 +370,7 @@ async def _read_stdout(
     stream: asyncio.StreamReader,
     on_record: Callable[[bytes], bytes | None],
     replies: asyncio.StreamWriter | None,
+    blank_records: bool,
 ) -> None:
     while True:
         try:
@@ -362,7 +383,7 @@ async def _read_stdout(
             return
         if len(record) > _MAX_RECORD:
             raise Failure("protocol_error", "The CLI sent a record larger than 1 MiB.")
-        if record.strip():
+        if blank_records or record.strip():
             response = on_record(record)
             if replies is not None and response is not None:
                 if response:
@@ -383,6 +404,7 @@ async def _interact(
     prompt: bytes,
     on_record: Callable[[bytes], bytes | None],
     interactive: bool,
+    blank_records: bool,
 ) -> tuple[int, str]:
     assert (
         tree.stdin is not None and tree.stdout is not None and tree.stderr is not None
@@ -390,7 +412,12 @@ async def _interact(
     tasks = (
         asyncio.create_task(_write_input(tree.stdin, prompt, close=not interactive)),
         asyncio.create_task(
-            _read_stdout(tree.stdout, on_record, tree.stdin if interactive else None)
+            _read_stdout(
+                tree.stdout,
+                on_record,
+                tree.stdin if interactive else None,
+                blank_records,
+            )
         ),
         asyncio.create_task(_read_stderr(tree.stderr)),
     )
@@ -407,7 +434,9 @@ async def _interact(
                     "protocol_error", "The CLI left an output stream open after exit."
                 )
         await pipes
-        return await tree.wait(), tasks[2].result()
+        returncode = await tree.wait()
+        await tree.check_launch()
+        return returncode, tasks[2].result()
     finally:
         for task in (*tasks, exited):
             task.cancel()
@@ -451,6 +480,7 @@ async def run_child(
     on_started: Callable[[], None] | None = None,
     *,
     interactive: bool = False,
+    blank_records: bool = False,
 ) -> tuple[int, str]:
     """Run a managed process. Interactive callbacks return bytes to send or empty bytes for EOF."""
     if stop.done():
@@ -470,7 +500,9 @@ async def run_child(
             raise Failure("timeout", "The run exceeded its deadline.")
         if on_started is not None:
             on_started()
-        worker = asyncio.create_task(_interact(tree, prompt, on_record, interactive))
+        worker = asyncio.create_task(
+            _interact(tree, prompt, on_record, interactive, blank_records)
+        )
         return await _before_stop(worker, stop, deadline)
     finally:
         if tree is None:

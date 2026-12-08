@@ -54,6 +54,7 @@
             "--json",
             "--ephemeral",
             "--ignore-user-config",
+            "--strict-config",
             "--skip-git-repo-check"
           ],
           "suffix": [
@@ -66,7 +67,8 @@
             "features.shell_tool=false",
             "project_doc_max_bytes=0",
             "approval_policy='never'",
-            "features.hooks=false"
+            "features.hooks=false",
+            "--strict-config"
           ],
           "options": {
             "--sandbox": "read-only",
@@ -149,7 +151,8 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version",
+          "help",
+          "help",
           "account",
           "run"
         ],

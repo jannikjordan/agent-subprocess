@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- Accept any installed Codex and Claude Code version. Exact version checks are
+  replaced by a check that each CLI's help declares the options the operation
+  passes. A CLI without them reports `unsupported_setting` with their names.
+  See `docs/providers.md` for what this check does not detect.
+- Run `codex exec` with `--strict-config`.
+- Pass Codex settings with `--config` instead of `-c`.
+- Report `permission_denied`, not `cli_missing`, when discovery finds only a
+  CLI the host refuses to launch, also behind the Windows bootstrap, and
+  prefer that denial over other launch errors.
+- Read `--version` only for the provider inventory, after the other checks and
+  for at most 5 seconds. Runs no longer probe it.
+- Deny the temporary directories in the Codex `workspace_read` profile, except
+  for a workspace inside them.
+- Remove `cli_versions` from the protocol's `hello` message. This is a change
+  before the first release of protocol version 1.
+
 ### Added
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with

@@ -24,6 +24,25 @@ use std::time::{Duration, Instant};
 
 /// Exit code for a failed scenario assertion. Observations name the cause.
 const ASSERTION_EXIT: i32 = 99;
+/// Synthetic help by the exact subcommand whose help is probed.
+const HELP: [(&[&str], &str); 4] = [
+    (
+        &["exec"],
+        include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+    ),
+    (
+        &["app-server"],
+        include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+    ),
+    (
+        &[],
+        include_str!("../../../../protocol/conformance/help/claude.txt"),
+    ),
+    (
+        &["auth", "status"],
+        include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+    ),
+];
 /// Exit code when the scenario has no answer for this invocation.
 const UNCONFIGURED_EXIT: i32 = 3;
 const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
@@ -95,6 +114,7 @@ fn main() {
     };
     let outcome = match kind {
         "version" => version(&scenario),
+        "help" => help(&scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -209,6 +229,8 @@ fn classify(args: &[String]) -> &'static str {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args == ["--version"] {
         "version"
+    } else if args.last() == Some(&"--help") {
+        "help"
     } else if args.first() == Some(&"app-server") || args.ends_with(&["auth", "status", "--json"]) {
         "account"
     } else if args
@@ -232,6 +254,10 @@ fn parent_pid() -> Value {
 }
 
 fn version(scenario: &Value) -> Outcome {
+    if scenario.pointer("/version/hang").is_some() {
+        // Longer than any metadata deadline; cleanup ends the process.
+        thread::sleep(Duration::from_secs(60));
+    }
     match scenario.get("version").and_then(Value::as_str) {
         Some(text) => {
             write_bytes(&mut io::stdout(), format!("{text}\n").as_bytes(), None);
@@ -242,6 +268,50 @@ fn version(scenario: &Value) -> Outcome {
             Ok(UNCONFIGURED_EXIT)
         }
     }
+}
+
+/// Print the probed subcommand's synthetic help, as the scenario's `help`
+/// section changes it. An unknown subcommand fails like a real CLI.
+fn help(scenario: &Value, args: &[String]) -> Outcome {
+    let scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    let Some((_, default)) = HELP.iter().find(|(known, _)| *known == scope) else {
+        eprintln!("fake-cli: no help for {scope:?}");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    let spec = section(scenario, "help");
+    let field = |name: &str| spec.and_then(|spec| spec.get(name));
+    let omitted: Vec<&str> = field("omit")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    // Only declaration lines are removed; descriptions stay as decoys.
+    let declares = |line: &str, option: &str| {
+        !line.contains("description") && line.split([' ', ',']).any(|word| word == option)
+    };
+    let mut text = match field("raw").and_then(Value::as_str) {
+        Some(raw) => raw.to_owned(),
+        None => default
+            .lines()
+            .filter(|line| !omitted.iter().any(|option| declares(line, option)))
+            .map(|line| format!("{line}\n"))
+            .collect(),
+    };
+    if let Some(padding) = field("padding").and_then(Value::as_object) {
+        let chunk = padding
+            .get("stdout")
+            .and_then(Value::as_str)
+            .unwrap_or("\n");
+        let count = padding.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+        let count = usize::try_from(count).map_err(|_| "repeat is too large")?;
+        text.push_str(&repeated(chunk, count)?);
+    }
+    write_bytes(&mut io::stdout(), text.as_bytes(), None);
+    Ok(field("exit_code")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+        .unwrap_or(0))
 }
 
 fn section<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {
@@ -511,6 +581,14 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
             .map_err(|error| format!("write_pid {path}: {error}"))?;
     } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
         File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
+    } else if step.contains_key("remove_executable") {
+        // Only a copy laid out for discovery, never the shared fake binary.
+        if sidecar().is_none() {
+            return Err("remove_executable needs a sidecar copy".to_owned());
+        }
+        std::env::current_exe()
+            .and_then(fs::remove_file)
+            .map_err(|error| format!("remove_executable: {error}"))?;
     } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
         let limit = step
             .get("timeout_ms")

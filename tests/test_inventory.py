@@ -6,6 +6,7 @@ from pathlib import Path
 
 from agent_subprocess import Client, ProviderInfo, RateLimitWindow
 
+HELP_DIR = Path(__file__).resolve().parents[1] / "protocol" / "conformance" / "help"
 CODEX_VERSION = "codex-cli 0.171.0"
 CLAUDE_VERSION = "2.1.330 (Claude Code)"
 CODEX_PAID = {
@@ -55,7 +56,7 @@ class InventoryTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
-    def fake(self, provider, *, version=None, status=None, limits=None):
+    def fake(self, provider, *, version=None, status=None, limits=None, help_text=None):
         version = version or (CODEX_VERSION if provider == "codex" else CLAUDE_VERSION)
         if status is None:
             status = CODEX_PAID if provider == "codex" else CLAUDE_PAID
@@ -76,6 +77,10 @@ status = {status!r}
 limits = {limits!r}
 if sys.argv[1:] == ['--version']:
     print({version!r})
+elif sys.argv[-1] == '--help':
+    scope = '-'.join(sys.argv[1:-1])
+    name = '-'.join(filter(None, [{provider!r}, scope]))
+    print({help_text!r} or (Path({str(HELP_DIR)!r}) / (name + '.txt')).read_text(), end='')
 elif sys.argv[1:2] == ['app-server']:
     Path({str(account_marker)!r}).touch()
     request = json.loads(sys.stdin.readline())
@@ -202,7 +207,11 @@ else:
     ):
         codex, claude = await Client(
             executables={
-                "codex": self.fake("codex", version="codex-cli 0.170.0"),
+                "codex": self.fake(
+                    "codex",
+                    version="codex-cli 0.170.0",
+                    help_text="Options:\n      --listen <URL>\n",
+                ),
                 "claude": self.root / "missing.exe",
             }
         ).list_providers(include_usage=True)

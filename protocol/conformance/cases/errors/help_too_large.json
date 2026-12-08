@@ -1,0 +1,59 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Help beyond 256 KiB rejects the CLI: here only blank lines exceed the limit.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "9.0.0 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      },
+      "help": {
+        "padding": {
+          "stdout": "\n",
+          "repeat": 262144
+        }
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting",
+        "message_contains": "The CLI did not report readable help."
+      },
+      "text": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help"
+        ]
+      }
+    }
+  }
+}

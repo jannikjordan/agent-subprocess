@@ -30,20 +30,49 @@ impl Provider {
             Self::Claude => "claude",
         }
     }
-
-    /// The exact `--version` output the core accepts.
-    pub fn cli_version(self) -> &'static str {
-        match self {
-            Self::Codex => "codex-cli 0.171.0",
-            Self::Claude => "2.1.330 (Claude Code)",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
     PromptOnly,
     WorkspaceRead,
+}
+
+/// One CLI invocation. It drives both the argv and the options to verify.
+pub struct Launch {
+    pub globals: Vec<String>,
+    pub scope: Vec<String>,
+    pub args: Vec<String>,
+}
+
+/// The option tokens among launch arguments, exactly as they are passed.
+fn options(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|arg| arg.starts_with('-') && *arg != "-")
+        .collect()
+}
+
+impl Launch {
+    fn new(scope: &[&str], args: Vec<String>) -> Self {
+        Self {
+            globals: Vec::new(),
+            scope: scope.iter().map(|&word| word.to_owned()).collect(),
+            args,
+        }
+    }
+
+    pub fn argv(&self) -> impl Iterator<Item = &String> {
+        self.globals.iter().chain(&self.scope).chain(&self.args)
+    }
+
+    /// The options each subcommand's help has to declare.
+    pub fn required(&self) -> impl Iterator<Item = (&[String], Vec<&str>)> {
+        let globals = (!self.globals.is_empty()).then(|| (&[][..], options(&self.globals)));
+        globals
+            .into_iter()
+            .chain([(self.scope.as_slice(), options(&self.args))])
+    }
 }
 
 /// Request settings that select the provider command line.
@@ -196,17 +225,41 @@ pub fn codex_config_options(cwd: &Path, extra: &[String]) -> Vec<String> {
         .map(|setting| (*setting).to_owned())
         .chain(Some(project))
         .chain(extra.iter().cloned())
-        .flat_map(|setting| ["-c".to_owned(), setting])
+        .flat_map(|setting| ["--config".to_owned(), setting])
         .collect()
 }
 
+/// Build the App Server launch that reads account status.
+pub fn codex_account_launch(cwd: &Path) -> Launch {
+    let directory = json_string(&cwd.to_string_lossy());
+    let config = codex_config_options(
+        cwd,
+        &[
+            "features.shell_tool=false".to_owned(),
+            format!("sqlite_home={directory}"),
+            format!("log_dir={directory}"),
+        ],
+    );
+    let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
+    args.extend(config);
+    Launch::new(&["app-server"], args)
+}
+
+/// Build the Claude Code launch that reads account status.
+pub fn claude_status_launch() -> Launch {
+    Launch {
+        globals: ["--safe-mode", "--restricted"].map(str::to_owned).into(),
+        ..Launch::new(&["auth", "status"], vec!["--json".to_owned()])
+    }
+}
+
 /// Build a restricted local Claude process for a prompt or control messages.
-pub fn claude_command_options(
+pub fn claude_launch(
     permissions: Permission,
     model: Option<&str>,
     effort: Option<&str>,
     input_format: &str,
-) -> Vec<String> {
+) -> Launch {
     let mut args: Vec<String> = [
         "--print",
         "--input-format",
@@ -250,14 +303,57 @@ pub fn claude_command_options(
     if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
         args.extend(["--effort".to_owned(), effort.to_owned()]);
     }
-    args
+    Launch::new(&[], args)
+}
+
+/// Build a restricted `codex exec` process reading the prompt from stdin.
+pub fn codex_run_launch(
+    permissions: Permission,
+    model: Option<&str>,
+    effort: Option<&str>,
+    cwd: &Path,
+) -> Launch {
+    let mut config = Vec::new();
+    if let Some(effort) = effort {
+        config.push(format!("model_reasoning_effort={}", json_string(effort)));
+    }
+    let mut args: Vec<String> = [
+        "--json",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--strict-config",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    if permissions == Permission::WorkspaceRead {
+        config.extend(
+            [
+                "features.shell_tool=true",
+                "default_permissions='provider-proxy'",
+                "permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read', ':workspace_roots'={'.'='read'}, ':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'}",
+                "permissions.provider-proxy.network.enabled=false",
+                "shell_environment_policy.inherit='none'",
+            ]
+            .map(str::to_owned),
+        );
+    } else {
+        args.extend(["--sandbox".to_owned(), "read-only".to_owned()]);
+        config.push("features.shell_tool=false".to_owned());
+    }
+    args.extend(codex_config_options(cwd, &config));
+    if let Some(model) = model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    args.push("-".to_owned());
+    Launch::new(&["exec"], args)
 }
 
 /// Validate the settings and build the provider arguments for a run.
-pub fn command_options(
-    settings: &Settings,
-    cwd: &Path,
-) -> Result<(Permission, Vec<String>), Failure> {
+pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
     for value in [settings.model, settings.effort].into_iter().flatten() {
         if !is_token(value) {
             return Err(Failure::new(
@@ -292,47 +388,14 @@ pub fn command_options(
                     "Choose a workspace without project Codex configuration.",
                 ));
             }
-            let mut config = Vec::new();
-            if let Some(effort) = effort {
-                config.push(format!("model_reasoning_effort={}", json_string(effort)));
-            }
-            let mut args: Vec<String> = [
-                "exec",
-                "--json",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--color",
-                "never",
-            ]
-            .iter()
-            .map(|arg| (*arg).to_owned())
-            .collect();
-            if permissions == Permission::WorkspaceRead {
-                config.extend(
-                    [
-                        "features.shell_tool=true",
-                        "default_permissions='provider-proxy'",
-                        "permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read', ':workspace_roots'={'.'='read'}}",
-                        "permissions.provider-proxy.network.enabled=false",
-                        "shell_environment_policy.inherit='none'",
-                    ]
-                    .map(str::to_owned),
-                );
-            } else {
-                args.extend(["--sandbox".to_owned(), "read-only".to_owned()]);
-                config.push("features.shell_tool=false".to_owned());
-            }
-            args.extend(codex_config_options(cwd, &config));
-            if let Some(model) = model {
-                args.extend(["--model".to_owned(), model.to_owned()]);
-            }
-            args.push("-".to_owned());
-            Ok((permissions, args))
+            Ok((
+                permissions,
+                codex_run_launch(permissions, model, effort, cwd),
+            ))
         }
         Provider::Claude => Ok((
             permissions,
-            claude_command_options(permissions, model, effort, "text"),
+            claude_launch(permissions, model, effort, "text"),
         )),
     }
 }
@@ -343,6 +406,7 @@ pub fn recognized_error(diagnostic: &str) -> Option<Failure> {
     let contains = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
     if contains(&[
         "unknown option",
+        "unknown configuration field",
         "unexpected argument",
         "invalid value",
         "invalid effort",

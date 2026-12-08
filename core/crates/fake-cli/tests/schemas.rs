@@ -168,8 +168,7 @@ fn invalid_frames_are_rejected() {
         "run_id": "r1", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null,
     });
     let invalid = [
-        json!({ "type": "hello", "protocol": 2, "core_version": "0.4.0",
-                "cli_versions": { "codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)" } }),
+        json!({ "type": "hello", "protocol": 2, "core_version": "0.4.0" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "finished" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 0, "kind": "started" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "answer_delta" }),
@@ -252,25 +251,4 @@ fn invalid_cases_are_rejected() {
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
-}
-
-#[test]
-fn inventory_cases_reject_discovery_fixtures() {
-    // The inventory runner overrides every executable, so a PATH fixture there
-    // would be silently ignored instead of isolated.
-    let registry = registry();
-    let validator = validator(&registry, "conformance-case.schema.json");
-    let mut case = read_json(
-        &repository().join("protocol/conformance/cases/inventory/incompatible_and_missing.json"),
-    );
-    assert!(validator.is_valid(&case));
-    case["setup"] = json!({ "host_env": { "SYNTHETIC_FLAG": "1" } });
-    assert!(validator.is_valid(&case), "other setup stays allowed");
-    case["setup"] = json!({
-        "path_executables": {
-            "provider": "codex",
-            "entries": [{ "unusable": true }],
-        },
-    });
-    assert!(!validator.is_valid(&case), "accepted {case}");
 }

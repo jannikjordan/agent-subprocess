@@ -25,7 +25,7 @@ Rejected options, with reasons:
 
 | Component | Owns |
 | --- | --- |
-| Core (Rust) | Request validation, `cwd` checks, CLI discovery, exact version pins, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
+| Core (Rust) | Request validation, `cwd` checks, CLI discovery, CLI option checks, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
 | SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and the 30 second watchdog. |
 | Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
 
@@ -38,7 +38,7 @@ stderr, which the SDK drains and discards unless a debug option is set.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| core to SDK, first line | `hello` | `protocol` (integer major), `core_version`, `cli_versions`: the supported CLI pins |
+| core to SDK, first line | `hello` | `protocol` (integer major), `core_version` |
 | SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
 | SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
@@ -192,8 +192,8 @@ each with conformance cases:
 - Discovery reads a trusted environment (PATH, HOME, platform install
   roots) that is kept separate from the sanitized environment given to
   every probe and run. Discovery fixtures cover the search order.
-- The exact CLI version and the subscription sign-in are checked before
-  the prompt is sent.
+- The CLI's help must declare every option about to be passed, and the
+  subscription sign-in is checked, before the prompt is sent.
 - `workspace_read` stays limited to the verified combinations, including
   the macOS-only rule. The Codex project-config refusal and the Claude
   capability checks on init carry over unchanged.
@@ -268,7 +268,7 @@ docs/              shared docs, one page per SDK for API details
 - CI runs the core and all shipped SDKs on macOS, Windows and Linux.
   Python 3.11 to 3.14, Node active LTS, .NET 8 and 10. Offline coverage on
   an OS is reported separately from live provider evidence.
-- Live checks stay opt-in on an authorized host with the pinned CLI
+- Live checks stay opt-in on an authorized host and record the installed CLI
   versions. Claude Code text deltas and snapshots stay in parity coverage.
   Live Claude Code checks use Haiku only.
 

@@ -1,0 +1,9 @@
+Synthetic help for tests.
+
+Usage: codex app-server
+
+Options:
+  -c, --config <key=value>
+          Mentions --restricted in a description
+      --listen <URL>
+          Mentions --restricted in a description

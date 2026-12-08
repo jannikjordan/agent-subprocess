@@ -856,7 +856,7 @@ fn an_inventory_kills_a_probe_helper_when_the_last_probe_never_ran() {
         { "wait_for_file": "helper.started" }
     ]);
     let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
-    let mut core = harness.launch(&[(hooks::GATE_DELAY, "version:60000:claude")], None);
+    let mut core = harness.launch(&[(hooks::GATE_DELAY, "account:60000:claude")], None);
     let started = Instant::now();
     core.send(&json!({
         "type": "list_providers",

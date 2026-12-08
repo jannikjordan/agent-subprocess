@@ -21,8 +21,63 @@
       }
     },
     "version": {
-      "description": "Printed as one line for --version. Absent means the probe exits with code 3 and no output.",
-      "type": "string"
+      "description": "Printed as one line for --version; {\"hang\": true} never answers. Absent means the probe exits with code 3 and no output.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hang"
+          ],
+          "properties": {
+            "hang": {
+              "const": true
+            }
+          }
+        }
+      ]
+    },
+    "help": {
+      "description": "Changes the answer to --help probes. Absent prints the probed subcommand's synthetic help from protocol/conformance/help.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "omit": {
+          "description": "Option names whose declaration lines are left out.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^-"
+          }
+        },
+        "raw": {
+          "description": "Literal stdout instead of the synthetic help.",
+          "type": "string"
+        },
+        "padding": {
+          "description": "Text appended after the help, repeated as one write.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stdout",
+            "repeat"
+          ],
+          "properties": {
+            "stdout": {
+              "type": "string"
+            },
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            }
+          }
+        },
+        "exit_code": {
+          "type": "integer"
+        }
+      }
     },
     "account": {
       "description": "Answer to the Codex App Server account/read request, or to claude auth status --json.",
@@ -370,6 +425,19 @@
             "touch": {
               "type": "string",
               "minLength": 1
+            }
+          }
+        },
+        {
+          "description": "Delete this fake, so that its next launch fails. Only for the copy placed for discovery; POSIX only.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "remove_executable"
+          ],
+          "properties": {
+            "remove_executable": {
+              "const": true
             }
           }
         },

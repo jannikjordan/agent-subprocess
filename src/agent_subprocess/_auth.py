@@ -9,7 +9,13 @@ from typing import Any
 
 from ._models import Provider, RateLimitKind, RateLimitWindow
 from ._process import run_child
-from ._providers import Failure, claude_command_options, codex_config_options
+from ._providers import (
+    Failure,
+    Launch,
+    claude_launch,
+    claude_status_launch,
+    codex_account_launch,
+)
 
 _MAX_STATUS_BYTES = 65_536
 _CODEX_PLANS = frozenset(
@@ -298,6 +304,20 @@ async def _run_control_probe(
     return code
 
 
+def _claude_usage_launch() -> Launch:
+    return claude_launch("prompt_only", "haiku", "low", input_format="stream-json")
+
+
+def account_launch(provider: Provider, cwd: Path) -> Launch:
+    """What reading the account status launches."""
+    return codex_account_launch(cwd) if provider == "codex" else claude_status_launch()
+
+
+def usage_launches(provider: Provider) -> list[Launch]:
+    """What reading usage launches beyond the account status."""
+    return [] if provider == "codex" else [_claude_usage_launch()]
+
+
 async def check_subscription(
     provider: Provider,
     argv: tuple[str, ...],
@@ -311,15 +331,9 @@ async def check_subscription(
     try:
         if provider == "codex":
             account = _CodexAccountRead(include_usage)
-            config = codex_config_options(
-                cwd,
-                "features.shell_tool=false",
-                f"sqlite_home={json.dumps(str(cwd), ensure_ascii=False)}",
-                f"log_dir={json.dumps(str(cwd), ensure_ascii=False)}",
-            )
             try:
                 code = await _run_control_probe(
-                    [*argv, "app-server", "--listen", "stdio://", *config],
+                    [*argv, *account_launch(provider, cwd).argv],
                     cwd,
                     account.initial,
                     account.handle,
@@ -344,7 +358,7 @@ async def check_subscription(
             status.extend(record)
 
         exit_code, _ = await run_child(
-            [*argv, "--safe-mode", "--restricted", "auth", "status", "--json"],
+            [*argv, *account_launch(provider, cwd).argv],
             cwd,
             b"",
             collect,
@@ -371,11 +385,8 @@ async def check_subscription(
         if include_usage:
             probe = _ClaudeUsageRead()
             try:
-                options = claude_command_options(
-                    "prompt_only", "haiku", "low", input_format="stream-json"
-                )
                 code = await _run_control_probe(
-                    [*argv, *options],
+                    [*argv, *_claude_usage_launch().argv],
                     cwd,
                     probe.initial,
                     probe.handle,

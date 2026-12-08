@@ -1,0 +1,43 @@
+Synthetic help for tests.
+
+Usage: claude
+
+Options:
+  --print
+      --restricted is mentioned in a wrapped description
+  --input-format <format>
+      --restricted is mentioned in a wrapped description
+  --output-format <format>
+      --restricted is mentioned in a wrapped description
+  --verbose
+      --restricted is mentioned in a wrapped description
+  --include-partial-messages
+      --restricted is mentioned in a wrapped description
+  --no-session-persistence
+      --restricted is mentioned in a wrapped description
+  --safe-mode
+      --restricted is mentioned in a wrapped description
+  --restricted
+      --restricted is mentioned in a wrapped description
+  --no-chrome
+      --restricted is mentioned in a wrapped description
+  --disable-slash-commands
+      --restricted is mentioned in a wrapped description
+  --strict-mcp-config
+      --restricted is mentioned in a wrapped description
+  --mcp-config <configs...>
+      --restricted is mentioned in a wrapped description
+  --settings <file-or-json>
+      --restricted is mentioned in a wrapped description
+  --permission-prompts <target>
+      --restricted is mentioned in a wrapped description
+  --permission-mode <mode>
+      --restricted is mentioned in a wrapped description
+  --tools <tools...>
+      --restricted is mentioned in a wrapped description
+  --allowedTools, --allowed-tools <tools...>
+      --restricted is mentioned in a wrapped description
+  --model <model>
+      --restricted is mentioned in a wrapped description
+  --effort <level>
+      --restricted is mentioned in a wrapped description

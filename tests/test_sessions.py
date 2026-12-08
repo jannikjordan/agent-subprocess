@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
+from agent_subprocess._process import run_child
 from agent_subprocess import _process
 from agent_subprocess import Client, Prompt, RunRequest
 
@@ -37,6 +38,7 @@ emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Read
       'usage': {'output_tokens': 2, 'internal': 42}})
 """
 
+HELP_DIR = Path(__file__).resolve().parents[1] / "protocol" / "conformance" / "help"
 CLI_VERSIONS = {"codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)"}
 WORKSPACE_POLICY = "agent_subprocess._providers._WORKSPACE_READ_SUPPORTED"
 PROCESS_FIXTURE = Path(__file__).with_name("_process_fixture.py").resolve()
@@ -101,6 +103,10 @@ class SessionsTest(unittest.IsolatedAsyncioTestCase):
             "def emit(event): print(json.dumps(event), flush=True)\n"
             "if sys.argv[1:] == ['--version']:\n"
             f"    print({version!r})\n"
+            "    sys.exit()\n"
+            "if sys.argv[-1] == '--help':\n"
+            f"    name = '-'.join([{provider!r}, *sys.argv[1:-1]])\n"
+            f"    print((Path({str(HELP_DIR)!r}) / (name + '.txt')).read_text(), end='')\n"
             "    sys.exit()\n" + auth_fixture(provider, auth) + body,
             encoding="utf-8",
         )
@@ -234,24 +240,28 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
                 result = await client.run(request)
                 self.assertEqual(result.status, "succeeded")
 
-    async def test_missing_or_unsupported_versions_never_receive_prompt(self):
+    async def test_unreadable_help_never_receives_prompt(self):
         marker = self.root / "inference-started"
         for provider in CLI_VERSIONS:
             for permissions in ("prompt_only", "workspace_read"):
-                for version in ("", "unknown version"):
-                    binary = self.fake(
-                        f"Path({str(marker)!r}).touch()\n",
-                        provider=provider,
-                        version=version,
+                binary = self.fake(
+                    f"Path({str(marker)!r}).touch()\n", provider=provider
+                )
+                script = Path(binary[1])
+                script.write_text(
+                    script.read_text("utf-8").replace(
+                        "'--help':\n", "'--help':\n    sys.exit(1)\n"
+                    ),
+                    encoding="utf-8",
+                )
+                with patch(WORKSPACE_POLICY, True):
+                    events, result = await self.stream(
+                        Client(executables={provider: binary}),
+                        self.request(provider, permissions=permissions),
                     )
-                    with patch(WORKSPACE_POLICY, True):
-                        events, result = await self.stream(
-                            Client(executables={provider: binary}),
-                            self.request(provider, permissions=permissions),
-                        )
-                    self.assertEqual([e.kind for e in events], ["finished"])
-                    self.assertEqual(result.error.code, "unsupported_setting")
-                    self.assertFalse(marker.exists())
+                self.assertEqual([e.kind for e in events], ["finished"])
+                self.assertEqual(result.error.code, "unsupported_setting")
+                self.assertFalse(marker.exists())
 
     async def test_unsupported_workspace_platform(self):
         with patch(WORKSPACE_POLICY, False):
@@ -394,11 +404,12 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
             attempted.append(binary)
             if binary == unusable:
                 raise OSError("synthetic launch error")
-            if command[-1] == "--version":
+            if command[-1] == "--help":
+                name = "-".join(["codex", *command[1:-1]])
                 on_record(
-                    b"unsupported"
+                    b""
                     if binary == unsupported
-                    else CLI_VERSIONS["codex"].encode()
+                    else (HELP_DIR / f"{name}.txt").read_bytes()
                 )
             else:
                 on_started()
@@ -408,18 +419,60 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
                 on_record(b'{"type":"turn.completed"}')
             return 0, ""
 
+        async def probe_fixture(*args, blank_records):
+            return await run_fixture(*args)
+
         with (
             patch(
                 "agent_subprocess._client.executable_candidates",
                 return_value=iter((unusable, unsupported, verified)),
             ),
             patch("agent_subprocess._client.run_child", side_effect=run_fixture),
+            patch("agent_subprocess._compat.run_child", side_effect=probe_fixture),
             patch("agent_subprocess._client.check_subscription") as check,
         ):
             result = await Client().run(self.request())
         self.assertEqual(result.text, "Ready.")
-        self.assertEqual(attempted, [unusable, unsupported, verified, verified])
+        # Help of each candidate, then the run.
+        self.assertEqual(attempted, [unusable, unsupported, *[verified] * 3])
         self.assertEqual(check.call_args.args[1], (str(verified),))
+
+    async def test_discovery_keeps_the_denial_of_a_candidate(self):
+        denied, gone = self.root / "denied", self.root / "gone"
+
+        async def probe(command, *args, **kwargs):
+            if Path(command[0]) == denied:
+                raise PermissionError("synthetic denial")
+            if Path(command[0]) == gone:
+                raise FileNotFoundError("synthetic removal")
+            return 0, ""
+
+        for candidates, code in (
+            ((denied, gone), "permission_denied"),
+            ((gone,), "cli_missing"),
+        ):
+            with (
+                patch(
+                    "agent_subprocess._client.executable_candidates",
+                    return_value=iter(candidates),
+                ),
+                patch("agent_subprocess._compat.run_child", side_effect=probe),
+            ):
+                result = await Client().run(self.request())
+            self.assertEqual(result.error.code, code)
+
+    @unittest.skipUnless(os.name == "nt", "Windows bootstrap only")
+    async def test_windows_bootstrap_preserves_the_launch_error(self):
+        loop = asyncio.get_running_loop()
+        with self.assertRaises(FileNotFoundError):
+            await run_child(
+                [str(self.root / "absent.exe")],
+                self.root,
+                b"",
+                lambda record: None,
+                loop.create_future(),
+                loop.time() + 10,
+            )
 
     async def test_unverified_subscription_never_receives_prompt(self):
         fixtures = [

@@ -1,14 +1,17 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::auth::{Window, check_subscription};
+use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::compat::Installation;
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
-use crate::providers::{Decoder, EventKind, Provider, Settings, command_options, recognized_error};
+use crate::providers::{
+    Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
+    recognized_error, run_launch,
+};
 use serde_json::{Value, json};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -32,16 +35,6 @@ fn check_platform() -> std::result::Result<Platform, Failure> {
             "Provider processes require macOS, Windows or Linux.",
         )
     })
-}
-
-fn unsupported_version(provider: Provider) -> Failure {
-    Failure::new(
-        "unsupported_setting",
-        format!(
-            "Use the verified provider CLI version: {}.",
-            provider.cli_version()
-        ),
-    )
 }
 
 /// Owner-only on POSIX; on Windows the user's temp directory ACL applies.
@@ -84,92 +77,16 @@ impl Drop for TemporaryDirectory {
     }
 }
 
-/// A selected CLI and the version it reported.
-struct Installation {
-    argv: Vec<OsString>,
-    version: Option<String>,
-}
-
-impl Installation {
-    fn compatible(&self, provider: Provider) -> bool {
-        self.version.as_deref() == Some(provider.cli_version())
-    }
-}
-
-/// Match `[0-9]{1,9}(\.[0-9]{1,9}){2}([-+][A-Za-z0-9][A-Za-z0-9.+-]{0,40})?`.
-fn is_semver(text: &str) -> bool {
-    let (core, suffix) = match text.find(['-', '+']) {
-        Some(index) => (&text[..index], Some(&text[index + 1..])),
-        None => (text, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    let numbers = parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| (1..=9).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()));
-    numbers
-        && suffix.is_none_or(|suffix| {
-            let bytes = suffix.as_bytes();
-            bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-                && bytes.len() <= 41
-                && bytes[1..]
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(byte))
-        })
-}
-
-fn version_output_matches(provider: Provider, line: &str) -> bool {
-    match provider {
-        Provider::Codex => line.strip_prefix("codex-cli ").is_some_and(is_semver),
-        Provider::Claude => line.strip_suffix(" (Claude Code)").is_some_and(is_semver),
-    }
-}
-
-async fn read_version(
-    provider: Provider,
-    argv: &[OsString],
-    cwd: &Path,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<Option<String>> {
-    let mut version: Option<String> = None;
-    let mut check = |record: &[u8]| {
-        let line = record.trim_ascii();
-        let line = std::str::from_utf8(line)
-            .ok()
-            .filter(|line| version_output_matches(provider, line));
-        match (line, &version) {
-            (Some(line), None) => {
-                version = Some(line.to_owned());
-                Ok(Reply::Nothing)
-            }
-            _ => Err(unsupported_version(provider)),
-        }
-    };
-    let version_command = command(argv, ["--version"]);
-    let invocation = Invocation {
-        argv: &version_command,
-        cwd,
-        input: Vec::new(),
-        interactive: false,
-        label: "version",
-    };
-    match run_child(invocation, &mut check, stop, deadline, None).await {
-        Ok((0, _)) => Ok(version),
-        Ok(_) => Ok(None),
-        Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-async fn find_installation(
+async fn find_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
-    cwd: &Path,
-    stop: &Stop,
+    launches: &[&Launch],
+    cwd: &'a Path,
+    stop: &'a Stop,
     deadline: Instant,
-) -> Result<Installation> {
+) -> Result<Installation<'a>> {
+    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline);
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -184,30 +101,51 @@ async fn find_installation(
             .into());
         }
         let argv = command(&[binary.into_os_string()], &executable[1..]);
-        let version = read_version(provider, &argv, cwd, stop, deadline).await?;
-        return Ok(Installation { argv, version });
+        let mut installation = candidate(argv);
+        installation.check(launches).await?;
+        return Ok(installation);
     }
     let mut first_incompatible = None;
+    let mut denial = None;
+    let mut launch_error = None;
     for binary in discovery::host_candidates(provider, platform) {
-        let argv = vec![binary.into_os_string()];
-        let version = match read_version(provider, &argv, cwd, stop, deadline).await {
-            Ok(version) => version,
-            Err(Error::Os(_)) => continue,
+        let mut installation = candidate(vec![binary.into_os_string()]);
+        match installation.check(launches).await {
+            Ok(()) => {}
+            // A later candidate may still work; a vanished one explains nothing.
+            Err(Error::Os(error)) => {
+                match error.kind() {
+                    std::io::ErrorKind::NotFound => {}
+                    std::io::ErrorKind::PermissionDenied => {
+                        denial.get_or_insert(error);
+                    }
+                    _ => {
+                        launch_error.get_or_insert(error);
+                    }
+                }
+                continue;
+            }
             Err(error) => return Err(error),
-        };
-        let installation = Installation { argv, version };
-        if installation.compatible(provider) {
+        }
+        if installation.compatible() {
             return Ok(installation);
         }
         first_incompatible.get_or_insert(installation);
     }
-    first_incompatible.ok_or_else(|| {
-        Failure::new(
+    without_compatible(first_incompatible, denial.or(launch_error))
+}
+
+/// What discovery reports when no candidate is compatible.
+fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>) -> Result<T> {
+    match (incompatible, error) {
+        (Some(installation), _) => Ok(installation),
+        (None, Some(error)) => Err(error.into()),
+        (None, None) => Err(Failure::new(
             "cli_missing",
             "Install the requested official provider CLI.",
         )
-        .into()
-    })
+        .into()),
+    }
 }
 
 /// Validate an executable override from the SDK: an absolute path without NUL.
@@ -287,20 +225,22 @@ async fn execute(
         effort: request.effort.as_deref(),
         permissions: &request.permissions,
     };
-    let (_, options) = command_options(&settings, &cwd)?;
+    let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
         let check = TemporaryDirectory::new()?;
+        let account = account_launch(request.provider, &check.0);
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
+            &[&account, &run],
             &check.0,
             stop,
             deadline,
         )
         .await?;
-        if !installation.compatible(request.provider) {
-            return Err(unsupported_version(request.provider).into());
+        if let Some(problem) = installation.problem {
+            return Err(Failure::new("unsupported_setting", problem).into());
         }
         check_subscription(
             request.provider,
@@ -313,7 +253,7 @@ async fn execute(
         .await?;
         installation.argv
     };
-    let run_command = command(&argv, options);
+    let run_command = command(&argv, run.argv());
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
     let mut on_record = |record: &[u8]| state.record(record);
@@ -322,6 +262,7 @@ async fn execute(
         cwd: &cwd,
         input: prompt.as_bytes().to_vec(),
         interactive: false,
+        blank_records: false,
         label: "run",
     };
     let (code, stderr) = run_child(
@@ -460,10 +401,17 @@ async fn probe_provider(
     let platform = check_platform()?;
     check_executable(executable)?;
     let check = TemporaryDirectory::new()?;
-    let installation = find_installation(
+    // Compatible means: account status and a prompt_only run can launch.
+    let run = match info.provider {
+        Provider::Codex => codex_run_launch(Permission::PromptOnly, None, None, &check.0),
+        Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
+    };
+    let account = account_launch(info.provider, &check.0);
+    let mut installation = find_installation(
         info.provider,
         platform,
         executable,
+        &[&account, &run],
         &check.0,
         stop,
         deadline,
@@ -473,18 +421,45 @@ async fn probe_provider(
         .argv
         .first()
         .map(|path| path.to_string_lossy().into_owned());
-    info.version.clone_from(&installation.version);
-    info.compatible = installation.compatible(info.provider);
-    if !info.compatible {
-        return Err(unsupported_version(info.provider).into());
+    info.compatible = installation.compatible();
+    let outcome = account_info(
+        info,
+        &mut installation,
+        &check.0,
+        include_usage,
+        stop,
+        deadline,
+    )
+    .await;
+    // Read last, so that it cannot use up the time of the checks.
+    info.version = installation.read_version().await?;
+    outcome
+}
+
+/// Add the subscription results of a compatible installation.
+async fn account_info(
+    info: &mut ProviderInfo,
+    installation: &mut Installation<'_>,
+    cwd: &Path,
+    include_usage: bool,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    if let Some(problem) = installation.problem.clone() {
+        return Err(Failure::new("unsupported_setting", problem).into());
     }
+    let usage = include_usage
+        && installation
+            .missing(&usage_launches(info.provider).iter().collect::<Vec<_>>())
+            .await?
+            .is_none();
     let account = check_subscription(
         info.provider,
         &installation.argv,
-        &check.0,
+        cwd,
         stop,
         deadline,
-        include_usage,
+        usage,
     )
     .await?;
     info.auth_status = "signed_in";
@@ -595,19 +570,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_output_follows_the_pins() {
-        assert!(version_output_matches(Provider::Codex, "codex-cli 0.171.0"));
-        assert!(version_output_matches(
-            Provider::Codex,
-            "codex-cli 0.170.0-alpha.1"
-        ));
-        assert!(!version_output_matches(Provider::Codex, "codex-cli 0.171"));
-        assert!(version_output_matches(
-            Provider::Claude,
-            "2.1.330 (Claude Code)"
-        ));
-        assert!(!version_output_matches(Provider::Claude, "2.1.330"));
-        assert!(!version_output_matches(Provider::Claude, "2.1.330 (Other)"));
+    fn a_denied_candidate_is_not_reported_as_missing() {
+        let code = |denial| match without_compatible::<()>(None, denial) {
+            Err(Error::Os(error)) => os_failure(&error).code,
+            Err(Error::Fail(failure)) => failure.code,
+            Ok(()) => "ok",
+        };
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(code(Some(denied)), "permission_denied");
+        assert_eq!(code(None), "cli_missing");
     }
 
     #[test]

@@ -25,9 +25,10 @@ workspace and the requested permission profile independently of prompt text.
   `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments. Choose
   executables in deployment configuration. Windows uses native `.exe`
-  launchers and the default Proactor event loop. Each run checks the
-  exact supported CLI version and subscription sign-in before sending the
-  prompt. Use
+  launchers and the default Proactor event loop. Each run checks that the
+  CLI declares the options it needs and the subscription sign-in before
+  sending the prompt. See
+  [compatibility checks](providers.md#compatibility-checks). Use
   `await client.run(request)` to get a `RunResult` without a streaming consumer.
 - `async with client.start(request) as session` starts a run. Use
   `session.events()` for one async event iterator, `await session.wait()` for

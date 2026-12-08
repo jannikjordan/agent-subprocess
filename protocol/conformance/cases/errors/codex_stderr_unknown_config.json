@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An unsupported CLI version stops the run before any account probe or prompt.",
+  "description": "A Codex strict-config rejection maps to a stable code and stays out of the result.",
   "operation": "run",
   "request": {
     "provider": "codex",
@@ -10,7 +10,7 @@
   },
   "fake": {
     "codex": {
-      "version": "",
+      "version": "codex-cli 0.171.0",
       "account": {
         "result": {
           "account": {
@@ -23,18 +23,19 @@
       "run": {
         "steps": [
           {
-            "touch": "inference-started"
+            "read_stdin": {}
+          },
+          {
+            "stderr": "Error loading config.toml: unknown configuration field `private-diagnostic` in -c/--config override"
+          },
+          {
+            "exit": 2
           }
         ]
       }
     }
   },
   "expect": {
-    "events": {
-      "kinds": [
-        "finished"
-      ]
-    },
     "result": {
       "status": "failed",
       "error": {
@@ -42,12 +43,8 @@
       },
       "text": null
     },
-    "observed": {
-      "codex": {
-        "invocations": [
-          "version"
-        ]
-      }
-    }
+    "redacted": [
+      "private-diagnostic"
+    ]
   }
 }
