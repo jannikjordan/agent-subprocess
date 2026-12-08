@@ -58,11 +58,15 @@ workspace and the requested permission profile independently of prompt text.
   it keeps serving the core until it exits or the watchdog expires, so
   shutdown waits at most that long, and a session nobody awaited still
   publishes its terminal `finished` and result, which a later loop can
-  read. A POSIX core still running at expiry keeps running to finish its
-  provider cleanup; a reaper thread owns it from then on, so it is reaped
-  even after the loop closed, and it keeps no operation state alive. On
-  Windows the SDK kills the core at expiry and stays its owner until the
-  exit and its closed pipes confirm the kill.
+  read. The core process has one owner from launch to reaping, a thread
+  of the SDK's own that reaps it on every platform whether or not the
+  event loop still runs, so asyncio's child watcher is never involved. A
+  POSIX core still running at expiry keeps running to finish its provider
+  cleanup: the SDK closes its pipes and drops the operation's state, and
+  the owner reaps the core later, even after the loop closed, without
+  calling back into a closed loop. On Windows the SDK kills the core at
+  expiry and keeps serving it until the exit confirms the kill; a core the
+  OS refuses to kill is left to its owner the same way as on POSIX.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
@@ -93,10 +97,10 @@ workspace and the requested permission profile independently of prompt text.
   waits 30 s for its `finished`. If none
   comes, the result is `failed` with `core_error` and the SDK stops
   waiting. On Windows it kills the core, whose Job Object ends the
-  provider tree, and waits for that exit. On POSIX cleanup then stays with
-  the core and is not awaited: the SDK closes its pipes to the core, drops
-  the operation's state and hands the process to a reaper thread that
-  outlives the event loop.
+  provider tree, and waits for that exit. On POSIX, or when Windows
+  refuses the kill, cleanup then stays with the core and is not awaited:
+  the SDK closes its pipes to the core, drops the operation's state and
+  leaves the process to its owner thread, which outlives the event loop.
 
 ## Provider inventory
 

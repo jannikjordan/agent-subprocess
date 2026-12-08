@@ -11,10 +11,12 @@
   watchdog. `AGENT_SUBPROCESS_CORE_PATH` names a built core instead of
   the bundled one; an empty or relative value raises `ValueError`. A
   relative or empty `cwd` resolves against the host's working directory.
-  After a watchdog expiry on POSIX, cleanup stays with the core and is
-  not awaited; a reaper thread that outlives the event loop reaps it, and
-  no operation state stays alive. On Windows the SDK kills the core at
-  expiry and waits for the exit. Requests the wire
+  The core process has one owner from launch to reaping, an SDK thread
+  that reaps it whether or not the event loop still runs. After a
+  watchdog expiry on POSIX, cleanup stays with the core and is not
+  awaited, and no operation state stays alive. On Windows the SDK kills
+  the core at expiry and waits for the exit; a core the OS refuses to
+  kill is left to its owner thread as on POSIX. Requests the wire
   cannot carry settle before the core starts; an unknown provider and a
   permission profile that is not text stay `unsupported_setting`, and a
   directly built `Session` still resolves a relative program against the

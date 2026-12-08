@@ -14,7 +14,7 @@ import os
 import signal
 import sys
 
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, Prompt, RunRequest, _core
 
 report = {}
 
@@ -23,18 +23,16 @@ CORE_PID_FILE = "CORE_PID_FILE"
 
 
 def publish_core_pid(path: str) -> None:
-    """Write the PID of each process the loop launches, atomically, once it exists."""
-    loop = asyncio.get_running_loop()
-    launch = loop.subprocess_exec
+    """Write the PID of each core the SDK launches, atomically, once it exists."""
 
-    async def published(*args, **kwargs):
-        transport, protocol = await launch(*args, **kwargs)
-        with open(path + ".tmp", "w") as file:
-            file.write(str(transport.get_pid()))
-        os.replace(path + ".tmp", path)
-        return transport, protocol
+    class Published(_core._CoreProcess):
+        def __init__(self, core):
+            super().__init__(core)
+            with open(path + ".tmp", "w") as file:
+                file.write(str(self.pid))
+            os.replace(path + ".tmp", path)
 
-    loop.subprocess_exec = published
+    _core._CoreProcess = Published
 
 
 async def main(fake: str, scenario: str, workspace: str) -> None:

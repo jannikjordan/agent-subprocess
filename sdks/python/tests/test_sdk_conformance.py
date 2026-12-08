@@ -6,10 +6,17 @@ fake-core as the deployment's core. The runner asserts every obligation the
 case declares, as docs/protocol.md "SDK cases" defines them, from the
 transport's private trace, the stdin pipe's own `write` and `abort` calls,
 the sink's values, the public events and fake-core's observations, and fails
-on an obligation it does not know. Every discovered case is first checked
-against protocol/schema/sdk-case.schema.json by fake-core's validator, the
-one the Rust schema tests use, so a member, value or scope the schema does
-not define fails the case instead of being routed or skipped.
+on an obligation it does not know. The complete discovered set is checked
+once, at import and before any case is routed to a runner, against
+protocol/schema/sdk-case.schema.json by fake-core's validator (the one the
+Rust schema tests use) and against what the runners exercise, so a member,
+value or scope either does not know fails every run of this module, a
+targeted one included, instead of being routed or skipped.
+
+A public case runs in an event loop on a thread of its own, so a case task
+that absorbs cancellation cannot hang the test's loop: teardown ends the
+core through its process owner, cancels the task, and reports a task that
+outlived its bound.
 """
 
 import asyncio
@@ -17,11 +24,12 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 import types
 import unittest
 import uuid
-from asyncio import base_subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,9 +123,32 @@ STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
 
 
-def load_cases(scope: str) -> list[tuple[str, str, dict]]:
-    """(test name, case path, case) triples of one scope, in a stable order."""
-    return [entry for entry in _case_outcomes.load(SDK_CASES) if entry[2].get("scope") == scope]
+class InadmissibleCases(ValueError):
+    """Discovered cases no runner may take; `rejected` maps each case path to its problems."""
+
+    def __init__(self, rejected: dict[str, list[str]]):
+        super().__init__(f"SDK cases no runner may take: {rejected}")
+        self.rejected = rejected
+
+
+def admitted_cases(root: Path) -> dict[str, list[tuple[str, str, dict]]]:
+    """Every case under `root`, validated as one set, then routed to its scope's runner.
+
+    Returns (test name, case path, case) triples per scope, in a stable
+    order. Raises `InadmissibleCases` naming every case the schema rejects
+    or no runner can exercise, an unknown scope included, before any is
+    routed.
+    """
+    cases = _case_outcomes.load(root)
+    schemas = schema_problems([case for _, _, case in cases])
+    rejected = {
+        path: problems
+        for (_, path, case), schema in zip(cases, schemas, strict=True)
+        if (problems := admission_problems(case, schema))
+    }
+    if rejected:
+        raise InadmissibleCases(rejected)
+    return {scope: [entry for entry in cases if entry[2]["scope"] == scope] for scope in SUPPORTED}
 
 
 def schema_problems(cases: list[dict]) -> list[list[str]]:
@@ -382,7 +413,6 @@ class TransportConformanceTest(_CoreCase):
     """Every transport case through `_core.CoreTransport` and fake-core."""
 
     async def check(self, case: dict) -> None:
-        self.assertEqual(admission_problems(case, *schema_problems([case])), [], "the runner cannot take this case")
         control = case.get("control", {})
         expect = case["expect"]
         settle_expect = expect.get("settle", {})
@@ -626,47 +656,111 @@ class TransportConformanceTest(_CoreCase):
             self.assertEqual(frame[key], value, key)
 
 
+class CaseThread:
+    """One public case's coroutine, run in an event loop on a thread of its own.
+
+    The test's loop never runs the case's task, so `abandon` can end the case
+    without the task's cooperation: it kills the core through its process
+    owner (thread-safe) and cancels the task, and a task that outlives the
+    bound is reported instead of hanging the test's loop shutdown.
+    """
+
+    def __init__(self, case):
+        # Set by the case once its session started, so teardown finds the core.
+        self.transport = None
+        self.value = self.error = None
+        # Set when the case's coroutine ended, before its loop shuts down.
+        self.returned = threading.Event()
+        self._started = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(case,), name="public-case", daemon=True)
+        self._thread.start()
+        self._started.wait()
+
+    def _run(self, case) -> None:
+        runner = asyncio.Runner()
+
+        async def main():
+            self._loop, self._task = asyncio.get_running_loop(), asyncio.current_task()
+            self._started.set()
+            return await case(self)
+
+        try:
+            self.value = runner.run(main())
+        except BaseException as error:  # reported to the test thread
+            self.error = error
+        finally:
+            self.returned.set()
+            runner.close()
+
+    def ended(self) -> bool:
+        """The case's task is done and its loop closed."""
+        return not self._thread.is_alive()
+
+    def core_gone(self) -> bool:
+        process = None if self.transport is None else self.transport._process
+        return process is None or process.returncode is not None
+
+    def interrupt(self) -> None:
+        """Kill the core and cancel the task, from the test's thread."""
+        process = None if self.transport is None else self.transport._process
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass  # reported by `core_gone`
+        try:
+            self._loop.call_soon_threadsafe(self._task.cancel)
+        except RuntimeError:
+            pass  # the loop already closed
+
+
 class _PublicCase(_CoreCase):
     """Runs one public operation through `Client`, with fake-core as the deployment's core."""
 
     async def run_public(self, request: RunRequest, scenario: dict, control: dict, bound: float):
-        """Run `client.start(request)` as the case's control says; return the session and its events.
+        """Run `client.start(request)` as the case's control says; return the session, events and result.
 
         `bound` covers the whole context, its exit included, which waits for
-        the session's result. The context runs in a task of its own, so a
-        session that never settles fails here instead of hanging: a
-        cancellation would only move the task on to the exit's own wait. The
-        teardown, registered before the first await, ends the core and then
-        the task, without waiting for that result.
+        the session's result. The context runs in a `CaseThread`, so a
+        session that never settles fails here instead of hanging. The
+        teardown, registered before the case starts, ends the core and then
+        the task, without waiting for that result or the task's cooperation.
         """
         core = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
         executable = str(self.root / f"missing-{request.provider}")
         with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(core)}):
             client = Client(executables={request.provider: executable})
 
-        async def run():
+        async def run(case: CaseThread):
             async with client.start(request) as session:
                 # The core starts once the loop runs the session's task, so
                 # the scenario can still take the run ID the SDK just chose.
                 self.install_scenario(with_run_id(scenario, session.run_id))
-                self.addAsyncCleanup(self.stop, session._transport, ())
+                case.transport = session._transport
                 events = await self.consume(session, control)
-            return session, events
+            return session, events, await session.wait()
 
-        task = asyncio.ensure_future(run())
-        self.addAsyncCleanup(self.abandon, task)
-        await asyncio.wait({task}, timeout=bound)
-        if not task.done():
+        case = self.case = CaseThread(run)
+        self.addAsyncCleanup(self.abandon, case)
+        if not await wait_until(case.returned.is_set, bound):
             raise TimeoutError(f"the public case did not finish within {bound} s")
-        return task.result()
+        if case.error is not None:
+            raise case.error
+        return case.value
 
-    @staticmethod
-    async def abandon(task: asyncio.Task) -> None:
-        """Cancel `task` until it ends: a context exit awaits again after the first cancel."""
-        give_up = time.monotonic() + CLOSE_BOUND
-        while not task.done() and time.monotonic() < give_up:
-            task.cancel()
-            await asyncio.wait({task}, timeout=0.1)
+    async def abandon(self, case: CaseThread, bound: float = CLOSE_BOUND) -> None:
+        """End `case` within `bound`: kill its core and cancel its task until both are gone.
+
+        Never awaits the case's task, so a task that absorbs cancellation
+        fails the test instead of hanging the loop.
+        """
+        give_up = time.monotonic() + bound
+        while not (case.ended() and case.core_gone()) and time.monotonic() < give_up:
+            case.interrupt()
+            await asyncio.sleep(0.05)
+        self.assertTrue(case.core_gone(), "the public case's core outlived its teardown")
+        self.assertTrue(case.ended(), "the public case's task absorbed every cancellation")
+        await self.wait_for_holders()
 
     async def consume(self, session, control: dict) -> list[RunEvent]:
         """Cancel and read the stream as the case's control says; return every event."""
@@ -682,7 +776,6 @@ class PublicConformanceTest(_PublicCase):
     """Every public case through `Client`, with fake-core as the deployment's core."""
 
     async def check(self, case: dict) -> None:
-        self.assertEqual(admission_problems(case, *schema_problems([case])), [], "the runner cannot take this case")
         control, expect, spec = case.get("control", {}), case["expect"], case["request"]
         request = RunRequest(
             spec["provider"],
@@ -691,8 +784,7 @@ class PublicConformanceTest(_PublicCase):
             deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
         )
         bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
-        session, events = await self.run_public(request, case["core"]["scenario"], control, bound)
-        result = await asyncio.wait_for(session.wait(), CLOSE_BOUND)
+        session, events, result = await self.run_public(request, case["core"]["scenario"], control, bound)
         self.observed()
         self.assert_stream(session, request, events, result)
         self.assert_result(expect["result"], result)
@@ -711,24 +803,55 @@ class PublicConformanceTest(_PublicCase):
 class PublicFixtureTest(_PublicCase):
     """The public runner's own bounds and teardown."""
 
-    async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
-        scenario = {
-            "stdin": "on_demand",
-            "steps": [
-                HELLO,
-                {"read_stdin": {"lines": 1}},
-                {"emit": {"type": "finished", "result": READY}},
-                {"wait_for_file": "release", "timeout_ms": 20000},
-            ],
-        }
-        request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=RUN_DEADLINE)
+    SCENARIO = {
+        "stdin": "on_demand",
+        "steps": [
+            HELLO,
+            {"read_stdin": {"lines": 1}},
+            {"emit": {"type": "finished", "result": READY}},
+            {"wait_for_file": "release", "timeout_ms": 20000},
+        ],
+    }
+
+    def request(self) -> RunRequest:
         self.addCleanup((self.root / "release").touch)
+        return RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=RUN_DEADLINE)
+
+    async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
+        request = self.request()
         started = time.monotonic()
         # The regression: the transport settles, the session never publishes.
         with patch.object(Session, "_publish", lambda session, finished: None):
             with self.assertRaises(TimeoutError):
-                await self.run_public(request, scenario, {"consume": "after_result"}, 1.0)
+                await self.run_public(request, self.SCENARIO, {"consume": "after_result"}, 1.0)
         self.assertLess(time.monotonic() - started, 1.0 + SLACK, "the bound did not cover the context exit")
+        await self.abandon(self.case)
+        self.assertTrue(self.case.ended(), "the case's task is still pending")
+        self.assertTrue(self.case.core_gone(), "the case's core is still running")
+
+    async def test_a_case_task_that_absorbs_cancellation_fails_teardown_without_hanging(self):
+        release = threading.Event()
+
+        async def absorbing(session, control):
+            # The regression: a task that never lets go of a cancellation.
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    pass
+            return []
+
+        self.consume = absorbing
+        with self.assertRaises(TimeoutError):
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0)
+        started = time.monotonic()
+        with self.assertRaises(AssertionError) as failed:
+            await self.abandon(self.case, bound=1.0)
+        self.assertLess(time.monotonic() - started, 1.0 + SLACK, "the teardown waited on the task")
+        self.assertIn("absorbed every cancellation", str(failed.exception))
+        self.assertTrue(self.case.core_gone(), "the core outlived the teardown")
+        release.set()
+        self.assertTrue(await wait_until(self.case.ended, CLOSE_BOUND), "the released task never ended")
 
 class CoreTransportTest(_CoreCase):
     """How the transport starts the core, treats its stderr and fails safely."""
@@ -893,10 +1016,9 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual((trace.records_of("kill"), trace.first("exit")[2]["code"]), ([], 0))
         self.assertFalse(transport._task.cancelled(), "the lifecycle gave up its core")
         for fd in (0, 1, 2):
-            pipe = transport._process.get_pipe_transport(fd)
-            self.assertTrue(pipe is None or pipe.is_closing(), fd)
+            self.assertTrue(transport._pipes[fd].is_closing(), fd)
         self.assertTrue(transport._exited.done())
-        self.assertTrue(transport._process.is_closing())
+        self.assertEqual(transport._open_pipes, set())
 
     async def test_a_request_still_crossing_the_pipe_at_the_deadline_is_aborted(self):
         # The core says hello but reads nothing until the SDK aborted stdin,
@@ -952,22 +1074,22 @@ class CoreTransportTest(_CoreCase):
         self.assertTrue(await wait_until(transport._task.done, CLOSE_BOUND), "the lifecycle kept waiting")
         self.assertNotIn(transport._task, _core._LIVE)
         for fd in (0, 1, 2):
-            pipe = transport._process.get_pipe_transport(fd)
-            self.assertTrue(pipe is None or pipe.is_closing(), fd)
-        self.assertIsNone(transport._process.get_returncode(), "the SDK ended the core")
+            self.assertTrue(transport._pipes[fd].is_closing(), fd)
+        self.assertIsNone(transport._process.returncode, "the SDK ended the core")
         self.assertEqual(trace.records_of("kill"), [])
         self.assertIsNone(transport._operation)
         gc.collect()
         self.assertIsNone(owner(), "the caller's state outlived the expiry")
         (self.root / "release").touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
-        self.assertTrue(transport._process.is_closing())
+        self.assertEqual(transport._open_pipes, set())
+        self.assertIsNotNone(transport._process.returncode)
 
     async def refused_kill(self, steps, *, deadline=RUN_DEADLINE, cancel=False):
         """Fail a handshake while the OS refuses every kill; return the result and trace."""
         run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        with patch.object(base_subprocess.BaseSubprocessTransport, "kill", side_effect=PermissionError):
+        with patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
             transport = self.start(
                 core,
                 self.run_operation(run_id, deadline=deadline),
@@ -1082,17 +1204,16 @@ class CoreTransportTest(_CoreCase):
         # The core never says hello and ignores stdin EOF; only a kill ends it.
         run_id, core = self.scenario([{"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        loop = asyncio.get_running_loop()
-        launch = loop.subprocess_exec
+        launch = _core.CoreTransport._open
 
         launches = []
 
-        async def stalled(*args, **kwargs):
+        async def stalled(transport):
             launches.append(asyncio.current_task())
-            await launch(*args, **kwargs)
+            await launch(transport)
             await asyncio.Event().wait()  # connected, but the launch never returns
 
-        with patch.object(loop, "subprocess_exec", stalled):
+        with patch.object(_core.CoreTransport, "_open", stalled):
             transport = self.start(
                 core,
                 self.run_operation(run_id, deadline=1),
@@ -1205,13 +1326,13 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
         self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
-        # Cancelled inside the launch, asyncio would kill the core itself.
+        # Cancelled inside the launch, `_open` would kill the core itself.
         started = await wait_until(lambda: transport._facts.process == "running", CLOSE_BOUND)
         self.assertTrue(started, "the launch never finished")
         transport._task.cancel()
         # closed() is its own future: the cancelled lifecycle does not end it early.
         await asyncio.wait_for(transport.closed(), REAP_BOUND)
-        self.assertTrue(transport._exited.done() and transport._process.is_closing())
+        self.assertTrue(transport._exited.done() and not transport._open_pipes)
         finished = await transport.result()
         self.assertEqual(finished.result.error.code, "cancelled")
         kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
@@ -1251,13 +1372,13 @@ class CoreTransportTest(_CoreCase):
         transport._task.cancel()
         await asyncio.sleep(0.3)
         self.assertFalse(transport._cleaned.done(), "cleanup before the core exited")
-        self.assertIsNone(transport._process.get_returncode(), "the core did not stay alive")
+        self.assertIsNone(transport._process.returncode, "the core did not stay alive")
         self.assertEqual(trace.records_of("kill"), [], "the SDK killed a live core")
         (self.root / "release").touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
         await asyncio.wait_for(transport.result(), CLOSE_BOUND)
         self.assertEqual(trace.first("exit")[2]["code"], 0, "the core did not end on its own")
-        self.assertTrue(transport._process.is_closing())
+        self.assertEqual(transport._open_pipes, set())
         self.assertEqual(errors, [], "a callback failed")
 
     @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
@@ -1382,7 +1503,7 @@ class CoreTransportTest(_CoreCase):
     async def test_a_refused_handshake_kill_leaves_the_expiry_kill(self):
         run_id, core = self.scenario([{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        kill = base_subprocess.BaseSubprocessTransport.kill
+        kill = _core._CoreProcess.kill
         refused = []
 
         def refuse_once(process):
@@ -1393,7 +1514,7 @@ class CoreTransportTest(_CoreCase):
 
         with (
             patch.object(_core, "_KILL_AT_EXPIRY", True),
-            patch.object(base_subprocess.BaseSubprocessTransport, "kill", refuse_once),
+            patch.object(_core._CoreProcess, "kill", refuse_once),
         ):
             transport = self.start(
                 core, self.run_operation(run_id), releases=["release"], watchdog_seconds=1, trace=trace
@@ -1414,14 +1535,13 @@ class CoreTransportTest(_CoreCase):
         """Start a transport whose launch waits for the returned event before it starts the core."""
         run_id, core = self.scenario(steps)
         trace = RunnerTrace(self.root, {})
-        loop = asyncio.get_running_loop()
-        launch, gate = loop.subprocess_exec, asyncio.Event()
+        launch, gate = _core.CoreTransport._open, asyncio.Event()
 
-        async def gated(*args, **kwargs):
+        async def gated(transport):
             await gate.wait()
-            return await launch(*args, **kwargs)
+            await launch(transport)
 
-        patcher = patch.object(loop, "subprocess_exec", gated)
+        patcher = patch.object(_core.CoreTransport, "_open", gated)
         patcher.start()
         self.addCleanup(patcher.stop)
         transport = self.start(
@@ -1516,34 +1636,40 @@ RUNNERS = {"transport": TransportConformanceTest, "public": PublicConformanceTes
 
 
 class CaseCoverageTest(unittest.TestCase):
-    def test_every_discovered_case_matches_the_schema_and_has_a_runner(self):
-        cases = _case_outcomes.load(SDK_CASES)
-        self.assertTrue(cases)
-        for (_, path, case), schema in zip(cases, schema_problems([case for _, _, case in cases]), strict=True):
-            with self.subTest(path):
-                self.assertEqual(admission_problems(case, schema), [])
-                self.assertIn(case["scope"], RUNNERS)
+    def rejected(self, cases: dict[str, dict]) -> set[str]:
+        """Run the module's loader on `cases`, written as case files; return the paths it rejected."""
+        with tempfile.TemporaryDirectory() as directory:
+            for path, case in cases.items():
+                (Path(directory) / f"{path}.json").write_text(json.dumps(case), "utf-8")
+            with self.assertRaises(InadmissibleCases) as failed:
+                admitted_cases(Path(directory))
+        return set(failed.exception.rejected)
 
-    def test_cases_the_schema_rejects_are_never_routed(self):
-        _, _, base = next(entry for entry in load_cases("transport") if "text_repeat" in entry[2]["expect"].get("result", {}))
-        _, _, cancelling = next(entry for entry in load_cases("public") if "cancel" in entry[2].get("control", {}))
+    def test_cases_the_schema_rejects_fail_the_loader_before_routing(self):
+        _, _, base = next(entry for entry in CASES["transport"] if "text_repeat" in entry[2]["expect"].get("result", {}))
+        _, _, cancelling = next(entry for entry in CASES["public"] if "cancel" in entry[2].get("control", {}))
         repeat = json.loads(json.dumps(base))
         repeat["expect"]["result"]["text_repeat"]["unit"] = "bytes"
         cancel = json.loads(json.dumps(cancelling))
         cancel["control"]["cancel"] = {"at": "later"}
         scope = json.loads(json.dumps(base))
         scope["scope"] = "future"
-        mutations = {"text_repeat member": repeat, "cancel.at": cancel, "scope": scope}
+        mutations = {"text_repeat_member": repeat, "cancel_at": cancel, "scope": scope}
         for (label, case), schema in zip(mutations.items(), schema_problems(list(mutations.values())), strict=True):
             with self.subTest(label):
                 self.assertNotEqual(schema, [], "the schema accepted it")
                 problems = admission_problems(case, schema)
                 self.assertTrue(problems and all(problem.startswith("schema: ") for problem in problems), problems)
-        self.assertNotIn("future", {entry[2]["scope"] for entry in _case_outcomes.load(SDK_CASES)})
         self.assertEqual(unknown_obligations(scope), ["scope='future'"])
+        self.assertEqual(self.rejected({"valid": base, **mutations}), set(mutations))
+
+    def test_an_unknown_scope_fails_the_loader_however_the_runners_are_selected(self):
+        _, _, base = CASES["transport"][0]
+        future = {**json.loads(json.dumps(base)), "scope": "future"}
+        self.assertEqual(self.rejected({"valid": base, "future": future}), {"future"})
 
     def test_a_valid_case_the_runner_cannot_execute_is_rejected(self):
-        _, _, case = next(entry for entry in load_cases("public") if "cancel" in entry[2].get("control", {}))
+        _, _, case = next(entry for entry in CASES["public"] if "cancel" in entry[2].get("control", {}))
         case = json.loads(json.dumps(case))
         case["request"]["prompt"] = {"repeat": {"text": "x", "count": 2}}
         [schema] = schema_problems([case])
@@ -1553,18 +1679,12 @@ class CaseCoverageTest(unittest.TestCase):
     def test_every_case_has_a_test_in_the_runner_of_its_scope(self):
         for scope, runner in RUNNERS.items():
             with self.subTest(scope=scope):
-                names = {name for name, _, _ in load_cases(scope)}
+                names = {name for name, _, _ in CASES[scope]}
                 self.assertTrue(names)
                 self.assertEqual({name for name in vars(runner) if name.startswith("test_")}, names)
 
-    def test_every_case_is_one_the_runner_of_its_scope_supports(self):
-        for scope in RUNNERS:
-            for _, path, case in load_cases(scope):
-                with self.subTest(path):
-                    self.assertEqual(unknown_obligations(case), [])
-
     def test_unsupported_members_values_and_variants_are_reported(self):
-        _, _, case = next(entry for entry in load_cases("public") if "cancel" in entry[2].get("control", {}))
+        _, _, case = next(entry for entry in CASES["public"] if "cancel" in entry[2].get("control", {}))
         case = json.loads(json.dumps(case))
         case["expect"]["result"]["text_hint"] = "x"
         case["request"]["prompt"] = {"repeat": {"text": "x", "count": 2}}
@@ -1579,7 +1699,7 @@ class CaseCoverageTest(unittest.TestCase):
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        expected = {path for _, path, _ in load_cases(scope)}
+        expected = {path for _, path, _ in CASES[scope]}
         _case_outcomes.check(f"{scope} SDK conformance", expected, PASSED[scope])
 
 
@@ -1592,7 +1712,9 @@ def _case_test(scope: str, path: str, case: dict):
     return test
 
 
+# Validated as one set before any case is routed: an invalid case fails the import.
+CASES = admitted_cases(SDK_CASES)
 for _scope, _runner in RUNNERS.items():
-    for _name, _path, _case in load_cases(_scope):
+    for _name, _path, _case in CASES[_scope]:
         setattr(_runner, _name, _case_test(_scope, _path, _case))
 del _scope, _runner, _name, _path, _case

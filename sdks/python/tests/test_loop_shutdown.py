@@ -4,7 +4,9 @@ fake-core is the deployment's core. When `asyncio.run` cancels the tasks it
 leaves behind, the SDK cancels the operation and stays the owner of the core
 until it exits, and a session nobody awaited still publishes its result, so
 a later loop can read it. A core that outlives the watchdog is killed and
-awaited (Windows), or handed to a reaper that outlives the loop (POSIX).
+awaited (Windows), or left to its own process owner, which reaps it after
+the loop closed and never calls back into that loop (POSIX, and a Windows
+core the OS refused to kill).
 """
 
 import asyncio
@@ -12,12 +14,12 @@ import gc
 import logging
 import os
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 import warnings
 import weakref
-from asyncio import base_subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -150,8 +152,10 @@ class LoopShutdownTest(unittest.TestCase):
     def expire(self, answer: str):
         """`asyncio.run` until the watchdog gave up a core that answered and stays alive.
 
-        Returns a weak reference to the transport, the result, the core's PID
-        and whether the exit and the closed pipes were seen when the lifecycle ended.
+        Returns a weak reference to the transport, the result, the core's
+        process owner, whether the exit and the closed pipes were seen when
+        the lifecycle ended, and the loop's thread-safe calls made after it
+        closed.
         """
         run_id = uuid.uuid4().hex
         result = {**READY, "text": answer}
@@ -166,7 +170,18 @@ class LoopShutdownTest(unittest.TestCase):
         )
         operation = _core.RunOperation(run_id, self.request, self.executable)
 
+        late_calls = []
+
         async def main():
+            loop = asyncio.get_running_loop()
+            call = loop.call_soon_threadsafe
+
+            def recorded(*args, **kwargs):
+                if loop.is_closed():
+                    late_calls.append(args)
+                return call(*args, **kwargs)
+
+            loop.call_soon_threadsafe = recorded
             transport = _core.CoreTransport(self.core, operation, lambda value: None, watchdog_seconds=1)
             finished = await transport.result()
             for _ in range(int(READY_BOUND / 0.01)):  # the lifecycle ends at expiry or exit
@@ -174,31 +189,54 @@ class LoopShutdownTest(unittest.TestCase):
                     break
                 await asyncio.sleep(0.01)
             confirmed = transport._exited.done() and transport._cleaned.done()
-            return weakref.ref(transport), finished.result, transport._process.get_pid(), confirmed
+            return weakref.ref(transport), finished.result, transport._process, confirmed
 
         self.addCleanup((self.root / "release").touch)
-        return self.run_to_shutdown(main)
+        return (*self.run_to_shutdown(main), late_calls)
+
+    def assert_left_to_its_owner(self, transport, process, late_calls) -> None:
+        """The loop closed with the core alive; its owner reaps it once released.
+
+        Nothing calls back into the closed loop, nothing logs, no handle is
+        left open, and the operation's state is gone while the core runs.
+        """
+        gc.collect()
+        self.assertIsNone(transport(), "the core kept the transport and its result alive")
+        self.assertIsNone(process.returncode, "the SDK ended the core")
+        self.assertTrue(all(_closed(process.pipe(fd)) for fd in (0, 1, 2)), "a pipe stayed open")
+        with warnings.catch_warnings(record=True) as caught, self.assertNoLogs(level=logging.DEBUG):
+            warnings.simplefilter("always", ResourceWarning)
+            (self.root / "release").touch()
+            self.assert_reaped(process)
+            gc.collect()
+        self.assertEqual([str(warning.message) for warning in caught], [])
+        self.assertEqual(late_calls, [], "a callback targeted the closed loop")
 
     @unittest.skipIf(os.name == "nt", "Windows kills the core at expiry")
-    def test_shutdown_after_expiry_leaves_a_live_core_to_a_reaper_and_drops_the_operation(self):
-        transport, result, pid, confirmed = self.expire("x" * 1_000_000)
+    def test_shutdown_after_expiry_leaves_a_live_core_to_its_owner_and_drops_the_operation(self):
+        transport, result, process, confirmed, late_calls = self.expire("x" * 1_000_000)
         self.assertEqual(len(result.text), 1_000_000)
         self.assertFalse(confirmed)
         del result
-        gc.collect()
-        self.assertIsNone(transport(), "the core kept the transport and its result alive")
-        os.kill(pid, 0)  # never killed: the core still runs at its barrier
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ResourceWarning)
-            (self.root / "release").touch()
-            self.assert_reaped(pid)
-            gc.collect()
-        self.assertEqual([str(warning.message) for warning in caught], [])
+        self.assert_left_to_its_owner(transport, process, late_calls)
         events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
         self.assertIn("exit", events, "the core did not end on its own")
 
+    def test_shutdown_after_a_refused_kill_at_expiry_leaves_the_core_to_its_owner(self):
+        # Windows kills at expiry; when the OS refuses, the core must still be
+        # reaped after the loop closed, with every handle closed.
+        with (
+            patch.object(_core, "_KILL_AT_EXPIRY", True),
+            patch.object(_core._CoreProcess, "kill", side_effect=PermissionError("refused")),
+        ):
+            transport, result, process, confirmed, late_calls = self.expire("Ready.")
+        self.assertEqual(result.status, "succeeded")
+        self.assertFalse(confirmed, "the core exited although the kill was refused")
+        del result
+        self.assert_left_to_its_owner(transport, process, late_calls)
+
     def test_shutdown_after_a_kill_at_expiry_waits_for_the_exit_and_the_pipes(self):
-        kill = base_subprocess.BaseSubprocessTransport.kill
+        kill = _core._CoreProcess.kill
 
         def slow_kill(process):
             # The exit is reported well after the kill, as a busy host may.
@@ -206,26 +244,26 @@ class LoopShutdownTest(unittest.TestCase):
 
         with (
             patch.object(_core, "_KILL_AT_EXPIRY", True),
-            patch.object(base_subprocess.BaseSubprocessTransport, "kill", slow_kill),
+            patch.object(_core._CoreProcess, "kill", slow_kill),
         ):
-            transport, result, pid, confirmed = self.expire("Ready.")
+            transport, result, process, confirmed, late_calls = self.expire("Ready.")
         self.assertEqual(result.status, "succeeded")
         self.assertTrue(confirmed, "the lifecycle ended before the kill was confirmed")
         events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
         self.assertNotIn("exit", events, "the core was not killed")
-        if os.name != "nt":
-            self.assert_reaped(pid)
+        self.assert_reaped(process)
+        self.assertEqual(late_calls, [])
 
-    def assert_reaped(self, pid: int) -> None:
-        """The PID is gone, not a zombie: whoever owned the core reaped it."""
+    def assert_reaped(self, process) -> None:
+        """The core's owner recorded its exit and let go; on POSIX the PID is gone, not a zombie."""
         give_up = time.monotonic() + READY_BOUND
-        while True:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
+        owner = f"agent-subprocess-core-{process.pid}"
+        while process.returncode is None or any(thread.name == owner for thread in threading.enumerate()):
             self.assertLess(time.monotonic(), give_up, "the core was never reaped")
             time.sleep(0.01)
+        if os.name != "nt":
+            with self.assertRaises(ProcessLookupError, msg="the core was left unreaped"):
+                os.kill(process.pid, 0)
 
     def assert_published(self, session: Session, code: str) -> None:
         """A fresh loop reads the full stream and the result the closed loop published."""
@@ -237,6 +275,11 @@ class LoopShutdownTest(unittest.TestCase):
         self.assertEqual((result.status, result.error.code), (code, code))
         self.assertEqual(events[-1].kind, "finished")
         self.assertIs(events[-1].result, result)
+
+
+def _closed(pipe) -> bool:
+    """A file object, or on Windows an asyncio `PipeHandle`, was closed."""
+    return pipe.handle is None if hasattr(pipe, "handle") else pipe.closed
 
 
 if __name__ == "__main__":

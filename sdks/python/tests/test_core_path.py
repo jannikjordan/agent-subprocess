@@ -139,14 +139,13 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         operation = _core.RunOperation(
             "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
         )
-        loop = asyncio.get_running_loop()
         release = asyncio.Event()
 
-        async def blocked(*args, **kwargs):
+        async def blocked(transport):
             await release.wait()
             raise OSError("launch failed late")
 
-        with patch.object(loop, "subprocess_exec", blocked):
+        with patch.object(_core.CoreTransport, "_open", blocked):
             transport = _core.CoreTransport(Path(sys.executable), operation, lambda value: None)
             await interrupt(transport)
             release.set()
