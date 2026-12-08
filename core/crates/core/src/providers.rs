@@ -998,7 +998,10 @@ mod tests {
             let launch = codex_run_launch(permissions, None, None, "/work");
             let all = [&launch.globals, &launch.scope, &launch.args];
             let args: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
-            let sandbox = args.iter().any(|arg| matches!(*arg, "--sandbox" | "-s"));
+            // Separate or attached values: --sandbox x, --sandbox=x, -s x, -sx.
+            let sandbox = args.iter().any(|arg| {
+                arg.starts_with("--sandbox") || (arg.starts_with("-s") && !arg.starts_with("--"))
+            });
             let workspace_keys = args.iter().any(|arg| {
                 arg.contains("default_permissions") || arg.contains("permissions.provider-proxy")
             });

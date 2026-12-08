@@ -57,10 +57,18 @@ _ERROR_CODES = frozenset(
     }
 )  # fmt: skip
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
-# Values a core sends only for a request that opted into their feature
-# (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
+# Opt-in request fields and the feature `hello` must list for each.
+_OPT_IN_FIELDS = {
+    "output_schema": "output_schema",
+    "session": "session",
+    "resume_session_id": "session",
+    "reports": "reports",
+}
+# Values a core sends only for a request that carried the opt-in field named
+# here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
 _OPT_IN_EVENT_KINDS = {"report": "reports"}
-_OPT_IN_ERROR_CODES = {"output_invalid": "output_schema", "session_not_found": "session"}
+_OPT_IN_EVENT_MEMBERS = {"report": "reports"}
+_OPT_IN_ERROR_CODES = {"output_invalid": "output_schema", "session_not_found": "resume_session_id"}
 _OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema"}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
@@ -651,6 +659,8 @@ _EVENT = {
     "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
     "text": Field(_is_optional_str, required=False),
     "activity": Field(_is_optional_str, required=False),
+    # Known so an unsolicited one is refused; its feature decodes it.
+    "report": Field(lambda value: True, required=False),
 }
 # `finished` differs by operation. The other operation's member is forbidden
 # and `truncated` belongs to runs only, so an inventory skips it like any
@@ -812,14 +822,15 @@ class InboundFrames:
     """Checks the frames of one operation, in order, and converts them.
 
     Pass the run's ID and provider for a run, nothing for an inventory, and
-    the features the request opts into. `accept` takes each line from
-    `LineReader` and returns `Hello`, then a `RunEvent` per event (still
-    numbered by the wire), then `Finished`. After `Finished` it rejects every
-    frame; the caller ignores them.
+    the opt-in request fields the request carries (a name that is no such
+    field stands for a feature of that name, for tests). `accept` takes each
+    line from `LineReader` and returns `Hello`, then a `RunEvent` per event
+    (still numbered by the wire), then `Finished`. After `Finished` it
+    rejects every frame; the caller ignores them.
 
-    `hello` must list every opted-in feature, so a request never reaches a
-    core that would skip its opt-in fields, and the core may send an opt-in
-    value only for a feature the request opted into.
+    `hello` must list the feature of every opt-in field, so a request never
+    reaches a core that would skip one, and the core may send an opt-in value
+    only for a request that carried its field.
     """
 
     def __init__(
@@ -849,14 +860,15 @@ class InboundFrames:
         if frame["protocol"] != PROTOCOL_VERSION:
             raise _bad_frame("The core speaks an unsupported protocol version.")
         features = tuple(frame.get("features", ()))
-        if not self._opt_ins <= set(features):
+        needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
+        if not needed <= set(features):
             raise _bad_frame("The core does not support a feature the request uses.")
         self._greeted = True
         return Hello(frame["protocol"], frame["core_version"], features)
 
-    def _solicited(self, feature: str | None) -> None:
-        """Reject an opt-in value whose feature the request did not opt into."""
-        if feature is not None and feature not in self._opt_ins:
+    def _solicited(self, field: str | None) -> None:
+        """Reject an opt-in value whose request field the request did not carry."""
+        if field is not None and field not in self._opt_ins:
             raise _bad_frame("The core sent a value the request did not opt into.")
 
     def _solicited_error(self, error: dict[str, str] | None) -> None:
@@ -870,6 +882,8 @@ class InboundFrames:
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
         self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
+        for name in frame.keys() & _OPT_IN_EVENT_MEMBERS.keys():
+            self._solicited(_OPT_IN_EVENT_MEMBERS[name])
         sequence = int(frame["sequence"])
         if sequence != self._last_sequence + 1:
             raise _bad_frame("The core skipped or repeated an event sequence.")

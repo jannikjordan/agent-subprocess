@@ -419,19 +419,23 @@ fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
 
 /// Record the path that follows `option` and the text of that file at launch,
 /// so a runner can compare the content and check the file is gone after the
-/// run. Null values mean the option, or a readable UTF-8 file, was absent.
+/// run. The path is made absolute against this process's working directory,
+/// where the CLI would resolve it, so a runner elsewhere checks the same file.
+/// Null values mean the option, or a readable UTF-8 file, was absent.
 fn record_file_arg(context: &Context, option: &str, args: &[String]) -> Result<(), String> {
     let path = args
         .iter()
         .position(|arg| arg == option)
-        .and_then(|index| args.get(index + 1));
-    let content = path.and_then(|path| {
+        .and_then(|index| args.get(index + 1))
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path)));
+    let content = path.as_ref().and_then(|path| {
         let mut data = Vec::new();
         fs::File::open(path)
             .and_then(|file| file.take(MAX_STDIN_BYTES).read_to_end(&mut data))
             .ok()
             .and_then(|_| String::from_utf8(data).ok())
     });
+    let path = path.map(|path| path.to_string_lossy().into_owned());
     context.record(json!({ "file_arg": { "option": option, "path": path, "content": content } }))
 }
 
@@ -615,6 +619,11 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     for item in strings("absent") {
         if args.contains(&item) {
             return Err(format!("argv contains {item:?}"));
+        }
+    }
+    for item in strings("absent_prefix") {
+        if args.iter().any(|arg| arg.starts_with(item)) {
+            return Err(format!("an argument starts with {item:?}"));
         }
     }
     for item in strings("contains_substring") {

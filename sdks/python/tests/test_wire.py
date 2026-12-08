@@ -426,6 +426,7 @@ class FeatureTest(unittest.TestCase):
         failed = {**RESULT, "status": "failed", "text": None}
         frames = {
             "report event": event(1, "report", report={"name": "n", "fields": {}}),
+            "report member": event(1, report={"name": "n", "fields": {}}),
             "structured output": {
                 "type": "finished",
                 "result": {**RESULT, "structured_output": {"answer": 1}},
@@ -454,6 +455,24 @@ class FeatureTest(unittest.TestCase):
         stream.accept(dump({**HELLO, "features": ["output_schema"]}))
         frame = {"type": "finished", "result": {**RESULT, "structured_output": {}}}
         self.assertEqual(stream.accept(dump(frame)).result.text, "Ready.")
+
+    def test_opt_in_fields_need_their_feature_in_hello(self):
+        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        self.assert_core_error(stream, {**HELLO, "features": ["resume_session_id"]})
+        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        self.assertEqual(stream.accept(dump({**HELLO, "features": ["session"]})).features, ("session",))
+
+    def test_session_not_found_needs_a_resume_not_just_a_session(self):
+        failed = {**RESULT, "status": "failed", "text": None}
+        error = {"code": "session_not_found", "message": "x"}
+        frame = {"type": "finished", "result": {**failed, "error": error}}
+        hello = {**HELLO, "features": ["session"]}
+        fresh = InboundFrames("r1", "claude", frozenset({"session"}))
+        fresh.accept(dump(hello))
+        self.assert_core_error(fresh, frame)
+        resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
+        resumed.accept(dump(hello))
+        self.assertEqual(resumed.accept(dump(frame)).result.error.code, "session_not_found")
 
 
 class RunFramesTest(unittest.TestCase):

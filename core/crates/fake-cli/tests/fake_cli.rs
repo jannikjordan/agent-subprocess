@@ -118,6 +118,8 @@ fn record_file_arg_records_the_named_file_at_launch() {
     let path = file.to_str().unwrap();
     scenario.invoke(&["exec", "--output-schema", path, "-"], "");
     scenario.invoke(&["exec", "-"], "");
+    // A relative argument is recorded as the path the CLI would open.
+    scenario.invoke(&["exec", "--output-schema", "schema.json", "-"], "");
     fs::remove_file(&file).unwrap();
     scenario.invoke(&["exec", "--output-schema", path, "-"], "");
     let recorded: Vec<Value> = scenario
@@ -126,14 +128,33 @@ fn record_file_arg_records_the_named_file_at_launch() {
         .filter_map(|entry| entry.get("file_arg").cloned())
         .collect();
     let option = "--output-schema";
+    // The fake's working directory may spell the scenario directory another way.
+    let relative = recorded[2]["path"].as_str().unwrap();
+    assert!(Path::new(relative).is_absolute() && relative.ends_with("schema.json"));
     assert_eq!(
         recorded,
         [
             json!({ "option": option, "path": path, "content": "{\"type\":\"object\"}" }),
             json!({ "option": option, "path": null, "content": null }),
+            json!({ "option": option, "path": relative, "content": "{\"type\":\"object\"}" }),
             json!({ "option": option, "path": path, "content": null }),
         ]
     );
+}
+
+#[test]
+fn absent_prefix_catches_attached_option_values() {
+    let spec = json!({ "run": { "expect_argv": { "absent_prefix": ["--sandbox", "-s"] } } });
+    let scenario = Scenario::new(spec);
+    for args in [["exec", "--sandbox=read-only"], ["exec", "-sread-only"]] {
+        assert_eq!(
+            scenario.invoke(&args, "").status.code(),
+            Some(99),
+            "{args:?}"
+        );
+    }
+    let allowed = scenario.invoke(&["exec", "--skip-git-repo-check"], "");
+    assert_eq!(allowed.status.code(), Some(0));
 }
 
 #[test]

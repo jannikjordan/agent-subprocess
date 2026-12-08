@@ -420,6 +420,13 @@ fn invalid_sdk_cases_are_rejected() {
             json!({ "kinds": ["finished"] }),
         ),
         unset(public.clone(), "/expect", "events"),
+        // Only the transport layer has the opt-in test hook.
+        set(
+            public.clone(),
+            "/request",
+            "opt_in",
+            json!(["test_feature"]),
+        ),
         // Neither a failure with a cancel or timeout code nor a success without text.
         set(plain.clone(), result, "error", json!({ "code": "timeout" })),
         set(

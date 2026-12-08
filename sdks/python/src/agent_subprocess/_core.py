@@ -146,7 +146,7 @@ class RunOperation:
 
     @property
     def opt_ins(self) -> frozenset[str]:
-        """The protocol features the request opts into; `hello` must list them.
+        """The opt-in request fields the request carries; `hello` must list their features.
 
         No public request field opts into a feature yet.
         """

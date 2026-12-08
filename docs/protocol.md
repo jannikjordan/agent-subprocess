@@ -73,11 +73,13 @@ rows guard against SDK defects and protect the provider processes.
 - New request features are opt-in. The core lists the request features it
   implements on the wire in `hello.features` (`output_schema`, `session`,
   `reports`; none yet). The SDK sends an opt-in request field only when the
-  core listed its feature, and the core sends an opt-in value only for a
-  request that carried its field: the `report` event kind and its `report`
-  member (`reports`), `structured_output` and the `output_invalid` code
-  (`output_schema`), and the `session_not_found` code (`session`). An SDK
-  treats an unsolicited opt-in value as a frame error. Two additions are
+  core listed its feature (`resume_session_id` belongs to `session`), and
+  the core sends an opt-in value only for a request that carried its field:
+  the `report` event kind and the `report` member on any event (`reports`),
+  `structured_output` and the `output_invalid` code (`output_schema`), and
+  the `session_not_found` code (`resume_session_id`; a fresh `session`
+  request never gets it). An SDK treats an unsolicited opt-in value as a
+  frame error. Two additions are
   always on: `hello.features` and the inventory entry's `features`.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
@@ -593,8 +595,9 @@ on_demand`, `hello` and `read_stdin` for one byte, which waits until the SDK
 wrote its request, so a frame the core sends is usually a reply to it.
 `handshake/reply_right_after_hello` omits the barrier on purpose, and
 the handshake failure cases never reach it. A `transport` run request can
-list `opt_in` features, which the runner passes through a test hook of the
-SDK's transport layer, so the `hello.features` gate is tested with a
+list `opt_in` request fields, which the runner passes through a test hook
+of the SDK's transport layer; a name that is no opt-in field stands for a
+feature of that name, so the `hello.features` gate is tested with a
 synthetic feature before any public field opts in.
 
 `scope` says what a runner needs. A `transport` case needs only the SDK's

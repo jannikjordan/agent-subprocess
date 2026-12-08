@@ -416,13 +416,13 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class OptInRunOperation(_core.RunOperation):
-    """A run that opts into the case's features, synthetic ones included."""
+    """A run that carries the case's opt-in fields, synthetic features included."""
 
-    features: frozenset[str] = frozenset()
+    fields: frozenset[str] = frozenset()
 
     @property
     def opt_ins(self) -> frozenset[str]:
-        return self.features
+        return self.fields
 
 
 class TransportConformanceTest(_CoreCase):

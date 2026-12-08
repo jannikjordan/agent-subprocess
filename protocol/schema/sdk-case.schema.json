@@ -55,6 +55,10 @@
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
     {
+      "if": {"properties": {"scope": {"const": "public"}}},
+      "then": {"properties": {"request": {"not": {"required": ["opt_in"]}}}}
+    },
+    {
       "if": {
         "properties": {
           "operation": {"const": "run"},
@@ -195,7 +199,7 @@
         },
         "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0},
         "opt_in": {
-          "description": "Features the request opts into, through a test hook of the SDK's transport layer and not through request fields, so a case can name a synthetic feature. The gate compares them with hello.features.",
+          "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
           "type": "array",
           "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}

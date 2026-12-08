@@ -197,6 +197,10 @@
         "absent_substring": {
           "$ref": "#/$defs/strings"
         },
+        "absent_prefix": {
+          "description": "No argument starts with any of these, which also catches an option with an attached value (--flag=value, -fvalue).",
+          "$ref": "#/$defs/strings"
+        },
         "options": {
           "description": "Each flag's first occurrence must be followed by this value.",
           "type": "object",

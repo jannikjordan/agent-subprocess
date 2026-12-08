@@ -49,20 +49,16 @@ const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
-/// Request fields that opt into a feature, which the harness sends as given.
-const OPT_IN_FIELDS: [(&str, &str); 4] = [
-    ("output_schema", "output_schema"),
-    ("session", "session"),
-    ("resume_session_id", "session"),
-    ("reports", "reports"),
-];
-/// Values a core sends only for a request that opted into their feature
-/// (docs/protocol.md, Versioning): event kinds, result fields, error codes.
+/// Opt-in request fields, which the harness sends as given.
+const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id", "reports"];
+/// Values a core sends only for a request that carried the opt-in field
+/// named here (docs/protocol.md, Versioning): event kinds, result fields,
+/// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
 const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
 const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
     ("output_invalid", "output_schema"),
-    ("session_not_found", "session"),
+    ("session_not_found", "resume_session_id"),
 ];
 
 type Outcome = Result<(), String>;
@@ -200,16 +196,15 @@ impl Event {
     }
 }
 
-/// The features a case's request opts into.
+/// The opt-in fields a case's request carries.
 fn opt_ins(request: &Value) -> Vec<&'static str> {
     OPT_IN_FIELDS
-        .iter()
-        .filter(|(field, _)| request.get(*field).is_some())
-        .map(|(_, feature)| *feature)
+        .into_iter()
+        .filter(|field| request.get(*field).is_some())
         .collect()
 }
 
-/// Fail when `frame` carries an opt-in value whose feature is not in
+/// Fail when `frame` carries an opt-in value whose request field is not in
 /// `opted`. `hello.features` and inventory `features` are always-on.
 fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
     let find = |table: &[(&str, &'static str)], key: Option<&str>| {
@@ -247,10 +242,10 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             find(&OPT_IN_ERROR_CODES, Some(code)).map(|f| (format!("error code {code}"), f)),
         );
     }
-    for (value, feature) in used {
+    for (value, field) in used {
         ensure!(
-            opted.contains(&feature),
-            "the core sent {value} without the {feature} opt-in"
+            opted.contains(&field),
+            "the core sent {value} for a request without {field}"
         );
     }
     Ok(())
@@ -447,7 +442,7 @@ impl Case<'_> {
             "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
             "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
         });
-        for (field, _) in OPT_IN_FIELDS {
+        for field in OPT_IN_FIELDS {
             if let Some(value) = request.get(field) {
                 frame[field] = value.clone();
             }
@@ -806,6 +801,10 @@ fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outco
     let path = records[0]["path"]
         .as_str()
         .ok_or(format!("{name}: the file option was absent"))?;
+    ensure!(
+        Path::new(path).is_absolute(),
+        "{name}: the recorded path {path} is not absolute"
+    );
     if let Some(json) = expected.get("json") {
         let content = records[0]["content"]
             .as_str()
@@ -815,8 +814,9 @@ fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outco
         ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
     }
     if expected["absent_after"] == true {
+        // A dangling link is still an entry, so the metadata of the link itself counts.
         ensure!(
-            !Path::new(path).exists(),
+            Path::new(path).symlink_metadata().is_err(),
             "{name}: {path} still exists after the run"
         );
     }
@@ -1391,7 +1391,7 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
         json!({ "type": "event", "kind": "report", "report": { "name": "n", "fields": {} } });
     let entry = json!({ "error": { "code": "session_not_found", "message": "x" } });
     let inventory = json!({ "type": "finished", "providers": [{ "error": null }, entry] });
-    for (frame, feature) in [
+    for (frame, field) in [
         (report, "reports"),
         (
             json!({ "type": "event", "kind": "started", "report": {} }),
@@ -1399,22 +1399,24 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
         ),
         (result(json!({ "structured_output": {} })), "output_schema"),
         (failed("output_invalid"), "output_schema"),
-        (failed("session_not_found"), "session"),
-        (inventory, "session"),
+        (failed("session_not_found"), "resume_session_id"),
+        (inventory, "resume_session_id"),
     ] {
         assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");
-        assert!(
-            check_solicited(&frame, &[feature]).is_ok(),
-            "refused {frame}"
-        );
+        assert!(check_solicited(&frame, &[field]).is_ok(), "refused {frame}");
     }
+    let resume_only = failed("session_not_found");
+    assert!(
+        check_solicited(&resume_only, &["session"]).is_err(),
+        "a fresh persistent run got a resume error"
+    );
     let hello = json!({ "type": "hello", "features": ["output_schema"] });
     assert!(
         check_solicited(&hello, &[]).is_ok(),
         "hello.features is always-on"
     );
     let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
-    assert_eq!(opt_ins(&request), ["session", "reports"]);
+    assert_eq!(opt_ins(&request), ["resume_session_id", "reports"]);
 }
 
 #[test]
@@ -1461,6 +1463,19 @@ fn opt_in_expectations_fail_when_wrong() {
         check_recorded_file("run", &[], &gone).is_err(),
         "a missing record passed"
     );
+    let relative = json!({ "file_arg": { "path": "missing.json", "content": null } });
+    assert!(
+        check_recorded_file("run", &[relative], &gone).is_err(),
+        "a relative path passed"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(case.root.path.join("nowhere"), &file).unwrap();
+        assert!(
+            check_recorded_file("run", &records, &gone).is_err(),
+            "a dangling link passed"
+        );
+    }
     let absent = json!({ "file_arg": { "path": null, "content": null } });
     assert!(
         check_recorded_file("run", &[absent], &gone).is_err(),

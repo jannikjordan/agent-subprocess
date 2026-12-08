@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -111,14 +112,29 @@ def runs_here(case: dict) -> bool:
     )
 
 
+def json_equal(actual, expected) -> bool:
+    """JSON equality as the Rust harness checks it: 1 and 1.0 are one number,
+    but a boolean is never a number."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return actual == expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(json_equal(actual[k], expected[k]) for k in actual)
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(map(json_equal, actual, expected))
+    return type(actual) is type(expected) and actual == expected
+
+
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
+    report = getattr(event, "report", None)
     return {
         "sequence": event.sequence,
         "kind": event.kind,
         "text": event.text,
         "activity": event.activity,
-        "report": getattr(event, "report", None),
+        "report": None if report is None else {"name": report.name, "fields": dict(report.fields)},
     }
 
 
@@ -177,6 +193,9 @@ class _CaseMixin:
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
+    def assert_json(self, actual, expected, context):
+        self.assertTrue(json_equal(actual, expected), f"{context}: got {actual!r}, expected {expected!r}")
+
     def assert_error(self, actual, expected, context):
         if expected is None:
             self.assertIsNone(actual, context)
@@ -212,7 +231,7 @@ class _CaseMixin:
         ):
             self.assertEqual(len(selected), len(matches))
             for match, view in zip(matches, selected):
-                self.assertEqual({key: view[key] for key in match}, match, kinds)
+                self.assert_json({key: view[key] for key in match}, match, kinds)
         if "texts" in expected:
             texts = [view["text"] for view in views if view["text"] is not None]
             self.assertEqual(texts, expected["texts"])
@@ -229,7 +248,7 @@ class _CaseMixin:
             self.assert_error(view["error"], expected["error"], context)
         for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
             if key in expected:
-                self.assertEqual(view[key], expected[key], key)
+                self.assert_json(view[key], expected[key], key)
         if repeat := expected.get("text_repeat"):
             self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
 
@@ -239,10 +258,12 @@ class _CaseMixin:
         self.assertEqual(len(records), 1, f"{name}: expected one file_arg record")
         path = records[0]["path"]
         self.assertIsNotNone(path, f"{name}: the file option was absent")
+        self.assertTrue(os.path.isabs(path), f"{name}: the recorded path {path} is not absolute")
         if "json" in expected:
             self.assertIsNotNone(records[0]["content"], f"{name}: the file was unreadable")
-            self.assertEqual(json.loads(records[0]["content"]), expected["json"], name)
+            self.assert_json(json.loads(records[0]["content"]), expected["json"], name)
         if expected.get("absent_after"):
+            # lexists: a dangling link is still an entry.
             self.assertFalse(os.path.lexists(path), f"{name}: {path} still exists after the run")
 
     def assert_providers(self, expected, providers, fake):
@@ -503,11 +524,35 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}
         self.assertEqual(opt_in_fields(spec), {"session": "persistent", "output_schema": {}})
 
+    def test_json_comparison_keeps_value_types(self):
+        self.assertTrue(json_equal({"a": [1, {"b": 2.0}]}, {"a": [1.0, {"b": 2}]}))
+        for actual, expected in ((True, 1), ({"a": [{"b": True}]}, {"a": [{"b": 1}]}), (0, False), ("1", 1)):
+            with self.subTest(actual=actual):
+                self.assertFalse(json_equal(actual, expected))
+
+    def test_populated_reports_are_projected_and_compared(self):
+        report = types.SimpleNamespace(name="progress", fields={"done": True, "count": 2})
+        event = types.SimpleNamespace(sequence=1, kind="report", text=None, activity=None, report=report)
+        view = event_view(event)
+        json.dumps(view)  # the redaction check serializes views
+        self.assert_events({"head": [{"kind": "report", "report": {"name": "progress", "fields": {"done": True, "count": 2}}}]}, [event])
+        wrong = ({"name": "other", "fields": {"done": True, "count": 2}}, {"name": "progress", "fields": {"done": 1, "count": 2}})
+        for expected in wrong:
+            with self.subTest(expected=expected), self.assertRaises(AssertionError):
+                self.assert_events({"head": [{"kind": "report", "report": expected}]}, [event])
+
     def test_wrong_opt_in_expectations_fail(self):
         result = RunResult("r1", "codex", "succeeded", text="Ready.")
         self.assert_result({"status": "succeeded", "structured_output": None}, result)
         with self.assertRaises(AssertionError):
             self.assert_result({"status": "succeeded", "structured_output": {"a": 1}}, result)
+        fields = ("status", "text", "error", "native_session_id", "actual_model", "usage")
+        nested = types.SimpleNamespace(
+            **{name: getattr(result, name) for name in fields}, structured_output={"a": [{"b": True}]}
+        )
+        self.assert_result({"status": "succeeded", "structured_output": {"a": [{"b": True}]}}, nested)
+        with self.assertRaises(AssertionError):
+            self.assert_result({"status": "succeeded", "structured_output": {"a": [{"b": 1}]}}, nested)
         event = RunEvent("r1", "codex", 1, "started")
         self.assert_events({"head": [{"kind": "started", "report": None}]}, [event])
         with self.assertRaises(AssertionError):
@@ -518,12 +563,20 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         path.write_text("{}", "utf-8")
         record = [{"file_arg": {"path": str(path), "content": '{"a": 1}'}}]
         self.assert_recorded_file("run", record, {"json": {"a": 1}})
-        wrong = ({"json": {"a": 2}}, record), ({"absent_after": True}, record), ({"absent_after": True}, [])
+        relative = [{"file_arg": {"path": "missing.json", "content": None}}]
+        wrong = (
+            ({"json": {"a": 2}}, record), ({"json": {"a": True}}, record), ({"absent_after": True}, record),
+            ({"absent_after": True}, []), ({"absent_after": True}, relative),
+        )
         for expected, entries in wrong:
             with self.subTest(expected=expected, entries=len(entries)), self.assertRaises(AssertionError):
                 self.assert_recorded_file("run", entries, expected)
         path.unlink()
         self.assert_recorded_file("run", record, {"absent_after": True})
+        if os.name == "posix":
+            path.symlink_to(self.root / "nowhere")
+            with self.assertRaises(AssertionError):
+                self.assert_recorded_file("run", record, {"absent_after": True})
         with self.assertRaises(AssertionError):
             self.assert_recorded_file("run", [{"file_arg": {"path": None, "content": None}}], {"absent_after": True})
 

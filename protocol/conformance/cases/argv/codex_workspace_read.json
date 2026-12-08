@@ -34,9 +34,11 @@
             "--strict-config"
           ],
           "absent": [
-            "--sandbox",
-            "-s",
             "features.shell_tool=false"
+          ],
+          "absent_prefix": [
+            "--sandbox",
+            "-s"
           ],
           "contains_substring": [
             "':workspace_roots'={'.'='read'}",
