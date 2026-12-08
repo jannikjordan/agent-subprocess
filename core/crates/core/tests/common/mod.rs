@@ -35,12 +35,29 @@ pub const DISCOVERY_ROOTS: [&str; 9] = [
     "CODEX_INSTALL_DIR",
 ];
 
+/// Names a prebuilt release core to test instead of the one cargo built.
+/// Release smoke tests run the shipped core this way on hosts without Rust.
+pub const RELEASE_CORE: &str = "AGENT_SUBPROCESS_RELEASE_CORE";
+/// Names a checkout that holds `protocol/`, for a harness binary that runs
+/// away from its source tree.
+pub const REPOSITORY: &str = "AGENT_SUBPROCESS_REPOSITORY";
+
+/// The checkout root: `AGENT_SUBPROCESS_REPOSITORY`, or the source tree
+/// this harness was built from.
 pub fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    std::env::var_os(REPOSITORY).map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+        PathBuf::from,
+    )
+}
+
+/// The prebuilt release core under test, if one is named.
+pub fn release_core() -> Option<PathBuf> {
+    std::env::var_os(RELEASE_CORE).map(|path| canonical(Path::new(&path)))
 }
 
 pub fn core_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_agent-subprocess-core"))
+    release_core().unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_agent-subprocess-core")))
 }
 
 /// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.

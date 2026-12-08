@@ -33,13 +33,33 @@
   subscription checks and process cleanup. No SDK uses it yet. Its tests
   run the conformance cases and fault tests on Linux, macOS and Windows.
   The fake CLI can run `before` steps in account probes.
+- Build release assets for six targets: macOS arm64 and x64, Linux x64 and
+  arm64 (static musl) and Windows x64 and arm64. Each Python wheel bundles
+  the core at `agent_subprocess/_core/`; the runtime stays pure Python and
+  does not use it yet. Smoke tests install each wheel on a clean runner of
+  its platform and run the conformance cases against the bundled core.
+  Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
+  become public only after every uploaded file matches by SHA-256. The
+  sdist leaves out the repository tests. A
+  manual run of the release workflow is a dry run.
 
 ### Fixed
 
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
-  surfaced as `permission_denied`. The Python package now also waits for the
-  group to empty, which could take a moment after the CLI exited.
+  surfaced as `permission_denied`. The Python package now owns the provider
+  process group as the Rust core does: it observes the group leader's exit
+  without reaping it, reads the remaining members from the process table
+  instead of trusting `killpg`, and reaps the leader only after cleanup, so
+  the group ID cannot be reused while it is signalled. Cleanup now retries
+  a forced stop until the group is confirmed gone, so a refused signal no
+  longer replaces the run's outcome with `permission_denied`. A host whose
+  process table the package cannot read (on Linux, a `/proc` from another
+  PID namespace) fails with `provider_error` before any CLI starts. Process
+  ownership is supported on Linux, macOS and Windows only; other POSIX
+  systems fail the same way.
+- Count an exit status above 255 by its low byte on macOS in the Python
+  package and the core, as `waitpid` and Linux report it.
 
 ## 0.3.0
 

@@ -46,7 +46,18 @@ workspace and the requested permission profile independently of prompt text.
   caps native records at 1 MiB and total emitted answer text at 4 MiB.
   Cancellation and deadline handling stop the managed process group on POSIX
   or the Win32 Job Object on Windows, then resolve the same terminal outcome
-  for both readers.
+  for both readers. On POSIX the group leader stays unreaped until cleanup
+  ends, so its group ID cannot be reused while the group is signalled.
+  As in the Rust core, cleanup ends only once the process table shows the
+  group gone: after the grace period every check follows a forced stop, and
+  a refused signal is retried rather than reported. A provider process that
+  cannot be ended therefore keeps the run from finishing for as long as it
+  lives. A host where the library cannot list its own process group (on
+  Linux, a `/proc` from another PID namespace) gets `provider_error` before
+  any CLI starts. Process ownership is supported on Linux, macOS and Windows
+  only; other POSIX systems fail with `provider_error` the same way. An exit
+  status above 255 counts by its low byte, as
+  `waitpid` reports it.
 
 ## Provider inventory
 

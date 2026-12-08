@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
@@ -708,23 +707,22 @@ time.sleep(60)
     async def test_cancel_while_spawn_is_returning(self):
         marker = self.root / "inference-started"
         binary = self.fake(f"Path({str(marker)!r}).touch(); time.sleep(60)\n")
-        loop = asyncio.get_running_loop()
-        launch = loop.subprocess_exec
+        launch = _process._PlatformTree.open
         launched = asyncio.Future()
         release = asyncio.Event()
 
-        async def delay_startup(*args, **kwargs):
-            transport, protocol = await launch(*args, **kwargs)
-            if "exec" in args:
-                launched.set_result(transport)
+        async def delay_startup(command, cwd):
+            tree = await launch(command, cwd)
+            if "exec" in command:
+                launched.set_result(tree)
                 await release.wait()
-            return transport, protocol
+            return tree
 
         client = Client(executables={"codex": binary})
-        with patch.object(loop, "subprocess_exec", delay_startup):
+        with patch.object(_process._PlatformTree, "open", delay_startup):
             async with client.start(self.request()) as session:
                 try:
-                    transport = await asyncio.wait_for(
+                    tree = await asyncio.wait_for(
                         asyncio.shield(launched), timeout=10
                     )
                     cancellation = asyncio.create_task(session.cancel())
@@ -735,9 +733,11 @@ time.sleep(60)
                 events = [event async for event in session.events()]
         self.assertEqual(result.status, "cancelled")
         self.assertEqual([event.kind for event in events], ["finished"])
-        self.assertIsNotNone(transport.get_returncode())
         if os.name == "nt":
+            self.assertIsNotNone(tree._protocol.process.get_returncode())
             self.assertFalse(marker.exists())
+        else:
+            self.assertIsNotNone(tree._popen.returncode)  # The leader was reaped.
 
     async def test_cumulative_answer_size_is_bounded(self):
         binary = self.fake(
@@ -777,47 +777,6 @@ os._exit(0)
             )
             self.assertEqual(result.error.code, "protocol_error")
             self.assertIn("answer limit", result.error.message)
-
-    async def stop_tree(self, killpg, *, platform="darwin", exited=True):
-        protocol = SimpleNamespace(
-            job=None,
-            process=SimpleNamespace(get_pid=lambda: 4242),
-            exited=asyncio.get_running_loop().create_future(),
-        )
-        if exited:
-            protocol.exited.set_result(0)
-        with (
-            patch("agent_subprocess._process.os.killpg", killpg),
-            patch("agent_subprocess._process.sys.platform", platform),
-            patch("agent_subprocess._process._GRACE", 0.01),
-        ):
-            return await _process._stop_tree(protocol)
-
-    @staticmethod
-    def denied_then_gone(pgid, sig):
-        # The signal is denied; the probe (signal 0) reports ESRCH.
-        if sig:
-            raise PermissionError(errno.EPERM, "denied")
-        raise ProcessLookupError(errno.ESRCH, "gone")
-
-    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
-    async def test_eperm_for_exited_group_means_gone(self):
-        self.assertFalse(await self.stop_tree(self.denied_then_gone))
-
-    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
-    async def test_eperm_for_live_group_is_reraised(self):
-        def denied(pgid, sig):
-            raise PermissionError(errno.EPERM, "denied")
-
-        with self.assertRaises(PermissionError):
-            await self.stop_tree(denied)
-        with self.assertRaises(PermissionError):
-            await self.stop_tree(self.denied_then_gone, exited=False)
-
-    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
-    async def test_eperm_off_macos_is_reraised(self):
-        with self.assertRaises(PermissionError):
-            await self.stop_tree(self.denied_then_gone, platform="linux")
 
     def test_prompt_file_size_and_encoding(self):
         path = self.root / "prompt.txt"

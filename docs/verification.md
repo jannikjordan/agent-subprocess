@@ -68,9 +68,20 @@ the core through `AGENT_SUBPROCESS_CORE_TEST_*` variables (see
 `core/crates/core/src/hooks.rs`). Only debug builds read them, so a release
 core ignores them.
 
-Release automation tests use synthetic GitHub responses. After an approved
-version bump reaches `main`, open the **Publish source release** run. Verify
-the tag points to the merged commit and the notes match `CHANGELOG.md`.
+To test a prebuilt release core, set `AGENT_SUBPROCESS_RELEASE_CORE` to it
+and run the conformance tests (`cargo test --release --test conformance`).
+They then also run `release_core_ignores_test_hooks`, which sets hooks that
+would fail the run and expects a normal result. The fault tests need a
+debug core. `AGENT_SUBPROCESS_REPOSITORY` points a harness binary that runs
+away from its checkout at the `protocol/` files. The release smoke tests use
+both with the harness from the build job, on runners without Rust; see
+[release assets](versioning.md#release-assets).
+
+Release automation tests use synthetic GitHub responses. Before approving a
+release PR, check the six **Build artifacts** smoke jobs. After an approved
+version bump reaches `main`, open the **Publish release** run. Verify the
+tag points to the merged commit, the notes match `CHANGELOG.md` and the
+release lists six wheels, the sdist, six cores and `SHA256SUMS`.
 
 ## Consuming project checks
 

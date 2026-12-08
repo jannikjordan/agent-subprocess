@@ -12,8 +12,8 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::Platform;
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, lock_held, observations,
-    repository, run_id, write_scenario,
+    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    observations, release_core, repository, run_id, write_scenario,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -787,4 +787,73 @@ fn conformance_cases() {
         "failed cases:\n{}",
         failures.join("\n")
     );
+}
+
+/// A release core ignores every test hook. Runs only against the prebuilt
+/// core named by `AGENT_SUBPROCESS_RELEASE_CORE`, because a debug core
+/// honors the hooks. The hooks set here would panic the run, fail the
+/// Windows job and redirect discovery if the core read them.
+#[test]
+fn release_core_ignores_test_hooks() {
+    if release_core().is_none() {
+        println!("skip: set {} to test a release core", common::RELEASE_CORE);
+        return;
+    }
+    let root = TempDir::new("hooks");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut env = confined_env(&root.path, None, &[]);
+    for hook in [
+        hooks::PANIC_ON_ACTIVITY,
+        hooks::FAIL_JOB,
+        hooks::FAIL_ASSIGN,
+    ] {
+        env.push((hook.to_owned(), "1".to_owned()));
+    }
+    let mut core = Core::start(Launch {
+        env,
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let scenario = json!({
+        "version": "codex-cli 0.174.0",
+        "account": { "result": {
+            "account": { "type": "chatgpt", "planType": "prolite" },
+            "requiresOpenaiAuth": true
+        } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            { "emit": { "type": "thread.started", "thread_id": "hook-thread" } },
+            { "emit": { "type": "turn.started" } },
+            { "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } },
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } }
+        ] }
+    });
+    core.send(&json!({
+        "type": "run",
+        "run_id": run_id(),
+        "provider": "codex",
+        "cwd": workspace.to_string_lossy(),
+        "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only",
+        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "executable": fake_override(&root.path, "codex", &scenario),
+    }));
+    let (mut activity, mut result) = (false, None);
+    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
+        activity |= frame["kind"] == "activity";
+        if frame["type"] == "finished" {
+            result = Some(frame["result"].clone());
+            break;
+        }
+    }
+    let result = result.expect("the release core sent finished");
+    assert!(activity, "the run produced no activity event");
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["text"], "Ready.");
+    let status = core
+        .wait_exit(Duration::from_secs(10))
+        .expect("the core exits after finished");
+    assert!(status.success(), "the core exited with {status}");
 }
