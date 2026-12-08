@@ -9,7 +9,7 @@ Import the public types from `agent_subprocess`. See the
 | --- | --- |
 | `provider` | `codex` or `claude` |
 | `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors. Compare the reported actual model when the provider resolves an alias. |
-| `cwd` | An existing host directory selected by the caller. Relative paths inside the task resolve from this workspace. |
+| `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile fails before inference. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
 | `deadline_seconds` | Positive time limit for the run, including startup. Terminal completion follows cleanup. |
@@ -20,6 +20,13 @@ workspace and the requested permission profile independently of prompt text.
 
 ## Run and cancellation
 
+- Every operation runs on one `agent-subprocess-core` process: the core
+  that the platform wheel bundles, or the absolute path in
+  `AGENT_SUBPROCESS_CORE_PATH`. That variable is trusted deployment
+  input, it takes precedence over the bundled core, and the core is never
+  searched on PATH. An empty or relative value raises `ValueError` from
+  `Client()` and from a directly built `Session`; a core that is missing
+  or cannot start gives `core_error` and starts no provider.
 - `Client()` resolves the official CLI using PATH and the known locations in
   the [provider guide](providers.md#binary-discovery). The optional
   `executables` mapping selects a trusted absolute path or a tuple with the
@@ -39,7 +46,8 @@ workspace and the requested permission profile independently of prompt text.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
-- The process runner continually drains stdout and stderr. A client waiting
+- The core continually drains provider stdout and stderr, and the SDK
+  drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending
   events, the remaining live updates are dropped and `stream_truncated`
   precedes `finished`. The final result remains authoritative. The runner
@@ -58,6 +66,12 @@ workspace and the requested permission profile independently of prompt text.
   only; other POSIX systems fail with `provider_error` the same way. An exit
   status above 255 counts by its low byte, as
   `waitpid` reports it.
+- Watchdog exception: once cancellation, the deadline or a broken protocol
+  asked the core to stop, the SDK waits 30 s for its `finished`. If none
+  comes, the result is `failed` with `core_error` and the SDK stops
+  waiting. On Windows it kills the core, whose Job Object ends the
+  provider tree. On POSIX cleanup then stays with the core and is not
+  awaited.
 
 ## Provider inventory
 
@@ -93,7 +107,9 @@ Unsuccessful results carry a normalized `error` with `code` and `message`.
 Expected codes include `cli_missing`, `invalid_request`,
 `unsupported_setting`, `permission_denied`, `auth_required`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
-`protocol_error`, `timeout` and `cancelled`. Provider
+`protocol_error`, `core_error`, `timeout` and `cancelled`. `core_error`
+means the core is missing, failed the protocol, or missed the watchdog.
+Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized
 provider failure explains the exit, even if the process exit code is zero.

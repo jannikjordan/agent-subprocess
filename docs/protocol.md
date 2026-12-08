@@ -289,7 +289,7 @@ core writes a frame.
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
-| `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package 0.3 never reports it. |
+| `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 Error messages are short fixed summaries. They never contain raw provider
 records, stderr, prompt text or account identity.

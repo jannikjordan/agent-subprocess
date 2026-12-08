@@ -4,6 +4,15 @@
 
 ### Changed
 
+- Run every Python operation on the bundled `agent-subprocess-core`
+  through protocol version 1. The pure Python provider runtime is
+  removed; the public API is unchanged. Results now report `core_error`
+  when the core is missing, breaks the protocol or misses the 30 s
+  watchdog. `AGENT_SUBPROCESS_CORE_PATH` names a built core instead of
+  the bundled one; an empty or relative value raises `ValueError`. A
+  relative or empty `cwd` resolves against the host's working directory.
+  After a watchdog expiry on POSIX, cleanup stays with the core and is
+  not awaited.
 - Move the Python package to `sdks/python`. Git installs of revisions
   that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
   in the URL.
@@ -27,7 +36,7 @@
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
-  the `core_error` code, which the Python package does not report yet.
+  the `core_error` code.
 - Add a shared conformance suite in `protocol/conformance` and a Rust fake
   CLI in `core/crates/fake-cli`. The Python test suite runs the cases that
   apply to its host against the current package; the process cases need
@@ -36,13 +45,12 @@
   the conformance cases on pull requests into `dev` and `main`.
 - Add the `agent-subprocess-core` binary in `core/crates/core`. It speaks
   protocol version 1 and matches the Python package's adapters, discovery,
-  subscription checks and process cleanup. No SDK uses it yet. Its tests
+  subscription checks and process cleanup. Its tests
   run the conformance cases and fault tests on Linux, macOS and Windows.
   The fake CLI can run `before` steps in account probes.
 - Build release assets for six targets: macOS arm64 and x64, Linux x64 and
   arm64 (static musl) and Windows x64 and arm64. Each Python wheel bundles
-  the core at `agent_subprocess/_core/`; the runtime stays pure Python and
-  does not use it yet. Smoke tests install each wheel on a clean runner of
+  the core at `agent_subprocess/_core/`. Smoke tests install each wheel on a clean runner of
   its platform and run the conformance cases against the bundled core.
   Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
   become public only after every uploaded file matches by SHA-256. The
