@@ -14,11 +14,14 @@
 //!   many bytes were already in the stdin pipe (`pending`; `null` when stdin
 //!   is not a pipe). Nothing has consumed them, so this is a fact about the
 //!   pipe. Above 0 means the SDK wrote before it saw any output.
-//! - `first_output`: written after the first output step has written and
-//!   flushed its whole frame, with the `pending` count at that moment. The
-//!   SDK may have read the frame and replied by then, so a count here is a
-//!   lead to compare with the reads, not proof alone; with `on_demand` and no
-//!   reader running it holds every byte sent so far.
+//! - `first_output`: written after the first step whose output was flushed
+//!   to the pipe successfully and nonempty (`bytes` says how much; a raw step
+//!   can end mid-frame, so no complete frame is claimed), with the `pending`
+//!   count at that moment. The SDK may have read the output and replied by
+//!   then, so a count here is a lead to compare with the reads, not proof
+//!   alone; with `on_demand` and no reader running it holds every byte sent
+//!   so far. Its step may be one that was not announced as a write, such as
+//!   a `read_stdin`; the record names it.
 //! - record order: `seq` numbers the records in the order they were appended
 //!   (not when bytes crossed the pipe). The reader starts after the
 //!   checkpoint and a `write` record precedes the output it announces, so a
@@ -26,12 +29,14 @@
 //!
 //! What stays undetectable: with a running reader, bytes that arrive after
 //! the `write` record and before the output is flushed cannot be told from a
-//! reply to the frame's first bytes.
+//! reply to the frame's first bytes. An SDK runner must record its own first
+//! stdin write against receipt of the complete `hello`.
 
 use fake_cli::scenario::{self, Observer};
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
-    ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, write_bytes,
+    ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_flushed,
+    write_bytes,
 };
 use serde_json::{Map, Value, json};
 use std::fs::File;
@@ -48,6 +53,8 @@ const USAGE: &str = "fake-core <scenario.json>";
 /// the time is up, and creates the ready file once it holds them.
 const HOLDER_FLAG: &str = "--fake-core-holder";
 /// What a released holder writes to the stdout it inherited.
+/// Holder argument that asks for the acknowledgment.
+const ACKNOWLEDGE: &str = "acknowledge";
 const HOLDER_ACK: &[u8] = b"holder released\n";
 const READ_CHUNK: usize = 8192;
 /// How long the reader waits for input before it looks at its state again.
@@ -109,12 +116,14 @@ fn main() {
     process::exit(code);
 }
 
-/// Hold the inherited output pipes, as `spawn` describes.
+/// Hold the inherited output pipes, as `spawn` describes. The acknowledgment
+/// is written only when asked for and only after the release file was seen,
+/// never when the deadline ran out.
 fn hold(args: &[String]) -> i32 {
     let Some(millis) = args.first().and_then(|value| value.parse().ok()) else {
         return 2;
     };
-    if let [_, ready, release] = args {
+    if let [_, ready, release, rest @ ..] = args {
         if File::create(ready).is_err() {
             return 2;
         }
@@ -122,8 +131,9 @@ fn hold(args: &[String]) -> i32 {
         while !Path::new(release).exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        // Proof for the runner that the inherited stdout was still open.
-        let _ = io::stdout().write_all(HOLDER_ACK);
+        if rest.first().map(String::as_str) == Some(ACKNOWLEDGE) && Path::new(release).exists() {
+            let _ = io::stdout().write_all(HOLDER_ACK);
+        }
     } else {
         thread::sleep(Duration::from_millis(millis));
     }
@@ -352,18 +362,20 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
                 shared.record("write", json!({ "step": key }))?;
             }
         }
+        let flushed_before = stdout_flushed();
         let outcome = match common_step(base, step) {
             Some(outcome) => outcome,
             None => core_step(shared, base, step),
         };
         let outcome = outcome?;
-        if key.is_some_and(|key| STDOUT_STEPS.contains(key)) && !output_flushed {
-            // Written and flushed: the frame is whole. Whatever is in the pipe
-            // now was sent by the SDK before this snapshot; see the module docs.
+        let flushed = stdout_flushed() - flushed_before;
+        if flushed > 0 && !output_flushed {
+            // Some output really reached the pipe. A raw step can end mid-frame,
+            // so this claims no complete frame; see the module docs.
             output_flushed = true;
             shared.record(
                 "first_output",
-                json!({ "step": key, "pending": stdio::stdin_pending() }),
+                json!({ "step": key, "bytes": flushed, "pending": stdio::stdin_pending() }),
             )?;
         }
         if let Some(code) = outcome {
@@ -376,7 +388,7 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
 /// Steps only the core has: raw bytes, floods, controlled reads, closing stdout.
 fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepResult {
     if let Some(hex) = step.get("stdout_hex").and_then(Value::as_str) {
-        write_bytes(&mut io::stdout(), &decode_hex(hex)?, None);
+        write_bytes(&mut stdout(), &decode_hex(hex)?, None);
     } else if let Some(flood) = step.get("flood").and_then(Value::as_object) {
         flood_stdout(shared, flood)?;
     } else if let Some(read) = step.get("read_stdin").and_then(Value::as_object) {
@@ -426,7 +438,7 @@ fn flood_stdout(shared: &Shared, flood: &Map<String, Value>) -> Result<(), Strin
     let mut line = flood.get("frame").unwrap_or(&Value::Null).to_string();
     line.push('\n');
     let block = line.repeat((FLOOD_BLOCK_BYTES / line.len()).max(1));
-    let mut output = io::stdout();
+    let mut output = stdout();
     let mut written = 0u64;
     while written < bytes {
         if !write_bytes(&mut output, block.as_bytes(), None) {
@@ -459,6 +471,12 @@ fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Res
         }
         (None, None) => {}
         _ => return Err("spawn needs both ready and release, or neither".to_owned()),
+    }
+    if spawn.get("acknowledge") == Some(&Value::Bool(true)) {
+        if named("release").is_none() {
+            return Err("acknowledge needs a release file".to_owned());
+        }
+        command.arg(ACKNOWLEDGE);
     }
     let child = command
         .stdin(Stdio::null())

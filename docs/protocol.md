@@ -361,14 +361,16 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
 | `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. Without `bytes`: reads to EOF. |
 | `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
-| `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. |
+| `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. With `acknowledge` it writes one line to that stdout after it saw the release file, never after a timeout. |
 
-Numbers in a scenario are integers whatever their spelling (`5.0` is 5),
-and `$repeat` counts follow the same rule. A whole value spelled any other
-way (`5.0000000000000001`, `1e2`) makes the scenario unreadable, and a `.0`
-number at or above 2^53 fails the step, because a float cannot hold it
-exactly. A value that is present but not a fitting non-negative integer, or an exit
-code outside 32 bits, fails the step; it never behaves like an omitted field.
+Control numbers (counts, durations, exit codes, `$repeat` counts) are read
+as integers whatever their spelling (`5.0` is 5). A value that is present
+but not a fitting non-negative integer, an exit code outside 32 bits, or a
+whole number at or above 2^53 (a float cannot hold it exactly) fails the
+step; it never behaves like an omitted field. Numbers inside emitted
+payloads are copied as parsed, so `1e2` stays valid there. The scenario is
+parsed as ordinary JSON, so a literal such as `5.0000000000000001` reads as 5;
+that is acceptable for a test fixture.
 
 The reader thread starts at the first step that writes stdout or reads stdin
 (`"stdin": "continuous"`, the default, takes every byte as it arrives;
@@ -387,12 +389,15 @@ No fake can catch every early write. Three records make one visible:
   need no pipe). Above 0 means the SDK wrote before it saw any output. It
   cannot see bytes sent after the snapshot.
 - `first_output` is writer-side evidence: it is recorded after the first
-  stdout-writing step has written and flushed its whole frame, with the
-  `pending` count at that moment. With `"stdin": "on_demand"` and no read
-  step running, it holds every byte the SDK sent so far, so a write between
-  the checkpoint and `hello` shows here. The SDK may already have read the
-  frame and replied by then, so a positive count is a lead to weigh against
-  the `read` records, not proof alone.
+  step whose output was flushed to the pipe successfully and nonempty
+  (`bytes` says how much; a raw step can end mid-frame, so no complete frame
+  is claimed), with the `pending` count at that moment. An empty write, or
+  one whose reader is gone, records nothing. With `"stdin": "on_demand"` and
+  no read step running, it holds every byte the SDK sent so far, so a write
+  between the checkpoint and `hello` shows here. The SDK may already have
+  read the output and replied by then, so a positive count is a lead to
+  weigh against the `read` records, not proof alone. An SDK runner must
+  record its own first stdin write against receipt of the complete `hello`.
 - `seq` numbers the records in the order they were appended to the file; it
   says nothing about when bytes crossed the pipe. Each stdout-writing step
   records a `write` first, so a `read` with a lower `seq` than the first

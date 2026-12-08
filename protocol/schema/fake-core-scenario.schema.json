@@ -123,7 +123,7 @@
           }
         },
         {
-          "description": "Start a child that inherits stdout and stderr and keeps them open until the release file exists or hold_ms milliseconds have passed, then exits. It creates the ready file once it holds them. The child outlives the fake-core. ready and release come together or not at all.",
+          "description": "Start a child that inherits stdout and stderr and keeps them open until the release file exists or hold_ms milliseconds have passed, then exits. It creates the ready file once it holds them. The child outlives the fake-core. ready and release come together or not at all. With acknowledge, the child writes one line to the stdout it holds after it saw the release file (never when hold_ms ran out), so a runner can prove the pipe was still open.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -149,6 +149,9 @@
                 "release": {
                   "type": "string",
                   "minLength": 1
+                },
+                "acknowledge": {
+                  "type": "boolean"
                 }
               },
               "dependentRequired": {
@@ -157,6 +160,9 @@
                 ],
                 "release": [
                   "ready"
+                ],
+                "acknowledge": [
+                  "release"
                 ]
               }
             }

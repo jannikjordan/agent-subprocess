@@ -565,7 +565,8 @@ fn stdout_closes_once_however_often_it_is_closed_and_later_output_goes_nowhere()
 fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
-        { "spawn": { "hold_ms": 60000, "ready": "holder.ready", "release": "holder.release" } },
+        { "spawn": { "hold_ms": 60000, "ready": "holder.ready", "release": "holder.release",
+                     "acknowledge": true } },
         { "exit": 3 },
     ] }));
     assert_eq!(core.stdout().frame(), hello());
@@ -750,29 +751,62 @@ fn a_reply_after_hello_leaves_the_first_output_record_empty() {
 }
 
 #[test]
-fn spellings_that_would_round_are_refused_from_the_literal_scenario_text() {
-    // json! would write these as the rounded float, so the text is raw.
+fn control_numbers_that_a_float_cannot_hold_exactly_fail_while_payload_numbers_pass() {
+    // json! would write these as rounded floats, so the text is raw.
     let refused = [
-        (r#"{"steps":[{"exit":5.0000000000000001}]}"#, 2),
-        (r#"{"steps":[{"exit":1e0}]}"#, 2),
-        (
-            r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":5.0000000000000001}}}]}"#,
-            2,
-        ),
-        // Written with a plain .0, but above what a float counts exactly.
-        (r#"{"steps":[{"sleep_ms":9007199254740993.0}]}"#, 99),
-        (
-            r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":9007199254740993.0}}}]}"#,
-            99,
-        ),
+        // Written with a plain .0, but at the point where floats skip integers.
+        r#"{"steps":[{"sleep_ms":9007199254740993.0}]}"#,
+        r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":9007199254740993.0}}}]}"#,
     ];
-    for (text, code) in refused {
+    for text in refused {
         let mut core = Core::run(scratch_text(text), Stdio::piped());
-        assert_eq!(core.exit_code(), Some(code), "{text}");
+        assert_eq!(core.exit_code(), Some(99), "{text}");
     }
+    // Control fields take 3.0 and 2.0; the payload keeps its exponent and fraction.
     let accepted =
-        r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":3.0},"x":12.5}},{"exit":2.0}]}"#;
+        r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":3.0},"x":12.5,"v":1e2}},{"exit":2.0}]}"#;
     let mut core = Core::run(scratch_text(accepted), Stdio::piped());
     assert_eq!(core.exit_code(), Some(2));
-    assert_eq!(core.stdout().frame(), json!({ "t": "aaa", "x": 12.5 }));
+    let frame = core.stdout().frame();
+    assert_eq!(
+        (
+            frame["t"].as_str(),
+            frame["x"].as_f64(),
+            frame["v"].as_f64()
+        ),
+        (Some("aaa"), Some(12.5), Some(100.0))
+    );
+}
+
+#[test]
+fn first_output_needs_a_successful_nonempty_flush() {
+    // An empty write puts nothing on the pipe.
+    let mut core = Core::start(json!({ "steps": [{ "stdout": "" }, { "emit": hello() }] }));
+    assert_eq!(core.stdout().frame(), hello());
+    assert_eq!(core.exit_code(), Some(0));
+    let observed = core.observations();
+    let first = events(&observed, "first_output");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["step"], "emit");
+    assert_eq!(first[0]["bytes"], hello().to_string().len() + 1);
+
+    // A reader that is gone: nothing was delivered, so nothing is claimed.
+    let mut core = Core::start(json!({ "steps": [
+        { "flood": { "frame": { "type": "event" }, "bytes": 1024 * MIB } },
+    ] }));
+    core.drop_stdout();
+    assert_eq!(core.exit_code(), Some(0));
+    assert!(events(&core.observations(), "first_output").is_empty());
+}
+
+#[test]
+fn a_holder_that_times_out_ends_with_eof_and_no_output() {
+    let mut core = Core::start(json!({ "steps": [
+        { "spawn": { "hold_ms": 300, "ready": "holder.ready", "release": "holder.release",
+                     "acknowledge": true } },
+        { "exit": 0 },
+    ] }));
+    assert_eq!(core.exit_code(), Some(0));
+    // Nobody releases it, so the deadline ends the holder; a timeout is not a release.
+    assert!(core.stdout().rest().is_empty());
 }

@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,7 +76,7 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
     let done = if let Some(value) = step.get("emit") {
         emit(step, value)?
     } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
-        write_text(&mut io::stdout(), step, text)?
+        write_text(&mut stdout(), step, text)?
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
         write_text(&mut io::stderr(), step, text)?
     } else if let Some(millis) = count(step, "sleep_ms")? {
@@ -114,7 +115,7 @@ fn emit(step: &Map<String, Value>, value: &Value) -> StepResult {
     let mut line = expand(value, &mut budget)?.to_string();
     line.push('\n');
     let chunk = chunk_of(step)?;
-    let mut output = io::stdout();
+    let mut output = stdout();
     for _ in 0..repeat {
         if !write_bytes(&mut output, line.as_bytes(), chunk) {
             break;
@@ -189,6 +190,41 @@ fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
         ),
         other => other.clone(),
     })
+}
+
+static STDOUT_FLUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// Stdout that counts the bytes it flushed successfully, so a caller can tell
+/// that a step really put output on the pipe.
+pub struct Stdout {
+    inner: io::Stdout,
+    unflushed: u64,
+}
+
+pub fn stdout() -> Stdout {
+    Stdout {
+        inner: io::stdout(),
+        unflushed: 0,
+    }
+}
+
+/// Bytes every `Stdout` has flushed so far.
+pub fn stdout_flushed() -> u64 {
+    STDOUT_FLUSHED.load(Ordering::SeqCst)
+}
+
+impl Write for Stdout {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.unflushed += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()?;
+        STDOUT_FLUSHED.fetch_add(std::mem::take(&mut self.unflushed), Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// Write and flush, optionally in chunks. Returns false once the reader is gone.

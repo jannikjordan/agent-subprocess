@@ -47,63 +47,12 @@ fn load(path: &Path) -> Result<Value, String> {
     if text.len() as u64 > MAX_SCENARIO_BYTES {
         return Err(format!("the scenario exceeds {MAX_SCENARIO_BYTES} bytes"));
     }
-    reject_inexact_numbers(&text)?;
     let value: Value =
         serde_json::from_str(&text).map_err(|error| format!("invalid scenario JSON: {error}"))?;
     if !value.is_object() {
         return Err("the scenario must be a JSON object".to_owned());
     }
     Ok(value)
-}
-
-/// serde_json turns `5.0000000000000001` into the float 5.0 before any step
-/// can see the spelling, so a count or exit code could silently change. A
-/// number that is written with a fraction or exponent and whose value is
-/// whole must therefore be spelled as an integer plus an optional `.0`
-/// suffix; anything else (`5.0000000000000001`, `1e2`) is refused here, while
-/// the text is still exact. Fractional values such as `12.5` are unaffected.
-fn reject_inexact_numbers(text: &str) -> Result<(), String> {
-    let bytes = text.as_bytes();
-    let (mut at, mut in_string) = (0, false);
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' if in_string => at += 1,
-            b'"' => in_string = !in_string,
-            b'-' | b'0'..=b'9' if !in_string => {
-                let length = bytes[at..]
-                    .iter()
-                    .take_while(|byte| {
-                        matches!(byte, b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E')
-                    })
-                    .count();
-                let literal = &text[at..at + length];
-                if literal.contains(['.', 'e', 'E']) && !is_plain_integer(literal) {
-                    let whole = literal
-                        .parse::<f64>()
-                        .is_ok_and(|float| float.fract() == 0.0);
-                    if whole {
-                        return Err(format!(
-                            "number {literal} must be spelled as an integer, with at most a .0 suffix"
-                        ));
-                    }
-                }
-                at += length;
-                continue;
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    Ok(())
-}
-
-/// `-?digits`, optionally followed by `.` and only zeros.
-fn is_plain_integer(literal: &str) -> bool {
-    let digits = literal.strip_prefix('-').unwrap_or(literal);
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    !whole.is_empty()
-        && whole.bytes().all(|byte| byte.is_ascii_digit())
-        && fraction.bytes().all(|byte| byte == b'0')
 }
 
 /// Resolve a path the scenario names. It must stay inside the scenario's

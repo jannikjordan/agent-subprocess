@@ -193,15 +193,20 @@ pub fn stdin_readable(millis: u64) -> io::Result<bool> {
     }
 }
 
-/// Two standard slots that share one handle, as `2>&1` makes them.
+/// Two standard slots that share one handle, as `2>&1` makes them. The check
+/// rewrites the process's standard handles, so it runs in a child process of
+/// its own and leaves the test harness's slots alone.
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
+
+    const CHILD: &str = "FAKE_CLI_SHARED_HANDLE_CHILD";
+    const NAME: &str = "stdio::tests::a_handle_shared_by_two_slots_closes_with_the_last_slot";
 
     fn open(handle: HANDLE) -> bool {
         let mut flags = 0u32;
@@ -209,14 +214,14 @@ mod tests {
         unsafe { GetHandleInformation(handle, &mut flags) != 0 }
     }
 
-    #[test]
-    fn a_handle_shared_by_two_slots_closes_with_the_last_slot() {
+    fn shared_handle_check() {
         let (_reader, writer) = std::io::pipe().unwrap();
-        let handle = writer.as_raw_handle();
-        // SAFETY: both slots get one open handle that this test owns.
+        // The raw handle is ours to close now; the writer no longer owns it.
+        let handle = writer.into_raw_handle();
+        // SAFETY: both slots get one open handle that this process owns.
         unsafe {
-            SetStdHandle(STD_OUTPUT_HANDLE, handle);
-            SetStdHandle(STD_ERROR_HANDLE, handle);
+            assert_ne!(SetStdHandle(STD_OUTPUT_HANDLE, handle), 0);
+            assert_ne!(SetStdHandle(STD_ERROR_HANDLE, handle), 0);
         }
         close(&[Stream::Stdout]).unwrap();
         // SAFETY: reading a slot touches no memory of ours.
@@ -226,7 +231,18 @@ mod tests {
         close(&[Stream::Stderr]).unwrap();
         assert!(unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_null());
         assert!(!open(handle), "the last slot should have closed the handle");
-        // The handle is gone; dropping the writer must not close it again.
-        std::mem::forget(writer);
+    }
+
+    #[test]
+    fn a_handle_shared_by_two_slots_closes_with_the_last_slot() {
+        if std::env::var_os(CHILD).is_some() {
+            return shared_handle_check();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child check failed");
     }
 }
