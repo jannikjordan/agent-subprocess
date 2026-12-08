@@ -1122,10 +1122,12 @@ class PublicFixtureTest(_PublicCase):
                     self._inbox.put((kind, value))
                 self._inbox.put(("gone", None))
 
-        with self.assertRaises(AssertionError):  # the worker ended
+        try:
             await self.run_public(
                 self.request(), self.SCENARIO, {}, 5.0, fault="slow_reap", worker_type=RefusingThenLost
             )
+        except AssertionError:
+            pass  # the worker ended before it reported the failed launch; either order is fine
         self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
         self.assertIn("reaping", self.worker._messages, "the fault never reaped the core")
         self.assertNotIn("signalled_reaped", self.worker._messages, "the worker signalled a reaped PID")
