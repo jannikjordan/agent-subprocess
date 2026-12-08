@@ -192,8 +192,15 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
                 f"A draft or conflicting release already exists for {tag}."
             )
         attached = github(
-            "release", "view", tag, "--repo", repository, "--json", "assets",
-            "--jq", ".assets[].name",
+            "release",
+            "view",
+            tag,
+            "--repo",
+            repository,
+            "--json",
+            "assets",
+            "--jq",
+            ".assets[].name",
         ).splitlines()
         missing = [str(path) for path in files if path.name not in attached]
         if missing:
