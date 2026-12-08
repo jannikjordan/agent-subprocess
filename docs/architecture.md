@@ -1,0 +1,290 @@
+# Multi-language architecture plan
+
+Status: proposed. This plan moves Agent Subprocess from a Python-only
+package to one Rust core with SDKs for Python, Node.js and C#. The
+[vision](../VISION.md) states the goals. This page records the design,
+the trust boundary, failure cases and the delivery order.
+
+## Decision
+
+Implement the session runtime once, in Rust, as a standalone executable
+called `agent-subprocess-core`. Each SDK bundles the core for its platform,
+starts one core process per operation and talks to it over a versioned
+JSON-lines protocol on stdio. The SDKs stay thin and idiomatic.
+
+Rejected options, with reasons:
+
+| Option | Why not |
+| --- | --- |
+| Python package as the core, other SDKs spawn it | Needs Python on every host. C# and Node hosts often lack it. |
+| Native implementation per language with shared data and tests | Three code bases to update for each CLI change. Node on Windows cannot hold a per-run Job Object without a native addon. |
+| Rust core as a linked library (pyo3, napi-rs, P/Invoke) | Three binding layers and an async runtime bridged into each host. A core crash takes the host process down. |
+| TypeScript core compiled to a single executable | Large binaries, a maturing toolchain, and Windows Job Objects still need native code. |
+
+## Responsibilities
+
+| Component | Owns |
+| --- | --- |
+| Core (Rust) | Request validation, `cwd` checks, CLI discovery, exact version pins, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
+| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and the 30 second watchdog. |
+| Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
+
+## Protocol
+
+One core process handles one operation: a run or a provider inventory.
+Every line is one UTF-8 JSON object with a `type` field, terminated by
+`\n`. The core writes only protocol lines to stdout. Diagnostics go to
+stderr, which the SDK drains and discards unless a debug option is set.
+
+| Direction | Message | Content |
+| --- | --- | --- |
+| core to SDK, first line | `hello` | `protocol` (integer major), `core_version`, `cli_versions`: the supported CLI pins |
+| SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
+| SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
+| SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
+| core to SDK | `event` | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
+| core to SDK, last line | `finished` | For a run: the full `RunResult` (`run_id`, `provider`, `status`, `text`, `error` with `code` and `message`, `native_session_id`, `actual_model`, `usage`). For an inventory: `providers`, two entries in the order `codex`, `claude`, each with its own `error`, `limits` and `usage_status`. |
+
+Executable overrides keep today's semantics: an absolute path, or an
+absolute path followed by fixed launcher arguments, for both operations.
+
+Rules:
+
+- The SDK checks `hello` before sending anything. A missing, malformed or
+  incompatible `hello` fails with `core_error`, and no provider process
+  starts. Conformance tests assert that no fake CLI was launched.
+- Within a major version, changes only add optional fields. Readers ignore
+  unknown fields.
+- The SDK assigns the run ID, so events can be routed before the first
+  core line arrives. The core echoes it in every event and in the result.
+- Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB
+  prompt after JSON escaping. The core sends at most 32 MiB per line, which
+  covers a 4 MiB answer snapshot with worst-case escaping. A longer or
+  unterminated line is a `core_error` for the SDK, and an `invalid_request`
+  for the core.
+- `stream_truncated` is public exactly once. When the SDK queue first
+  overflows at 128 pending events, the SDK drops further live updates.
+  The core reports its own writer overflow with a `truncated: true` field
+  on `finished`, never as an event. If either side truncated, the SDK emits
+  one `activity` event with `stream_truncated` immediately before
+  `finished`. Public sequence numbers stay contiguous. A conformance case
+  overflows both queues in one run.
+
+## Deadlines and cancellation
+
+- The SDK starts a monotonic deadline when the operation is called. It
+  sends the remaining budget in `run` or `list_providers`, so startup and
+  the handshake count against the caller's deadline.
+- The core enforces the budget on the provider process and confirms
+  provider cleanup before it sends `finished` and exits, as the 0.3 runner
+  does. A validated `finished` settles the public result at once. The SDK
+  reaps the core process separately and never makes the caller wait for
+  its exit.
+- A core that has not sent `finished` 30 seconds after the deadline or the
+  cancel is treated as a core defect. Watchdog expiry takes precedence over
+  every other outcome: the SDK reports one `failed` result with
+  `core_error` and closes the core's stdin. On POSIX the SDK never kills a
+  live core, so the core stays the cleanup owner until it exits on its own.
+  The synthetic result is final, and any later terminal frame is
+  discarded. Tests cover `finished` before a hung exit and a late
+  `finished` after the watchdog.
+  On Windows the SDK kills the core, which is safe because the job ends the
+  provider tree.
+- The core reads stdin and writes stdout on separate tasks. Cancellation,
+  deadlines and cleanup never wait on a stdout write, so a stalled reader
+  cannot stop cleanup.
+- The core's writer queue holds at most 256 frames. When it is full, the
+  core drops further `activity` and `answer_delta` frames, keeps the latest
+  `answer_snapshot` and the reserved slot for `finished`, and sets
+  `truncated: true` on `finished`. The final result stays authoritative.
+- If cleanup finishes but `finished` cannot arrive (pipe stalled, core
+  dead, frame error) before the watchdog expires, the SDK synthesizes the one public terminal result:
+  `cancelled` when the caller cancelled, `timed_out` when the deadline
+  forced the stop, otherwise `failed` with `core_error`. Partial text keeps
+  that interrupted status, and sequence numbers stay contiguous.
+- Both operations end with exactly one `finished` after cleanup completes,
+  including on timeout, cancellation and startup failure.
+
+## Process containment
+
+The core owns provider cleanup. The OS covers the core's own death where it
+can: the Windows job closes with the core, and on Linux the direct CLI
+child receives a parent-death signal.
+
+**POSIX.** Each provider invocation, including version and account
+probes, runs in its own process group, as it does today. The core owns
+those groups and cleans each one up on every path it controls:
+
+- normal completion, cancellation, deadline and protocol errors;
+- stdin EOF, which covers the SDK host dying (an improvement on 0.3, where
+  a killed Python host leaves the CLI group running);
+- a Rust panic: the core builds with `panic = "abort"` and a panic hook that
+  signals every live provider group before the process ends.
+
+On Linux the core also sets `PR_SET_PDEATHSIG` on each provider child, so
+the direct CLI process receives SIGKILL when the core dies. The child arms
+the signal, then compares `getppid()` with the core's PID and exits before
+`exec` if the core already died. The SDK signals
+only the core process itself, never provider groups, so there are no stale
+group IDs to reuse.
+
+Residual risk: if the core alone is killed with SIGKILL (for example by the
+OOM killer), descendants of the CLI on Linux and the whole CLI group on
+macOS can outlive it. Version 0.3 has the same exposure when its Python
+host is killed. Closing it would need a supervisor process that outlives
+the core with its own crash exposure, which is not worth the complexity
+now. The provider guide records the residual, and a later phase can add a
+supervisor if a consuming project needs it. A CLI that starts its own
+session escapes this model, as it does today.
+
+**Windows.** The core creates a non-inheritable Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns it at process creation
+through `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so no window exists in which a
+provider process runs outside the job. If job creation or assignment fails,
+the run fails closed with `provider_error`, as today, and no provider
+starts. Nested jobs are supported on current Windows, including under a
+parent job that denies breakaway. When
+the core exits for any reason, the last job handle closes and Windows ends
+the provider tree. This replaces the Python bootstrap launcher in
+`_windows.py`.
+
+Fault tests on macOS, Linux and Windows: kill the core during a probe and
+during a run, kill the SDK host, hit the deadline with a fake CLI that
+ignores SIGTERM and spawns a grandchild, panic the core during a run
+(test build only), hold a provider spawn past the cancel and past the
+watchdog, and check that the core still reaps the provider, run a probe whose grandchild holds
+the pipes open during a concurrent probe, stall the SDK pipe during an
+activity flood, inject a job assignment failure on Windows, and run inside
+a parent job that denies breakaway.
+
+## Trust boundary
+
+These checks from the Python package are acceptance criteria for the core,
+each with conformance cases:
+
+- The SDK starts the core from its own installed package by absolute path,
+  never through `PATH`. A caller can set an explicit absolute core path in
+  deployment configuration for development builds.
+- Arguments go to the core as a list, never through a shell. Prompt text
+  travels in the `run` message, never on a command line.
+- `Prompt.from_file` stays in the SDK: a regular file, a read of at most
+  1 MiB plus one byte that rejects any overflow, strict UTF-8, using the application's own access. The core
+  never opens prompt files.
+- Discovery reads a trusted environment (PATH, HOME, platform install
+  roots) that is kept separate from the sanitized environment given to
+  every probe and run. Discovery fixtures cover the search order.
+- The exact CLI version and the subscription sign-in are checked before
+  the prompt is sent.
+- `workspace_read` stays limited to the verified combinations, including
+  the macOS-only rule. The Codex project-config refusal and the Claude
+  capability checks on init carry over unchanged.
+- Prompts, provider output and tool output are data. Raw provider records
+  and stderr stay out of protocol errors and default logs.
+- The project never signs its binaries with an Apple or Microsoft
+  identity. The only signature is the ad hoc one the Rust linker adds on
+  macOS arm64, which the OS requires to launch native code. Gatekeeper can block a
+  quarantined download and Windows Smart App Control can block unsigned
+  executables. The install guide documents both and how to check for them.
+
+## Failure cases
+
+| Case | Handling |
+| --- | --- |
+| Core binary missing, not executable or wrong platform | Failed result with `core_error` and an actionable message. No provider process starts. |
+| Core failure during `list_providers` | The usual two entries, `codex` then `claude`, each with `error.code` `core_error`. |
+| `hello` missing within the budget, malformed or incompatible | `core_error`. No provider process has started, so the SDK kills the core on every platform. |
+| Core exits without `finished` | The SDK synthesizes the terminal result described under deadlines and cancellation. Provider cleanup follows [process containment](#process-containment), including its residual risk. |
+| Oversized or unterminated frame | `core_error`, then cleanup. |
+| SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
+| Consumer stops reading events | The SDK keeps draining core stdout and applies `stream_truncated`. |
+| Deadline | Enforced by the core, which confirms provider cleanup before `finished`. The SDK's 30 second ceiling catches a hung core. |
+
+New error code: `core_error`. Adding it is a minor contract change and goes
+into the changelog.
+
+## Packaging and core resolution
+
+| Ecosystem | Package | Core location |
+| --- | --- | --- |
+| Python | One wheel per platform tag. | Package data at `agent_subprocess/_core/agent-subprocess-core[.exe]`, resolved relative to the module. No console script. |
+| Node | A TypeScript package plus one tarball per platform. | Inside the platform package. Before registry publishing, each GitHub Release carries one installable tarball per platform that includes the core. A missing core is a `core_error` that names the expected package. |
+| .NET | One NuGet package. | Packed under `runtimes/{rid}/native/`. The resolver checks `runtimes/{rid}/native/` below the app base directory, then the base directory itself, which covers framework-dependent and RID-specific publish. A build target in the package sets the Unix executable bit at build and publish time, so startup works from read-only output. Tests cover both layouts. |
+
+Targets: macOS arm64 and x64, Linux x64 and arm64 (static musl), Windows
+x64 and arm64. Each advertised target gets a smoke test that installs the
+packaged artifact on a clean machine without Rust and runs a fake CLI.
+
+Core, protocol and every SDK shipped at that point release together under
+one version number. Each SDK pins the exact core version it bundles.
+
+Artifacts go to GitHub Releases only. The project does not publish to
+PyPI, npm or NuGet.
+
+## Repository layout
+
+```
+core/              Rust workspace
+  crates/core/     the agent-subprocess-core binary
+  crates/fake-cli/ scripted stand-in for codex and claude, used by tests
+protocol/
+  schema/          JSON Schema 2020-12 for every message
+  conformance/     cases: request, fake CLI script, expected events and result
+sdks/python/       agent_subprocess
+sdks/node/         TypeScript ESM package and platform packages
+sdks/dotnet/       AgentSubprocess, net8.0
+docs/              shared docs, one page per SDK for API details
+```
+
+`src/agent_subprocess` moves to `sdks/python` in the Python cutover phase.
+
+## Testing
+
+- Provider-independent behavior uses the Rust `fake-cli`, so tests need no
+  Python, Node or accounts. Cases cover argument construction, event
+  decoding, error classification, discovery order, deadlines, cancellation,
+  overflow, frame caps, handshake failures and process cleanup.
+- Each SDK runs every conformance case through the real core with a small
+  runner: pytest, `node:test` and xUnit.
+- CI runs the core and all shipped SDKs on macOS, Windows and Linux.
+  Python 3.11 to 3.14, Node active LTS, .NET 8 and 10. Offline coverage on
+  an OS is reported separately from live provider evidence.
+- Live checks stay opt-in on an authorized host with the pinned CLI
+  versions. Claude Code text deltas and snapshots stay in parity coverage.
+  Live Claude Code checks use Haiku only.
+
+## Delivery order
+
+Each phase is one or more PRs into `dev` with independent review.
+
+1. **Protocol and conformance.** Write `protocol/schema` and
+   `docs/protocol.md`. Turn the scenarios in `tests/test_sessions.py`,
+   `tests/test_inventory.py` and `tests/test_discovery.py` into
+   conformance cases. Run them against the current Python package, which
+   is the reference behavior.
+2. **Rust core at parity.** `agent-subprocess-core` and `fake-cli` pass all
+   conformance cases and the fault tests on macOS, Windows and Linux.
+3. **Release pipeline.** Build the six core targets and Python wheels with
+   the core as package data. Attach them to a pre-release on GitHub
+   Releases and run the clean-install smoke tests. The Python package keeps
+   its pure runtime in this phase, so the smoke tests also run the bundled
+   core directly against the conformance cases.
+4. **Python cutover.** The Python SDK runs on the core with the same public
+   API. The first release on the core is a new minor version, `0.4.0`.
+   Release notes name the supported targets, the install command for the
+   release wheels, and `v0.3.0` as the rollback pin. Installing from a Git
+   tag then needs a Rust toolchain. Before publication, the installed
+   `0.4.0` candidate proves through the public SDK that it delegates to the
+   bundled core: `hello` is observed and the fake CLI records the core as
+   its parent.
+5. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
+   `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
+   `ListProvidersAsync`. Added to the release pipeline and smoke tests.
+6. **Node SDK.** `client.run`, `client.start` with an async iterator and
+   `AbortSignal`, `client.listProviders`. Added to the release pipeline and
+   smoke tests.
+
+## Owner decisions
+
+- Releases go to GitHub Releases only.
+- Binaries are never signed with a developer identity. The linker's ad hoc
+  signature on macOS arm64 stays, because the OS needs it to run them.

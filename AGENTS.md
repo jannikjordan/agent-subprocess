@@ -82,6 +82,6 @@ before adding them.
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.
 - Update [CHANGELOG.md](CHANGELOG.md) for public changes. Follow
   [versioning and releases](docs/versioning.md) when preparing a release PR.
-- Any GitHub remote created for this project is private. Use English in
-  repository text. Keep rules in one place and update the affected docs
+- The GitHub repository is public. Keep credentials, personal data and
+  transcripts out of it. Use English in repository text. Keep rules in one place and update the affected docs
   when behavior changes.

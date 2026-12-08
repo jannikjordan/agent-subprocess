@@ -11,6 +11,7 @@ your Python setup before signing in to a provider.
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
+| Follow the move to a Rust core with Python, Node.js and C# SDKs | [Architecture plan](architecture.md) |
 
 ## For integration agents
 
