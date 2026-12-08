@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Inventory entries must come codex first, then claude.",
+  "scope": "transport",
+  "operation": "list_providers",
+  "request": {},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {
+          "emit": {
+            "type": "finished",
+            "providers": [
+              {"provider": "claude", "executable": null, "version": null, "compatible": false, "auth_status": "unknown", "plan": null, "limits": [], "usage_status": "unavailable", "error": null},
+              {"provider": "codex", "executable": null, "version": null, "compatible": false, "auth_status": "unknown", "plan": null, "limits": [], "usage_status": "unavailable", "error": null}
+            ]
+          }
+        },
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "expect": {"providers": [{"provider": "codex", "error": {"code": "core_error"}}, {"provider": "claude", "error": {"code": "core_error"}}], "core": {"stdin_closed": true}}
+}

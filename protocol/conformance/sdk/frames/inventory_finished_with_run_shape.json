@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "An inventory that ends with a run finished frame is a frame error: both entries carry core_error.",
+  "scope": "transport",
+  "operation": "list_providers",
+  "request": {},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "expect": {"providers": [{"provider": "codex", "error": {"code": "core_error"}}, {"provider": "claude", "error": {"code": "core_error"}}], "core": {"stdin_closed": true}}
+}

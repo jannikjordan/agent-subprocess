@@ -220,3 +220,174 @@ fn fake_core_scenarios_are_validated() {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
 }
+
+/// The `sdk` conformance cases as (path below the area without extension, case).
+fn sdk_cases() -> Vec<(String, Value)> {
+    let root = repository().join("protocol/conformance/sdk");
+    files(&root, "json")
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (name, read_json(&path))
+        })
+        .collect()
+}
+
+fn sdk_case(cases: &[(String, Value)], name: &str) -> Value {
+    cases
+        .iter()
+        .find(|case| case.0 == name)
+        .map(|case| case.1.clone())
+        .unwrap_or_else(|| panic!("no sdk case {name}"))
+}
+
+/// `case` with `key` of the object at `parent` (a JSON pointer) set to `value`.
+fn set(mut case: Value, parent: &str, key: &str, value: Value) -> Value {
+    case.pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("no object at {parent}"))
+        .insert(key.to_owned(), value);
+    case
+}
+
+/// `case` without `key` in the object at `parent` (a JSON pointer).
+fn unset(mut case: Value, parent: &str, key: &str) -> Value {
+    case.pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("no object at {parent}"))
+        .remove(key);
+    case
+}
+
+/// A scenario value with every `{"$repeat": text, "count": n}` object
+/// replaced by the repeated text, as the fakes expand it.
+fn expanded(value: &Value) -> Value {
+    match value {
+        Value::Object(map) if map.len() == 2 && map.contains_key("$repeat") => {
+            let text = map["$repeat"].as_str().expect("repeated text");
+            let count = map["count"].as_u64().expect("repeat count");
+            Value::String(text.repeat(count as usize))
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), expanded(item)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(expanded).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn sdk_cases_match_the_schema() {
+    let registry = registry();
+    let validator = validator(&registry, "sdk-case.schema.json");
+    let cases = sdk_cases();
+    assert!(
+        cases.len() >= 40,
+        "expected the full sdk case set, found {}",
+        cases.len()
+    );
+    let mut failures = Vec::new();
+    for (name, case) in &cases {
+        for error in errors(&validator, case) {
+            failures.push(format!("{name}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for scope in ["transport", "public"] {
+        assert!(
+            cases.iter().any(|case| case.1["scope"] == scope),
+            "no {scope} case"
+        );
+    }
+}
+
+#[test]
+fn invalid_sdk_cases_are_rejected() {
+    let registry = registry();
+    let validator = validator(&registry, "sdk-case.schema.json");
+    let cases = sdk_cases();
+    let plain = sdk_case(&cases, "settle/eof_exit_without_finished");
+    let deadline = sdk_case(&cases, "settle/eof_exit_after_deadline");
+    let public = sdk_case(&cases, "public/partial_text_then_eof_exit");
+    for valid in [&plain, &deadline, &public] {
+        assert!(validator.is_valid(valid));
+    }
+    let result = "/expect/result";
+    let invalid = [
+        // A status and its error code must agree.
+        set(deadline.clone(), result, "error", json!({ "code": "core_error" })),
+        set(public.clone(), result, "status", json!("cancelled")),
+        set(plain.clone(), result, "status", json!("succeeded")),
+        set(plain.clone(), result, "text", json!("not a result")),
+        // Scope and the checks a case may make belong together.
+        unset(plain.clone(), "", "scope"),
+        set(plain.clone(), "", "scope", json!("both")),
+        set(plain.clone(), "/expect", "events", json!({ "kinds": ["finished"] })),
+        unset(public.clone(), "/expect", "events"),
+        // A launch check needs a fake CLI to look at.
+        set(plain.clone(), "/expect", "provider_launched", json!(false)),
+        set(plain, "", "core", json!({ "binary": true })),
+    ];
+    for case in invalid {
+        assert!(!validator.is_valid(&case), "accepted {case}");
+    }
+}
+
+#[test]
+fn the_frame_cap_cases_sit_exactly_on_the_cap() {
+    const CAP: usize = 32 * 1024 * 1024;
+    let cases = sdk_cases();
+    for (name, expected) in [
+        ("handshake/hello_at_frame_cap", CAP),
+        ("handshake/hello_over_frame_cap", CAP + 1),
+    ] {
+        let case = sdk_case(&cases, name);
+        let frame = &case["core"]["scenario"]["steps"][0]["emit"];
+        // The fake writes the compact JSON and a line feed.
+        assert_eq!(expanded(frame).to_string().len() + 1, expected, "{name}");
+    }
+}
+
+#[test]
+fn handshake_failures_prove_no_operation_frame_and_no_launch() {
+    let mut checked = 0;
+    for (name, case) in sdk_cases() {
+        if !name.starts_with("handshake/") || case["expect"]["result"]["status"] == "succeeded" {
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            case["expect"]["provider_launched"],
+            json!(false),
+            "{name} must check that no provider launched"
+        );
+        if case["core"].get("scenario").is_some() {
+            assert_eq!(
+                case["expect"]["core"]["stdin"],
+                json!("untouched"),
+                "{name} must check that the SDK wrote nothing"
+            );
+        }
+    }
+    assert!(checked >= 10, "found only {checked} handshake failures");
+}
+
+#[test]
+fn handshake_ordering_cases_record_the_first_sdk_write() {
+    let cases = sdk_cases();
+    for (name, first_write) in [
+        ("handshake/reply_right_after_hello", "after_hello"),
+        ("handshake/hello_only_after_an_early_write", "none"),
+    ] {
+        let case = sdk_case(&cases, name);
+        assert_eq!(case["scope"], "transport", "{name}");
+        assert_eq!(case["expect"]["sdk_first_write"], first_write, "{name}");
+    }
+}

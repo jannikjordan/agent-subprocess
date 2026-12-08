@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A core that answers at once, without waiting for the request, is accepted. The SDK's first write comes after the complete hello.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"sleep_ms": 300}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "sdk_first_write": "after_hello"}
+}

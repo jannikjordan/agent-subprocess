@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Stdout EOF and a core exit without finished after the deadline settle as timed_out.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"sleep_ms": 2500}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}}
+}

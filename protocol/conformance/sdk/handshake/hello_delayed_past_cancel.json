@@ -1,0 +1,11 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A caller cancel while hello is still missing settles the operation as cancelled and writes no operation frame.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [{"sleep_ms": 3000}, {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}]}},
+  "fake": {"codex": {"version": "codex-cli 0.171.0"}},
+  "control": {"cancel": {"at": "start"}},
+  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "core": {"stdin": "untouched"}, "provider_launched": false}
+}

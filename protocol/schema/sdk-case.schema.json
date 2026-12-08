@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/sdk-case.schema.json",
+  "title": "SDK conformance case",
+  "description": "One scenario for an SDK's side of protocol 1, played against fake-core instead of the real core. See docs/protocol.md#conformance-suite. The strings {run_id} in the scenario are replaced by the run ID the SDK assigned, so a scenario can echo it. Only an SDK that can fix the run ID before it starts the core can run these cases.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["description", "scope", "operation", "request", "core", "expect"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "description": {"type": "string", "minLength": 1},
+    "scope": {
+      "description": "transport needs only the SDK's core process layer: handshake, frames, watchdog and settling, judged by the settled result and what fake-core saw. public needs the public queue and models too, and also judges the public events.",
+      "enum": ["transport", "public"]
+    },
+    "operation": {"enum": ["run", "list_providers"]},
+    "request": {"type": "object"},
+    "core": {"$ref": "#/$defs/core"},
+    "fake": {
+      "description": "One fake-cli scenario per provider, passed as that provider's executable override. fake-core never starts a provider, so a case that lists provider_launched: false proves the SDK started none itself.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codex": {"$ref": "fake-cli-scenario.schema.json"},
+        "claude": {"$ref": "fake-cli-scenario.schema.json"}
+      }
+    },
+    "control": {"$ref": "#/$defs/control"},
+    "expect": {"type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"operation": {"const": "run"}}},
+      "then": {
+        "properties": {"request": {"$ref": "#/$defs/run_request"}, "expect": {"$ref": "#/$defs/run_expect"}}
+      }
+    },
+    {
+      "if": {"properties": {"operation": {"const": "list_providers"}}},
+      "then": {
+        "properties": {
+          "request": {"$ref": "conformance-case.schema.json#/$defs/inventory_request"},
+          "expect": {"$ref": "#/$defs/inventory_expect"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"scope": {"const": "transport"}}},
+      "then": {"properties": {"expect": {"not": {"required": ["events"]}}}}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "run"}, "scope": {"const": "public"}}},
+      "then": {"properties": {"expect": {"required": ["events"]}}}
+    },
+    {
+      "if": {"properties": {"expect": {"required": ["provider_launched"]}}},
+      "then": {"required": ["fake"]}
+    }
+  ],
+  "$defs": {
+    "core": {
+      "description": "What the SDK starts as the core: a fake-core scenario, a path with nothing behind it, or a regular file that cannot be executed.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scenario"],
+          "properties": {"scenario": {"$ref": "fake-core-scenario.schema.json"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["missing"],
+          "properties": {"missing": {"const": true}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["not_executable"],
+          "properties": {"not_executable": {"const": true}}
+        }
+      ]
+    },
+    "control": {
+      "description": "What the runner does besides starting the operation.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cancel": {
+          "description": "The caller cancels at the start, or once the core created this file (relative to the scenario directory).",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at"],
+              "properties": {"at": {"const": "start"}}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["after_file"],
+              "properties": {"after_file": {"type": "string", "minLength": 1}}
+            }
+          ]
+        },
+        "touch_after_result": {
+          "description": "The runner creates this file once the operation has settled, so the core can act after the result.",
+          "type": "string",
+          "minLength": 1
+        },
+        "watchdog_seconds": {
+          "description": "Shortens the 30 second watchdog of docs/protocol.md for this case.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 30
+        },
+        "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"}
+      }
+    },
+    "run_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "prompt"],
+      "properties": {
+        "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
+        "prompt": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["text"],
+              "properties": {"text": {"type": "string"}}
+            },
+            {
+              "description": "The text repeated count times, for a prompt too large to write out.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["repeat"],
+              "properties": {
+                "repeat": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["text", "count"],
+                  "properties": {
+                    "text": {"type": "string", "minLength": 1},
+                    "count": {"type": "integer", "minimum": 1}
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "error": {"$ref": "conformance-case.schema.json#/$defs/error_match"},
+    "core_expect": {
+      "description": "What fake-core recorded.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stdin": {
+          "description": "untouched: the SDK wrote no byte, so no operation frame. request_prefix: everything the core read, to EOF, is a nonempty strict prefix of the operation frame and holds no cancel frame.",
+          "enum": ["untouched", "request_prefix"]
+        },
+        "stdin_closed": {"description": "The core saw its stdin reach EOF.", "type": "boolean"},
+        "flood": {"description": "A flood step finished, so the SDK kept draining stdout.", "const": "done"}
+      }
+    },
+    "sdk_first_write": {
+      "description": "The runner's own record of the SDK's first stdin write: none (no write at all) or after_hello (the complete hello frame had been received).",
+      "enum": ["none", "after_hello"]
+    },
+    "provider_launched": {"description": "false: no fake CLI recorded an invocation.", "const": false},
+    "run_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {"$ref": "common.schema.json#/$defs/run_status"},
+        "error": {"$ref": "#/$defs/error"},
+        "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"const": "succeeded"}}},
+          "then": {"properties": {"error": {"type": "null"}}},
+          "else": {
+            "required": ["error"],
+            "properties": {"error": {"type": "object"}, "text": {"type": "null"}}
+          }
+        },
+        {
+          "if": {"properties": {"status": {"const": "cancelled"}}},
+          "then": {"properties": {"error": {"properties": {"code": {"const": "cancelled"}}}}}
+        },
+        {
+          "if": {"properties": {"status": {"const": "timed_out"}}},
+          "then": {"properties": {"error": {"properties": {"code": {"const": "timeout"}}}}}
+        }
+      ]
+    },
+    "run_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": {"$ref": "#/$defs/run_result"},
+        "events": {"$ref": "conformance-case.schema.json#/$defs/run_expect/properties/events"},
+        "core": {"$ref": "#/$defs/core_expect"},
+        "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
+        "provider_launched": {"$ref": "#/$defs/provider_launched"}
+      }
+    },
+    "inventory_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "error"],
+      "properties": {
+        "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "inventory_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["providers"],
+      "properties": {
+        "providers": {
+          "description": "The two entries, codex then claude.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {"$ref": "#/$defs/inventory_entry", "properties": {"provider": {"const": "codex"}}},
+            {"$ref": "#/$defs/inventory_entry", "properties": {"provider": {"const": "claude"}}}
+          ]
+        },
+        "core": {"$ref": "#/$defs/core_expect"},
+        "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
+        "provider_launched": {"$ref": "#/$defs/provider_launched"}
+      }
+    }
+  }
+}

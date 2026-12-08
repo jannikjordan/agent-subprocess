@@ -1,0 +1,22 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Partial answer text before a cancelled run's missing finished keeps the cancelled status.",
+  "scope": "public",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 2, "kind": "answer_snapshot", "text": "Partial answer"}},
+        {"touch": "ready"},
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "control": {"cancel": {"after_file": "ready"}},
+  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "events": {"kinds": ["started", "answer_snapshot", "finished"], "texts": ["Partial answer"]}}
+}

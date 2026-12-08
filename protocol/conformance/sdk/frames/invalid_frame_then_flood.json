@@ -1,0 +1,20 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "After an invalid frame the SDK keeps draining stdout, so a core blocked on a full pipe finishes its flood and exits.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "bogus"}},
+        {"flood": {"frame": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}, "bytes": 8388608}},
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin_closed": true, "flood": "done"}}
+}
