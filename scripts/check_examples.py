@@ -15,7 +15,9 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples/python"
 def load(examples: Path) -> unittest.TestSuite:
     """Discover each example folder's tests, requiring at least one per folder."""
     suite = unittest.TestSuite()
-    folders = sorted(path for path in examples.iterdir() if any(path.glob("*.py")))
+    folders = sorted(
+        path for path in examples.iterdir() if path.is_dir() and path.name != "__pycache__"
+    )
     if not folders:
         raise ValueError(f"No examples in {examples}.")
     for folder in folders:

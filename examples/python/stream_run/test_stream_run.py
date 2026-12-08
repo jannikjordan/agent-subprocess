@@ -17,6 +17,9 @@ from stream import EXAMPLE_DIR, FAKE_PROVIDER
 sys.path.append(str(FAKE_PROVIDER.parent))
 import test_analysis_job  # noqa: E402
 
+# Separate limits: for the first update, then for the run to end.
+READY_SECONDS = 60
+SHUTDOWN_SECONDS = 40
 ANSWER = "18 tickets closed. Wednesday had the highest count with 9."
 # The shared fake CLI, except that a Claude run records its PID and then holds
 # after its first answer update until the release file exists. Giving up fails
@@ -67,8 +70,17 @@ def held_run(directory: Path) -> Iterator[tuple[subprocess.Popen, list[str]]]:
     process = subprocess.Popen(
         [sys.executable, "-c", launcher], stdout=subprocess.PIPE, text=True
     )
-    # A run that stops printing must not hang the test.
-    watchdog = threading.Timer(60, process.kill)
+    try:
+        yield process, read_to_first_update(process)
+    finally:
+        process.kill()
+        process.communicate(timeout=SHUTDOWN_SECONDS)
+
+
+def read_to_first_update(process: subprocess.Popen) -> list[str]:
+    """The output through the first answer update, within the readiness limit."""
+    # Reading a pipe has no timeout of its own, so a silent run is killed.
+    watchdog = threading.Timer(READY_SECONDS, process.kill)
     watchdog.start()
     try:
         lines = []
@@ -76,11 +88,9 @@ def held_run(directory: Path) -> Iterator[tuple[subprocess.Popen, list[str]]]:
             lines.append(line)
             if "answer_delta" in line:
                 break
-        yield process, lines
+        return lines
     finally:
         watchdog.cancel()
-        process.kill()
-        process.communicate()
 
 
 def is_running(pid: int) -> bool:
@@ -121,7 +131,7 @@ class StreamRunTest(unittest.TestCase):
             with held_run(directory) as (process, lines):
                 self.assertIn("answer_delta", "".join(lines))
                 (directory / "release").touch()
-                rest = process.communicate(timeout=40)[0]
+                rest = process.communicate(timeout=SHUTDOWN_SECONDS)[0]
         self.assertEqual(process.returncode, 0, rest)
         self.assertIn("status: succeeded\n", rest)
 
@@ -135,7 +145,7 @@ class StreamRunTest(unittest.TestCase):
                 self.assertIn("answer_delta", "".join(lines))
                 provider = int((directory / "pid").read_text())
                 process.send_signal(signal.SIGINT)
-                rest = process.communicate(timeout=40)[0]
+                rest = process.communicate(timeout=SHUTDOWN_SECONDS)[0]
         self.assertEqual(process.returncode, 130, rest)
         self.assertIn("status: cancelled\nerror: cancelled:", rest)
         limit = time.monotonic() + 10

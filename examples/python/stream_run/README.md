@@ -83,3 +83,5 @@ python -m unittest discover -s examples/python/stream_run
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s examples/python/stream_run
 ```
+
+Windows runs the streaming tests and skips the console interrupt test.
