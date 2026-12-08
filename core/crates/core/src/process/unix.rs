@@ -607,13 +607,36 @@ fn only_leader_left(found: &[(i32, bool)], leader: i32) -> bool {
 /// On Linux `/proc` must also be the core's own PID namespace: a scan of
 /// another namespace's table would confirm nothing.
 fn processes_visible() -> bool {
+    #[cfg(test)]
+    if let Some(scan) = SCAN_OVERRIDE.take() {
+        return sees_itself(scan);
+    }
     static VISIBLE: OnceLock<bool> = OnceLock::new();
-    *VISIBLE.get_or_init(|| {
-        // SAFETY: getpgrp and getpid have no preconditions.
-        let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
-        own_proc_namespace(own)
-            && members(group).is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
-    })
+    *VISIBLE.get_or_init(|| sees_itself(members))
+}
+
+/// A scan's members of one group, each with whether it may still run.
+type Members = io::Result<Vec<(i32, bool)>>;
+
+#[cfg(test)]
+type ScanOverride = Option<Box<dyn FnOnce(i32) -> Members>>;
+
+#[cfg(test)]
+thread_local! {
+    /// The scan the next `processes_visible` call on this test thread runs
+    /// instead of `members`, uncached, so a test can drive a failed scan
+    /// through the real verdict to the spawn guard.
+    static SCAN_OVERRIDE: std::cell::Cell<ScanOverride> = const { std::cell::Cell::new(None) };
+}
+
+/// True when `scan` of the core's own group succeeded and found the core.
+/// A scan that failed, for example on a stat line it could not parse or a
+/// refused group lookup, proves nothing.
+fn sees_itself(scan: impl FnOnce(i32) -> Members) -> bool {
+    // SAFETY: getpgrp and getpid have no preconditions.
+    let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
+    own_proc_namespace(own)
+        && scan(group).is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
 }
 
 /// True when `/proc` belongs to the core's own PID namespace.
@@ -1184,6 +1207,129 @@ mod tests {
     #[test]
     fn this_host_can_see_its_own_group() {
         assert!(super::processes_visible());
+    }
+
+    /// Run `spawn` with an empty argv after `scan` replaced the group scan.
+    /// The empty argv fails as invalid input only once the guard let it
+    /// through, so the error tells which side of the guard spawn ended on.
+    fn spawn_after(
+        scan: impl FnOnce(i32) -> std::io::Result<Vec<(i32, bool)>> + 'static,
+    ) -> crate::failure::Error {
+        super::SCAN_OVERRIDE.set(Some(Box::new(scan)));
+        let spec = super::Spec {
+            argv: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            label: "run",
+        };
+        let Err(error) = super::spawn(&spec) else {
+            panic!("spawn started a process from an empty argv");
+        };
+        error
+    }
+
+    fn assert_refused(scan: impl FnOnce(i32) -> std::io::Result<Vec<(i32, bool)>> + 'static) {
+        assert_eq!(
+            spawn_after(scan).into_failure(),
+            super::Failure::new(
+                "provider_error",
+                "The core cannot observe provider processes on this host."
+            )
+        );
+    }
+
+    /// Only a scan that succeeds and lists the core lets spawn start.
+    #[test]
+    fn spawn_starts_only_after_a_scan_that_lists_the_core() {
+        fn listed(group: i32) -> std::io::Result<Vec<(i32, bool)>> {
+            // SAFETY: getpid has no preconditions.
+            Ok(vec![(group, true), (unsafe { libc::getpid() }, true)])
+        }
+        assert_passed(spawn_after(listed));
+        assert_refused(|_| Ok(Vec::new()));
+        assert_refused(|_| {
+            Err(std::io::Error::other(
+                "the process group could not be listed",
+            ))
+        });
+    }
+
+    fn assert_passed(error: crate::failure::Error) {
+        assert!(
+            matches!(&error, crate::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            "{error:?}"
+        );
+    }
+
+    /// A process table that lists the core in its own group, as a good scan
+    /// sees it, plus entry 100 with the stat line `bad`. Only entry 100 can
+    /// make spawn refuse, so a scan that swallowed its failure would pass.
+    #[cfg(target_os = "linux")]
+    /// Returns the table and the bad entry's directory, whose PID is never
+    /// the core's own.
+    fn table_with_bad_entry(name: &str, bad: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("core-spawn-{name}-{}", std::process::id()));
+        let entry = |pid: &str, line: &str| {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            std::fs::write(root.join(pid).join("stat"), line).unwrap();
+        };
+        // SAFETY: getpgrp and getpid have no preconditions.
+        let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
+        entry(
+            &own.to_string(),
+            &format!("{own} (core) S 1 {group} {group} {TAIL} 1 0"),
+        );
+        let other = if own == 100 { 101 } else { 100 };
+        entry(&other.to_string(), bad);
+        let bad_entry = root.join(other.to_string());
+        (root, bad_entry)
+    }
+
+    /// Scan `root` as `members` scans `/proc`, with a refused group lookup.
+    #[cfg(target_os = "linux")]
+    fn scan_of(root: &std::path::Path) -> impl FnOnce(i32) -> super::Members + 'static {
+        let root = root.to_path_buf();
+        move |group| {
+            super::members_in(
+                &root,
+                group,
+                |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                |_| false,
+            )
+        }
+    }
+
+    /// A stat line that cannot be parsed fails the scan, so spawn refuses;
+    /// without it the same table lets spawn through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unparsable_stat_makes_spawn_refuse() {
+        let (root, bad) = table_with_bad_entry("garbled", "100 (cli) S 1 x");
+        assert_refused(scan_of(&root));
+        std::fs::remove_dir_all(bad).unwrap();
+        assert_passed(spawn_after(scan_of(&root)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An unreadable stat whose group lookup is refused fails the scan, so
+    /// spawn refuses; without it the same table lets spawn through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_group_lookup_makes_spawn_refuse() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads every file, so the denied entry cannot be faked.
+            return;
+        }
+        let (root, bad) = table_with_bad_entry("denied", &format!("100 (cli) S 1 7 7 {TAIL} 1 0"));
+        let stat = bad.join("stat");
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_refused(scan_of(&root));
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(bad).unwrap();
+        assert_passed(spawn_after(scan_of(&root)));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

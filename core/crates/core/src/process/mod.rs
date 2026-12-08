@@ -505,42 +505,22 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
 mod tests {
     use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
     use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// The fake CLI binary: `AGENT_SUBPROCESS_FAKE_CLI`, else the executable
-    /// cargo reports after building it.
+    /// The fake CLI binary, resolved as the core resolves executables.
     fn fake_cli() -> PathBuf {
-        if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-            return std::fs::canonicalize(path).expect("the fake CLI named by the environment");
-        }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = Command::new(cargo)
-            .args(["build", "--quiet", "--package", "fake-cli", "--message-format", "json"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("run cargo build for fake-cli");
-        assert!(output.status.success(), "building fake-cli failed");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find_map(|message| {
-                (message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli")
-                    .then(|| message["executable"].as_str().map(PathBuf::from))
-                    .flatten()
-            })
-            .and_then(|path| std::fs::canonicalize(path).ok())
-            .expect("cargo reports the fake-cli executable")
+        let built = fake_cli::executable::fake_cli(Path::new(env!("CARGO_MANIFEST_DIR")));
+        crate::platform::resolve(&built).expect("the fake CLI exists")
     }
 
     /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
     async fn exit_code_of(status: i32) -> i32 {
         // Every test shares one spawner thread; a second start only reports that.
         let _ = start_spawner(tokio::runtime::Handle::current());
-        let directory = std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a scenario directory");
         let scenario = directory.join("scenario.json");
         let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);

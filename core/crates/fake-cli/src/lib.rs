@@ -1,7 +1,8 @@
 //! Pieces shared by the scripted binaries `fake-cli` and `fake-core`: the
 //! scenario file, the steps both understand, stdio handling, process
-//! lineage and the protocol schemas.
+//! lineage and the protocol schemas. `executable` serves the test suites.
 
+pub mod executable;
 pub mod lineage;
 pub mod scenario;
 pub mod schemas;
