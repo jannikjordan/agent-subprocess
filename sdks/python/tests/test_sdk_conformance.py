@@ -1050,6 +1050,29 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
 
+    async def test_a_deadline_crossed_during_timer_scheduling_writes_nothing(self):
+        # The timer is rescheduled once hello is accepted; a slow call there
+        # must come before the clock sample that authorizes the write.
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        trace = RunnerTrace(self.root, {})
+        loop = asyncio.get_running_loop()
+        call_at, slowed = loop.call_at, []
+        transport = None
+
+        def slow_scheduling(when, callback, *args, **kwargs):
+            if trace.first("hello") is not None and not slowed:
+                slowed.append(when)
+                time.sleep(max(0.0, transport._facts.deadline + 0.1 - loop.time()))
+            return call_at(when, callback, *args, **kwargs)
+
+        with patch.object(loop, "call_at", slow_scheduling):
+            transport = self.start(core, self.run_operation(run_id, deadline=3), trace=trace)
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertTrue(slowed, "no timer was scheduled after hello")
+        self.assertEqual(finished.result.error.code, "timeout")
+        self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
     async def test_a_deadline_crossed_during_frame_preparation_writes_nothing(self):
         # Encoding and copying the frame is the slow part; it must come before
         # the last clock check, so a deadline it crosses is seen there.

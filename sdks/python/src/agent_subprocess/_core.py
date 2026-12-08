@@ -672,8 +672,9 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("hello")
         self._log_hello(hello)
+        self._evaluate()  # timer and trace bookkeeping, before the last clock sample
         # Authorized with the budget left now; nothing runs before the write.
-        budget = self._evaluate().budget
+        budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
         self._greeted = True
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core

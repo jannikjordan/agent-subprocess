@@ -200,9 +200,20 @@ class PackageTest(unittest.TestCase):
         source = self.root / "source"
         shutil.copytree(package.PYTHON, source, ignore=shutil.ignore_patterns("build", "*.egg-info"))
         before = sorted(package.PYTHON.rglob("*"))
-        with patch.object(package, "PYTHON", source), redirect_stdout(io.StringIO()):
+        check_output, hooks = package.subprocess.check_output, []
+
+        def build(command, **kwargs):
+            hooks.append((command[2].split("print(b.")[1].split("(")[0], Path(kwargs["cwd"])))
+            return check_output(command, **kwargs)
+
+        with (
+            patch.object(package, "PYTHON", source),
+            patch.object(package.subprocess, "check_output", build),
+            redirect_stdout(io.StringIO()),
+        ):
             package.wheels(cores, python)
             package.assets(cores, python, out)
+        self.assertEqual(hooks, [("build_sdist", source), ("build_wheel", source)], "a hook ran outside the copy")
         self.assertEqual(sorted(package.PYTHON.rglob("*")), before, "the build wrote into the checkout")
         version = package.project_version()
         shipped = {path.name for path in out.iterdir()}
