@@ -51,6 +51,10 @@
 
 ### Fixed
 
+- Decode a run's output only until its deadline. When a descendant held the
+  CLI's output open after the CLI exited, the core kept decoding during
+  cleanup, so a terminal record sent after the deadline could turn the run
+  into a success, and a result completed in time could time out.
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
   surfaced as `permission_denied`. The Python package now owns the provider

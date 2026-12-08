@@ -234,7 +234,7 @@ async fn execute(
         blank_records: false,
         label: "run",
     };
-    let (code, stderr) = run_child(
+    let exit = run_child(
         invocation,
         &mut on_record,
         stop,
@@ -243,6 +243,12 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
+    // A terminal result decoded within the budget stands; without one, the
+    // output the deadline cut off could not have established a result.
+    if exit.cut_off && !decoder.terminal {
+        return Err(Failure::timeout().into());
+    }
+    let (code, stderr) = (exit.code, exit.stderr);
     if let Some(error) = &decoder.error {
         let error = if error.code == "provider_error" {
             recognized_error(&stderr).unwrap_or_else(|| error.clone())

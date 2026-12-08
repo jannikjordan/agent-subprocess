@@ -469,7 +469,10 @@ async fn run_control_probe(
         blank_records: false,
         label,
     };
-    let (code, _) = run_child(invocation, &mut reply, stop, deadline, None).await?;
+    let code = run_child(invocation, &mut reply, stop, deadline, None)
+        .await?
+        .complete()?
+        .code;
     match rejection {
         Some(failure) => Err(failure.into()),
         None => Ok(code),
@@ -592,7 +595,10 @@ async fn check_claude(
         blank_records: false,
         label: "account",
     };
-    let (exit_code, _) = run_child(invocation, &mut collect, stop, deadline, None).await?;
+    let exit_code = run_child(invocation, &mut collect, stop, deadline, None)
+        .await?
+        .complete()?
+        .code;
     let data = object(&status, &CLAUDE_STATUS)?;
     match data.get("loggedIn") {
         Some(Value::Bool(false)) => return Err(signed_out(Provider::Claude).into()),
