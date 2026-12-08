@@ -40,7 +40,7 @@
         "run": {
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.RunRequest) -> agent_subprocess.RunResult",
-          "doc": "Run a fresh session and wait for its terminal result."
+          "doc": "Run one request, fresh or resumed, and wait for its terminal result."
         },
         "start": {
           "kind": "function",

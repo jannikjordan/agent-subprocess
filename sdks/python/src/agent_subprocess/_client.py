@@ -155,6 +155,6 @@ class Client:
             await session.cancel()
 
     async def run(self, request: RunRequest) -> RunResult:
-        """Run a fresh session and wait for its terminal result."""
+        """Run one request, fresh or resumed, and wait for its terminal result."""
         async with self.start(request) as session:
             return await session.wait()

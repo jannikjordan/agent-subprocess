@@ -64,13 +64,16 @@ check the OS-specific startup, pipes and process cleanup.
   read outside the workspace, a symlink escape and a loopback connection.
 - Sessions: an ephemeral run passes `--ephemeral`; a persistent run omits
   it. A resume puts every option of the fresh run, then `-C <cwd>`, before
-  `resume <id> -`, so the restrictions apply again on each turn; the live
+  `resume <id> -`, so the restrictions are sent again on each turn; the live
   spike resumed both profiles under them, and an outside read on the
-  `workspace_read` resume stayed denied. Never combine `--sandbox` with the
-  `workspace_read` permission keys: together, an outside read succeeded on
-  resume. An unknown thread exits with `no rollout found for thread id`
-  and no stdout. Denied commands emit no `command_execution` event in
-  `exec --json`, so the stream cannot show a sandbox denial.
+  `workspace_read` resume stayed denied. This was verified only for
+  sessions the library created: whether the re-sent restrictions override a
+  wider sandbox that another client saved with the session is not proven.
+  Never combine `--sandbox` with the `workspace_read` permission keys:
+  together, an outside read succeeded on resume. An unknown thread exits
+  with `no rollout found for thread id` and no stdout. Denied commands emit
+  no `command_execution` event in `exec --json`, so the stream cannot show
+  a sandbox denial.
 - `exec --json` emits structured work events and completed messages. To
   support live answer deltas or richer turn controls, evaluate Codex App
   Server over stdio as a separate transport behind the same adapter contract.

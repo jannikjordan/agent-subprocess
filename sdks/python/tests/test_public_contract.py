@@ -129,6 +129,18 @@ class RunValidationTest(_FakeCodexTest):
             with self.subTest(cwd=name):
                 await self.assert_rejected(self.request(cwd=cwd))
 
+    async def test_invalid_session_fields_fail_before_any_launch(self):
+        fields = {
+            "unknown mode": {"session": "durable"},
+            "no mode": {"session": None},
+            "ID not text": {"resume_session_id": 5},
+            "ID not canonical": {"resume_session_id": "00000000-0000-4000-8000-00000000000A"},
+            "ID empty": {"resume_session_id": ""},
+        }
+        for name, extra in fields.items():
+            with self.subTest(fields=name):
+                await self.assert_rejected(self.request(**extra))
+
     async def test_relative_workspace_resolves_against_the_host_directory(self):
         client = self.client(READ_PROMPT, *ANSWER)
         with chdir(self.root):

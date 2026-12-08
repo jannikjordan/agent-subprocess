@@ -1261,9 +1261,10 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
     });
     core.hello();
     let scenario = json!({ "version": "codex-cli 0.174.0", "run": { "steps": [] } });
+    let id = run_id();
     core.send(&json!({
         "type": "run",
-        "run_id": run_id(),
+        "run_id": id,
         "provider": "codex",
         "cwd": workspace.to_string_lossy(),
         "prompt": "Follow the synthetic instructions.",
@@ -1273,16 +1274,25 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
         "deadline_seconds": DEFAULT_RUN_DEADLINE,
         "executable": fake_override(&root.path, "codex", &scenario),
     }));
-    let mut result = None;
-    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
-        if frame["type"] == "finished" {
-            result = Some(frame["result"].clone());
-            break;
-        }
-    }
-    let result = result.expect("the core sent finished");
+    // The refusal is the only frame: no event before it, nothing after it.
+    let frame = match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    assert_eq!(frame["type"], "finished", "{frame}");
+    let result = &frame["result"];
+    assert_eq!(result["run_id"], id, "{frame}");
+    assert_eq!(result["provider"], "codex", "{frame}");
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["error"]["code"], "invalid_request", "{result}");
+    assert!(
+        matches!(core.next_line(SLACK), Some(Line::Eof)),
+        "the core wrote after finished"
+    );
+    let status = core
+        .wait_exit(Duration::from_secs(10))
+        .expect("the core exits after finished");
+    assert!(status.success(), "the core exited with {status}");
     let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
     assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }

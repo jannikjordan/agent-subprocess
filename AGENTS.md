@@ -106,6 +106,8 @@ before adding them.
   checks. Required branch protections apply. The owner approves promotion to
   `main`. The release workflow publishes the tag and notes when a version
   bump reaches `main`.
+- PR bodies, issues and release notes carry no tool attribution line (such
+  as "Generated with Claude Code").
 - After integration, remove the merged work branch locally and on the remote.
   Confirm its head is reachable from the target and check active worktrees
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.

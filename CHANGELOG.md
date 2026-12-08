@@ -55,7 +55,7 @@
 ### Added
 
 - Protocol 1 gains opt-in feature gating: the core lists the request
-  features it implements in `hello.features` (empty for now), the Python
+  features it implements in `hello.features`, the Python
   SDK fails a request that opts into a feature the core does not list with
   `core_error` before it writes the request, and rejects unsolicited opt-in
   values (`report` events, `structured_output`, the `output_invalid` and
@@ -69,10 +69,12 @@
   `hello.features`. `run.session` is `ephemeral` (the default, unchanged
   provider arguments) or `persistent`, which lets the CLI keep the session;
   `run.resume_session_id` continues one by its lowercase UUID, with the
-  same restrictions as a fresh run. When the provider reports at startup
-  that it has no session with that ID, the run ends `failed` with the new
-  `session_not_found` code. Each provider is enabled by a recorded
-  live check.
+  same restrictions as a fresh run. For Codex this is verified only for
+  sessions the library created; whether the re-sent restrictions override
+  a wider sandbox saved by another client is not proven. When the provider
+  reports at startup that it has no session with that ID, the run ends
+  `failed` with the new `session_not_found` code. Each provider is enabled
+  by a recorded live check.
 - Python `RunRequest` gains `session` (`"ephemeral"` by default or
   `"persistent"`) and `resume_session_id` (hidden from `repr`), and the
   package exports `SessionMode`, so an application can continue a
@@ -80,7 +82,8 @@
   `native_session_id`, and pass it back with the next prompt. The
   application decides which stored ID a user may resume (see
   `docs/session-contract.md`). A core without the `session` feature fails
-  such a request with `core_error` before any provider starts.
+  a persistent or resume request with `core_error` before any provider
+  starts; an explicit `session="ephemeral"` is not sent and still works.
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds

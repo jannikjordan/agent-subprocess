@@ -22,7 +22,10 @@ workspace and the requested permission profile independently of prompt text.
 
 ## Sessions
 
-A persistent run returns the provider's session ID as `native_session_id`.
+A persistent run returns the provider's session ID as `native_session_id`
+when the core reports it in `finished`. If the core dies before that, the
+SDK synthesizes the failed result without provider metadata, so the ID is
+absent even if the provider had started the session.
 Pass it as `resume_session_id` with `session="persistent"` to send a
 follow-up message in the same conversation. A failed or cancelled persistent
 run also returns the ID once the provider reported it; whether that session
@@ -49,7 +52,9 @@ The application is the authorization boundary for resumes:
   should not be kept.
 
 A core without the `session` feature (older than this release) fails a
-request that uses either field with `core_error` before it starts a provider.
+persistent request, or one with a `resume_session_id`, with `core_error`
+before it starts a provider. An explicit `session="ephemeral"` is the
+default and is not sent, so it works with such a core.
 
 ## Run and cancellation
 
