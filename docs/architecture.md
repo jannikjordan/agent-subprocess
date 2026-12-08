@@ -26,7 +26,7 @@ Rejected options, with reasons:
 | Component | Owns |
 | --- | --- |
 | Core (Rust) | Request validation, `cwd` checks, CLI discovery, exact version pins, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
-| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and killing the core process when it misses its grace period. |
+| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and killing the core only when it is still alive 30 seconds after the deadline or a cancel. |
 | Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
 
 ## Protocol
@@ -75,9 +75,14 @@ Rules:
 - The SDK starts a monotonic deadline when the operation is called. It
   sends the remaining budget in `run` or `list_providers`, so startup and
   the handshake count against the caller's deadline.
-- The core enforces the budget on the provider process. The SDK adds a
-  short grace period, then performs its own cleanup if `finished` has not
-  arrived.
+- The core enforces the budget on the provider process and confirms
+  provider cleanup before it sends `finished` and exits, as the 0.3 runner
+  does. The SDK never force-kills a live core during normal cleanup: after
+  the deadline or a cancel, it waits for the core to exit. Only a core that
+  is still alive 30 seconds after the deadline or the cancel is treated as
+  a core defect: the SDK kills it, reports `core_error`, and the
+  [residual risk](#process-containment) applies. On Windows the job makes
+  that forced kill safe.
 - The core reads stdin and writes stdout on separate tasks. Cancellation,
   deadlines and cleanup never wait on a stdout write, so a stalled reader
   cannot stop cleanup.
@@ -110,7 +115,9 @@ those groups and cleans each one up on every path it controls:
   signals every live provider group before the process ends.
 
 On Linux the core also sets `PR_SET_PDEATHSIG` on each provider child, so
-the direct CLI process receives SIGKILL when the core dies. The SDK signals
+the direct CLI process receives SIGKILL when the core dies. The child arms
+the signal, then compares `getppid()` with the core's PID and exits before
+`exec` if the core already died. The SDK signals
 only the core process itself, never provider groups, so there are no stale
 group IDs to reuse.
 
@@ -137,7 +144,8 @@ the provider tree. This replaces the Python bootstrap launcher in
 Fault tests on macOS, Linux and Windows: kill the core during a probe and
 during a run, kill the SDK host, hit the deadline with a fake CLI that
 ignores SIGTERM and spawns a grandchild, panic the core during a run
-(test build only), run a probe whose grandchild holds
+(test build only), hold a provider spawn past the cancel and check that
+cleanup is confirmed before `finished`, run a probe whose grandchild holds
 the pipes open during a concurrent probe, stall the SDK pipe during an
 activity flood, inject a job assignment failure on Windows, and run inside
 a parent job that denies breakaway.
@@ -182,7 +190,7 @@ each with conformance cases:
 | Oversized or unterminated frame | `core_error`, then cleanup. |
 | SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
 | Consumer stops reading events | The SDK keeps draining core stdout and applies `stream_truncated`. |
-| Deadline | Enforced by the core, backed by the SDK grace timer and group cleanup. |
+| Deadline | Enforced by the core, which confirms provider cleanup before `finished`. The SDK's 30 second ceiling catches a hung core. |
 
 New error code: `core_error`. Adding it is a minor contract change and goes
 into the changelog.
