@@ -63,7 +63,7 @@ install from the source checkout.
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-python -m pip install .
+python -m pip install ./sdks/python
 ```
 
 See [versions and releases](docs/versioning.md#pin-a-version) to pin a

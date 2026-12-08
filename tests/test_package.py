@@ -171,6 +171,13 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(spec.executable(package.CORE), "agent-subprocess-core.exe")
         self.assertEqual(spec.platforms, ("win_arm64",))
 
+    def test_package_license_is_the_root_license(self):
+        root = SCRIPT.parents[1]
+        self.assertEqual(
+            (root / "sdks/python/LICENSE").read_bytes(), (root / "LICENSE").read_bytes()
+        )
+        self.assertTrue((root / "sdks/python/README.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

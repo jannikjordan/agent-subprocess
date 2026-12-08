@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
+from _repository import HELP_DIR
 from agent_subprocess._process import run_child
 from agent_subprocess import _process
 from agent_subprocess import Client, Prompt, RunRequest
@@ -38,7 +39,6 @@ emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Read
       'usage': {'output_tokens': 2, 'internal': 42}})
 """
 
-HELP_DIR = Path(__file__).resolve().parents[1] / "protocol" / "conformance" / "help"
 CLI_VERSIONS = {"codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)"}
 WORKSPACE_POLICY = "agent_subprocess._providers._WORKSPACE_READ_SUPPORTED"
 PROCESS_FIXTURE = Path(__file__).with_name("_process_fixture.py").resolve()

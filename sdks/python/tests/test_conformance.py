@@ -19,10 +19,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
+from _repository import CASES, REPOSITORY
 from agent_subprocess import Client, Prompt, RunRequest, _client, _discovery
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
 DEFAULT_RUN_DEADLINE = 10
 DEFAULT_INVENTORY_DEADLINE = 15

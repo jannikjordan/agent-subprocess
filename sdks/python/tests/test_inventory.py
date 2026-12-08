@@ -4,9 +4,9 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from _repository import HELP_DIR
 from agent_subprocess import Client, ProviderInfo, RateLimitWindow
 
-HELP_DIR = Path(__file__).resolve().parents[1] / "protocol" / "conformance" / "help"
 CODEX_VERSION = "codex-cli 0.171.0"
 CLAUDE_VERSION = "2.1.330 (Claude Code)"
 CODEX_PAID = {

@@ -32,7 +32,7 @@ Use these commands on macOS or Linux.
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install .
+python -m pip install ./sdks/python
 ```
 
 The [full runner](analyze.py) can wait for the answer or print updates as
@@ -47,7 +47,7 @@ In Windows PowerShell, use the virtual environment's Python directly.
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\python.exe -m pip install .\sdks\python
 .\.venv\Scripts\python.exe examples/analysis_job/minimal.py
 .\.venv\Scripts\python.exe examples/analysis_job/analyze.py run --provider codex
 .\.venv\Scripts\python.exe examples/analysis_job/analyze.py stream --provider claude
