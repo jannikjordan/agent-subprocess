@@ -405,7 +405,7 @@ No fake can catch every early write. Three records make one visible (a fourth, `
   weigh against the `read` records, not proof alone. An SDK runner must
   record its own first stdin write against receipt of the complete `hello`.
 - `write_failed` records the first stdout step whose pipe refused the
-  output, with the error `kind` (`BrokenPipe` once the SDK closed its read
+  output, with the `error_kind` (`BrokenPipe` once the SDK closed its read
   end), so a late reply nobody reads is visible.
 - `seq` numbers the records in the order they were appended to the file; it
   says nothing about when bytes crossed the pipe. Each stdout-writing step

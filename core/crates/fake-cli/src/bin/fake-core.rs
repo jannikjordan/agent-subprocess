@@ -400,7 +400,7 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
         }
         if let (Some(key), Some(kind), false) = (key, stdout_failure(), failure_recorded) {
             failure_recorded = true;
-            shared.record("write_failed", json!({ "step": key, "kind": format!("{kind:?}") }))?;
+            shared.record("write_failed", json!({ "step": key, "error_kind": format!("{kind:?}") }))?;
         }
         if let Some(code) = outcome {
             return Ok(code);
