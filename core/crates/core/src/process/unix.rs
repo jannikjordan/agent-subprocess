@@ -1266,7 +1266,7 @@ mod tests {
     /// make spawn refuse, so a scan that swallowed its failure would pass.
     #[cfg(target_os = "linux")]
     fn table_with_bad_entry(name: &str, bad: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("core-proc-{name}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("core-spawn-{name}-{}", std::process::id()));
         let entry = |pid: &str, line: &str| {
             std::fs::create_dir_all(root.join(pid)).unwrap();
             std::fs::write(root.join(pid).join("stat"), line).unwrap();
