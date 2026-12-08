@@ -34,21 +34,11 @@ class ReleaseTest(unittest.TestCase):
         self.output = root / "output"
         self.assets = root / "assets"
         self.assets.mkdir()
-        sums = ""
-        for name in ("agent_subprocess-0.2.1.tar.gz", "agent-subprocess-core-0.2.1-x"):
-            data = name.encode()
-            (self.assets / name).write_bytes(data)
-            sums += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
-        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
-        self.asset_files = tuple(
-            str(self.assets / name)
-            for name in (
-                "agent-subprocess-core-0.2.1-x",
-                "agent_subprocess-0.2.1.tar.gz",
-                "SHA256SUMS",
-            )
-        )
-        self.attached = ""
+        self.names = sorted(release.asset_names("0.2.1"))
+        for name in self.names:
+            (self.assets / name).write_bytes(name.encode())
+        self.write_sums(self.names)
+        self.sdist = self.assets / "agent_subprocess-0.2.1.tar.gz"
         self.event = {
             "ref": "refs/heads/main",
             "created": False,
@@ -75,10 +65,69 @@ class ReleaseTest(unittest.TestCase):
         }
         self.git = self.enterContext(patch.object(release, "git", self.read_git))
         self.target = None
-        self.existing_release = ""
+        # The fake repository: its releases and their assets by name.
+        self.releases = []
+        self.attached = {}
+        self.upload_limit = None
         self.github = self.enterContext(
             patch.object(release, "github", side_effect=self.gh)
         )
+
+    def write_sums(self, names):
+        sums = "".join(
+            f"{hashlib.sha256((self.assets / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in names
+        )
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+
+    def attach(self, name, data=None, state="uploaded"):
+        """Put an asset on the fake release, by default the local bytes."""
+        if data is None:
+            data = (self.assets / name).read_bytes()
+        self.attached[name] = {
+            "id": len(self.attached) + 100,
+            "name": name,
+            "state": state,
+            "digest": None
+            if state != "uploaded"
+            else "sha256:" + hashlib.sha256(data).hexdigest(),
+        }
+
+    def existing(self, draft, **changes):
+        """Add a release as the workflow would have left it."""
+        self.target = {"type": "commit", "sha": AFTER}
+        entry = {
+            "id": 7,
+            "draft": draft,
+            "name": TAG,
+            "body": NOTES,
+            "author": "github-actions[bot]",
+            **changes,
+        }
+        self.releases.append(entry)
+        return entry
+
+    def publish(self):
+        release.prepare(self.plan, self.output)
+        with redirect_stdout(io.StringIO()):
+            release.publish(self.plan, self.assets)
+
+    def commands(self):
+        """The writing GitHub calls, in order."""
+        found = []
+        for args, _ in self.github.call_args_list:
+            if args[:2] == ("release", "upload"):
+                found.append("upload")
+            elif args[:2] == ("api", "--method"):
+                found.append(f"{args[2]} {args[3].removeprefix(f'repos/{REPO}/')}")
+        return found
+
+    def assert_complete_and_public(self):
+        self.assertEqual([entry["draft"] for entry in self.releases], [False])
+        self.assertEqual(set(self.attached), {*self.names, "SHA256SUMS"})
+        for name, asset in self.attached.items():
+            data = (self.assets / name).read_bytes()
+            self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
 
     def save_event(self):
         self.event_path.write_text(json.dumps(self.event), encoding="utf-8")
@@ -102,40 +151,41 @@ class ReleaseTest(unittest.TestCase):
         if args == ("api", f"repos/{REPO}/git/tags/{BEFORE}"):
             return json.dumps({"object": {"type": "commit", "sha": AFTER}})
         if args[:3] == ("api", f"repos/{REPO}/releases?per_page=100", "--paginate"):
-            self.assertEqual(args[3], "--jq")
             self.assertIn(f'.tag_name == "{TAG}"', args[4])
-            return self.existing_release
+            return "\n".join(map(json.dumps, self.releases))
         if args[:5] == ("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f"):
             self.assertEqual(args[5:], (f"ref=refs/tags/{TAG}", "-f", f"sha={AFTER}"))
             self.assertIsNone(self.target)
             self.target = {"type": "commit", "sha": AFTER}
             return ""
-        if args[:2] == ("release", "create"):
+        if args[:4] == ("api", "--method", "POST", f"repos/{REPO}/releases"):
+            fields = json.loads(stdin)
             self.assertEqual(
-                args[2:],
-                (
-                    TAG,
-                    "--repo",
-                    REPO,
-                    "--verify-tag",
-                    "--title",
-                    TAG,
-                    "--notes-file",
-                    "-",
-                    *self.asset_files,
-                ),
+                fields,
+                {"tag_name": TAG, "name": TAG, "body": NOTES, "draft": True},
             )
-            self.assertEqual(stdin, NOTES)
             self.assertEqual(self.target["sha"], AFTER)
-            return "https://example.com/release"
-        if args[:2] == ("release", "view"):
-            self.assertEqual(
-                args[2:],
-                (TAG, "--repo", REPO, "--json", "assets", "--jq", ".assets[].name"),
-            )
-            return self.attached
-        if args[:2] == ("release", "upload"):
-            self.assertEqual(args[2:4], (TAG, "--repo"))
+            return json.dumps(self.existing(draft=True))
+        if args[:4] == ("api", "--method", "PATCH", f"repos/{REPO}/releases/7"):
+            self.assertEqual(json.loads(stdin), {"tag_name": TAG, "draft": False})
+            self.releases[0]["draft"] = False
+            return json.dumps({"html_url": "https://example.com/release"})
+        if args[:3] == ("api", "--method", "DELETE"):
+            asset_id = int(args[3].removeprefix(f"repos/{REPO}/releases/assets/"))
+            (name,) = [n for n, a in self.attached.items() if a["id"] == asset_id]
+            del self.attached[name]
+            return ""
+        if args[:2] == ("api", f"repos/{REPO}/releases/7/assets?per_page=100"):
+            return "\n".join(map(json.dumps, self.attached.values()))
+        if args[:5] == ("release", "upload", TAG, "--repo", REPO):
+            for index, path in enumerate(map(Path, args[5:])):
+                self.assertNotIn(path.name, self.attached, "assets are never replaced")
+                if index == self.upload_limit:
+                    # The runner dies mid-upload and leaves an empty asset.
+                    self.upload_limit = None
+                    self.attach(path.name, state="starter")
+                    raise subprocess.CalledProcessError(1, ["gh", *args])
+                self.attach(path.name)
             return ""
         self.fail(f"Unexpected GitHub command: {args}")
 
@@ -221,55 +271,101 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse(self.plan.exists())
         self.github.assert_not_called()
 
-    def test_publish_creates_the_tag_then_the_source_release(self):
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets)
-        kind = [args[0][:2] for args in self.github.call_args_list]
+    def test_publish_uploads_to_a_draft_before_it_goes_public(self):
+        self.publish()
         self.assertEqual(
-            kind,
-            [
-                ("api", f"repos/{REPO}/git/matching-refs/tags/{TAG}"),
-                ("api", f"repos/{REPO}/releases?per_page=100"),
-                ("api", "--method"),
-                ("api", f"repos/{REPO}/git/matching-refs/tags/{TAG}"),
-                ("release", "create"),
-            ],
+            self.commands(),
+            ["POST git/refs", "POST releases", "upload", "PATCH releases/7"],
         )
+        self.assert_complete_and_public()
 
     def test_publish_reuses_a_matching_tag(self):
         self.target = {"type": "commit", "sha": AFTER}
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets)
-        self.assertEqual(self.github.call_args.args[:2], ("release", "create"))
-        self.assertEqual(self.github.call_count, 4)
-
-    def test_published_release_with_matching_annotated_tag_is_a_no_op(self):
-        self.target = {"type": "tag", "sha": BEFORE}
-        self.existing_release = "published"
-        self.attached = "\n".join(Path(name).name for name in self.asset_files)
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets)
-        self.assertEqual(self.github.call_count, 4)
+        self.publish()
         self.assertEqual(
-            self.github.call_args_list[1],
-            call("api", f"repos/{REPO}/git/tags/{BEFORE}"),
+            self.commands(), ["POST releases", "upload", "PATCH releases/7"]
         )
 
-    def test_publish_rejects_conflicting_tags_and_drafts(self):
-        release.prepare(self.plan, self.output)
+    def test_complete_published_release_with_annotated_tag_is_a_no_op(self):
+        self.existing(draft=False)
+        self.target = {"type": "tag", "sha": BEFORE}
+        for name in (*self.names, "SHA256SUMS"):
+            self.attach(name)
+        self.publish()
+        self.assertEqual(self.commands(), [])
+        self.assertIn(
+            call("api", f"repos/{REPO}/git/tags/{BEFORE}"), self.github.call_args_list
+        )
+
+    def test_publish_rejects_conflicting_and_foreign_releases(self):
         self.target = {"type": "commit", "sha": BEFORE}
         with self.assertRaisesRegex(ValueError, "different commit"):
-            release.publish(self.plan, self.assets)
-        self.assertEqual(self.github.call_count, 1)
+            self.publish()
+        for changes in (
+            {"author": "someone"},
+            {"name": "other"},
+            {"body": "Other notes"},
+        ):
+            with self.subTest(changes=changes):
+                self.releases.clear()
+                self.existing(draft=True, **changes)
+                with self.assertRaisesRegex(ValueError, "not created by this workflow"):
+                    self.publish()
+        self.releases.clear()
+        self.existing(draft=True)
+        self.existing(draft=True)
+        with self.assertRaisesRegex(ValueError, "Several releases"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_interrupted_upload_is_resumed_from_its_draft(self):
+        self.upload_limit = 3
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual([entry["draft"] for entry in self.releases], [True])
+        self.assertEqual(len(self.attached), 4)
         self.github.reset_mock()
-        self.target = None
-        self.existing_release = "draft"
-        with self.assertRaisesRegex(ValueError, "draft"):
-            release.publish(self.plan, self.assets)
-        self.assertEqual(self.github.call_count, 2)
+        self.publish()
+        unfinished = [c for c in self.commands() if c.startswith("DELETE")]
+        self.assertEqual(len(unfinished), 1)
+        self.assertEqual(self.commands()[1:], ["upload", "PATCH releases/7"])
+        self.assert_complete_and_public()
+
+    def test_conflicting_bytes_stop_before_any_write(self):
+        for draft in (True, False):
+            with self.subTest(draft=draft):
+                self.releases.clear()
+                self.attached.clear()
+                self.existing(draft=draft)
+                self.attach(self.names[0])
+                self.attach("SHA256SUMS", data=b"sums of another build")
+                with self.assertRaisesRegex(ValueError, "differs from this build"):
+                    self.publish()
+        self.attached.clear()
+        self.attach("stray.whl", data=b"stray")
+        with self.assertRaisesRegex(ValueError, "unexpected asset"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_published_release_with_an_unfinished_upload_is_left_alone(self):
+        self.existing(draft=False)
+        self.attach(self.names[0], state="starter")
+        with self.assertRaisesRegex(ValueError, "unfinished uploads"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_release_stays_a_draft_when_the_remote_set_is_incomplete(self):
+        fake = self.gh
+
+        def lose_uploads(*args, stdin=None):
+            if args[:2] == ("release", "upload"):
+                return ""
+            return fake(*args, stdin=stdin)
+
+        self.github.side_effect = lose_uploads
+        with self.assertRaisesRegex(ValueError, "still incomplete"):
+            self.publish()
+        self.assertNotIn("PATCH releases/7", self.commands())
 
     def test_publish_rejects_a_changed_plan_and_dry_run_uses_no_credentials(self):
         release.prepare(self.plan, self.output)
@@ -284,24 +380,29 @@ class ReleaseTest(unittest.TestCase):
         self.github.assert_not_called()
 
     def test_rerun_uploads_only_the_missing_assets(self):
-        self.target = {"type": "commit", "sha": AFTER}
-        self.existing_release = "published"
-        self.attached = "SHA256SUMS"
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets)
-        self.assertEqual(
-            self.github.call_args,
-            call("release", "upload", TAG, "--repo", REPO, *self.asset_files[:2]),
-        )
+        self.existing(draft=False)
+        self.attach("SHA256SUMS")
+        self.publish()
+        self.assertEqual(self.commands(), ["upload"])
+        self.assert_complete_and_public()
 
     def test_assets_must_match_their_checksums(self):
         release.prepare(self.plan, self.output)
-        (self.assets / "agent_subprocess-0.2.1.tar.gz").write_bytes(b"changed")
+        self.sdist.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "does not match"):
             release.publish(self.plan, self.assets)
         (self.assets / "extra.whl").write_bytes(b"extra")
-        with self.assertRaisesRegex(ValueError, "exactly the release assets"):
+        with self.assertRaisesRegex(ValueError, "release set"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_a_consistent_but_incomplete_asset_set_is_rejected(self):
+        release.prepare(self.plan, self.output)
+        for name in self.names:
+            if name != self.sdist.name:
+                (self.assets / name).unlink()
+        self.write_sums([self.sdist.name])
+        with self.assertRaisesRegex(ValueError, "release set"):
             release.publish(self.plan, self.assets)
         self.github.assert_not_called()
 

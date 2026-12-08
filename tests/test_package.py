@@ -1,12 +1,15 @@
 import base64
 import hashlib
 import importlib.util
+import io
 import stat
 import struct
+import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
@@ -117,6 +120,27 @@ class PackageTest(unittest.TestCase):
                 expected = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
                 self.assertEqual(digest, "sha256=" + expected.rstrip(b"=").decode())
                 self.assertEqual(int(size), len(data))
+
+    def test_relative_output_paths_survive_the_build_directory(self):
+        with patch.object(package.subprocess, "check_output", return_value="x.tar.gz\n") as run:
+            built = package.setuptools_build("build_sdist", Path("dist"))
+        out = Path("dist").resolve()
+        self.assertEqual(run.call_args.args[0][-1], str(out))
+        self.assertEqual(built, out / "x.tar.gz")
+
+    def test_check_sdist_rejects_repository_tests(self):
+        sdist = self.root / "agent_subprocess-0.3.0.tar.gz"
+        with tarfile.open(sdist, "w:gz") as archive:
+            info = tarfile.TarInfo("agent_subprocess-0.3.0/tests/test_x.py")
+            archive.addfile(info, io.BytesIO(b""))
+        with self.assertRaisesRegex(ValueError, "tests/test_x.py"):
+            package.check_sdist(sdist)
+
+    def test_release_set_is_six_cores_six_wheels_and_the_sdist(self):
+        names = package.asset_names("1.2.3")
+        self.assertEqual(len(names), 13)
+        self.assertEqual(sum(name.endswith(".whl") for name in names), 6)
+        self.assertEqual(sum(name.startswith(package.CORE) for name in names), 6)
 
     def test_windows_targets_bundle_an_exe(self):
         spec = package.TARGETS["aarch64-pc-windows-msvc"]

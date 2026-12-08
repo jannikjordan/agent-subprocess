@@ -23,7 +23,9 @@
   the core at `agent_subprocess/_core/`; the runtime stays pure Python and
   does not use it yet. Smoke tests install each wheel on a clean runner of
   its platform and run the conformance cases against the bundled core.
-  Releases attach the wheels, the sdist, the cores and `SHA256SUMS`. A
+  Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
+  become public only after every uploaded file matches by SHA-256. The
+  sdist leaves out the repository tests. A
   manual run of the release workflow is a dry run.
 
 ### Fixed

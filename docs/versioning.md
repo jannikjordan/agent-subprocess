@@ -38,6 +38,13 @@ python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
 The Linux core is a static musl executable, so one wheel serves glibc and
 musl hosts. Each release also attaches the sdist, which has no core, and the
 bare core executables as `agent-subprocess-core-X.Y.Z-<rust target>[.exe]`.
+A downloaded bare core has no executable bit on macOS and Linux; set it after
+checking the file against `SHA256SUMS`:
+
+```sh
+chmod +x agent-subprocess-core-X.Y.Z-aarch64-apple-darwin
+```
+
 The binaries carry no developer signature (see the
 [architecture plan](architecture.md#trust-boundary)). On macOS, Gatekeeper can
 block a core that carries the quarantine attribute; check with
@@ -79,14 +86,43 @@ prompts out of issues.
   publishes that version's changelog entry with the assets in GitHub
   Releases.
 - The core version in `core/crates/core/Cargo.toml` must equal the package
-  version; the wheel build stops otherwise.
-- Each version publishes once. If publishing fails, inspect the run and
-  rerun it on the same commit. The job can reuse a tag at that commit from
-  a partial run and uploads only the assets a published release lacks. It
-  stops if the tag points elsewhere or a draft release exists for the tag.
+  version; the wheel build stops otherwise. Update `core/Cargo.lock` in the
+  same change (`cargo update --manifest-path core/Cargo.toml --workspace`),
+  because CI builds with `--locked`.
+- Each version publishes once. `scripts/release.py` uploads the assets to a
+  draft release and publishes it only when every remote asset matches the
+  verified bundle by SHA-256. A published asset is never replaced.
 - Run **Publish release** manually on any branch to rehearse a release: it
   builds and checks every asset and prints what it would publish, without
   credentials to write. Only a push to `main` publishes.
+
+## Recover a failed release
+
+Use **Re-run failed jobs** on the failed run. It publishes the same
+`release-assets` artifact, so the bytes match what is already uploaded. The
+job reuses the tag at that commit and resumes the draft that the workflow
+created: it replaces empty assets left by an interrupted upload and uploads
+the missing ones.
+
+**Re-run all jobs** also works while nothing is uploaded. It builds new
+binaries, which can differ from the uploaded ones. The job then stops with
+"differs from this build" and changes nothing.
+
+When the job stops on a draft (different bytes, an unexpected asset, a draft
+it did not create or several releases for the tag), delete the draft and
+rerun. Deleting a draft keeps the tag. Never move or delete the tag.
+
+```sh
+gh api repos/jannikjordan/agent-subprocess/releases --jq '.[] | [.id, .draft, .tag_name, .author.login] | @tsv'
+```
+
+```sh
+gh api --method DELETE repos/jannikjordan/agent-subprocess/releases/<draft id>
+```
+
+A published release that the job rejects stays as it is. Fix forward with a
+new patch version. Do the same after GitHub's 30 day rerun window, which is
+also how long the build artifacts are kept; delete a leftover draft first.
 
 ## Release assets
 
@@ -101,14 +137,31 @@ requests into `main`, on manual dispatch and from **Publish release**:
 2. Build the sdist with the pinned setuptools in
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).
+   The sdist holds no repository tests (`MANIFEST.in`), and
+   `scripts/package.py check-sdist` installs it into a fresh venv.
 3. On a clean runner of each OS and architecture, remove the preinstalled
    Rust toolchain, install the matching wheel from the built files into a
    fresh venv and run `scripts/package.py smoke`: the library and example
-   suites, then the conformance cases against the installed core.
+   suites, then the conformance cases against the installed core. The Linux
+   jobs also install the wheel and launch the core in a glibc 2.17
+   (`manylinux2014`) and an Alpine (musl) container.
 
 **Publish release** collects the six cores, six wheels and the sdist with
 `scripts/package.py assets`, writes `SHA256SUMS`, and `scripts/release.py`
-checks every asset against it before the upload.
+requires exactly that set for the version and checks every file against it
+before the upload.
+
+### Build backend advisory
+
+The pinned setuptools 84.2.1 is covered by
+[CVE-2026-145817](https://osv.dev/vulnerability/CVE-2026-145817): exclusion
+patterns can miss file names that differ in Unicode normalization. It lists
+every release up to 84.2.1, and no later release existed on 2026-12-08. It
+does not apply to this build: `pyproject.toml` sets no `exclude` or
+`exclude-package-data` patterns, and the one `MANIFEST.in` rule and all
+package file names are ASCII. Bump the pin in `pyproject.toml` and
+`scripts/build-requirements.txt` once a fixed release exists, and check this
+again before adding an exclusion pattern.
 
 | Target | Runner |
 | --- | --- |

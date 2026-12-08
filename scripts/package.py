@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -10,8 +11,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
+import venv
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +84,28 @@ def target(triple: str) -> Target:
 def sha256(path: Path) -> str:
     """Hex SHA-256 of a file."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def core_asset(version: str, spec: Target) -> str:
+    """Release asset name of one target's bare core."""
+    return f"{CORE}-{version}-{spec.triple}{spec.suffix}"
+
+
+def wheel_name(version: str, spec: Target) -> str:
+    """File name of one target's platform wheel."""
+    return f"{DISTRIBUTION}-{version}-py3-none-{'.'.join(spec.platforms)}.whl"
+
+
+def sdist_name(version: str) -> str:
+    """File name of the source distribution."""
+    return f"{DISTRIBUTION}-{version}.tar.gz"
+
+
+def asset_names(version: str) -> set[str]:
+    """Every file a release of `version` lists in SHA256SUMS."""
+    return {sdist_name(version)}.union(
+        *({core_asset(version, spec), wheel_name(version, spec)} for spec in TARGETS.values())
+    )
 
 
 def project_version() -> str:
@@ -193,6 +218,8 @@ def record_hash(data: bytes) -> str:
 
 def setuptools_build(hook: str, out: Path) -> Path:
     """Run one setuptools PEP 517 hook from the checkout and return its output."""
+    # The hook runs from the checkout, so a relative path would move with it.
+    out = out.resolve()
     script = f"import sys, setuptools.build_meta as b; print(b.{hook}(sys.argv[1]))"
     name = subprocess.check_output(
         [sys.executable, "-c", script, str(out)], cwd=ROOT, encoding="utf-8"
@@ -203,7 +230,7 @@ def setuptools_build(hook: str, out: Path) -> Path:
 def platform_wheel(pure: Path, spec: Target, core: Path, out: Path) -> Path:
     """Repack the pure wheel with the core and the target's platform tags."""
     name, version, *_ = pure.name.split("-")
-    wheel = out / f"{name}-{version}-py3-none-{'.'.join(spec.platforms)}.whl"
+    wheel = out / wheel_name(version, spec)
     info = f"{name}-{version}.dist-info"
     member = f"{DISTRIBUTION}/_core/{spec.executable(CORE)}"
     records = []
@@ -268,29 +295,46 @@ def assets(cores: Path, python: Path, out: Path) -> None:
     """Collect every release asset in `out` and write SHA256SUMS."""
     version = project_version()
     out.mkdir(parents=True, exist_ok=True)
-    collected = []
     for spec in TARGETS.values():
         core = cores / f"core-{spec.triple}" / spec.executable(CORE)
         check_core(spec.triple, core)
-        name = f"{CORE}-{version}-{spec.triple}{spec.suffix}"
-        shutil.copyfile(core, out / name)
-        collected.append(name)
-        wheel = f"{DISTRIBUTION}-{version}-py3-none-{'.'.join(spec.platforms)}.whl"
+        shutil.copyfile(core, out / core_asset(version, spec))
+        wheel = wheel_name(version, spec)
         shutil.copyfile(python / wheel, out / wheel)
-        collected.append(wheel)
-    sdist = f"{DISTRIBUTION}-{version}.tar.gz"
+    sdist = sdist_name(version)
     shutil.copyfile(python / sdist, out / sdist)
-    collected.append(sdist)
-    sums = "".join(f"{sha256(out / name)}  {name}\n" for name in sorted(collected))
+    names = sorted(asset_names(version))
+    sums = "".join(f"{sha256(out / name)}  {name}\n" for name in names)
     (out / "SHA256SUMS").write_text(sums, "utf-8")
     print(sums, end="")
 
 
-# ---- Smoke test ------------------------------------------------------------
+# ---- Install checks --------------------------------------------------------
 
 
-def smoke(harness: Path) -> None:
-    """Check an installed platform wheel on this host without Rust."""
+def check_sdist(sdist: Path) -> None:
+    """Install the built sdist into a fresh venv with the pinned backend."""
+    with tarfile.open(sdist) as archive:
+        members = [name.partition("/")[2] for name in archive.getnames()]
+    unwanted = [name for name in members if name.startswith("tests/") or "/_core/" in name]
+    if unwanted:
+        raise ValueError(f"The sdist must not contain {unwanted[0]}.")
+    with tempfile.TemporaryDirectory() as temporary:
+        venv.create(temporary, with_pip=True)
+        python = Path(temporary) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        pip = [str(python), "-m", "pip", "install"]
+        requirements = ROOT / "scripts/build-requirements.txt"
+        subprocess.run([*pip, "--require-hashes", "-r", str(requirements)], check=True)
+        subprocess.run(
+            [*pip, "--no-index", "--no-build-isolation", str(sdist.resolve())], check=True
+        )
+        probe = "import agent_subprocess; assert agent_subprocess._core_path() is None"
+        subprocess.run([str(python), "-I", "-c", probe], cwd=temporary, check=True)
+    print(f"{sdist.name} installs without a core.")
+
+
+def launch() -> Path:
+    """Start the installed wheel's core and check its hello message."""
     from agent_subprocess import _core_path
 
     core = _core_path()
@@ -298,6 +342,22 @@ def smoke(harness: Path) -> None:
         raise ValueError("The installed package bundles no core.")
     if os.name != "nt" and not os.access(core, os.X_OK):
         raise ValueError(f"{core} is not executable.")
+    process = subprocess.run([str(core)], input=b"", capture_output=True, timeout=30)
+    lines = process.stdout.splitlines()
+    hello = json.loads(lines[0]) if lines else {}
+    expected = importlib.metadata.version("agent-subprocess")
+    if hello.get("type") != "hello" or hello.get("core_version") != expected:
+        raise ValueError(f"{core} did not say hello as version {expected}: {hello}")
+    print(f"{core} launched as version {expected}.")
+    return core
+
+
+# ---- Smoke test ------------------------------------------------------------
+
+
+def smoke(harness: Path) -> None:
+    """Check an installed platform wheel on this host without Rust."""
+    core = launch()
     suffix = ".exe" if os.name == "nt" else ""
     fake, conformance = harness / f"fake-cli{suffix}", harness / f"conformance{suffix}"
     for path in (fake, conformance):
@@ -352,6 +412,9 @@ def main() -> int:
     assets_parser.add_argument("--cores", type=Path, required=True)
     assets_parser.add_argument("--python", type=Path, required=True)
     assets_parser.add_argument("--out", type=Path, required=True)
+    sdist_parser = commands.add_parser("check-sdist", help="install the built sdist")
+    sdist_parser.add_argument("sdist", type=Path)
+    commands.add_parser("launch", help="start the installed wheel's core")
     smoke_parser = commands.add_parser("smoke", help="test an installed wheel")
     smoke_parser.add_argument("--harness", type=Path, required=True)
     args = parser.parse_args()
@@ -365,6 +428,10 @@ def main() -> int:
             wheels(args.cores, args.out)
         elif args.command == "assets":
             assets(args.cores, args.python, args.out)
+        elif args.command == "check-sdist":
+            check_sdist(args.sdist)
+        elif args.command == "launch":
+            launch()
         else:
             smoke(args.harness)
     except (OSError, KeyError, ValueError, struct.error) as error:

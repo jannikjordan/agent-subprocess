@@ -67,7 +67,9 @@ jobs:
           name: core-${{ matrix.target }}
           path: ${{ runner.temp }}/core-${{ matrix.target }}
           if-no-files-found: error
-          retention-days: 14
+          # A rerun replaces its own artifact; 30 days is the rerun window.
+          overwrite: true
+          retention-days: 30
 
   python:
     name: Python wheels and sdist
@@ -96,12 +98,16 @@ jobs:
         run: >-
           "$RUNNER_TEMP/build/bin/python" scripts/package.py wheels
           --cores "$RUNNER_TEMP/cores" --out "$RUNNER_TEMP/python"
+      - name: Install the built sdist into a fresh venv
+        run: python scripts/package.py check-sdist "$RUNNER_TEMP"/python/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist
           path: ${{ runner.temp }}/python
           if-no-files-found: error
-          retention-days: 14
+          # A rerun replaces its own artifact; 30 days is the rerun window.
+          overwrite: true
+          retention-days: 30
 
   smoke:
     name: Smoke (${{ matrix.target }})
@@ -114,8 +120,13 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, runner: macos-15 }
           - { target: x86_64-apple-darwin, runner: macos-15-intel }
-          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          # glibc: the manylinux_2_17 floor of the wheel tags. musl: Alpine.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            glibc: quay.io/pypa/manylinux2014_x86_64@sha256:d9425b1e220438b3cb3b79499c0500945e0c0964b49f005494f6719a8f83bc3c
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            glibc: quay.io/pypa/manylinux2014_aarch64@sha256:400d22edcc9d5d35458ad55e37e25ec8a81943923b4b94ff6021d51a61d641a9
           - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
           - { target: aarch64-pc-windows-msvc, runner: windows-11-arm }
     defaults:
@@ -123,6 +134,7 @@ jobs:
         shell: bash
     env:
       DO_NOT_TRACK: '1'
+      MUSL_IMAGE: python:3.11-alpine@sha256:019a014b421ac83340fa82a33ca6b609f6d57c0d516fbc0bc172d9fbf125740c
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,7 +157,7 @@ jobs:
           rm -rf "$HOME/.cargo" "$HOME/.rustup"
           # Images can also carry Rust elsewhere, e.g. Homebrew's rustup on macOS.
           for tool in cargo rustc rustup; do
-            for attempt in 1 2 3 4 5; do
+            for _ in 1 2 3 4 5; do
               hash -r
               found=$(command -v "$tool") || break
               echo "Removing $found"
@@ -166,3 +178,21 @@ jobs:
             --find-links "$RUNNER_TEMP/python" agent-subprocess
       - name: Run the test suites and the bundled core's conformance cases
         run: '"$VENV_PYTHON" scripts/package.py smoke --harness "$RUNNER_TEMP/harness"'
+      - name: Install and launch on the glibc floor and on musl
+        if: runner.os == 'Linux'
+        env:
+          GLIBC_IMAGE: ${{ matrix.glibc }}
+        run: |
+          check() {
+            docker run --rm -e DO_NOT_TRACK=1 -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/python:/dist:ro" \
+              "$1" sh -ec '
+                ldd --version 2>&1 | head -n 2
+                "$0" -m venv /tmp/venv
+                /tmp/venv/bin/pip install --no-index --only-binary :all: \
+                  --find-links /dist agent-subprocess
+                /tmp/venv/bin/python /src/scripts/package.py launch
+              ' "$2"
+          }
+          check "$GLIBC_IMAGE" /opt/python/cp311-cp311/bin/python
+          check "$MUSL_IMAGE" python

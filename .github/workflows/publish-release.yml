@@ -17,8 +17,6 @@ concurrency:
 env:
   DO_NOT_TRACK: '1'
   GH_PROMPT_DISABLED: '1'
-  # Only manual runs pass --dry-run; the scripts refuse to publish from them.
-  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
 
 jobs:
   plan:
@@ -41,7 +39,11 @@ jobs:
           python-version: '3.11'
       - name: Select version and release notes
         id: metadata
-        run: python scripts/release.py prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT" $DRY_RUN
+        run: |
+          args=(prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT")
+          # Only manual runs pass --dry-run; the script refuses to publish from them.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then args+=(--dry-run); fi
+          python scripts/release.py "${args[@]}"
 
   build:
     needs: plan
@@ -87,6 +89,7 @@ jobs:
           name: release-assets
           path: ${{ runner.temp }}/assets
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
   publish:
