@@ -6,7 +6,7 @@ follow docs/protocol.md: the resolver (`resolve_core`), the launch
 the stdout reader (`_read`) and the decision (`decide`), which alone turns
 the recorded facts into an outcome, watchdog included. Every path, internal
 failures included, settles the operation exactly once; reaping continues in
-the background and never delays the caller.
+the background under the same watchdog and never delays the caller.
 
 Frames hold prompts and answers, so nothing here logs or raises their
 contents. Core stderr is drained and discarded.
@@ -491,11 +491,14 @@ class CoreTransport:
         self._facts.eof = True
         self.cancel()
         self._evaluate()
+        # A lifecycle cancelled before its first step never ran its cleanup.
+        self._dispose()
 
     def _abandon(self) -> None:
         """Stop serving the core: no more reads or writes, and no launch."""
         self._give_up_stdin()
         self._close_pipe(1, "stdout_closed")
+        self._facts.eof = True
         if self._launching:
             self._task.cancel()
 
@@ -734,6 +737,8 @@ class CoreTransport:
         applying after it.
         """
         decision = decide(self._facts, self._loop.time(), self._watchdog_seconds)
+        if self._cleaned.done():  # reaped and closed: nothing is left to act on
+            return decision
         if self._trace is not None:
             self._tell(decision)
         if decision.expire and not self._expired:

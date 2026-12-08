@@ -735,7 +735,11 @@ class CoreTransportTest(_CoreCase):
     async def test_an_exit_before_hello_with_stdout_held_arms_the_watchdog(self):
         run_id, core = self.scenario(
             [
-                {"spawn": {"hold_ms": 20000, "ready": "holder-ready", "release": "holder-release", "done": "holder-done"}},
+                {
+                    "spawn": {
+                        "hold_ms": 20000, "ready": "holder-ready", "release": "holder-release", "done": "holder-done"
+                    }
+                },
                 {"wait_for_file": "holder-ready"},
             ]
         )
@@ -837,7 +841,12 @@ class CoreTransportTest(_CoreCase):
 
     async def test_a_cancel_after_the_watchdog_ran_out_writes_nothing(self):
         run_id, core = self.scenario(
-            [HELLO, {"read_stdin": {"lines": 1}}, {"touch": "requested"}, {"wait_for_file": "release", "timeout_ms": 20000}]
+            [
+                HELLO,
+                {"read_stdin": {"lines": 1}},
+                {"touch": "requested"},
+                {"wait_for_file": "release", "timeout_ms": 20000},
+            ]
         )
         trace = RunnerTrace(self.root, {})
         transport = self.start(
@@ -916,6 +925,7 @@ class CoreTransportTest(_CoreCase):
         finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual(finished.result.error.code, "cancelled")
         self.assertIsNone(transport._process, "a core was started")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
 
     async def test_a_lifecycle_cancelled_before_hello_kills_and_reaps_the_core(self):
         # The fake ignores stdin EOF, so only the kill can end it.

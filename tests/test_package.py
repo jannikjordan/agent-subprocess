@@ -2,6 +2,7 @@ import base64
 import hashlib
 import importlib.util
 import io
+import json
 import stat
 import struct
 import subprocess
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -148,6 +150,44 @@ class PackageTest(unittest.TestCase):
         for name in package.asset_names("1.2.3"):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
+
+    def test_staged_test_binaries_never_reach_the_release_assets(self):
+        # Each staged directory holds the core next to fake-cli, fake-core and
+        # the harness, as `stage` leaves it for the smoke job.
+        headers = {
+            "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
+            "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
+            "x86_64-unknown-linux-musl": elf(62, interpreter=False),
+            "aarch64-unknown-linux-musl": elf(183, interpreter=False),
+            "x86_64-pc-windows-msvc": pe(0x8664),
+            "aarch64-pc-windows-msvc": pe(0xAA64),
+        }
+        cores, python, out = self.root / "cores", self.root / "python", self.root / "assets"
+        python.mkdir()
+        for triple, header in headers.items():
+            spec = package.TARGETS[triple]
+            release = self.root / "release" / triple
+            release.mkdir(parents=True)
+            for name in (package.CORE, "fake-cli", "fake-core"):
+                (release / spec.executable(name)).write_bytes(header + name.encode())
+            harness = self.write(f"conformance-{triple}", b"harness")
+            messages = self.write(f"messages-{triple}.json", json.dumps({
+                "reason": "compiler-artifact", "target": {"name": "conformance"},
+                "profile": {"test": True}, "executable": str(harness),
+            }).encode())  # fmt: skip
+            with redirect_stdout(io.StringIO()):
+                package.stage(triple, release, messages, cores / f"core-{triple}")
+            self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
+            (python / package.wheel_name("1.2.3", spec)).write_bytes(b"wheel")
+        (python / package.sdist_name("1.2.3")).write_bytes(b"sdist")
+        with patch.object(package, "project_version", return_value="1.2.3"), redirect_stdout(io.StringIO()):
+            package.assets(cores, python, out)
+        shipped = {path.name for path in out.iterdir()}
+        self.assertEqual(shipped, package.asset_names("1.2.3") | {"SHA256SUMS"})
+        for path in out.iterdir():
+            data = path.read_bytes()
+            self.assertNotIn(b"fake-c", data, path.name)
+            self.assertNotIn(b"harness", data, path.name)
 
     def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
         hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'

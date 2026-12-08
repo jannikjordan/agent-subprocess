@@ -52,3 +52,9 @@ jobs:
       - run: python -m unittest discover -s sdks/python/tests -v
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s examples/analysis_job -v
+
+  # The release pipeline itself: release cores, wheels and the packaged
+  # smoke on every target, without uploading a release.
+  artifacts:
+    name: Build artifacts
+    uses: ./.github/workflows/build-artifacts.yml

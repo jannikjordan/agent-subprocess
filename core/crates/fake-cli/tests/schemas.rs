@@ -571,8 +571,14 @@ fn the_late_reply_and_partial_request_cases_bound_their_settlement() {
         .filter(|step| step.get("emit").is_none())
         .collect();
     assert_eq!(steps.len(), 4, "{steps:?}");
-    assert!(steps[0]["read_stdin"]["bytes"].as_u64().unwrap() > 0, "no prefix read");
-    assert_eq!(steps[1]["touch"], control["cancel"]["after_file"], "readiness");
+    assert!(
+        steps[0]["read_stdin"]["bytes"].as_u64().unwrap() > 0,
+        "no prefix read"
+    );
+    assert_eq!(
+        steps[1]["touch"], control["cancel"]["after_file"],
+        "readiness"
+    );
     assert_eq!(
         steps[2]["wait_for_file"], control["touch_on_sdk_abort"],
         "the pause waits for the abort"

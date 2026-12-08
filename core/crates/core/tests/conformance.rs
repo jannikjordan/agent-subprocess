@@ -11,7 +11,9 @@
 //! debug core's hooks to confine discovery. A core is hook-free when
 //! `AGENT_SUBPROCESS_RELEASE_CORE` names it, or when cargo built it without
 //! debug assertions (`cargo test --release`). The skipped set must equal the
-//! rule's set (`needs_debug_core`), whichever way the core was chosen.
+//! rule's set (`needs_debug_core`), whichever way the core was chosen. The
+//! run logs that set and can record it or compare it with a recorded one
+//! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
 
 mod common;
 
@@ -38,6 +40,10 @@ const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
 const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+/// A file that receives the release skip set, one case name a line.
+const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
+/// A file with a recorded release skip set this run must match.
+const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
 
@@ -864,6 +870,28 @@ fn conformance_cases() {
         assert_eq!(
             left_out, ineligible,
             "the release core skipped other cases than its rule names"
+        );
+        compare_skip_sets(&left_out);
+    }
+}
+
+/// Log the release skip set, record it, or check it against a recorded one,
+/// so the `cargo test --release` run and the packaged smoke prove one set.
+fn compare_skip_sets(skipped: &[String]) {
+    println!(
+        "release skip set ({}): {}",
+        skipped.len(),
+        skipped.join(" ")
+    );
+    let listed: String = skipped.iter().map(|name| format!("{name}\n")).collect();
+    if let Some(path) = std::env::var_os(SKIP_RECORD) {
+        fs::write(&path, &listed).expect("record the release skip set");
+    }
+    if let Some(path) = std::env::var_os(SKIP_EXPECT) {
+        let recorded = fs::read_to_string(&path).expect("read the recorded release skip set");
+        assert_eq!(
+            listed, recorded,
+            "this release skip set differs from the recorded one"
         );
     }
 }

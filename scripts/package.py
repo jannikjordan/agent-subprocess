@@ -35,6 +35,8 @@ HOOK_MARKERS = (b"AGENT_SUBPROCESS_CORE_TEST_", b"test-hook:")
 EXECUTABLE_MODE = stat.S_IFREG | 0o755
 REGULAR_MODE = stat.S_IFREG | 0o644
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+# The release skip set that `cargo test --release` recorded next to a harness.
+RELEASE_SKIPS = "release-skips.txt"
 
 
 @dataclass(frozen=True)
@@ -370,30 +372,42 @@ def launch() -> Path:
 
 
 def smoke(harness: Path) -> None:
-    """Check an installed platform wheel on this host without Rust."""
+    """Check an installed platform wheel on this host without Rust.
+
+    Tests that need the debug core are deselected and listed by name. When
+    the harness directory holds `RELEASE_SKIPS` from `cargo test --release`,
+    the bundled core's conformance run must skip exactly those cases.
+    """
     core = launch()
     suffix = ".exe" if os.name == "nt" else ""
     fake, fake_core = harness / f"fake-cli{suffix}", harness / f"fake-core{suffix}"
     conformance = harness / f"conformance{suffix}"
     for path in (fake, fake_core, conformance):
         path.chmod(path.stat().st_mode | 0o111)
-    env = {
-        **os.environ,
-        "AGENT_SUBPROCESS_FAKE_CLI": str(fake.resolve()),
-        "AGENT_SUBPROCESS_FAKE_CORE": str(fake_core.resolve()),
-        "AGENT_SUBPROCESS_EXPECT_CORE": "1",
-    }
-    commands = (
-        [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-        [sys.executable, "-m", "unittest", "discover", "-s", "examples/analysis_job"],
-    )
-    for command in commands:
-        print("+", " ".join(command[1:]), flush=True)
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
+    with tempfile.TemporaryDirectory() as temporary:
+        deselected = Path(temporary) / "deselected"
+        env = {
+            **os.environ,
+            "AGENT_SUBPROCESS_FAKE_CLI": str(fake.resolve()),
+            "AGENT_SUBPROCESS_FAKE_CORE": str(fake_core.resolve()),
+            "AGENT_SUBPROCESS_EXPECT_CORE": "1",
+            "AGENT_SUBPROCESS_DESELECTED": str(deselected),
+        }
+        commands = (
+            [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "examples/analysis_job"],
+        )
+        for command in commands:
+            print("+", " ".join(command[1:]), flush=True)
+            subprocess.run(command, cwd=ROOT, env=env, check=True)
+        names = deselected.read_text("utf-8").split() if deselected.exists() else []
+        print(f"Deselected (needs_debug_core): {', '.join(sorted(set(names))) or 'none'}")
     print(f"+ conformance against {core}", flush=True)
     env["AGENT_SUBPROCESS_RELEASE_CORE"] = str(core)
     env["AGENT_SUBPROCESS_REPOSITORY"] = str(ROOT)
+    if (harness / RELEASE_SKIPS).is_file():
+        env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"] = str((harness / RELEASE_SKIPS).resolve())
     subprocess.run(
         [str(conformance.resolve()), "--test-threads", "1", "--show-output"],
         cwd=ROOT,
