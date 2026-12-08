@@ -158,6 +158,6 @@
   "expect": {
     "result": {"status": "succeeded", "error": null, "text": "Ready."},
     "events": {"tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]},
-    "truncation": {"live_events": 128, "markers": 1}
+    "truncation": {"live_events": 128}
   }
 }

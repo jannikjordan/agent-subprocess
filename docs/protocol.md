@@ -519,42 +519,66 @@ fake-core read:
   attempt came after the complete `hello` had been received) or `none` (no
   attempt at all). The fake core's `checkpoint` and `first_output` stay
   diagnostics.
-- `core.reaped_by_sdk` means the SDK killed and reaped the core while the
-  scenario still held it: the scenario ends in `wait_for_file` on a file the
-  runner creates after settlement (`touch_after_result`), and the runner saw
-  the process gone before that. Every spawned handshake failure checks it.
+- `core.reaped_by_sdk` means the runner observed the SDK terminate a live
+  core and reap it before the runner released the scenario. Every such
+  scenario ends in (or waits at) a `wait_for_file` barrier on a release file
+  the runner creates only after the operation settled (`touch_after_result`,
+  or `touch_on_sdk_write` where the case needs an earlier release). The
+  fake's own exit, a failed read, or the barrier timing out does not count as
+  proof. The barrier timeout (20 s) is longer than the runner's own bound for
+  such a case (10 s at most), so a core that outlives the bound fails the
+  case instead of passing by expiry. Every spawned handshake failure checks
+  it.
 - `settle` names how the operation settled: `armed_by` (what armed the
   watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`), `at` (what
   settled it: `finished`, `expiry`, or `eof_and_exit`), `core_alive` (the
   core still ran when the result returned), `stdout_closed` (the SDK had
   closed its read handle when the watchdog expired) and `once` (it settled
-  exactly once). A runner holds the processes at the barriers a scenario
-  sets and fails a case whose SDK settled at another point.
+  exactly once). `within_watchdog` means the result arrived no later than the
+  watchdog period (`watchdog_seconds` or 30 s, plus the runner's scheduling
+  slack) after the event that armed it, so a settlement that depends on a
+  drained stdin cannot hang until the test timeout. The expiry is measured from the moment the
+  SDK actually armed the watchdog, not from the process start or the run
+  request. `late_reply: refused` follows a `wait_for_file` that precedes a
+  late `finished`: after the release the core's write is either attempted
+  and fails on the closed pipe (POSIX) or the core was already terminated
+  (Windows), and the operation does not settle a second time. A runner
+  holds the processes at the barriers a scenario sets and fails a case whose
+  SDK settled at another point.
 - `transport_events` lists the event kinds the transport layer handed to
   its sink, finished included. A frame after `finished` never shows.
 - `truncation` says how many live events the public stream kept before the
-  single `stream_truncated` that immediately precedes `finished`, and
-  counts that marker over the whole stream.
+  one `stream_truncated` that immediately precedes `finished`. Exactly one
+  such marker over the whole stream is part of the check itself.
 - `sdk_frame` makes the runner validate the complete operation frame the SDK
   wrote against the message schema and check the listed fields of it.
-- `result.text_repeat` compares a result text too large to write out.
+- `result.text_repeat` compares a succeeded result's text too large to write
+  out.
 - `provider_launched: false` needs a `fake` scenario and means no fake CLI
   recorded an invocation. Every handshake failure case checks it and
   `core.stdin: untouched`.
 
 `control.cancel` cancels at the start or once the core created a file,
 `touch_after_result` creates a file once the operation settled so the core
-can act after the result, `watchdog_seconds` shortens the 30 second
-watchdog, `hold_frame_until_exit` withholds the core's stdout from
-validation until the runner observed the process exit, and `consume` is the
-one of the other cases.
+can act after the result, `touch_on_sdk_write` creates a file when the
+runner sees the SDK's first write attempt (`first`) or a complete `cancel`
+frame written (`cancel`), so a fake can wait for what it needs without
+parsing frames, `watchdog_seconds` shortens the 30 second watchdog, and
+`consume` is the one of the other cases. `hold_frame_until_exit` makes the
+runner keep draining the core's stdout and deliver `hello` and live events
+as usual, and hold only the complete terminal `finished` frame at the
+validation boundary until the SDK has observed the process exit; the runner
+then releases it and asserts that order (exit seen, then frame validated),
+so a frame is always buffered before the exit is known. A core that
+exits on a complete `cancel` frame does not depend on the SDK closing
+stdin.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,
 not an object, unterminated, with an invalid byte inside an otherwise
 valid field (so replacement decoding would accept it), at exactly 32 MiB including the line feed
 (accepted) and one byte over (rejected), and after another frame; a reply
-sent right after `hello` and a `hello` withheld until the SDK writes; a
+sent right after `hello` and a `hello` released only by an early SDK write; a
 missing and a non-executable core; frames with the wrong `run_id` or
 `provider`, a gap in `sequence`, `stream_truncated` activity from the core,
 an event after `finished`, a `finished` of the wrong shape for the

@@ -8,7 +8,7 @@ This file is the reviewable copy of the table in PR #27. B7 completes it when th
 
 | Test | Replacement |
 | --- | --- |
-| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); B5 `test_run_id_correlates_the_session_events_and_result` (event identity, contiguous sequences, one finished) |
+| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); `sdks/python/tests/test_conformance.py:314-320` (contiguous sequences from 1, run ID and provider on every event, exactly one finished and it comes last, result identity); B5 `test_run_id_correlates_the_session_events_and_result` (the run ID itself) |
 | claude_file_prompt_deltas_and_final_snapshot | case argv/claude_file_prompt |
 | read_policy_arguments | cases argv/codex_workspace_read, argv/claude_workspace_read |
 | unreadable_help_never_receives_prompt | cases errors/help_failed, errors/help_unreadable, errors/help_too_large |
@@ -29,7 +29,7 @@ This file is the reviewable copy of the table in PR #27. B7 completes it when th
 | invalid_protocol_and_missing_terminal_are_failures | cases decode/codex_malformed_record, lifecycle/record_cap, decode/codex_unknown_event_only, decode/codex_duplicate_terminal |
 | stream_and_result_survive_stderr_and_backlog | case lifecycle/stream_truncated_backlog; B5 `test_provider_stderr_flood_neither_blocks_nor_leaks`; sdk case public/core_truncation_merged_with_sdk_overflow |
 | stdout_split_at_arbitrary_byte_boundaries | case decode/codex_split_bytes |
-| explicit_cancel_and_context_cleanup | cases lifecycle/cancel_after_started, lifecycle/leave_scope_cancels; B5 `test_repeated_cancel_returns_the_identical_result`, `test_cancel_after_the_result_returns_the_result` (result identity); fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
+| explicit_cancel_and_context_cleanup | cases lifecycle/cancel_after_started, lifecycle/leave_scope_cancels; B5 `test_repeated_cancel_returns_the_identical_result`, `test_cancel_after_the_result_returns_the_result`; sequence, terminal count and result identity of every case: `test_conformance.py:314-320`; fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
 | process_tree_is_cleaned_up_when_leader_exits | case lifecycle/leader_exit_stops_descendants (released_locks); fault `a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished` |
 | timeout_terminates_active_process | case lifecycle/deadline_stops_process |
 | timeout_after_early_pipe_close_does_not_cancel_process_exit | case lifecycle/deadline_after_early_pipe_close; the empty exception-handler log: NEW B5 `SessionBehaviorTest.test_deadline_after_early_pipe_close_leaves_the_loop_handler_silent` |
@@ -37,7 +37,7 @@ This file is the reviewable copy of the table in PR #27. B7 completes it when th
 | cancel_while_spawn_is_returning | B5 `test_cancellation_during_startup_settles_cancelled`; faults `cancel_interrupts_a_start_up_held_at_the_exec_gate`, `a_spawn_held_past_cancel_is_still_reaped_before_finished` |
 | cumulative_answer_size_is_bounded | case lifecycle/answer_cap |
 | answer_limit_survives_immediate_exit | cases lifecycle/answer_cap_at_exit, lifecycle/answer_cap_at_exit_with_member |
-| prompt_file_size_and_encoding | B5 `test_accepts_exactly_one_mebibyte_and_rejects_more`, `test_rejects_anything_but_a_utf8_regular_file`, `test_loads_utf8_text_from_a_path_or_string` |
+| prompt_file_size_and_encoding | B5 `test_accepts_exactly_one_mebibyte_and_rejects_more` (now also asserts the `1 MiB` diagnostic of the old assertion), `test_rejects_anything_but_a_utf8_regular_file` (`UnicodeError` is a `ValueError`), `test_loads_utf8_text_from_a_path_or_string` |
 
 One stream consumer: B5 `test_a_second_event_iterator_raises`. Waiter independence: B5 `test_cancelling_one_waiter_leaves_the_session_and_other_waiters`.
 
@@ -78,14 +78,20 @@ One stream consumer: B5 `test_a_second_event_iterator_raises`. Waiter independen
 | refused_signals_neither_raise_nor_end_cleanup | faults `finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries`, `the_tree_keeps_running_while_its_stop_fails` |
 | unknown_members_never_confirm_gone | units `unix::tests::a_scan_decides_unreadable_processes_by_their_group`, `an_unreadable_member_counts_as_exited_only_by_waitid`; fault `a_non_dumpable_helper_adopted_by_the_core_completes_cleanup` |
 | release_kills_and_reaps_a_running_leader | cases lifecycle/cancel_after_started, lifecycle/deadline_kills_grandchild; fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
-| exit_status_keeps_its_low_byte | case lifecycle/exit_status_low_byte |
+| exit_status_keeps_its_low_byte (test_process.py:139, 300 to 44) | case lifecycle/exit_status_low_byte (zero after masking 256) and NEW unit `process::tests::posix_exit_status_keeps_its_low_byte` (a real `exit(300)` through the runner reports 44) |
 | StatTest x3 (parenthesis names, zombie with live thread, garbled lines) | units `unix::tests::stat_fields_follow_the_last_parenthesis_of_any_name` (also short and garbled lines), `a_zombie_with_a_live_thread_has_not_exited` |
+| VisibilityTest: this_host_can_see_its_own_group | NEW unit `unix::tests::this_host_can_see_its_own_group` (`processes_visible()` is true on the test host; every process test also passes through it in `spawn`) |
 | VisibilityTest: a_proc_of_another_namespace_is_not_visible, nstgid_must_name_only_the_own_pid | unit `unix::tests::a_status_from_another_pid_namespace_is_rejected` |
 | LinuxMembersTest: unreadable_stat_falls_back_to_getpgid | unit `a_scan_decides_unreadable_processes_by_their_group` |
 | LaunchErrorTest: missing_executable_is_not_found | case errors/cli_missing |
-| LaunchErrorTest: any_exit_code_belongs_to_the_provider (Windows) | NEW case errors/windows_exit_code_beyond_a_byte (windows_only, run by the Rust harness and the Python runner): exit status 0x5AF00100 has a zero low byte, so a status cut to 8 bits would look like success; it must be a provider error |
+| LaunchErrorTest: any_exit_code_belongs_to_the_provider (Windows, test_process.py:255, 0x5AF00002) | NEW unit `process::tests::windows_exit_code_keeps_all_32_bits` (exact value through the runner) and NEW case errors/windows_exit_code_beyond_a_byte (windows_only): status 0x5AF00100 has a zero low byte, so a status cut to 8 bits would look like success; it must be a provider error. The unit test is the exact check, the case the wire-level one |
 
-Gaps and retired mechanisms (the Python mechanism disappears; nothing to port, listed so review can object):
-- reaped_leader_is_never_signalled_or_waited, leader_taken_by_another_reaper_is_never_signalled, failed_pipe_setup_closes_every_pipe, LaunchStatusTest (Windows bootstrap pipe): Python thread reaper and asyncio pipe wiring have no Rust counterpart. Nearest: fault `a_core_that_dies_before_the_exec_gate_opens_never_runs_the_cli`, `a_rejected_job_assignment_fails_closed_before_any_launch`.
-- Rust test gaps (not conformance-expressible, outside this bundle's paths): `spawn` refusing to start when the process table is invisible (`processes_visible` is a process-wide `OnceLock`, so no unit test can flip it); a `/proc` scan that returns an error on a garbled `stat` or a refused `getpgid` (`LinuxMembersTest` first two tests; the existing unit tests cover only the unreadable-entry path). Proposal: a small seam in `unix.rs` plus two unit tests in a follow-up (B7b or a Rust issue).
-- This host has no cargo, so the claim "new `cases/` entries pass on the current Python package and on the debug core" rests on CI for `discovery/run_with_only_missing_candidate` and `errors/windows_exit_code_beyond_a_byte`.
+Retired mechanisms (the Python mechanism disappears; nothing to port):
+- reaped_leader_is_never_signalled_or_waited, leader_taken_by_another_reaper_is_never_signalled, failed_pipe_setup_closes_every_pipe, LaunchStatusTest (Windows bootstrap pipe): retired, approved by Orchestrator: behavior covered by fault `a_core_that_dies_before_the_exec_gate_opens_never_runs_the_cli` and `a_rejected_job_assignment_fails_closed_before_any_launch` for the nearest Rust behavior (the Python thread reaper and asyncio pipe wiring have no Rust counterpart).
+
+Retired with an open gate (no Rust test can express them today; the claim is not covered):
+- test_invisible_process_table_refuses_to_start (`spawn` refusing to start when the process table is invisible): retired, approved by Orchestrator: behavior covered by none. `processes_visible` is a process-wide `OnceLock`, so no unit test can flip it. B7 deletion gate: open.
+- LinuxMembersTest test_unparsable_stat_makes_the_scan_unknown and test_refused_getpgid_makes_the_scan_unknown (a `/proc` scan that errors on a garbled `stat` or a refused `getpgid`): retired, approved by Orchestrator: behavior covered by none; the unit `a_scan_decides_unreadable_processes_by_their_group` covers only the third test, the fallback for an unreadable entry. B7 deletion gate: open.
+- Proposal for the open gates: a small seam in `unix.rs` plus three unit tests in a follow-up (B7b or a Rust issue). The Orchestrator decides at merge whether to close the gates or accept the retirement.
+
+Not verified on this host (no cargo): the new unit tests `process::tests::*` and `unix::tests::this_host_can_see_its_own_group`, and the claim that the `cases/` entries `discovery/run_with_only_missing_candidate` and `errors/windows_exit_code_beyond_a_byte` pass on the current Python package and on the debug core, rest on CI.

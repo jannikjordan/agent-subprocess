@@ -492,3 +492,62 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(POLL).await;
     }
 }
+
+/// Exit codes through the real runner: the number the provider process
+/// exited with reaches the caller as the platform keeps it.
+///
+/// These replace the exit-code assertions of the removed Python process
+/// tests (`test_exit_status_keeps_its_low_byte` and
+/// `test_any_exit_code_belongs_to_the_provider`).
+#[cfg(test)]
+mod tests {
+    use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
+    use std::ffi::OsString;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// Run `argv` to its end and return the exit code the runner reports.
+    async fn exit_code_of(argv: &[&str]) -> i32 {
+        // Every test shares one spawner thread; a second start only reports that.
+        let _ = start_spawner(tokio::runtime::Handle::current());
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let cwd = std::env::temp_dir();
+        let invocation = Invocation {
+            argv: &argv,
+            cwd: &cwd,
+            input: Vec::new(),
+            interactive: false,
+            blank_records: false,
+            label: "version",
+        };
+        let (_stop_handle, stop) = stop_channel();
+        let (code, _) = run_child(
+            invocation,
+            &mut |_| Ok(Reply::Nothing),
+            &stop,
+            Instant::now() + Duration::from_secs(30),
+            None,
+        )
+        .await
+        .expect("the process ran to its end");
+        code
+    }
+
+    /// Windows keeps all 32 bits of the status, so any value belongs to the provider.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exit_code_keeps_all_32_bits() {
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
+        let code = exit_code_of(&[&shell, "/c", "exit 1526726658"]).await;
+        assert_eq!(code, 0x5AF0_0002);
+    }
+
+    /// An exit(300) keeps its low byte: macOS `waitid` reports the full
+    /// argument, `waitpid` and Linux keep eight bits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_exit_status_keeps_its_low_byte() {
+        let code = exit_code_of(&["/usr/bin/perl", "-e", "exit 300"]).await;
+        assert_eq!(code, 44);
+    }
+}

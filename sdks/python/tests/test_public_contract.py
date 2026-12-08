@@ -316,11 +316,18 @@ class SessionBehaviorTest(_FakeCodexTest):
         loop.set_exception_handler(lambda _loop, context: contexts.append(context))
         try:
             client = self.client(
-                READ_PROMPT, {"ignore_sigterm": True}, {"close_stdio": True}, {"sleep_ms": 60_000}
+                READ_PROMPT,
+                {"ignore_sigterm": True},
+                {"close_stdio": True},
+                # Written after the pipes closed, so the deadline can only have
+                # fired once the SDK's readers had already seen EOF.
+                {"touch": "pipes-closed"},
+                {"sleep_ms": 60_000},
             )
             result = await client.run(self.request(deadline_seconds=3))
         finally:
             loop.set_exception_handler(original)
+        self.assertTrue((self.root / "pipes-closed").exists(), "the deadline beat the pipe closure")
         self.assertEqual((result.status, result.error.code), ("timed_out", "timeout"))
         self.assertEqual(contexts, [])
 
@@ -328,15 +335,30 @@ class SessionBehaviorTest(_FakeCodexTest):
 class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
     async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
         with tempfile.TemporaryDirectory() as directory:
-            absent = Path(directory).resolve()
+            root = Path(directory).resolve()
+            signed_in = {
+                "codex": codex_scenario(),
+                "claude": {
+                    "version": "2.1.330 (Claude Code)",
+                    "account": {
+                        "result": {
+                            "loggedIn": True,
+                            "authMethod": "claude.ai",
+                            "apiProvider": "firstParty",
+                            "subscriptionType": "max",
+                        }
+                    },
+                },
+            }
             client = Client(
-                executables={name: absent / f"{name}-absent.exe" for name in ("codex", "claude")}
+                executables={name: install_fake(root, name, scenario) for name, scenario in signed_in.items()}
             )
             entries = await client.list_providers()
         self.assertEqual([entry.provider for entry in entries], ["codex", "claude"])
         for entry in entries:
             self.assertIsInstance(entry, ProviderInfo)
-            self.assertEqual(entry.error.code, "cli_missing")
+            self.assertEqual((entry.auth_status, entry.error), ("signed_in", None))
+        self.assertEqual([entry.plan for entry in entries], ["prolite", "max"])
 
 
 class PromptFromFileTest(unittest.TestCase):
@@ -356,7 +378,7 @@ class PromptFromFileTest(unittest.TestCase):
         path.write_bytes(b"a" * MIB)
         self.assertEqual(len(Prompt.from_file(path).content), MIB)
         path.write_bytes(b"a" * (MIB + 1))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "1 MiB"):
             Prompt.from_file(path)
 
     def test_rejects_anything_but_a_utf8_regular_file(self):

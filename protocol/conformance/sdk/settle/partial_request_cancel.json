@@ -14,6 +14,6 @@
   "expect": {
     "result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null},
     "core": {"stdin": "request_prefix", "stdin_closed": true},
-    "settle": {"armed_by": "stdin_close", "at": "eof_and_exit"}
+    "settle": {"armed_by": "stdin_close", "at": "eof_and_exit", "within_watchdog": true}
   }
 }

@@ -354,8 +354,13 @@ fn invalid_sdk_cases_are_rejected() {
             "claude",
             json!({ "version": "2.1.330 (Claude Code)" }),
         ),
-        set(plain.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 1 })),
-        set(public.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 2 })),
+        set(plain.clone(), "/expect", "truncation", json!({ "live_events": 128 })),
+        // The single marker is intrinsic to truncation, not a field.
+        set(public.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 1 })),
+        // A repeated text only describes a success.
+        set(plain.clone(), result, "text_repeat", json!({ "text": "x", "count": 2 })),
+        // The frame the SDK wrote follows the operation.
+        set(plain.clone(), "/expect", "sdk_frame", json!({ "type": "list_providers", "fields": {} })),
         set(plain, "", "core", json!({ "binary": true })),
     ];
     for case in invalid {
@@ -422,6 +427,49 @@ fn handshake_ordering_cases_record_the_first_sdk_write() {
         let case = sdk_case(&cases, name);
         assert_eq!(case["scope"], "transport", "{name}");
         assert_eq!(case["expect"]["sdk_first_write"], first_write, "{name}");
+    }
+}
+
+#[test]
+fn reaped_cases_hold_the_core_at_a_barrier_the_runner_releases() {
+    let mut checked = 0;
+    for (name, case) in sdk_cases() {
+        if case["expect"]["core"]["reaped_by_sdk"] != json!(true) {
+            continue;
+        }
+        checked += 1;
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        let barrier = steps
+            .iter()
+            .find(|step| step.get("wait_for_file").is_some())
+            .unwrap_or_else(|| panic!("{name} has no wait_for_file barrier"));
+        // The runner's bound for the case is at most 10 s, below this timeout.
+        assert!(
+            barrier["timeout_ms"].as_u64().unwrap_or(0) >= 20_000,
+            "{name}: barrier timeout too short"
+        );
+        let file = &barrier["wait_for_file"];
+        let control = &case["control"];
+        assert!(
+            control["touch_after_result"] == *file || control["touch_on_sdk_write"]["first"] == *file,
+            "{name}: nothing releases {file}"
+        );
+    }
+    assert!(checked >= 10, "found only {checked} reaped cases");
+}
+
+#[test]
+fn cancel_fakes_exit_on_the_cancel_frame_not_on_stdin_eof() {
+    let cases = sdk_cases();
+    for name in ["settle/eof_exit_after_cancel", "public/partial_text_then_eof_exit_after_cancel"] {
+        let case = sdk_case(&cases, name);
+        let file = &case["control"]["touch_on_sdk_write"]["cancel"];
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        assert!(steps.iter().any(|step| step["wait_for_file"] == *file), "{name} waits on {file}");
+        assert!(
+            steps.iter().all(|step| step.get("read_stdin").map_or(true, |read| read["bytes"] == 1)),
+            "{name} reads stdin to EOF"
+        );
     }
 }
 

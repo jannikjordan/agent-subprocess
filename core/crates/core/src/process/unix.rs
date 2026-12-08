@@ -1180,6 +1180,12 @@ mod tests {
         assert_eq!(Stat::parse(b"42 (cli) S 1 7 7"), None);
     }
 
+    /// The core can list the members of its own group, so it may start provider processes.
+    #[test]
+    fn this_host_can_see_its_own_group() {
+        assert!(super::processes_visible());
+    }
+
     #[test]
     fn a_zombie_with_a_live_thread_has_not_exited() {
         assert!(stat(b'Z', 7, 1).unwrap().exited());

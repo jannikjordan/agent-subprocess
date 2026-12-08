@@ -253,7 +253,7 @@ impl Case<'_> {
         // The case may add variables, never move the search outside its directory.
         for (key, _) in &host_env {
             assert!(
-                key != "PATH" && !DISCOVERY_ROOTS.contains(&key.as_str()),
+                !confines_discovery(key, cfg!(windows)),
                 "host_env sets {key}, which confines discovery"
             );
         }
@@ -866,6 +866,31 @@ fn conformance_cases() {
             "the release core skipped other cases than its rule names"
         );
     }
+}
+
+/// Whether an environment variable name is one that confines discovery.
+/// Windows treats names case-insensitively, so `Path` or `LocalAppData` would
+/// replace the confined value there.
+fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
+    ["PATH"].iter().chain(DISCOVERY_ROOTS.iter()).any(|reserved| {
+        if case_insensitive {
+            key.eq_ignore_ascii_case(reserved)
+        } else {
+            key == *reserved
+        }
+    })
+}
+
+#[test]
+fn reserved_environment_names_match_case_insensitively_on_windows() {
+    for name in ["PATH", "Path", "path", "LocalAppData", "userprofile", "Home"] {
+        assert!(confines_discovery(name, true), "{name} is reserved on Windows");
+    }
+    // On a case-sensitive host only the exact names are the confined ones.
+    assert!(confines_discovery("PATH", false));
+    assert!(confines_discovery("LOCALAPPDATA", false));
+    assert!(!confines_discovery("Path", false));
+    assert!(!confines_discovery("UNRELATED", true));
 }
 
 /// The `sdk` area is for the SDK runners: nothing under it may reach `run_case`.

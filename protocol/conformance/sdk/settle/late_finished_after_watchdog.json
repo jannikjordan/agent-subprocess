@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A finished frame that arrives after the watchdog expired is never read as a result.",
+  "description": "A finished frame that arrives after the watchdog expired is never read as a result: the operation settled once, at expiry measured from the arm time, and the late write finds the pipe closed or the core already terminated.",
   "scope": "transport",
   "operation": "run",
   "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
@@ -17,5 +17,5 @@
     }
   },
   "control": {"watchdog_seconds": 2, "touch_after_result": "release"},
-  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "settle": {"armed_by": "deadline", "at": "expiry", "stdout_closed": true}}
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "settle": {"armed_by": "deadline", "at": "expiry", "stdout_closed": true, "once": true, "late_reply": "refused"}}
 }
