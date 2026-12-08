@@ -144,6 +144,11 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(sum(name.endswith(".whl") for name in names), 6)
         self.assertEqual(sum(name.startswith(package.CORE) for name in names), 6)
 
+    def test_test_binaries_are_never_release_assets(self):
+        for name in package.asset_names("1.2.3"):
+            self.assertNotIn("fake-core", name)
+            self.assertNotIn("fake-cli", name)
+
     def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
         hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'
         script = f"import sys; print({hello!r}); sys.exit(17)"
