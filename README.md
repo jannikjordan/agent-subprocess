@@ -72,20 +72,23 @@ python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
 
 To work from a checkout, you also need a
 [Rust toolchain](https://rustup.rs/). A source install has no core, so build
-one and point the library at it. These commands are for macOS and Linux. The
+one and point the library at it. Check out a release tag (`v0.4.0` or later)
+or a commit SHA you have reviewed. These commands are for macOS and Linux. The
 [example project](examples/python/analysis_job/README.md#set-up-a-checkout)
 has the PowerShell version.
 
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
+git checkout v0.4.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"
 ```
 
-Without a core, every operation fails with `core_error` and starts no
-provider.
+Without a core, operations that need it return `core_error` and start no
+provider. Invalid requests keep their
+[documented errors](docs/session-contract.md).
 
 Install the official [provider CLI](docs/providers.md) and sign in through the
 CLI. Save the script below as `hello_agent.py` and run

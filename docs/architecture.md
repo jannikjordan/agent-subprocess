@@ -291,7 +291,7 @@ Each phase is one or more PRs into `dev` with independent review.
    core with the same public API. Release notes name the supported targets,
    the install command for the release wheels, and `v0.3.0` as the rollback
    pin. A Git, source or sdist install carries no core: it installs, and
-   every operation fails with `core_error` until
+   operations that need the core return `core_error` until
    `AGENT_SUBPROCESS_CORE_PATH` names a core built with a Rust toolchain.
    The installed candidate proves through the public SDK that it delegates
    to the bundled core: `hello` is observed and the fake CLI records the
@@ -299,13 +299,13 @@ Each phase is one or more PRs into `dev` with independent review.
 5. **Assistant features.** Explicit resume, live Codex text deltas, final
    JSON Schema output and opt-in live task reports, built once in the core
    and exposed in Python first.
-6. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
+6. **Node SDK.** `client.run`, `client.start` with an async iterator and
+   `AbortSignal`, `client.listProviders`. It inherits the assistant features
+   from the core. Added to the release pipeline and smoke tests.
+7. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
    `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
-   `ListProvidersAsync`. It inherits the assistant features from the core.
-   Added to the release pipeline and smoke tests.
-7. **Node SDK.** `client.run`, `client.start` with an async iterator and
-   `AbortSignal`, `client.listProviders`, with the same inherited features.
-   Added to the release pipeline and smoke tests.
+   `ListProvidersAsync`, with the same inherited features. Added to the
+   release pipeline and smoke tests.
 
 ## Owner decisions
 

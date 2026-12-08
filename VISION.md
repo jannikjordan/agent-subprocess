@@ -100,7 +100,7 @@ belong to the consuming orchestrator.
    opt-in live task reports, once in the core and exposed in Python first.
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
-4. **More languages.** Add the C# and Node.js SDKs, which inherit these
+4. **More languages.** Add the Node.js SDK, then the C# SDK. Both inherit these
    features from the core. The [architecture plan](docs/architecture.md)
    records the design and order.
 5. **Tool integrations.** Document how a consuming project can enable

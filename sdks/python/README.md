@@ -7,7 +7,8 @@ asynchronous client. The package is the `agent_subprocess` import of the
 Every operation runs on `agent-subprocess-core`, a program written in Rust.
 Install the platform wheel from a
 [GitHub release](https://github.com/jannikjordan/agent-subprocess/releases),
-which includes it. A source or Git install has no core: build one and set
+which includes it. A source or Git install has no core, so operations that need it return
+`core_error`. Build one and set
 `AGENT_SUBPROCESS_CORE_PATH` to its absolute path, as the
 [install guide](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/versioning.md#install-from-source)
 describes. The [project README](https://github.com/jannikjordan/agent-subprocess#readme)

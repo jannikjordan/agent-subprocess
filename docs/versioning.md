@@ -17,21 +17,32 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 
 ## Install from source
 
-For changes awaiting a release, install a full commit SHA you have reviewed.
+Use a checkout of a release tag (`v0.4.0` or later) or of a full commit SHA
+you have reviewed, which also covers changes awaiting a release. Install the
+SDK and build the core from that same checkout with a
+[Rust toolchain](https://rustup.rs/).
+
+```sh
+git clone https://github.com/jannikjordan/agent-subprocess.git
+cd agent-subprocess
+git checkout v0.4.0
+python -m pip install ./sdks/python
+cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+```
+
+Set `AGENT_SUBPROCESS_CORE_PATH` to the absolute path of the built
+`core/target/release/agent-subprocess-core` (`.exe` on Windows). A source,
+Git or sdist install has no core: until you provide one, operations that need
+it return `core_error`. Invalid requests keep their
+[documented errors](session-contract.md).
+
+To declare the SDK as a Git dependency, use a URL like the one below.
 Revisions that contain `sdks/python/pyproject.toml` need
-`#subdirectory=sdks/python` at the end of the URL.
+`#subdirectory=sdks/python` at its end. The core still has to be built from a
+checkout of the same revision.
 
 ```sh
 python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@<sha>#subdirectory=sdks/python"
-```
-
-A source, Git or sdist install has no core, and every operation fails with
-`core_error` until you provide one. Build it from the same revision with a
-[Rust toolchain](https://rustup.rs/) and set `AGENT_SUBPROCESS_CORE_PATH` to
-the absolute path of the executable.
-
-```sh
-cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
 
 ## Install a release wheel
@@ -101,7 +112,10 @@ prompts out of issues.
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
 - Cut a short-lived release branch from tested `dev` and open a PR into
-  `main`. It runs the three platform checks and **Build artifacts**. After
+  `main`. It runs the three platform checks and the full **Build artifacts**
+  matrix, which a pull request into `main` never skips. Branch rules require
+  only the platform checks, so confirm that every **Build artifacts** job
+  passed on the final head before asking for approval. After
   the owner approves and merges it, the **Publish release** workflow builds
   the release assets again from the merged commit, tags it `vX.Y.Z` and
   publishes that version's changelog entry with the assets in GitHub

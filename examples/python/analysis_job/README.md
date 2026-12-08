@@ -24,8 +24,7 @@ In Windows PowerShell:
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install .\sdks\python
+.\.venv\Scripts\python.exe -m pip install .\sdks\python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 $env:AGENT_SUBPROCESS_CORE_PATH = "$PWD\core\target\release\agent-subprocess-core.exe"
 ```
@@ -58,6 +57,14 @@ they arrive.
 ```sh
 python examples/python/analysis_job/analyze.py run --provider codex
 python examples/python/analysis_job/analyze.py stream --provider claude
+```
+
+In Windows PowerShell, use the virtual environment's Python directly.
+
+```powershell
+.\.venv\Scripts\python.exe examples/python/analysis_job/minimal.py
+.\.venv\Scripts\python.exe examples/python/analysis_job/analyze.py run --provider codex
+.\.venv\Scripts\python.exe examples/python/analysis_job/analyze.py stream --provider claude
 ```
 
 Both commands print `18 tickets closed. Wednesday had the highest count

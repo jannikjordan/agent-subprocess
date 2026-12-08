@@ -7,10 +7,14 @@
 - Move the Python package to `sdks/python`. Git installs of revisions
   that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
   in the URL.
-- Install from a release wheel to get the core. A source, Git or sdist
-  install has no core: every operation fails with `core_error` until
-  `AGENT_SUBPROCESS_CORE_PATH` names a built one. `v0.3.0` is the pure
-  Python rollback pin.
+- Install from a release wheel to get the core. Download the wheel for your
+  platform, check it against `SHA256SUMS` and install the file, for example
+  on macOS arm64:
+  `python -m pip install ./agent_subprocess-0.4.0-py3-none-macosx_11_0_arm64.whl`.
+  A source, Git or sdist install has no core: operations that need it return
+  `core_error` until `AGENT_SUBPROCESS_CORE_PATH` names a built one, and
+  invalid requests keep their documented errors. `v0.3.0` is the pure Python
+  rollback pin.
 - A terminal Ctrl-C reaches only the host process, whose cancellation closes
   the run. When the host process dies, the core stops the provider processes.
   On macOS and Linux, killing the core itself can leave some of them running;

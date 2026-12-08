@@ -3,19 +3,22 @@ name: Release checks
 on:
   pull_request:
     branches: [main, dev]
-    types: [opened, reopened, synchronize, ready_for_review]
+    # edited covers a retarget; the jobs ignore every other edit.
+    types: [opened, reopened, synchronize, ready_for_review, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-checks-${{ github.event.pull_request.number || github.ref }}
+  # An edit that keeps the base gets its own group, so it cancels no run.
+  group: release-checks-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && '-edit' || '' }}
   cancel-in-progress: true
 
 jobs:
   fixtures:
     name: Offline fixtures (${{ matrix.os }})
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -62,6 +65,7 @@ jobs:
   # main and manual runs always do.
   scope:
     name: Select the build matrix
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -92,5 +96,8 @@ jobs:
   artifacts:
     name: Build artifacts
     needs: scope
-    if: needs.scope.outputs.artifacts == 'true'
+    # A pull request into main builds even if the selection step failed.
+    if: >-
+      !cancelled() && needs.scope.result != 'skipped' &&
+      (github.base_ref == 'main' || needs.scope.outputs.artifacts == 'true')
     uses: ./.github/workflows/build-artifacts.yml
