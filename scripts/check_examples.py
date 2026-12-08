@@ -1,0 +1,54 @@
+"""Run every example's tests and fail when an example has none.
+
+Plain discovery succeeds with zero tests before Python 3.12, so a moved or
+renamed test file would pass unnoticed.
+"""
+
+import argparse
+import sys
+import unittest
+from pathlib import Path
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples/python"
+
+
+def load(examples: Path) -> unittest.TestSuite:
+    """Discover each example folder's tests, requiring at least one per folder."""
+    suite = unittest.TestSuite()
+    folders = sorted(
+        path for path in examples.iterdir() if path.is_dir() and path.name != "__pycache__"
+    )
+    if not folders:
+        raise ValueError(f"No examples in {examples}.")
+    for folder in folders:
+        tests = unittest.TestLoader().discover(str(folder))
+        if not tests.countTestCases():
+            raise ValueError(f"No tests in {folder}.")
+        suite.addTests(tests)
+    return suite
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    """Format help consistently with the other scripts."""
+
+    def format_help(self) -> str:
+        """Place the script summary above the usage line."""
+        return f"{__doc__}\nUsage:{super().format_help().removeprefix('usage:')}"
+
+
+def main() -> int:
+    """Run the example tests and return a CLI exit code."""
+    parser = ArgumentParser(prog="check_examples.py")
+    parser.add_argument("--verbose", action="store_true", help="name every test")
+    args = parser.parse_args()
+    try:
+        suite = load(EXAMPLES)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
+    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8,6 +8,7 @@ happens. The library uses the official, installed provider CLIs on the
 worker host. One core, written once in Rust, does the work for every
 language. Each SDK is a thin, idiomatic layer over that core, so all
 languages behave the same and a provider change is made in one place.
+Python is the first SDK. Node.js and C# are planned.
 
 ## Who uses it
 
@@ -89,18 +90,20 @@ belong to the consuming orchestrator.
    process cleanup with fake CLIs. Check that restricted runs deny writes
    and cannot activate inherited hooks or MCP servers. Verify on macOS,
    Windows and Linux. Use Haiku for every live Claude Code test.
-2. **One core, three languages.** Specify the core protocol and a shared
-   conformance suite. Port the runtime to a Rust core that passes it, with
-   offline fake-CLI tests on all three operating systems and live provider
-   checks recorded separately. Move the Python package onto the core without
-   changing its public API, then add the C# and Node.js SDKs. The
-   [architecture plan](docs/architecture.md) records the design and order.
+2. **One core, Python on it (ships in 0.4.0).** Specify the core protocol
+   and a shared conformance suite. Port the runtime to a Rust core that
+   passes it, with offline fake-CLI tests on all three operating systems and
+   live provider checks recorded separately. Move the Python package onto
+   the core without changing its public API.
 3. **Assistant and workflow features.** Add explicit resume, live Codex text
    deltas (Claude Code already streams them), final JSON Schema output and
-   opt-in live task reports, once in the core and exposed in every SDK.
-   Prove the same packages can drive an app's streamed assistant and a
+   opt-in live task reports, once in the core and exposed in Python first.
+   Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
-4. **Tool integrations.** Document how a consuming project can enable
+4. **More languages.** Add the Node.js SDK, then the C# SDK. Both inherit these
+   features from the core. The [architecture plan](docs/architecture.md)
+   records the design and order.
+5. **Tool integrations.** Document how a consuming project can enable
    bounded tools and pass visible tool status or validated results through
    the session. Establish the permission boundary before adding examples
    that use a network service or VM.

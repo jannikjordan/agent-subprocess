@@ -7,9 +7,10 @@
 Run installed AI CLIs from Python. Send a prompt, follow the session as it
 runs, or wait for the final result. The first two providers are
 [Codex](https://learn.chatgpt.com/docs/non-interactive-mode) and
-[Claude Code](https://code.claude.com/docs/en/headless).
+[Claude Code](https://code.claude.com/docs/en/headless). A core written in
+Rust does the work, and Python is the one SDK that ships today.
 
-[Quick start](#quick-start) · [Example project](examples/analysis_job/README.md) ·
+[Quick start](#quick-start) · [Example project](examples/python/analysis_job/README.md) ·
 [Docs](docs/README.md) · [Changelog](CHANGELOG.md) ·
 [MIT license](LICENSE)
 
@@ -24,7 +25,7 @@ runs, or wait for the final result. The first two providers are
 - Pass instructions from a string or a UTF-8 file. Consume live events, or use
   one final result with a stable error code on failure.
 
-✅ Python 3.11+ on macOS, Linux and Windows with zero runtime dependencies.
+✅ Python 3.11+ on macOS, Linux and Windows with no Python dependencies.
 Check the [provider guide](docs/providers.md) for compatibility checks and
 platform-specific permissions.
 
@@ -32,7 +33,8 @@ platform-specific permissions.
 
 ```mermaid
 flowchart LR
-    App["Python app"] --> Check["Find CLI and verify sign-in"]
+    App["Python app"] --> Core["Python SDK starts the core"]
+    Core --> Check["Find CLI and verify sign-in"]
     Check --> CLI["Start the local CLI"]
     CLI --> Events["Read events and final result"]
     Events --> App
@@ -57,17 +59,36 @@ Each provider's terms govern access to its service.
 
 ## Quick start
 
-Activate a Python 3.11+ virtual environment. Clone the repository and
-install from the source checkout.
+Activate a Python 3.11+ virtual environment. From version 0.4.0, each
+[GitHub release](https://github.com/jannikjordan/agent-subprocess/releases)
+has one wheel per platform that includes the core. Download yours, check it
+against `SHA256SUMS` and install the file. The
+[install guide](docs/versioning.md#install-a-release-wheel) lists the
+platforms.
+
+```sh
+python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+```
+
+To work from a checkout, you also need a
+[Rust toolchain](https://rustup.rs/). A source install has no core, so build
+one and point the library at it. Check out a release tag (`v0.4.0` or later)
+or a commit SHA you have reviewed. These commands are for macOS and Linux. The
+[example project](examples/python/analysis_job/README.md#set-up-a-checkout)
+has the PowerShell version.
 
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
+git checkout v0.4.0
 python -m pip install ./sdks/python
+cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"
 ```
 
-See [versions and releases](docs/versioning.md#pin-a-version) to pin a
-release in another project.
+Without a core, operations that need it return `core_error` and start no
+provider. Invalid requests keep their
+[documented errors](docs/session-contract.md).
 
 Install the official [provider CLI](docs/providers.md) and sign in through the
 CLI. Save the script below as `hello_agent.py` and run
@@ -99,16 +120,38 @@ and the default Proactor event loop.
 
 ## Try the example offline
 
-Run this from the repository root after installing the package.
+Run this from the repository root of a checkout, with the package installed
+and a core available.
 
 ```sh
-python examples/analysis_job/minimal.py
+python examples/python/analysis_job/minimal.py
 ```
 
 The script loads a synthetic ticket report and prints the answer returned
 by a fake CLI. It needs no provider account. The
-[example project](examples/analysis_job/README.md) also shows streaming with
-both providers, PowerShell setup and how to opt into a live run.
+[example project](examples/python/analysis_job/README.md) also shows streaming with
+both providers, PowerShell setup and how to opt into a live run. The
+[streaming example](examples/python/stream_run/README.md) prints each event
+as it arrives and handles Ctrl-C.
+
+## Repository layout
+
+| Path | Content |
+| --- | --- |
+| `core/` | The Rust core, `agent-subprocess-core`, and its test fakes |
+| `protocol/` | Message schemas and conformance cases |
+| `sdks/python/` | The `agent_subprocess` Python package |
+| `examples/python/` | Python example projects |
+
+## Roadmap
+
+1. Version 0.4.0 ships the Rust core and the Python SDK.
+2. Next come assistant features: explicit resume, live Codex text deltas,
+   JSON Schema output and opt-in live task reports. Python gets them first.
+3. Node.js and C# SDKs are planned after that.
+4. Tool integrations follow.
+
+The [architecture plan](docs/architecture.md#delivery-order) has the details.
 
 ## Documentation
 
