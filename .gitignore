@@ -9,3 +9,8 @@ dist/
 target/
 # Platform wheels add the core here; it never belongs in Git.
 src/agent_subprocess/_core/
+
+# Local agent memory and worktrees (Orchestrator kit), never committed
+.orchestrator/
+.claude/worktrees/
+.claude/settings.local.json
