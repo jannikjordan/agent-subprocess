@@ -11,7 +11,7 @@
         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
         {"read_stdin": {"bytes": 1}},
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
-        {"spawn": {"hold_ms": 20000, "ready": "holder-ready", "release": "holder-release"}},
+        {"spawn": {"hold_ms": 20000, "ready": "holder-ready", "release": "holder-release", "done": "holder-done"}},
         {"wait_for_file": "holder-ready"}
       ]
     }

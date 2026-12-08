@@ -566,7 +566,7 @@ fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
         { "spawn": { "hold_ms": 60000, "ready": "holder.ready", "release": "holder.release",
-                     "acknowledge": true } },
+                     "acknowledge": true, "done": "holder.done" } },
         { "exit": 3 },
     ] }));
     assert_eq!(core.stdout().frame(), hello());
@@ -582,6 +582,8 @@ fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     // pipe was still open after the core was gone; EOF follows the ack.
     core.create("holder.release");
     assert_eq!(core.stdout().rest(), b"holder released\n");
+    // Then it closes what it inherited and says so with its done file.
+    core.wait_for_file("holder.done");
 }
 
 #[test]
@@ -815,7 +817,10 @@ fn a_late_reply_to_a_closed_pipe_records_its_error_kind() {
     let observed = core.observations();
     let failed = events(&observed, "write_failed");
     assert_eq!(failed.len(), 1, "{observed:?}");
-    assert_eq!((failed[0]["step"].as_str(), failed[0]["error_kind"].as_str()), (Some("emit"), Some("BrokenPipe")));
+    assert_eq!(
+        (failed[0]["step"].as_str(), failed[0]["error_kind"].as_str()),
+        (Some("emit"), Some("BrokenPipe"))
+    );
     assert!(events(&observed, "first_output").is_empty());
 }
 
@@ -858,4 +863,29 @@ fn a_holder_that_times_out_ends_with_eof_and_no_output() {
     assert_eq!(core.exit_code(), Some(0));
     // Nobody releases it, so the deadline ends the holder; a timeout is not a release.
     assert!(core.stdout().rest().is_empty());
+}
+
+#[test]
+fn check_frame_validates_the_first_line_read_against_the_message_schema() {
+    let verdict = |request: &[u8]| {
+        let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+            { "read_stdin": { "lines": 1 } },
+            { "check_frame": true },
+        ] }));
+        core.send(request);
+        assert_eq!(core.exit_code(), Some(0));
+        events(&core.observations(), "frame_checked")[0].clone()
+    };
+    let valid =
+        verdict(b"{\"type\":\"list_providers\",\"include_usage\":true,\"deadline_seconds\":15}\n");
+    assert_eq!(valid["valid"], json!(true), "{valid}");
+    // Zero is outside the deadline's range, so the schema itself rejects it.
+    let invalid =
+        verdict(b"{\"type\":\"list_providers\",\"include_usage\":true,\"deadline_seconds\":0}\n");
+    assert_eq!(invalid["valid"], json!(false), "{invalid}");
+    let garbled = verdict(b"\xff\n");
+    assert_eq!(garbled["valid"], json!(false), "{garbled}");
+
+    let mut core = Core::start(json!({ "steps": [{ "check_frame": true }] }));
+    assert_eq!(core.exit_code(), Some(99), "no line was read");
 }

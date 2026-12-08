@@ -30,12 +30,17 @@
 //!   checkpoint and a `write` record precedes the output it announces, so a
 //!   `read` with a lower `seq` than the first `write` is early input too.
 //!
+//! `check_frame` validates the first complete line the fake read against the
+//! protocol's message schema, with the same validator as the Rust schema
+//! tests, so every SDK runner judges its request frame by one implementation.
+//!
 //! What stays undetectable: with a running reader, bytes that arrive after
 //! the `write` record and before the output is flushed cannot be told from a
 //! reply to the frame's first bytes. An SDK runner must record its own first
 //! stdin write against receipt of the complete `hello`.
 
 use fake_cli::scenario::{self, Observer};
+use fake_cli::schemas;
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
     ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_failure,
@@ -51,12 +56,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "fake-core <scenario.json>";
-/// Started by `spawn`: `--fake-core-holder <milliseconds> [<ready> <release>]`
-/// keeps the output pipes it inherited open until the release file exists or
-/// the time is up, and creates the ready file once it holds them.
+/// Started by `spawn`: `--fake-core-holder <milliseconds> [<ready> <release>
+/// [acknowledge] [--done <done>]]` keeps the output pipes it inherited open
+/// until the release file exists or the time is up, and creates the ready
+/// file once it holds them.
 const HOLDER_FLAG: &str = "--fake-core-holder";
 /// Holder argument that asks for the acknowledgment.
 const ACKNOWLEDGE: &str = "acknowledge";
+/// Holder argument before the file it creates once it closed its outputs.
+const DONE_FLAG: &str = "--done";
+/// The longest request line `check_frame` keeps: the protocol's 8 MiB cap.
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// What a released holder writes to the stdout it inherited.
 const HOLDER_ACK: &[u8] = b"holder released\n";
 const READ_CHUNK: usize = 8192;
@@ -70,7 +80,6 @@ const MAX_HOLD_MS: u64 = 600_000;
 const STDOUT_STEPS: [&str; 4] = ["emit", "stdout", "stdout_hex", "flood"];
 /// Step keys that need the stdin reader to exist.
 const STDIN_STEPS: [&str; 1] = ["read_stdin"];
-
 fn main() {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -87,16 +96,18 @@ fn main() {
         }
     };
     let on_demand = opened.scenario.get("stdin").and_then(Value::as_str) == Some("on_demand");
-    let shared = Arc::new(Shared::new(
-        Observer::new(opened.observations, "core"),
-        on_demand,
-    ));
     let steps = opened
         .scenario
         .get("steps")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let checks_frame = steps.iter().any(|step| step.get("check_frame").is_some());
+    let shared = Arc::new(Shared::new(
+        Observer::new(opened.observations, "core"),
+        on_demand,
+        checks_frame,
+    ));
     let outcome = run_steps(&shared, &opened.base, steps);
     // Completed reads are on record before the terminal record, so the file
     // is whole when the process is gone.
@@ -134,8 +145,22 @@ fn hold(args: &[String]) -> i32 {
         while !Path::new(release).exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        if rest.first().map(String::as_str) == Some(ACKNOWLEDGE) && Path::new(release).exists() {
+        let released = Path::new(release).exists();
+        if rest.iter().any(|arg| arg == ACKNOWLEDGE) && released {
             let _ = io::stdout().write_all(HOLDER_ACK);
+        }
+        if let Some(done) = rest
+            .iter()
+            .position(|arg| arg == DONE_FLAG)
+            .and_then(|index| rest.get(index + 1))
+        {
+            // The done file proves the inherited outputs are closed, so a
+            // fixture can wait for it instead of for an exit it cannot see.
+            if stdio::close(&[Stream::Stdout, Stream::Stderr]).is_err()
+                || File::create(done).is_err()
+            {
+                return 2;
+            }
         }
     } else {
         thread::sleep(Duration::from_millis(millis));
@@ -172,11 +197,14 @@ struct Shared {
     /// The next sequence number; its lock also orders the appends.
     next: Mutex<u64>,
     reader: Mutex<Reader>,
+    /// The first line the reader took, up to its line feed, kept only for a
+    /// scenario with `check_frame` and at most `MAX_FRAME_BYTES` long.
+    first_line: Mutex<Option<Vec<u8>>>,
     changed: Condvar,
 }
 
 impl Shared {
-    fn new(observer: Observer, on_demand: bool) -> Self {
+    fn new(observer: Observer, on_demand: bool, checks_frame: bool) -> Self {
         Self {
             observer,
             on_demand,
@@ -195,6 +223,7 @@ impl Shared {
                 failure: None,
             }),
             changed: Condvar::new(),
+            first_line: Mutex::new(checks_frame.then(Vec::new)),
         }
     }
 
@@ -265,8 +294,14 @@ impl Shared {
                             .map(|byte| format!("{byte:02x}"))
                             .collect();
                         self.record("read", json!({ "hex": hex }))?;
+                        if let Some(line) = lock(&self.first_line).as_mut() {
+                            keep_first_line(line, &buffer[..count]);
+                        }
                         taken = count as u64;
-                        newlines = buffer[..count].iter().filter(|byte| **byte == b'\n').count() as u64;
+                        newlines = buffer[..count]
+                            .iter()
+                            .filter(|byte| **byte == b'\n')
+                            .count() as u64;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => return Err(format!("read stdin: {error}")),
@@ -339,8 +374,12 @@ impl Shared {
             }
             if reader.done {
                 return Err(match allowance {
-                    Allowance::Bytes(bytes) => format!("stdin ended before {bytes} bytes were read"),
-                    Allowance::Lines(lines) => format!("stdin ended before {lines} lines were read"),
+                    Allowance::Bytes(bytes) => {
+                        format!("stdin ended before {bytes} bytes were read")
+                    }
+                    Allowance::Lines(lines) => {
+                        format!("stdin ended before {lines} lines were read")
+                    }
                     Allowance::Unlimited => {
                         "the stdin reader stopped before the end of stdin".to_owned()
                     }
@@ -400,7 +439,10 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
         }
         if let (Some(key), Some(kind), false) = (key, stdout_failure(), failure_recorded) {
             failure_recorded = true;
-            shared.record("write_failed", json!({ "step": key, "error_kind": format!("{kind:?}") }))?;
+            shared.record(
+                "write_failed",
+                json!({ "step": key, "error_kind": format!("{kind:?}") }),
+            )?;
         }
         if let Some(code) = outcome {
             return Ok(code);
@@ -419,7 +461,9 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         let bytes = count(read, "bytes")?;
         let lines = count(read, "lines")?;
         let allowance = match (bytes, lines) {
-            (Some(_), Some(_)) => return Err("read_stdin takes bytes or lines, not both".to_owned()),
+            (Some(_), Some(_)) => {
+                return Err("read_stdin takes bytes or lines, not both".to_owned());
+            }
             (Some(bytes), None) => Allowance::Bytes(bytes),
             (None, Some(0)) => return Err("read_stdin lines must be at least 1".to_owned()),
             (None, Some(lines)) => Allowance::Lines(lines),
@@ -432,6 +476,8 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
             let pending = stdio::stdin_pending();
             shared.record("prefix_read", json!({ "bytes": bytes, "pending": pending }))?;
         }
+    } else if step.get("check_frame") == Some(&Value::Bool(true)) {
+        check_frame(shared)?;
     } else if step.contains_key("close_stdout") {
         stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
         shared.record("closed_stdout", Value::Null)?;
@@ -441,6 +487,41 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+/// Validate the first complete line read so far against the message schema
+/// and record the verdict. Invalid JSON or UTF-8 is a verdict, not a failure;
+/// a missing line fails the step.
+fn check_frame(shared: &Shared) -> Result<(), String> {
+    let first_line = lock(&shared.first_line);
+    let line = first_line
+        .as_deref()
+        .filter(|line| line.ends_with(b"\n"))
+        .ok_or("check_frame needs a complete line read first")?;
+    let errors: Vec<String> = match serde_json::from_slice::<Value>(&line[..line.len() - 1]) {
+        Ok(frame) => schemas::validator(&schemas::registry()?, "message.schema.json")?
+            .iter_errors(&frame)
+            .map(|error| format!("{error} at {}", error.instance_path()))
+            .collect(),
+        Err(error) => vec![format!("not a UTF-8 JSON value: {error}")],
+    };
+    shared.record(
+        "frame_checked",
+        json!({ "valid": errors.is_empty(), "errors": errors }),
+    )
+}
+
+/// Append to `line` up to and including its first line feed, within the cap.
+fn keep_first_line(line: &mut Vec<u8>, read: &[u8]) {
+    if line.ends_with(b"\n") {
+        return;
+    }
+    let end = read
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(read.len(), |index| index + 1);
+    let room = MAX_FRAME_BYTES.saturating_sub(line.len());
+    line.extend_from_slice(&read[..end.min(room)]);
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
@@ -483,7 +564,8 @@ fn flood_stdout(shared: &Shared, flood: &Map<String, Value>) -> Result<(), Strin
 
 /// Start a copy of this binary that inherits stdout and stderr and keeps them
 /// open, as a provider process left behind by the core would. Its `ready`
-/// file shows it holds them; its `release` file lets it go.
+/// file shows it holds them; its `release` file lets it go; its optional
+/// `done` file shows it closed them again.
 fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Result<(), String> {
     let hold_ms = count(spawn, "hold_ms")?.ok_or("spawn needs hold_ms")?;
     if hold_ms > MAX_HOLD_MS {
@@ -509,6 +591,12 @@ fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Res
             return Err("acknowledge needs a release file".to_owned());
         }
         command.arg(ACKNOWLEDGE);
+    }
+    if let Some(done) = named("done") {
+        if named("release").is_none() {
+            return Err("done needs a release file".to_owned());
+        }
+        command.arg(DONE_FLAG).arg(scenario::resolve(base, done)?);
     }
     let child = command
         .stdin(Stdio::null())

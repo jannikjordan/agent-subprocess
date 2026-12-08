@@ -9,7 +9,7 @@
       "stdin": "on_demand",
       "steps": [
         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
-        {"read_stdin": {"bytes": 1}},
+        {"read_stdin": {"lines": 1}}, {"check_frame": true},
         {
           "emit": {
             "type": "finished",

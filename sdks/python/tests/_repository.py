@@ -9,4 +9,5 @@ REPOSITORY = next(
 )
 HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
+SDK_CASES = REPOSITORY / "protocol" / "conformance" / "sdk"
 PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"
