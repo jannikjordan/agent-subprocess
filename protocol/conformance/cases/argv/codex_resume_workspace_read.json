@@ -92,7 +92,7 @@
             "--config",
             "features.view_image=false",
             "--config",
-            "projects={\"{cwd}\"={trust_level='untrusted'}}",
+            "projects={{cwd_json}={trust_level='untrusted'}}",
             "--config",
             "features.shell_tool=true",
             "--config",

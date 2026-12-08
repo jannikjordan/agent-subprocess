@@ -81,13 +81,20 @@ impl Help {
         }
     }
 
-    /// Whether the usage line belongs to `scope` and names `positional`, so
-    /// the help is not a parent's help given for an unknown subcommand.
-    fn names(&self, scope: &[String], positional: &str) -> bool {
-        self.usage.starts_with(scope)
-            && self.usage[scope.len()..]
+    /// Whether the usage line belongs to `scope` and names every one of
+    /// `positionals`, so the help is not a parent's help given for an
+    /// unknown subcommand.
+    fn names(&self, scope: &[String], positionals: &[&str]) -> bool {
+        let words: Vec<&str> = match self.usage.strip_prefix(scope) {
+            Some(rest) => rest
                 .iter()
-                .any(|word| word.trim_matches(['[', ']', '<', '>', '.']) == positional)
+                .map(|word| word.trim_matches(['[', ']', '<', '>', '.']))
+                .collect(),
+            None => return false,
+        };
+        positionals
+            .iter()
+            .all(|positional| words.contains(positional))
     }
 }
 
@@ -183,8 +190,8 @@ impl<'a> Installation<'a> {
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
             if required
-                .positional
-                .is_some_and(|positional| !help.names(scope, positional))
+                .positionals
+                .is_some_and(|positionals| !help.names(scope, positionals))
             {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
             }
@@ -300,13 +307,16 @@ mod tests {
     fn a_nested_help_must_name_its_subcommand_and_positional() {
         let scope = ["exec".to_owned(), "resume".to_owned()];
         let help = |usage: &str| Help::parse(Provider::Codex, &format!("Usage: {usage}\n"));
+        let both = ["SESSION_ID", "PROMPT"];
         let own = help("codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]");
-        assert!(own.names(&scope, "SESSION_ID"));
+        assert!(own.names(&scope, &both));
         // A CLI that ignores the unknown word answers with the parent's help.
-        assert!(!help("codex exec [OPTIONS] [PROMPT]").names(&scope, "SESSION_ID"));
-        assert!(!help("codex exec resume [OPTIONS] [PROMPT]").names(&scope, "SESSION_ID"));
-        assert!(!help("codex review [SESSION_ID]").names(&scope, "SESSION_ID"));
-        assert!(!Help::parse(Provider::Codex, "no usage\n").names(&scope, "SESSION_ID"));
+        assert!(!help("codex exec [OPTIONS] [PROMPT]").names(&scope, &both));
+        // The trailing `-` of the launch is the prompt, so both must be named.
+        assert!(!help("codex exec resume [OPTIONS] [PROMPT]").names(&scope, &both));
+        assert!(!help("codex exec resume [OPTIONS] [SESSION_ID]").names(&scope, &both));
+        assert!(!help("codex review [SESSION_ID] [PROMPT]").names(&scope, &both));
+        assert!(!Help::parse(Provider::Codex, "no usage\n").names(&scope, &both));
     }
 
     #[test]

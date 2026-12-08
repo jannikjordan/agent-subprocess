@@ -430,7 +430,7 @@ another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
 `expect_argv` checks the received arguments; in `equals`, `{cwd}` stands
-for the fake's working directory. `run.record_file_arg` names
+for the fake's working directory and `{cwd_json}` for it as a JSON string. `run.record_file_arg` names
 an option whose next argument is a file; the fake records that path and
 the file's text at launch, and a case's `observed.<provider>.recorded_file`
 compares the text as JSON (`json`) and checks that the path is gone once

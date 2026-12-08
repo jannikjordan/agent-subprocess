@@ -181,7 +181,7 @@
       "additionalProperties": false,
       "properties": {
         "equals": {
-          "description": "The complete argument list. {cwd} in an item stands for the fake's working directory.",
+          "description": "The complete argument list. In an item, {cwd} stands for the fake's working directory and {cwd_json} for it as a JSON string, quotes included.",
           "$ref": "#/$defs/strings"
         },
         "prefix": {

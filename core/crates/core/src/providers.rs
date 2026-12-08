@@ -65,16 +65,16 @@ pub struct Nested {
     /// The full scope, parent words included.
     pub scope: Vec<String>,
     pub args: Vec<String>,
-    /// A positional argument the nested help's usage line must name. A CLI
-    /// that answers an unknown subcommand with its parent's help fails it.
-    pub positional: &'static str,
+    /// The positional arguments the nested help's usage line must name. A
+    /// CLI that answers an unknown subcommand with its parent's help fails.
+    pub positionals: &'static [&'static str],
 }
 
 /// What one subcommand's help has to show.
 pub struct Requirement<'a> {
     pub scope: &'a [String],
     pub options: Vec<&'a str>,
-    pub positional: Option<&'static str>,
+    pub positionals: Option<&'static [&'static str]>,
 }
 
 /// The option tokens among launch arguments, exactly as they are passed.
@@ -112,11 +112,11 @@ impl Launch {
         let plain = |scope, args| Requirement {
             scope,
             options: options(args),
-            positional: None,
+            positionals: None,
         };
         let globals = (!self.globals.is_empty()).then(|| plain(&[][..], &self.globals));
         let nested = self.nested.iter().map(move |nested| Requirement {
-            positional: Some(nested.positional),
+            positionals: Some(nested.positionals),
             ..plain(&nested.scope, &nested.args)
         });
         globals
@@ -437,7 +437,8 @@ pub fn codex_run_launch(
         nested: Some(Nested {
             scope: ["exec", "resume"].map(str::to_owned).into(),
             args: [id, "-"].map(str::to_owned).into(),
-            positional: "SESSION_ID",
+            // `<id> -`: the session, then the prompt read from stdin.
+            positionals: &["SESSION_ID", "PROMPT"],
         }),
         ..Launch::new(&["exec"], args)
     }
@@ -882,6 +883,15 @@ impl Decoder {
         recognized_error(diagnostic)
     }
 
+    /// Record that the session started. A not-found hint from before the
+    /// start no longer describes this run.
+    fn start(&mut self) {
+        self.started = true;
+        if self.hint.as_ref().map(|hint| hint.code) == Some("session_not_found") {
+            self.hint = None;
+        }
+    }
+
     fn claude_tools(&self) -> &'static [&'static str] {
         match self.permissions {
             Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
@@ -918,11 +928,11 @@ impl Decoder {
     fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         match kind {
             "thread.started" => {
-                self.started = true;
+                self.start();
                 self.native_session_id = token(event.get("thread_id"));
             }
             "turn.started" => {
-                self.started = true;
+                self.start();
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
             "turn.completed" => {
@@ -1052,7 +1062,7 @@ impl Decoder {
     }
 
     fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
-        self.started = true;
+        self.start();
         if self.persistent && !self.claude_initialized {
             // A persistent session exists even when this launch is refused,
             // so the caller gets its ID with the refusal.
@@ -1215,10 +1225,10 @@ mod tests {
         assert_eq!(required[0].scope, ["exec"]);
         let options = &required[0].options;
         assert!(options.contains(&"-C") && options.contains(&"--sandbox"));
-        assert_eq!(required[0].positional, None);
+        assert_eq!(required[0].positionals, None);
         assert_eq!(required[1].scope, ["exec", "resume"]);
         assert!(required[1].options.is_empty());
-        assert_eq!(required[1].positional, Some("SESSION_ID"));
+        assert_eq!(required[1].positionals, Some(&["SESSION_ID", "PROMPT"][..]));
 
         let claude = claude_launch(
             Permission::PromptOnly,
@@ -1275,6 +1285,18 @@ mod tests {
         let mut started = decoder(Provider::Codex, Some(RESUME_ID));
         started.decode(br#"{"type":"turn.started"}"#).unwrap();
         assert_eq!(code(&started, &codex(RESUME_ID)), None);
+        // A not-found hint seen before the start does not survive it.
+        let mut hinted = decoder(Provider::Codex, Some(RESUME_ID));
+        let error = serde_json::json!({"type": "error", "message": codex(RESUME_ID)}).to_string();
+        hinted.decode(error.as_bytes()).unwrap();
+        assert_eq!(
+            hinted.hint.as_ref().map(|hint| hint.code),
+            Some("session_not_found")
+        );
+        hinted
+            .decode(br#"{"type":"thread.started","thread_id":"t"}"#)
+            .unwrap();
+        assert!(hinted.hint.is_none());
     }
 
     #[test]

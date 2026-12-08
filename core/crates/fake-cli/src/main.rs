@@ -613,9 +613,11 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     if spec.get("equals").is_some() {
         let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
         let cwd = cwd.to_string_lossy();
+        // As a JSON string, quotes included, the way the core writes TOML keys.
+        let cwd_json = Value::String(cwd.to_string()).to_string();
         let expected: Vec<String> = strings("equals")
             .into_iter()
-            .map(|item| item.replace("{cwd}", &cwd))
+            .map(|item| item.replace("{cwd_json}", &cwd_json).replace("{cwd}", &cwd))
             .collect();
         if args != expected {
             return Err(format!("argv {args:?} differs from the expected list"));

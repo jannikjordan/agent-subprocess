@@ -158,6 +158,35 @@ fn absent_prefix_catches_attached_option_values() {
 }
 
 #[test]
+fn equals_expands_the_working_directory_raw_and_as_json() {
+    let spec = json!({ "run": { "expect_argv": { "equals": [
+        "exec", "-C", "{cwd}", "--config", "projects={{cwd_json}=1}"
+    ] } } });
+    let scenario = Scenario::new(spec);
+    // Windows paths carry backslashes anyway; elsewhere a name can hold one.
+    let directory = if cfg!(windows) {
+        scenario.directory.clone()
+    } else {
+        // Resolved, because the fake reports its directory without links.
+        let directory = scenario.directory.join("back\\slash");
+        fs::create_dir_all(&directory).unwrap();
+        fs::canonicalize(&directory).unwrap()
+    };
+    let raw = directory.to_string_lossy().into_owned();
+    assert!(raw.contains('\\'));
+    let quoted = Value::String(raw.clone()).to_string();
+    let path = scenario.path.to_string_lossy().into_owned();
+    let run = |key: &str| {
+        let project = format!("projects={{{key}=1}}");
+        let args = [path.as_str(), "exec", "-C", &raw, "--config", &project];
+        invoke(Path::new(FAKE), &args, &directory, "").status.code()
+    };
+    assert_eq!(run(&quoted), Some(0));
+    // The raw path inside the key is not what the core writes.
+    assert_eq!(run(&format!("\"{raw}\"")), Some(99));
+}
+
+#[test]
 fn failed_argv_assertion_is_recorded() {
     let scenario = Scenario::new(json!({ "run": { "expect_argv": { "contains": ["--json"] } } }));
     let output = scenario.invoke(&["exec"], "");
