@@ -649,11 +649,12 @@ fn a_stdin_read_error_fails_the_run_instead_of_looking_like_the_end_of_input() {
     // The step waits for the end of stdin, so the reader has certainly read.
     let steps = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
     let directory = scratch(&steps, true);
-    // Reading a directory fails with EISDIR; the reader must report it.
+    // A directory is no pipe: macOS fails at the read (EISDIR), Linux already
+    // when the checkpoint inspects it. Either way the run must fail loudly.
     let stdin = Stdio::from(fs::File::open(&directory).unwrap());
     let mut core = Core::run(directory, stdin);
     assert_eq!(core.exit_code(), Some(99));
-    assert!(core.stderr().contains("read stdin"));
+    assert!(core.stderr().contains(" stdin: "));
 }
 
 #[test]
