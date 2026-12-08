@@ -11,3 +11,4 @@ target/
 # Local agent memory and worktrees (Orchestrator kit), never committed
 .orchestrator/
 .claude/worktrees/
+.claude/settings.local.json
