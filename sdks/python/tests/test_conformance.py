@@ -1,16 +1,12 @@
 """Run the shared conformance cases in protocol/conformance against this package.
 
 Each case file becomes one test. Process cases drive the public API with the
-Rust fake CLI from core/crates/fake-cli, which is built with cargo on first
-use. Set AGENT_SUBPROCESS_FAKE_CLI to an absolute path to use a prebuilt
-binary instead. Without either, the process cases are skipped.
+Rust fake CLI from core/crates/fake-cli, located or built by _binaries.
 """
 
 import errno
 import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,11 +14,12 @@ from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from _binaries import fake_cli
 from _process_fixture import lock_byte
-from _repository import CASES, REPOSITORY
+from _repository import CASES
+from _scenarios import install_fake, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, _client, _discovery
 
-FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
 DEFAULT_RUN_DEADLINE = 10
 DEFAULT_INVENTORY_DEADLINE = 15
 HOST_TAGS = {
@@ -46,12 +43,6 @@ DISCOVERY_ROOTS = (
     "HOMEBREW_PREFIX",
     "CODEX_INSTALL_DIR",
 )
-_fake_cli: Path | None = None
-
-
-def write_scenario(path: Path, scenario: dict, observe: str) -> None:
-    """Write a fake CLI scenario whose observations land at `observe`, relative to it."""
-    path.write_text(json.dumps({**scenario, "observe": observe}), "utf-8")
 
 
 def load_cases() -> list[tuple[str, dict]]:
@@ -61,44 +52,6 @@ def load_cases() -> list[tuple[str, dict]]:
         relative = path.relative_to(CASES).with_suffix("")
         cases.append(("test_" + "_".join(relative.parts), json.loads(path.read_text("utf-8"))))
     return cases
-
-
-def fake_cli() -> Path:
-    """Locate or build the fake CLI once per test process."""
-    global _fake_cli
-    if _fake_cli is not None:
-        return _fake_cli
-    if configured := os.environ.get(FAKE_CLI_VARIABLE):
-        path = Path(configured)
-        if not path.is_absolute() or not path.is_file():
-            raise RuntimeError(f"{FAKE_CLI_VARIABLE} must name an existing absolute file.")
-        _fake_cli = path.resolve()
-        return _fake_cli
-    cargo = shutil.which("cargo")
-    if cargo is None:
-        raise unittest.SkipTest(
-            f"cargo is not on PATH. Install Rust or set {FAKE_CLI_VARIABLE} "
-            "to a built fake-cli binary to run the conformance cases."
-        )
-    build = subprocess.run(
-        [cargo, "build", "--quiet", "--package", "fake-cli", "--message-format", "json"],
-        cwd=REPOSITORY / "core",
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if build.returncode != 0:
-        raise RuntimeError(f"Building fake-cli failed:\n{build.stderr}")
-    for line in build.stdout.splitlines():
-        message = json.loads(line)
-        if (
-            message.get("reason") == "compiler-artifact"
-            and message["target"]["name"] == "fake-cli"
-            and message.get("executable")
-        ):
-            _fake_cli = Path(message["executable"]).resolve()
-            return _fake_cli
-    raise RuntimeError("cargo did not report the fake-cli executable.")
 
 
 def excluded_tags(case: dict) -> list[str]:
@@ -201,9 +154,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             if scenario is None:
                 executables[provider] = self.root / "absent.exe"
                 continue
-            path = self.root / f"{provider}.scenario.json"
-            write_scenario(path, scenario, f"{provider}.observations.jsonl")
-            executables[provider] = (str(self.fake), str(path))
+            executables[provider] = install_fake(self.root, provider, scenario)
         return executables
 
     @contextmanager
@@ -260,21 +211,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 binary.write_bytes(f"#!{interpreter}\n".encode())
                 binary.chmod(0o700)
             else:
-                shutil.copy2(self.fake, binary)
-                sidecar = binary.with_name(binary.name + ".scenario.json")
-                write_scenario(sidecar, entry["scenario"], "observations.jsonl")
+                install_sidecar(self.fake, binary, entry["scenario"], "observations.jsonl")
             directories.append(str(directory))
         return os.pathsep.join(directories)
 
     def observations(self, relative):
-        path = self.root / relative
-        if not path.exists():
-            return []
-        entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
-        for entry in entries:
-            if "assertion_failed" in entry:
-                self.fail(f"fake {relative} {entry['kind']}: {entry['assertion_failed']}")
-        return entries
+        return read_observations(self.root / relative)
 
     def assert_observed(self, case, workspace):
         expect = case["expect"]

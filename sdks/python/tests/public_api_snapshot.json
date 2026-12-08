@@ -1,0 +1,488 @@
+{
+  "pinned_revision": "7dff480f7832caa03c6c3dd9f8e084adf8480ed6",
+  "all": [
+    "AuthStatus",
+    "Client",
+    "EventKind",
+    "Permission",
+    "Prompt",
+    "Provider",
+    "ProviderInfo",
+    "RateLimitKind",
+    "RateLimitWindow",
+    "RunError",
+    "RunEvent",
+    "RunRequest",
+    "RunResult",
+    "RunStatus",
+    "Session",
+    "UsageStatus"
+  ],
+  "members": {
+    "AuthStatus": {
+      "kind": "literal",
+      "values": [
+        "signed_in",
+        "signed_out",
+        "subscription_required",
+        "unknown"
+      ]
+    },
+    "Client": {
+      "kind": "class",
+      "doc": "Launch local official provider CLIs with a shared session API.",
+      "methods": {
+        "list_providers": {
+          "kind": "coroutine",
+          "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
+          "doc": "Read installation and account snapshots for Codex and Claude without inference."
+        },
+        "run": {
+          "kind": "coroutine",
+          "signature": "(self, request: agent_subprocess.RunRequest) -> agent_subprocess.RunResult",
+          "doc": "Run a fresh session and wait for its terminal result."
+        },
+        "start": {
+          "kind": "function",
+          "signature": "(self, request: agent_subprocess.RunRequest) -> collections.abc.AsyncIterator[agent_subprocess.Session]",
+          "doc": "Start one run and clean it up when leaving the context."
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, *, executables: collections.abc.Mapping[Literal['codex', 'claude'], str | pathlib.Path | tuple[str | pathlib.Path, ...]] | None = None)",
+          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+        }
+      }
+    },
+    "EventKind": {
+      "kind": "literal",
+      "values": [
+        "started",
+        "activity",
+        "answer_delta",
+        "answer_snapshot",
+        "finished"
+      ]
+    },
+    "Permission": {
+      "kind": "literal",
+      "values": [
+        "prompt_only",
+        "workspace_read"
+      ]
+    },
+    "Prompt": {
+      "kind": "class",
+      "doc": "A starting prompt to send as UTF-8 text on stdin.",
+      "methods": {
+        "from_file": {
+          "kind": "classmethod",
+          "signature": "(cls, path: str | pathlib.Path) -> 'Prompt'",
+          "doc": "Load a trusted UTF-8 prompt file with the application's access."
+        },
+        "text": {
+          "kind": "classmethod",
+          "signature": "(cls, content: str) -> 'Prompt'",
+          "doc": "Use inline instructions as the starting prompt."
+        }
+      },
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(content: str) -> None",
+        "fields": [
+          {
+            "name": "content",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "Provider": {
+      "kind": "literal",
+      "values": [
+        "codex",
+        "claude"
+      ]
+    },
+    "ProviderInfo": {
+      "kind": "class",
+      "doc": "The installed CLI and a privacy-safe snapshot of its account status.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "executable",
+            "type": "pathlib.Path | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "version",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "compatible",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "auth_status",
+            "type": "Literal['signed_in', 'signed_out', 'subscription_required', 'unknown']",
+            "default": "'unknown'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "plan",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "limits",
+            "type": "tuple[agent_subprocess.RateLimitWindow, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "usage_status",
+            "type": "Literal['not_requested', 'available', 'unavailable']",
+            "default": "'not_requested'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RateLimitKind": {
+      "kind": "literal",
+      "values": [
+        "session",
+        "weekly"
+      ]
+    },
+    "RateLimitWindow": {
+      "kind": "class",
+      "doc": "A provider-reported percentage and next reset for one quota window.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(kind: Literal['session', 'weekly'], used_percent: float, resets_at: datetime.datetime | None, window_minutes: int) -> None",
+        "fields": [
+          {
+            "name": "kind",
+            "type": "Literal['session', 'weekly']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "used_percent",
+            "type": "float",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resets_at",
+            "type": "datetime.datetime | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "window_minutes",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RunError": {
+      "kind": "class",
+      "doc": "A stable error code and a summary free of raw provider diagnostics.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(code: str, message: str) -> None",
+        "fields": [
+          {
+            "name": "code",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RunEvent": {
+      "kind": "class",
+      "doc": "A normalized event from one run, ordered by its sequence number.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None) -> None",
+        "fields": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "kind",
+            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'finished']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "text",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "activity",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "result",
+            "type": "agent_subprocess.RunResult | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RunRequest": {
+      "kind": "class",
+      "doc": "Instructions and launch settings for one fresh provider session.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "cwd",
+            "type": "str | pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "prompt",
+            "type": "agent_subprocess.Prompt",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "effort",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "permissions",
+            "type": "Literal['prompt_only', 'workspace_read']",
+            "default": "'prompt_only'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "deadline_seconds",
+            "type": "float",
+            "default": "120",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RunResult": {
+      "kind": "class",
+      "doc": "The authoritative terminal outcome of a run.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None) -> None",
+        "fields": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "Literal['succeeded', 'failed', 'timed_out', 'cancelled']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "text",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "native_session_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "actual_model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "usage",
+            "type": "dict[str, int] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "RunStatus": {
+      "kind": "literal",
+      "values": [
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled"
+      ]
+    },
+    "Session": {
+      "kind": "class",
+      "doc": "A live run handle with one event iterator and one shared result.",
+      "methods": {
+        "cancel": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.RunResult",
+          "doc": "Request cancellation of an active run and wait for cleanup."
+        },
+        "events": {
+          "kind": "async generator",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.RunEvent]",
+          "doc": "Read queued events, through the single terminal event."
+        },
+        "wait": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.RunResult",
+          "doc": "Return the same result whether or not a stream is being consumed."
+        }
+      }
+    },
+    "UsageStatus": {
+      "kind": "literal",
+      "values": [
+        "not_requested",
+        "available",
+        "unavailable"
+      ]
+    }
+  }
+}
