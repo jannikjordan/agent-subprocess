@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import stat
 import struct
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
+from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +54,16 @@ def macho(cpu: int, minimum: tuple[int, int]) -> bytes:
     struct.pack_into("<I", data, 16, 1)
     struct.pack_into("<IIII", data, 32, 0x32, 24, 1, minimum[0] << 16 | minimum[1] << 8)
     return bytes(data)
+
+
+def pinned_backend() -> bool:
+    """Whether the installed setuptools is the one the release build pins."""
+    pins = (SCRIPT.parent / "build-requirements.txt").read_text("utf-8")
+    pinned = re.search(r"^setuptools==(\S+)", pins, re.MULTILINE)
+    try:
+        return pinned is not None and metadata.version("setuptools") == pinned.group(1)
+    except metadata.PackageNotFoundError:
+        return False
 
 
 class PackageTest(unittest.TestCase):
@@ -151,7 +163,7 @@ class PackageTest(unittest.TestCase):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
 
-    @unittest.skipUnless(importlib.util.find_spec("setuptools"), "needs scripts/build-requirements.txt")
+    @unittest.skipUnless(pinned_backend(), "needs the backend in scripts/build-requirements.txt")
     def test_staged_test_binaries_never_reach_the_release_assets(self):
         # Each staged directory holds the core next to fake-cli, fake-core and
         # the harness, as `stage` leaves it; the wheels and the sdist are

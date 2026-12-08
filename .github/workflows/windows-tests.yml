@@ -29,6 +29,7 @@ jobs:
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: python -m venv .venv
+      - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\build-requirements.txt
       - run: .\.venv\Scripts\python.exe -m pip install .\sdks\python
       - run: .\.venv\Scripts\python.exe -m unittest discover -s sdks/python/tests -v
       - run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
