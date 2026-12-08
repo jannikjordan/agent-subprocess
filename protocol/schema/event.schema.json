@@ -24,7 +24,8 @@
     "sequence": {
       "description": "Position among the event frames this core wrote, starting at 1 with no gaps.",
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 18446744073709551615
     },
     "kind": {
       "$ref": "common.schema.json#/$defs/event_kind"
