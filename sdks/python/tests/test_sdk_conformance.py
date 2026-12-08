@@ -629,7 +629,8 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("armed")[2]["by"], "deadline")
 
     async def assert_hello_times_out(self, hello: dict) -> None:
-        result, trace = await self.crossing([hello], deadline=0.5, watchdog=30, past=0.2, first_line=True)
+        # The deadline leaves a slow start time to send hello before it.
+        result, trace = await self.crossing([hello], deadline=3, watchdog=30, past=0.2, first_line=True)
         self.assertEqual(result.error.code, "timeout")
         self.assertEqual(trace.writes(), [], "the SDK wrote after the deadline")
 
@@ -722,6 +723,9 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
         self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
+        # Cancelled inside the launch, asyncio would kill the core itself.
+        started = await wait_until(lambda: transport._facts.process == "running", CLOSE_BOUND)
+        self.assertTrue(started, "the launch never finished")
         transport._task.cancel()
         finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
         self.assertEqual(finished.result.error.code, "cancelled")

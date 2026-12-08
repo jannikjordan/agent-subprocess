@@ -243,14 +243,17 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     deadline = facts.deadline if passed else None
     pending_deadline = None if passed else facts.deadline
     hello = math.inf if facts.hello_at is None else facts.hello_at
+    # A recorded cancel or handshake failure stops frame handling, so one on
+    # the same clock tick as a recorded hello came after it; the deadline is
+    # the one cause time alone can bring, and on its instant it wins.
     causes = [
         (at, error)
-        for at, error in (
-            (facts.cancelled_at, _interrupted("cancelled")),
-            (deadline, _interrupted("timeout")),
+        for at, error, wins_tie in (
+            (facts.cancelled_at, _interrupted("cancelled"), False),
+            (deadline, _interrupted("timeout"), True),
             *_handshake_failure(facts),
         )
-        if at is not None and at <= hello
+        if at is not None and (at < hello or wins_tie and at == hello)
     ]
     if causes:
         error = min(causes, key=lambda cause: cause[0])[1]
@@ -304,11 +307,11 @@ def _interrupted(code: str) -> RunError:
     return RunError(code, _INTERRUPTED[code])
 
 
-def _handshake_failure(facts: Facts) -> list[tuple[float, RunError]]:
+def _handshake_failure(facts: Facts) -> list[tuple[float, RunError, bool]]:
     if facts.handshake_error is None:
         return []
     at, message = facts.handshake_error
-    return [(at, RunError("core_error", message))]
+    return [(at, RunError("core_error", message), False)]
 
 
 class _CoreProtocol(asyncio.SubprocessProtocol):
