@@ -497,6 +497,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         start_session()?;
     } else if step.contains_key("exit_main_thread") {
         exit_main_thread()?;
+    } else if step.contains_key("non_dumpable") {
+        non_dumpable()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
         hold_lock(&context.path(path))?;
     } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
@@ -819,6 +821,27 @@ fn exit_main_thread() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn exit_main_thread() -> Result<(), String> {
     Err("exit_main_thread is Linux only".to_owned())
+}
+
+/// Make this process non-dumpable, which hides it under `hidepid` and
+/// denies its `/proc` files to its own user.
+#[cfg(target_os = "linux")]
+fn non_dumpable() -> Result<(), String> {
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_DUMPABLE: i32 = 4;
+    // SAFETY: prctl with an integer flag changes only this process.
+    if unsafe { prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("prctl failed: {}", io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_dumpable() -> Result<(), String> {
+    Err("non_dumpable is Linux only".to_owned())
 }
 
 #[cfg(not(unix))]

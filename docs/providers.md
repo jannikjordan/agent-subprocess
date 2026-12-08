@@ -183,13 +183,17 @@ runs in its own process group:
   only descriptors the SDK passed in at start-up need the listing.
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
-  `proc_listpids` on macOS). Without that it fails with `provider_error`.
+  `proc_listpids` on macOS), and on Linux that `/proc/self` names its own
+  PID, so `/proc` is its own PID namespace. Without that it fails with
+  `provider_error`.
   On Linux a process whose status the core may not read, for example under
   `hidepid=1` or `hidepid=2` or a non-dumpable process, is placed with
   `getpgid`: outside a provider group it is skipped whoever owns it, and
   inside one it counts as still running, so cleanup keeps retrying. With
   `hidepid=2` a process can be missing from `/proc` altogether, which the
-  child subreaper below covers.
+  child subreaper below covers. The leader's exit is proven by `waitid`,
+  not by `/proc`, so a non-dumpable leader hidden even as a zombie still
+  completes cleanup.
 - **Confirmation:** the group leader stays unreaped until the group is
   confirmed empty, so its group ID cannot be reused while the core or its
   panic hook may still signal it. On Linux a group SIGKILL and a fork
@@ -248,7 +252,8 @@ retains every process there that is in the job. The sweep counts only a
 complete snapshot. System and other users' processes routinely refuse to
 be opened, so a refused process keeps cleanup unconfirmed only when its
 chain of parents in the snapshot reaches a process the core retained as a
-member; other refused processes are skipped. A member whose parent ended
+member, including one the same sweep retained; other refused processes are
+skipped. A member whose parent ended
 before the core ever retained it breaks that chain, and is then missed
 only if the core may not open it either, which needs a member that changed
 its own security descriptor. An unrelated refused process whose recorded

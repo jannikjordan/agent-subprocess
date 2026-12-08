@@ -590,14 +590,42 @@ impl Drop for Reservation {
     }
 }
 
+/// True when a group scan, taken after a confirmed exit of the leader,
+/// shows no other member that counts.
+///
+/// The leader itself need not appear: `waitid` already proved its exit,
+/// and under `hidepid` a non-dumpable leader stays hidden even as a
+/// zombie. On Linux an exited zombie member does not count; macOS cannot
+/// tell, so every listed member counts there.
+fn only_leader_left(found: &[(i32, bool)], leader: i32) -> bool {
+    found
+        .iter()
+        .all(|&(pid, live)| pid == leader || (cfg!(target_os = "linux") && !live))
+}
+
 /// True once the core has shown it can list the members of its own group.
+/// On Linux `/proc` must also be the core's own PID namespace: a scan of
+/// another namespace's table would confirm nothing.
 fn processes_visible() -> bool {
     static VISIBLE: OnceLock<bool> = OnceLock::new();
     *VISIBLE.get_or_init(|| {
         // SAFETY: getpgrp and getpid have no preconditions.
         let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
-        members(group).is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
+        own_proc_namespace(own)
+            && members(group).is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
     })
+}
+
+/// True when `/proc/self` names the core's own PID.
+#[cfg(target_os = "linux")]
+fn own_proc_namespace(own: i32) -> bool {
+    std::fs::read_link("/proc/self")
+        .is_ok_and(|target| target.to_str() == Some(own.to_string().as_str()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_proc_namespace(_own: i32) -> bool {
+    true
 }
 
 pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
@@ -920,13 +948,7 @@ impl Tree {
             // The child never ran the CLI, so it has no other member.
             return true;
         }
-        let leader = self.pid;
-        members(leader).is_ok_and(|found| {
-            found.iter().any(|&(pid, _)| pid == leader)
-                && found
-                    .iter()
-                    .all(|&(pid, live)| pid == leader || (cfg!(target_os = "linux") && !live))
-        })
+        members(self.pid).is_ok_and(|found| only_leader_left(&found, self.pid))
     }
 
     /// Signal the group. Returns true when a signal was delivered.
@@ -1160,6 +1182,27 @@ mod tests {
             [(100, true), (101, true), (102, true)]
         );
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A leader that `waitid` reported as exited but that the scan cannot
+    /// see, like a non-dumpable zombie under `hidepid=2`, still confirms an
+    /// empty group; a live member does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_leader_hidden_from_the_scan_confirms_an_empty_group() {
+        let root = std::env::temp_dir().join(format!("core-hidden-{}", std::process::id()));
+        let entry = |pid: &str, line: &str| {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            std::fs::write(root.join(pid).join("stat"), line).unwrap();
+        };
+        // No entry for the leader 100; an exited member and another group.
+        entry("101", &format!("101 (helper) Z 1 100 100 {TAIL} 1 0"));
+        entry("102", &format!("102 (other) S 1 9 9 {TAIL} 1 0"));
+        let scan = || super::members_in(&root, 100, |_| Ok(None)).unwrap();
+        assert!(super::only_leader_left(&scan(), 100));
+        entry("103", &format!("103 (worker) S 1 100 100 {TAIL} 1 0"));
+        assert!(!super::only_leader_left(&scan(), 100));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

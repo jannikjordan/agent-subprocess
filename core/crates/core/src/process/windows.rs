@@ -541,6 +541,11 @@ fn system_processes() -> Option<Vec<(u32, u32)>> {
         .then_some(processes)
 }
 
+/// True when any of the `denied` processes descends from one of `roots`.
+fn refuses_a_descendant(denied: &[u32], parents: &HashMap<u32, u32>, roots: &[u32]) -> bool {
+    denied.iter().any(|&pid| descends_from(pid, parents, roots))
+}
+
 /// True when `pid`'s chain of parents reaches one of `roots`.
 ///
 /// A snapshot entry records the ID of the process that created it
@@ -784,8 +789,9 @@ impl Tree {
     /// refusal alone says nothing about membership. A refused process
     /// therefore keeps the sweep unconfirmed only when it descends from the
     /// tree: its chain of parents in the snapshot reaches a process that
-    /// was retained as a member, the leader included. Retained handles keep
-    /// those IDs from being reused. Other refused processes are skipped.
+    /// was retained as a member: the leader, an earlier member, or one this
+    /// sweep found. Retained handles keep those IDs from being reused.
+    /// Other refused processes are skipped.
     ///
     /// Residual: a member whose parent ended before it was ever retained
     /// breaks its chain; if the core may not open it either, the sweep
@@ -804,8 +810,7 @@ impl Tree {
         let Some(processes) = system_processes() else {
             return false;
         };
-        let roots: Vec<u32> = self.members.iter().map(|(pid, _)| *pid).collect();
-        let parents: HashMap<u32, u32> = processes.iter().copied().collect();
+        let mut denied = Vec::new();
         for &(pid, _) in &processes {
             if self
                 .members
@@ -817,11 +822,15 @@ impl Tree {
             match retain(job.0, pid, self.label) {
                 Retained::Member(handle) => self.members.push((pid, handle)),
                 Retained::Gone => {}
-                Retained::Denied if !descends_from(pid, &parents, &roots) => {}
-                Retained::Denied | Retained::Unknown => return false,
+                Retained::Denied => denied.push(pid),
+                Retained::Unknown => return false,
             }
         }
-        true
+        // Ancestry is checked only now, so that a member this sweep found
+        // also roots the refused processes below it.
+        let parents: HashMap<u32, u32> = processes.iter().copied().collect();
+        let roots: Vec<u32> = self.members.iter().map(|(pid, _)| *pid).collect();
+        !refuses_a_descendant(&denied, &parents, &roots)
     }
 
     /// True when every process seen in the job has terminated, the job has
@@ -887,7 +896,7 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::descends_from;
+    use super::{descends_from, refuses_a_descendant};
     use std::collections::HashMap;
 
     #[test]
@@ -912,5 +921,16 @@ mod tests {
         assert!(!descends_from(31, &parents, &roots));
         assert!(!descends_from(40, &parents, &roots));
         assert!(descends_from(31, &parents, &[30]));
+    }
+
+    #[test]
+    fn a_member_found_in_the_same_sweep_roots_a_refused_child() {
+        // The leader 10 has ended. Its child 11 was created by a process
+        // that is gone from the snapshot, and is retained only by this
+        // sweep; 11's child 12 refuses to be opened.
+        let parents: HashMap<u32, u32> = [(11, 5), (12, 11), (20, 4)].into_iter().collect();
+        assert!(!refuses_a_descendant(&[12], &parents, &[10]));
+        assert!(refuses_a_descendant(&[12], &parents, &[10, 11]));
+        assert!(!refuses_a_descendant(&[20], &parents, &[10, 11]));
     }
 }

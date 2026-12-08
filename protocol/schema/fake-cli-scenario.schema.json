@@ -334,6 +334,19 @@
           }
         },
         {
+          "description": "Make this process non-dumpable, which hides it under hidepid (Linux only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "non_dumpable"
+          ],
+          "properties": {
+            "non_dumpable": {
+              "const": true
+            }
+          }
+        },
+        {
           "description": "Write this process's PID to the given file.",
           "type": "object",
           "additionalProperties": false,

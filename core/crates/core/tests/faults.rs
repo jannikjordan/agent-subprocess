@@ -914,6 +914,26 @@ fn a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A non-dumpable CLI, like a launcher that drops dumpability, is hidden
+/// under `hidepid=2` even as a zombie. Its exit, proven by `waitid`, still
+/// completes cleanup. CI hosts mount `/proc` without `hidepid`, so the
+/// hidden case itself is covered by the unit test on a fake process table.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_dumpable_leader_completes_cleanup_after_its_exit() {
+    let harness = Harness::new("non-dumpable");
+    let mut steps = vec![json!({ "read_stdin": {} }), json!({ "non_dumpable": true })];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let mut core = harness.launch(&[], None);
+    let started = Instant::now();
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 30.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
 /// A group member whose main thread exited while another thread runs shows
 /// as a zombie in `/proc`; cleanup must still wait for its last thread.
 #[cfg(target_os = "linux")]
