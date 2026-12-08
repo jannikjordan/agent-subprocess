@@ -387,6 +387,9 @@ class PromptFromFileTest(unittest.TestCase):
         for path in (self.root, self.root / "missing.md", invalid):
             with self.subTest(path=path.name), self.assertRaises(ValueError):
                 Prompt.from_file(path)
+        # The old assertion names the decoding error itself, not any ValueError.
+        with self.assertRaises(UnicodeError):
+            Prompt.from_file(invalid)
 
 
 if __name__ == "__main__":

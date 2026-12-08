@@ -365,7 +365,7 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | --- | --- |
 | `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
 | `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
-| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. Without `bytes`: reads to EOF. |
+| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. With `lines` (same condition, at least 1): reads one byte at a time until that many line feeds were read, so it ends right after the last one, and fails when stdin ends first. Without either: reads to EOF. |
 | `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
 | `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. With `acknowledge` it writes one line to that stdout after it saw the release file, never after a timeout. |
 
@@ -387,7 +387,7 @@ ended, so shutdown never waits on an open pipe: the fake stops the reader
 after the read in progress is logged. Every inbound chunk is a `read` record
 with its bytes in `hex`.
 
-No fake can catch every early write. Three records make one visible:
+No fake can catch every early write. Three records make one visible (a fourth, `write_failed`, is below):
 
 - `checkpoint` is a diagnostic snapshot taken before the reader starts: its
   `pending` is the number of bytes already in the stdin pipe (`null` when
@@ -404,6 +404,9 @@ No fake can catch every early write. Three records make one visible:
   read the output and replied by then, so a positive count is a lead to
   weigh against the `read` records, not proof alone. An SDK runner must
   record its own first stdin write against receipt of the complete `hello`.
+- `write_failed` records the first stdout step whose pipe refused the
+  output, with the error `kind` (`BrokenPipe` once the SDK closed its read
+  end), so a late reply nobody reads is visible.
 - `seq` numbers the records in the order they were appended to the file; it
   says nothing about when bytes crossed the pipe. Each stdout-writing step
   records a `write` first, so a `read` with a lower `seq` than the first
@@ -523,7 +526,7 @@ fake-core read:
   core and reap it before the runner released the scenario. Every such
   scenario ends in (or waits at) a `wait_for_file` barrier on a release file
   the runner creates only after the operation settled (`touch_after_result`,
-  or `touch_on_sdk_write` where the case needs an earlier release). The
+  or `touch_on_sdk_write.first` where the case needs an earlier release). The
   fake's own exit, a failed read, or the barrier timing out does not count as
   proof. The barrier timeout (20 s) is longer than the runner's own bound for
   such a case (10 s at most), so a core that outlives the bound fails the
@@ -536,13 +539,15 @@ fake-core read:
   closed its read handle when the watchdog expired) and `once` (it settled
   exactly once). `within_watchdog` means the result arrived no later than the
   watchdog period (`watchdog_seconds` or 30 s, plus the runner's scheduling
-  slack) after the event that armed it, so a settlement that depends on a
+  slack) after the event that armed it, measured from the observed stdin
+  abort for a partly written request, so a settlement that depends on a
   drained stdin cannot hang until the test timeout. The expiry is measured from the moment the
   SDK actually armed the watchdog, not from the process start or the run
   request. `late_reply: refused` follows a `wait_for_file` that precedes a
-  late `finished`: after the release the core's write is either attempted
-  and fails on the closed pipe (POSIX) or the core was already terminated
-  (Windows), and the operation does not settle a second time. A runner
+  late `finished`. On POSIX fake-core's `write_failed` record must show
+  `BrokenPipe` for that emit; on Windows the runner must have seen the SDK
+  terminate the core before the release. Either way the operation does not
+  settle a second time. A runner
   holds the processes at the barriers a scenario sets and fails a case whose
   SDK settled at another point.
 - `transport_events` lists the event kinds the transport layer handed to
@@ -560,18 +565,19 @@ fake-core read:
 
 `control.cancel` cancels at the start or once the core created a file,
 `touch_after_result` creates a file once the operation settled so the core
-can act after the result, `touch_on_sdk_write` creates a file when the
-runner sees the SDK's first write attempt (`first`) or a complete `cancel`
-frame written (`cancel`), so a fake can wait for what it needs without
-parsing frames, `watchdog_seconds` shortens the 30 second watchdog, and
+can act after the result, `touch_on_sdk_write.first` creates a file when
+the runner sees the SDK's first write attempt (the early-write case tests
+that attempt itself), `watchdog_seconds` shortens the 30 second watchdog, and
 `consume` is the one of the other cases. `hold_frame_until_exit` makes the
 runner keep draining the core's stdout and deliver `hello` and live events
 as usual, and hold only the complete terminal `finished` frame at the
 validation boundary until the SDK has observed the process exit; the runner
 then releases it and asserts that order (exit seen, then frame validated),
 so a frame is always buffered before the exit is known. A core that
-exits on a complete `cancel` frame does not depend on the SDK closing
-stdin.
+must exit on a `cancel` frame reads through the request and cancel line
+feeds with `read_stdin {lines: 2}` and then ends, so it releases only after
+the frame reached its own stdin, whatever the SDK does with stdin
+afterwards.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,

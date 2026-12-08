@@ -140,14 +140,11 @@
         },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
         "touch_on_sdk_write": {
-          "description": "The runner creates a file when it observes the SDK's own write: first on its first write attempt, cancel when a complete cancel frame has been written. fake-core cannot parse frames, so a scenario waits on these files.",
+          "description": "The runner creates a file when it observes the SDK's first write attempt. It is for the case that tests that attempt; delivery of a later frame is observed by fake-core itself (read_stdin lines).",
           "type": "object",
           "additionalProperties": false,
-          "minProperties": 1,
-          "properties": {
-            "first": {"type": "string", "minLength": 1},
-            "cancel": {"type": "string", "minLength": 1}
-          }
+          "required": ["first"],
+          "properties": {"first": {"type": "string", "minLength": 1}}
         },
         "hold_frame_until_exit": {
           "description": "The runner keeps draining the core's stdout and delivers hello and live events as usual, holds only the complete terminal frame at the validation boundary until the SDK has observed the process exit, then releases it, and asserts that order.",
@@ -327,11 +324,11 @@
         },
         "once": {"description": "The operation settled exactly once.", "const": true},
         "within_watchdog": {
-          "description": "The result arrived no later than the watchdog period (control.watchdog_seconds or 30 s, plus the runner's scheduling slack) after the event that armed it.",
+          "description": "The result arrived no later than the watchdog period (control.watchdog_seconds or 30 s, plus the runner's scheduling slack) after the event that armed it, measured from the observed stdin abort for a partly written request.",
           "const": true
         },
         "late_reply": {
-          "description": "refused: a finished frame the core wrote after the release found the pipe closed (POSIX, seen as the core's failed write) or the core already terminated by the SDK (Windows); it never settled the operation again.",
+          "description": "refused: the finished frame the core wrote after the release never settled the operation again. POSIX: fake-core's write_failed record names BrokenPipe for that emit. Windows: the runner saw the SDK terminate the core before the release.",
           "const": "refused"
         }
       }

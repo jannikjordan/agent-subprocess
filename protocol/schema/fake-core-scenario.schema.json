@@ -104,7 +104,15 @@
                 "bytes": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "lines": {
+                  "description": "Read one byte at a time until this many line feeds were read, so the read ends right after the last one. Needs stdin on_demand and excludes bytes.",
+                  "type": "integer",
+                  "minimum": 1
                 }
+              },
+              "not": {
+                "required": ["bytes", "lines"]
               }
             }
           }

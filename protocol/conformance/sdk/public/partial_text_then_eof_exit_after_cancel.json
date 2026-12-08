@@ -13,10 +13,10 @@
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 2, "kind": "answer_snapshot", "text": "Partial answer"}},
         {"touch": "ready"},
-        {"wait_for_file": "cancel-written", "timeout_ms": 20000}
+        {"read_stdin": {"lines": 2}}
       ]
     }
   },
-  "control": {"cancel": {"after_file": "ready"}, "touch_on_sdk_write": {"cancel": "cancel-written"}},
+  "control": {"cancel": {"after_file": "ready"}},
   "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "events": {"kinds": ["started", "answer_snapshot", "finished"], "texts": ["Partial answer"]}}
 }

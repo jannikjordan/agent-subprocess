@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -193,6 +194,8 @@ fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
 }
 
 static STDOUT_FLUSHED: AtomicU64 = AtomicU64::new(0);
+/// The kind of the first write or flush error a `Stdout` hit.
+static STDOUT_FAILURE: Mutex<Option<io::ErrorKind>> = Mutex::new(None);
 
 /// Stdout that counts the bytes it flushed successfully, so a caller can tell
 /// that a step really put output on the pipe.
@@ -213,15 +216,30 @@ pub fn stdout_flushed() -> u64 {
     STDOUT_FLUSHED.load(Ordering::SeqCst)
 }
 
+/// The kind of the first error a `Stdout` write or flush failed with, such
+/// as `BrokenPipe` once the reader is gone.
+pub fn stdout_failure() -> Option<io::ErrorKind> {
+    *STDOUT_FAILURE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Remember the first failure of the output pipe, then pass it on.
+fn note_failure(error: io::Error) -> io::Error {
+    STDOUT_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert(error.kind());
+    error
+}
+
 impl Write for Stdout {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(data)?;
+        let written = self.inner.write(data).map_err(note_failure)?;
         self.unflushed += written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()?;
+        self.inner.flush().map_err(note_failure)?;
         STDOUT_FLUSHED.fetch_add(std::mem::take(&mut self.unflushed), Ordering::SeqCst);
         Ok(())
     }

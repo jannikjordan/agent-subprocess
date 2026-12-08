@@ -1246,6 +1246,46 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A `stat` that cannot be parsed makes the whole scan fail, so cleanup
+    /// never confirms a group it could not read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unparsable_stat_makes_the_scan_fail() {
+        let root = std::env::temp_dir().join(format!("core-proc-garbled-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("100")).unwrap();
+        std::fs::write(root.join("100").join("stat"), "100 (cli) S 1 x").unwrap();
+        let scan = super::members_in(&root, 7, |_| Ok(Some(7)), |_| false);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(scan.is_err());
+    }
+
+    /// An unreadable `stat` whose group lookup is refused makes the scan fail
+    /// too: nothing says whether the entry is a member.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_group_lookup_makes_the_scan_fail() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads every file, so the denied entry cannot be faked.
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("core-proc-denied-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("100")).unwrap();
+        let stat = root.join("100").join("stat");
+        std::fs::write(&stat, format!("100 (cli) S 1 7 7 {TAIL} 1 0")).unwrap();
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = super::members_in(
+            &root,
+            7,
+            |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            |_| false,
+        );
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(scan.is_err());
+    }
+
     /// An unreadable member, like a non-dumpable helper under `hidepid=1`,
     /// counts as exited only when `waitid` shows it is the core's exited
     /// child; otherwise it keeps cleanup retrying.

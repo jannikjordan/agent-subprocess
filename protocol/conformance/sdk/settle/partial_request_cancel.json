@@ -10,7 +10,7 @@
       "steps": [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}, {"read_stdin": {"bytes": 65536}}, {"touch": "prefix-read"}, {"sleep_ms": 3000}, {"read_stdin": {}}]
     }
   },
-  "control": {"cancel": {"after_file": "prefix-read"}},
+  "control": {"cancel": {"after_file": "prefix-read"}, "watchdog_seconds": 8},
   "expect": {
     "result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null},
     "core": {"stdin": "request_prefix", "stdin_closed": true},

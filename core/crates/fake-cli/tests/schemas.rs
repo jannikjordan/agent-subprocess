@@ -463,14 +463,39 @@ fn cancel_fakes_exit_on_the_cancel_frame_not_on_stdin_eof() {
     let cases = sdk_cases();
     for name in ["settle/eof_exit_after_cancel", "public/partial_text_then_eof_exit_after_cancel"] {
         let case = sdk_case(&cases, name);
-        let file = &case["control"]["touch_on_sdk_write"]["cancel"];
         let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
-        assert!(steps.iter().any(|step| step["wait_for_file"] == *file), "{name} waits on {file}");
+        // The fake itself reads the request line and the cancel line, so it
+        // ends only after the cancel frame reached its stdin.
         assert!(
-            steps.iter().all(|step| step.get("read_stdin").map_or(true, |read| read["bytes"] == 1)),
-            "{name} reads stdin to EOF"
+            steps.iter().any(|step| step["read_stdin"]["lines"] == 2),
+            "{name} does not read through the cancel line"
+        );
+        let reads_to_eof = steps
+            .iter()
+            .filter_map(|step| step.get("read_stdin"))
+            .any(|read| read.get("lines").is_none() && read.get("bytes").is_none());
+        assert!(!reads_to_eof, "{name} reads stdin to EOF");
+        assert!(
+            case["control"].get("touch_on_sdk_write").is_none(),
+            "{name} releases on a runner touch"
         );
     }
+}
+
+#[test]
+fn the_late_reply_and_partial_request_cases_bound_their_settlement() {
+    let cases = sdk_cases();
+    let late = sdk_case(&cases, "settle/late_finished_after_watchdog");
+    assert_eq!(late["expect"]["settle"]["late_reply"], "refused");
+    assert_eq!(late["expect"]["settle"]["once"], true);
+    // The late emit comes after a release the runner creates once the result settled.
+    let steps = late["core"]["scenario"]["steps"].as_array().unwrap();
+    let wait = steps.iter().position(|step| step.get("wait_for_file").is_some()).unwrap();
+    assert!(steps[wait + 1..].iter().any(|step| step.get("emit").is_some()));
+    let partial = sdk_case(&cases, "settle/partial_request_cancel");
+    // The watchdog must outlast the core's three second read pause.
+    assert!(partial["control"]["watchdog_seconds"].as_f64().unwrap() > 3.0);
+    assert_eq!(partial["expect"]["settle"]["within_watchdog"], true);
 }
 
 /// The bytes a `stdout_hex` step writes.

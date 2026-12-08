@@ -22,6 +22,9 @@
 //!   alone; with `on_demand` and no reader running it holds every byte sent
 //!   so far. Its step may be one that was not announced as a write, such as
 //!   a `read_stdin`; the record names it.
+//! - `write_failed`: the first step whose output the pipe refused, with the
+//!   error kind (`BrokenPipe` once the SDK closed its read end). A late
+//!   reply the SDK never reads shows here instead of vanishing.
 //! - record order: `seq` numbers the records in the order they were appended
 //!   (not when bytes crossed the pipe). The reader starts after the
 //!   checkpoint and a `write` record precedes the output it announces, so a
@@ -35,8 +38,8 @@
 use fake_cli::scenario::{self, Observer};
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
-    ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_flushed,
-    write_bytes,
+    ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_failure,
+    stdout_flushed, write_bytes,
 };
 use serde_json::{Map, Value, json};
 use std::fs::File;
@@ -146,6 +149,9 @@ enum Allowance {
     Unlimited,
     /// This many more bytes; 0 parks the reader.
     Bytes(u64),
+    /// One byte at a time until this many more line feeds were read, so the
+    /// read ends exactly after the last of them; 0 parks the reader.
+    Lines(u64),
 }
 
 struct Reader {
@@ -245,6 +251,7 @@ impl Shared {
             let readable = stdio::stdin_readable(READ_POLL_MS)
                 .map_err(|error| format!("wait for stdin: {error}"))?;
             let mut taken = 0;
+            let mut newlines = 0;
             if readable {
                 match input.read(&mut buffer[..limit]) {
                     Ok(0) => {
@@ -259,12 +266,13 @@ impl Shared {
                             .collect();
                         self.record("read", json!({ "hex": hex }))?;
                         taken = count as u64;
+                        newlines = buffer[..count].iter().filter(|byte| **byte == b'\n').count() as u64;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => return Err(format!("read stdin: {error}")),
                 }
             }
-            self.end_read(taken);
+            self.end_read(taken, newlines);
         }
         Ok(())
     }
@@ -285,46 +293,57 @@ impl Shared {
                 Allowance::Bytes(bytes) => {
                     usize::try_from(bytes).map_or(READ_CHUNK, |bytes| bytes.min(READ_CHUNK))
                 }
+                Allowance::Lines(0) => {
+                    reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                Allowance::Lines(_) => 1,
             };
             reader.busy = true;
             return Some(limit);
         }
     }
 
-    fn end_read(&self, taken: u64) {
+    fn end_read(&self, taken: u64, newlines: u64) {
         let mut reader = lock(&self.reader);
-        if let Allowance::Bytes(bytes) = reader.allowance {
-            reader.allowance = Allowance::Bytes(bytes - taken);
+        match reader.allowance {
+            Allowance::Bytes(bytes) => reader.allowance = Allowance::Bytes(bytes - taken),
+            Allowance::Lines(lines) => reader.allowance = Allowance::Lines(lines - newlines),
+            Allowance::Unlimited => {}
         }
         reader.busy = false;
         drop(reader);
         self.changed.notify_all();
     }
 
-    /// Let the reader take `bytes` more bytes, or all of stdin, and wait for
-    /// it. Fails when stdin ends first or the reader fails.
-    fn read_until(&self, bytes: Option<u64>) -> Result<(), String> {
-        if bytes.is_some() && !self.on_demand {
+    /// Let the reader take `allowance` more of stdin (bytes, lines or all of
+    /// it) and wait for it. Fails when stdin ends first or the reader fails.
+    fn read_until(&self, allowance: Allowance) -> Result<(), String> {
+        if allowance != Allowance::Unlimited && !self.on_demand {
             return Err("a read of a given size needs \"stdin\": \"on_demand\"".to_owned());
         }
         let mut reader = lock(&self.reader);
-        reader.allowance = bytes.map_or(Allowance::Unlimited, Allowance::Bytes);
+        reader.allowance = allowance;
         self.changed.notify_all();
         loop {
             if let Some(message) = &reader.failure {
                 return Err(message.clone());
             }
-            let satisfied = match bytes {
-                Some(_) => reader.allowance == Allowance::Bytes(0),
-                None => reader.eof,
+            let satisfied = match allowance {
+                Allowance::Bytes(_) => reader.allowance == Allowance::Bytes(0),
+                Allowance::Lines(_) => reader.allowance == Allowance::Lines(0),
+                Allowance::Unlimited => reader.eof,
             };
             if satisfied {
                 return Ok(());
             }
             if reader.done {
-                return Err(match bytes {
-                    Some(bytes) => format!("stdin ended before {bytes} bytes were read"),
-                    None => "the stdin reader stopped before the end of stdin".to_owned(),
+                return Err(match allowance {
+                    Allowance::Bytes(bytes) => format!("stdin ended before {bytes} bytes were read"),
+                    Allowance::Lines(lines) => format!("stdin ended before {lines} lines were read"),
+                    Allowance::Unlimited => {
+                        "the stdin reader stopped before the end of stdin".to_owned()
+                    }
                 });
             }
             reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
@@ -350,6 +369,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, String> {
     let mut output_flushed = false;
+    let mut failure_recorded = false;
     for step in steps {
         let step = step.as_object().ok_or("each step must be an object")?;
         let key = STDIN_STEPS
@@ -378,6 +398,10 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
                 json!({ "step": key, "bytes": flushed, "pending": stdio::stdin_pending() }),
             )?;
         }
+        if let (Some(key), Some(kind), false) = (key, stdout_failure(), failure_recorded) {
+            failure_recorded = true;
+            shared.record("write_failed", json!({ "step": key, "kind": format!("{kind:?}") }))?;
+        }
         if let Some(code) = outcome {
             return Ok(code);
         }
@@ -393,7 +417,15 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         flood_stdout(shared, flood)?;
     } else if let Some(read) = step.get("read_stdin").and_then(Value::as_object) {
         let bytes = count(read, "bytes")?;
-        shared.read_until(bytes)?;
+        let lines = count(read, "lines")?;
+        let allowance = match (bytes, lines) {
+            (Some(_), Some(_)) => return Err("read_stdin takes bytes or lines, not both".to_owned()),
+            (Some(bytes), None) => Allowance::Bytes(bytes),
+            (None, Some(0)) => return Err("read_stdin lines must be at least 1".to_owned()),
+            (None, Some(lines)) => Allowance::Lines(lines),
+            (None, None) => Allowance::Unlimited,
+        };
+        shared.read_until(allowance)?;
         if let Some(bytes) = bytes {
             // What is still in the pipe shows that nothing beyond the prefix
             // was taken.

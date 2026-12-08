@@ -870,20 +870,16 @@ fn conformance_cases() {
 
 /// Whether an environment variable name is one that confines discovery.
 /// Windows treats names case-insensitively, so `Path` or `LocalAppData` would
-/// replace the confined value there.
+/// replace the confined value there. The fold is the core's own
+/// (`platform::environment` upper-cases with Unicode rules), so `ſ` reads as `S`.
 fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
-    ["PATH"].iter().chain(DISCOVERY_ROOTS.iter()).any(|reserved| {
-        if case_insensitive {
-            key.eq_ignore_ascii_case(reserved)
-        } else {
-            key == *reserved
-        }
-    })
+    let key = if case_insensitive { key.to_uppercase() } else { key.to_owned() };
+    ["PATH"].iter().chain(DISCOVERY_ROOTS.iter()).any(|reserved| key == *reserved)
 }
 
 #[test]
 fn reserved_environment_names_match_case_insensitively_on_windows() {
-    for name in ["PATH", "Path", "path", "LocalAppData", "userprofile", "Home"] {
+    for name in ["PATH", "Path", "path", "LocalAppData", "userprofile", "Home", "CODEX_INſTALL_DIR"] {
         assert!(confines_discovery(name, true), "{name} is reserved on Windows");
     }
     // On a case-sensitive host only the exact names are the confined ones.

@@ -496,25 +496,56 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
 /// Exit codes through the real runner: the number the provider process
 /// exited with reaches the caller as the platform keeps it.
 ///
-/// These replace the exit-code assertions of the removed Python process
-/// tests (`test_exit_status_keeps_its_low_byte` and
+/// The provider is the project's own fake CLI with an `exit` step, so no
+/// shell, `AutoRun` command or interpreter takes part. These replace the
+/// exit-code assertions of the removed Python process tests
+/// (`test_exit_status_keeps_its_low_byte` and
 /// `test_any_exit_code_belongs_to_the_provider`).
 #[cfg(test)]
 mod tests {
     use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
     use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// Run `argv` to its end and return the exit code the runner reports.
-    async fn exit_code_of(argv: &[&str]) -> i32 {
+    /// The fake CLI binary: `AGENT_SUBPROCESS_FAKE_CLI`, else the one next to
+    /// the test executable's target directory, built with cargo when absent.
+    fn fake_cli() -> PathBuf {
+        if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
+            return PathBuf::from(path);
+        }
+        let name = format!("fake-cli{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().expect("the test executable");
+        // target/<profile>/deps/<test> -> target/<profile>/<name>
+        let sibling = exe.parent().and_then(|deps| deps.parent()).map(|dir| dir.join(&name));
+        let sibling = sibling.expect("a target directory");
+        if !sibling.exists() {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let built = Command::new(cargo)
+                .args(["build", "--quiet", "--package", "fake-cli"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .expect("run cargo build for fake-cli");
+            assert!(built.success(), "building fake-cli failed");
+        }
+        sibling
+    }
+
+    /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
+    async fn exit_code_of(status: i32) -> i32 {
         // Every test shares one spawner thread; a second start only reports that.
         let _ = start_spawner(tokio::runtime::Handle::current());
-        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
-        let cwd = std::env::temp_dir();
+        let directory = std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a scenario directory");
+        let scenario = directory.join("scenario.json");
+        let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);
+        std::fs::write(&scenario, steps).expect("the scenario");
+        let argv: Vec<OsString> = vec![fake_cli().into(), scenario.into()];
         let invocation = Invocation {
             argv: &argv,
-            cwd: &cwd,
+            cwd: &directory,
             input: Vec::new(),
             interactive: false,
             blank_records: false,
@@ -530,6 +561,7 @@ mod tests {
         )
         .await
         .expect("the process ran to its end");
+        std::fs::remove_dir_all(&directory).ok();
         code
     }
 
@@ -537,10 +569,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_exit_code_keeps_all_32_bits() {
-        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
         let status: i32 = 0x5AF0_0002;
-        let code = exit_code_of(&[&shell, "/c", &format!("exit {status}")]).await;
-        assert_eq!(code, status);
+        assert_eq!(exit_code_of(status).await, status);
     }
 
     /// An exit(300) keeps its low byte: macOS `waitid` reports the full
@@ -548,7 +578,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn posix_exit_status_keeps_its_low_byte() {
-        let code = exit_code_of(&["/usr/bin/perl", "-e", "exit 300"]).await;
-        assert_eq!(code, 44);
+        assert_eq!(exit_code_of(300).await, 44);
     }
 }
