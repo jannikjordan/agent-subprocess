@@ -478,10 +478,10 @@ class CoreTransport:
     def _on_done(self, task: asyncio.Task) -> None:
         """A cancelled lifecycle is a cancel with stdout abandoned.
 
-        Loop shutdown cancels it, and so do a failed handshake and expiry
-        while the launch is still awaited. It may be cancelled before its
-        first step; then no core was started. The exit callback and the
-        timer stay the owners of what remains.
+        Loop shutdown cancels it, and so does expiry while the launch is
+        still awaited. It may be cancelled before its first step; then no
+        core was started. The exit callback and the timer stay the owners of
+        what remains.
         """
         _LIVE.discard(task)
         if not task.cancelled():
@@ -495,7 +495,10 @@ class CoreTransport:
         self._dispose()
 
     def _abandon(self) -> None:
-        """Stop serving the core: no more reads or writes, and no launch."""
+        """Stop serving the core: no more reads or writes, and no launch.
+
+        asyncio kills and reaps a child it started for a cancelled launch.
+        """
         self._give_up_stdin()
         self._close_pipe(1, "stdout_closed")
         self._facts.eof = True
@@ -649,13 +652,13 @@ class CoreTransport:
         self._evaluate()
 
     def _terminate(self) -> None:
-        """End a core whose handshake failed, or the launch that would start it."""
+        """End a core whose handshake failed.
+
+        A launch still in flight is left to finish: `_connected` kills the
+        core it attaches, and expiry gives up a launch that never does.
+        """
         self._terminating = True
-        if self._process is not None:
-            self._kill()
-        elif self._launching:
-            # asyncio kills and reaps a child it started for a cancelled launch.
-            self._task.cancel()
+        self._kill()
 
     def _kill(self) -> None:
         """Kill a live core once. If the OS refuses, stdin EOF and the watchdog remain."""
@@ -746,7 +749,7 @@ class CoreTransport:
             self._abandon()
             if os.name == "nt":
                 self._kill()
-        if decision.terminate and not self._terminating:
+        if decision.terminate:
             self._terminate()
         if decision.outcome is not None and not self._settled.done():
             outcome = decision.outcome
