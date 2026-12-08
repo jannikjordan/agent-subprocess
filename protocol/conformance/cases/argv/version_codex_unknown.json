@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An unsupported CLI version stops the run before any account probe or prompt.",
+  "description": "A differently formatted version banner does not decide compatibility.",
   "operation": "run",
   "request": {
     "provider": "codex",
@@ -23,29 +23,39 @@
       "run": {
         "steps": [
           {
-            "touch": "inference-started"
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
           }
         ]
       }
     }
   },
   "expect": {
-    "events": {
-      "kinds": [
-        "finished"
-      ]
-    },
     "result": {
-      "status": "failed",
-      "error": {
-        "code": "unsupported_setting"
-      },
-      "text": null
+      "status": "succeeded",
+      "error": null
     },
     "observed": {
       "codex": {
         "invocations": [
-          "version"
+          "version",
+          "help",
+          "help",
+          "account",
+          "run"
         ]
       }
     }

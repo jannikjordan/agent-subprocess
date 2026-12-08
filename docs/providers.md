@@ -14,8 +14,9 @@ used their existing signed-in accounts and synthetic inputs.
 
 Before the account check and the prompt, each operation probes the binary:
 
-- `--version` must have the provider's format (`codex-cli X.Y.Z` or
-  `X.Y.Z (Claude Code)`). The number is reported and never compared.
+- Only help decides. `--version` is read for the provider inventory:
+  `ProviderInfo.version` is null when the banner is absent or not
+  `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
 - Every option the operation is about to pass must be declared in the `Options:`
   block of the matching `--help` output. An option that is only mentioned in a
   description does not count. Help is read from stdout, up to 256 KiB.
@@ -56,8 +57,8 @@ check the OS-specific startup, pipes and process cleanup.
   `.codex` configuration so it can avoid loading their hooks or tool servers.
 - `workspace_read` enables Codex's bounded shell profile. Agent commands may
   read the approved workspace and Codex's `:minimal` runtime system paths.
-  The shared temporary directory and `TMPDIR` are denied, except for a
-  workspace inside them.
+  The temporary directories (`/tmp`, `/var/tmp` and `TMPDIR`) are denied,
+  except for a workspace inside them.
   The native sandbox probe allowed the workspace read and denied writes, a
   read outside the workspace, a symlink escape and a loopback connection.
 - `exec --json` emits structured work events and completed messages. To
@@ -174,7 +175,7 @@ account ID or raw status response.
 ## Process containment in the Rust core
 
 The `agent-subprocess-core` binary in `core/crates/core` implements
-protocol version 1 with the same adapters, version pins and discovery as
+protocol version 1 with the same adapters, compatibility checks and discovery as
 the Python package. No SDK uses it yet. It cleans up every provider
 process on the paths it controls: completion, cancellation, deadline,
 protocol errors, stdin EOF (the SDK host died) and a Rust panic, which

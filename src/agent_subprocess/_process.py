@@ -244,7 +244,7 @@ async def run_child(
             raise Failure(
                 "unsupported_setting", "Windows requires an absolute Python executable."
             )
-        from ._windows import WindowsJob, bootstrap_args
+        from ._windows import WindowsJob, bootstrap_args, raise_spawn_error
 
         command, creationflags = bootstrap_args(interpreter, command)
         spawn_options = {"creationflags": creationflags}
@@ -278,7 +278,10 @@ async def run_child(
         worker = asyncio.create_task(
             _interact(protocol, prompt, on_record, interactive, blank_records)
         )
-        return await _before_stop(worker, stop, deadline)
+        returncode, stderr = await _before_stop(worker, stop, deadline)
+        if os.name == "nt":
+            raise_spawn_error(returncode)
+        return returncode, stderr
     finally:
         if protocol is None:
             # A timeout can race the OS creating the process. Keep a handle so it can be reaped.

@@ -248,6 +248,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             if "unusable" in entry:
                 binary.write_bytes(b"not an executable\n")
                 binary.chmod(0o700)
+            elif "launch_error" in entry:
+                interpreter = directory / "interpreter"
+                if entry["launch_error"] == "permission_denied":
+                    interpreter.write_bytes(b"not executable\n")
+                binary.write_bytes(f"#!{interpreter}\n".encode())
+                binary.chmod(0o700)
             else:
                 shutil.copy2(self.fake, binary)
                 sidecar = binary.with_name(binary.name + ".scenario.json")

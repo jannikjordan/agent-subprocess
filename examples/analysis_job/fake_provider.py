@@ -96,7 +96,8 @@ def main() -> int:
         return 0
     if sys.argv[-1] == "--help":
         help_dir = Path(__file__).resolve().parents[2] / "protocol/conformance/help"
-        print((help_dir / f"{provider}.txt").read_text(encoding="utf-8"), end="")
+        name = "-".join([provider, *sys.argv[2:-1]])
+        print((help_dir / f"{name}.txt").read_text(encoding="utf-8"), end="")
         return 0
     if account_status(provider):
         return 0

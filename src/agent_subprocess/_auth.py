@@ -9,12 +9,12 @@ from typing import Any
 
 from ._models import Provider, RateLimitKind, RateLimitWindow
 from ._process import run_child
-from ._compat import Requirement
 from ._providers import (
-    CLAUDE_STATUS_GLOBALS,
     Failure,
-    claude_command_options,
-    codex_account_options,
+    Launch,
+    claude_launch,
+    claude_status_launch,
+    codex_account_launch,
 )
 
 _MAX_STATUS_BYTES = 65_536
@@ -304,29 +304,18 @@ async def _run_control_probe(
     return code
 
 
-def claude_usage_options() -> list[str]:
-    return claude_command_options(
-        "prompt_only", "haiku", "low", input_format="stream-json"
-    )
+def _claude_usage_launch() -> Launch:
+    return claude_launch("prompt_only", "haiku", "low", input_format="stream-json")
 
 
-def account_requirements(provider: Provider, cwd: Path) -> list[Requirement]:
+def account_launch(provider: Provider, cwd: Path) -> Launch:
     """What reading the account status launches."""
-    if provider == "codex":
-        options = codex_account_options(cwd)
-        return [Requirement(tuple(options[:1]), options[1:])]
-    status = (*CLAUDE_STATUS_GLOBALS, "auth", "status")
-    return [
-        Requirement((), CLAUDE_STATUS_GLOBALS),
-        Requirement(status, ("--json",)),
-    ]
+    return codex_account_launch(cwd) if provider == "codex" else claude_status_launch()
 
 
-def usage_requirements(provider: Provider) -> list[Requirement]:
+def usage_launches(provider: Provider) -> list[Launch]:
     """What reading usage launches beyond the account status."""
-    if provider == "codex":
-        return []
-    return [Requirement((), claude_usage_options())]
+    return [] if provider == "codex" else [_claude_usage_launch()]
 
 
 async def check_subscription(
@@ -344,7 +333,7 @@ async def check_subscription(
             account = _CodexAccountRead(include_usage)
             try:
                 code = await _run_control_probe(
-                    [*argv, *codex_account_options(cwd)],
+                    [*argv, *account_launch(provider, cwd).argv],
                     cwd,
                     account.initial,
                     account.handle,
@@ -369,7 +358,7 @@ async def check_subscription(
             status.extend(record)
 
         exit_code, _ = await run_child(
-            [*argv, *CLAUDE_STATUS_GLOBALS, "auth", "status", "--json"],
+            [*argv, *account_launch(provider, cwd).argv],
             cwd,
             b"",
             collect,
@@ -397,7 +386,7 @@ async def check_subscription(
             probe = _ClaudeUsageRead()
             try:
                 code = await _run_control_probe(
-                    [*argv, *claude_usage_options()],
+                    [*argv, *_claude_usage_launch().argv],
                     cwd,
                     probe.initial,
                     probe.handle,

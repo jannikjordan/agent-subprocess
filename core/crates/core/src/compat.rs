@@ -1,12 +1,12 @@
 //! Decide whether an installed CLI accepts the invocations an operation
 //! launches.
 //!
-//! CLI versions are never compared. The required options are read from the
-//! argv that will be launched and looked up in the binary's own help.
+//! Only the binary's own help decides: it has to declare the options of every
+//! launch. The version is metadata for the provider inventory.
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
-use crate::providers::Provider;
+use crate::providers::{Launch, Provider};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
@@ -14,29 +14,6 @@ use tokio::time::Instant;
 
 const MAX_VERSION_BYTES: usize = 1024;
 const MAX_HELP_BYTES: usize = 262_144;
-
-/// Arguments of one launch and the subcommand whose help declares them.
-pub struct Requirement {
-    pub command: Vec<String>,
-    pub args: Vec<String>,
-}
-
-impl Requirement {
-    pub fn new(command: &[&str], args: Vec<String>) -> Self {
-        Self {
-            command: command.iter().map(|&word| word.to_owned()).collect(),
-            args,
-        }
-    }
-
-    fn options(&self) -> impl Iterator<Item = &str> {
-        self.args
-            .iter()
-            .map(String::as_str)
-            .filter(|arg| arg.starts_with('-') && *arg != "-")
-            .map(|arg| if arg == "-c" { "--config" } else { arg })
-    }
-}
 
 /// The part of a help line that declares options, or None for other lines.
 /// Deeper lines are descriptions.
@@ -134,7 +111,7 @@ impl<'a> Installation<'a> {
         Self {
             argv,
             version: None,
-            problem: Some("The CLI did not report a usable version.".to_owned()),
+            problem: None,
             provider,
             cwd,
             stop,
@@ -147,29 +124,27 @@ impl<'a> Installation<'a> {
         self.problem.is_none()
     }
 
-    /// Read the version, then verify the options of every requirement.
-    pub async fn check(&mut self, requirements: &[Requirement]) -> Result<()> {
+    /// Verify the options of every launch and collect the version.
+    pub async fn check(&mut self, launches: &[&Launch]) -> Result<()> {
         self.version = self.read_version().await?;
-        if self.version.is_some() {
-            self.problem = self.missing(requirements).await?;
-        }
+        self.problem = self.missing(launches).await?;
         Ok(())
     }
 
     /// Describe why a launch is unsupported, or return None.
-    pub async fn missing(&mut self, requirements: &[Requirement]) -> Result<Option<String>> {
+    pub async fn missing(&mut self, launches: &[&Launch]) -> Result<Option<String>> {
         let mut absent = BTreeSet::new();
-        for requirement in requirements {
-            if !self.help.contains_key(&requirement.command) {
-                let declared = self.read_help(&requirement.command).await?;
-                self.help.insert(requirement.command.clone(), declared);
+        for (scope, options) in launches.iter().flat_map(|launch| launch.required()) {
+            if !self.help.contains_key(scope) {
+                let declared = self.read_help(scope).await?;
+                self.help.insert(scope.to_vec(), declared);
             }
-            let Some(declared) = &self.help[&requirement.command] else {
+            let Some(declared) = &self.help[scope] else {
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
             absent.extend(
-                requirement
-                    .options()
+                options
+                    .into_iter()
                     .filter(|&option| !declared.contains(option)),
             );
         }
@@ -189,8 +164,8 @@ impl<'a> Installation<'a> {
             .map(str::to_owned))
     }
 
-    async fn read_help(&self, subcommand: &[String]) -> Result<Option<BTreeSet<String>>> {
-        let mut args = subcommand.to_vec();
+    async fn read_help(&self, scope: &[String]) -> Result<Option<BTreeSet<String>>> {
+        let mut args = scope.to_vec();
         args.push("--help".to_owned());
         let output = self.capture(&args, MAX_HELP_BYTES).await?;
         let text = String::from_utf8(output.unwrap_or_default()).unwrap_or_default();

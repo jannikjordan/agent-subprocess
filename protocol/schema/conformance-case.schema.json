@@ -210,6 +210,22 @@
               "items": {
                 "oneOf": [
                   {
+                    "description": "A launcher whose start fails with this error.",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "launch_error"
+                    ],
+                    "properties": {
+                      "launch_error": {
+                        "enum": [
+                          "permission_denied",
+                          "cli_missing"
+                        ]
+                      }
+                    }
+                  },
+                  {
                     "type": "object",
                     "additionalProperties": false,
                     "required": [

@@ -1,18 +1,17 @@
 """Decide whether an installed CLI accepts the invocations an operation launches.
 
-CLI versions are never compared. The required options are read from the argv
-that will be launched and looked up in the binary's own help.
+Only the binary's own help decides: it has to declare the options of every
+launch. The version is metadata for the provider inventory.
 """
 
 import asyncio
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 from ._models import Provider
 from ._process import run_child
-from ._providers import Failure
+from ._providers import Failure, Launch
 
 _MAX_HELP_BYTES = 262_144
 _SEMVER = rb"[0-9]{1,9}(?:\.[0-9]{1,9}){2}(?:[-+][A-Za-z0-9][A-Za-z0-9.+-]{0,40})?"
@@ -25,23 +24,6 @@ _DECLARATION = {
     "codex": re.compile(r"(?:  (?=-[^-])|      (?=--))(-.*)"),
     "claude": re.compile(r"  (-.*)"),
 }
-_SHORT_OPTIONS = {"-c": "--config"}
-
-
-@dataclass(frozen=True, slots=True)
-class Requirement:
-    """Arguments of one launch and the subcommand whose help declares them."""
-
-    command: tuple[str, ...]
-    args: Sequence[str]
-
-    @property
-    def options(self) -> set[str]:
-        return {
-            _SHORT_OPTIONS.get(arg, arg)
-            for arg in self.args
-            if arg.startswith("-") and arg != "-"
-        }
 
 
 def declared_options(provider: Provider, text: str) -> set[str]:
@@ -80,7 +62,7 @@ class Installation:
         self.provider = provider
         self.argv = argv
         self.version: str | None = None
-        self.problem: str | None = "The CLI did not report a usable version."
+        self.problem: str | None = None
         self._probe = (cwd, stop, deadline)
         self._help: dict[tuple[str, ...], set[str] | None] = {}
 
@@ -88,20 +70,20 @@ class Installation:
     def compatible(self) -> bool:
         return self.problem is None
 
-    async def check(self, requirements: Sequence[Requirement]) -> None:
-        """Read the version, then verify the options of every requirement."""
+    async def check(self, launches: Sequence[Launch]) -> None:
+        """Verify the options of every launch and collect the version."""
         self.version = await self._read_version()
-        if self.version is not None:
-            self.problem = await self.missing(requirements)
+        self.problem = await self.missing(launches)
 
-    async def missing(self, requirements: Sequence[Requirement]) -> str | None:
+    async def missing(self, launches: Sequence[Launch]) -> str | None:
         """Describe why a launch is unsupported, or return None."""
         absent: set[str] = set()
-        for requirement in requirements:
-            declared = await self._read_help(requirement.command)
-            if declared is None:
-                return "The CLI did not report readable help."
-            absent |= requirement.options - declared
+        for launch in launches:
+            for scope, options in launch.required:
+                declared = await self._read_help(scope)
+                if declared is None:
+                    return "The CLI did not report readable help."
+                absent |= options - declared
         if absent:
             return f"The CLI lacks required options: {', '.join(sorted(absent))}."
         return None
@@ -113,15 +95,15 @@ class Installation:
             return line.decode("ascii")
         return None
 
-    async def _read_help(self, command: tuple[str, ...]) -> set[str] | None:
-        if command not in self._help:
-            output = await self._capture((*command, "--help"), _MAX_HELP_BYTES)
+    async def _read_help(self, scope: tuple[str, ...]) -> set[str] | None:
+        if scope not in self._help:
+            output = await self._capture((*scope, "--help"), _MAX_HELP_BYTES)
             try:
                 text = (output or b"").decode("utf-8")
             except UnicodeDecodeError:
                 text = ""
-            self._help[command] = declared_options(self.provider, text) or None
-        return self._help[command]
+            self._help[scope] = declared_options(self.provider, text) or None
+        return self._help[scope]
 
     async def _capture(self, args: tuple[str, ...], limit: int) -> bytes | None:
         """Return the stdout of a successful probe within the limit, else None."""

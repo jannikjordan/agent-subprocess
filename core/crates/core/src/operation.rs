@@ -1,15 +1,15 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::auth::{Window, account_requirements, check_subscription, usage_requirements};
-use crate::compat::{Installation, Requirement};
+use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::compat::Installation;
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
-    Decoder, EventKind, Permission, Provider, Settings, claude_command_options, codex_run_options,
-    command_options, recognized_error,
+    Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
+    recognized_error, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -77,23 +77,11 @@ impl Drop for TemporaryDirectory {
     }
 }
 
-/// What the run itself launches.
-fn run_requirement(provider: Provider, mut options: Vec<String>) -> Requirement {
-    let subcommand = match provider {
-        Provider::Codex => options.drain(..1).collect(),
-        Provider::Claude => Vec::new(),
-    };
-    Requirement {
-        command: subcommand,
-        args: options,
-    }
-}
-
 async fn find_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
-    requirements: &[Requirement],
+    launches: &[&Launch],
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
@@ -114,15 +102,22 @@ async fn find_installation<'a>(
         }
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
-        installation.check(requirements).await?;
+        installation.check(launches).await?;
         return Ok(installation);
     }
     let mut first_incompatible = None;
+    let mut first_denial = None;
     for binary in discovery::host_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
-        match installation.check(requirements).await {
+        match installation.check(launches).await {
             Ok(()) => {}
-            Err(Error::Os(_)) => continue,
+            // A later candidate may still work; a vanished one explains nothing.
+            Err(Error::Os(error)) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    first_denial.get_or_insert(error);
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         }
         if installation.compatible() {
@@ -130,13 +125,20 @@ async fn find_installation<'a>(
         }
         first_incompatible.get_or_insert(installation);
     }
-    first_incompatible.ok_or_else(|| {
-        Failure::new(
+    without_compatible(first_incompatible, first_denial)
+}
+
+/// What discovery reports when no candidate is compatible.
+fn without_compatible<T>(incompatible: Option<T>, denial: Option<std::io::Error>) -> Result<T> {
+    match (incompatible, denial) {
+        (Some(installation), _) => Ok(installation),
+        (None, Some(error)) => Err(error.into()),
+        (None, None) => Err(Failure::new(
             "cli_missing",
             "Install the requested official provider CLI.",
         )
-        .into()
-    })
+        .into()),
+    }
 }
 
 /// Validate an executable override from the SDK: an absolute path without NUL.
@@ -216,16 +218,15 @@ async fn execute(
         effort: request.effort.as_deref(),
         permissions: &request.permissions,
     };
-    let (_, options) = command_options(&settings, &cwd)?;
+    let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
         let check = TemporaryDirectory::new()?;
-        let mut requirements = account_requirements(request.provider, &check.0);
-        requirements.push(run_requirement(request.provider, options.clone()));
+        let account = account_launch(request.provider, &check.0);
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
-            &requirements,
+            &[&account, &run],
             &check.0,
             stop,
             deadline,
@@ -245,7 +246,7 @@ async fn execute(
         .await?;
         installation.argv
     };
-    let run_command = command(&argv, options);
+    let run_command = command(&argv, run.argv());
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
     let mut on_record = |record: &[u8]| state.record(record);
@@ -395,16 +396,15 @@ async fn probe_provider(
     let check = TemporaryDirectory::new()?;
     // Compatible means: account status and a prompt_only run can launch.
     let run = match info.provider {
-        Provider::Codex => codex_run_options(Permission::PromptOnly, None, None, &check.0),
-        Provider::Claude => claude_command_options(Permission::PromptOnly, None, None, "text"),
+        Provider::Codex => codex_run_launch(Permission::PromptOnly, None, None, &check.0),
+        Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
     };
-    let mut requirements = account_requirements(info.provider, &check.0);
-    requirements.push(run_requirement(info.provider, run));
+    let account = account_launch(info.provider, &check.0);
     let mut installation = find_installation(
         info.provider,
         platform,
         executable,
-        &requirements,
+        &[&account, &run],
         &check.0,
         stop,
         deadline,
@@ -421,7 +421,7 @@ async fn probe_provider(
     }
     let usage = include_usage
         && installation
-            .missing(&usage_requirements(info.provider))
+            .missing(&usage_launches(info.provider).iter().collect::<Vec<_>>())
             .await?
             .is_none();
     let account = check_subscription(
@@ -539,6 +539,18 @@ pub fn invalid_inventory() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_denied_candidate_is_not_reported_as_missing() {
+        let code = |denial| match without_compatible::<()>(None, denial) {
+            Err(Error::Os(error)) => os_failure(&error).code,
+            Err(Error::Fail(failure)) => failure.code,
+            Ok(()) => "ok",
+        };
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(code(Some(denied)), "permission_denied");
+        assert_eq!(code(None), "cli_missing");
+    }
 
     #[test]
     fn huge_deadlines_are_clamped() {

@@ -63,7 +63,8 @@ rows guard against SDK defects and protect the provider processes.
   schemas describe version 1. The schema IDs end in `/v1/`.
 - Within a major version, changes only add optional fields. Readers ignore
   fields they do not know. Removing or retyping a field, or changing a
-  rule on this page, needs a new major version.
+  rule on this page, needs a new major version. These rules apply from the
+  first release of protocol version 1.
 - The core, the protocol and every SDK release together under one version
   number, and each SDK pins the exact core version it bundles. A new error
   code or activity name is therefore a minor contract change: it is listed

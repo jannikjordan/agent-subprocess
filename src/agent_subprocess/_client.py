@@ -9,8 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ._auth import account_requirements, check_subscription, usage_requirements
-from ._compat import Installation, Requirement
+from ._auth import account_launch, check_subscription, usage_launches
+from ._compat import Installation
 from ._discovery import executable_candidates
 from ._models import (
     MAX_PROMPT_BYTES,
@@ -27,9 +27,10 @@ from ._process import run_child
 from ._providers import (
     Decoder,
     Failure,
-    claude_command_options,
-    codex_run_options,
-    command_options,
+    Launch,
+    claude_launch,
+    codex_run_launch,
+    run_launch,
 )
 from ._providers import recognized_error
 
@@ -60,7 +61,7 @@ def _check_platform() -> None:
 async def _find_installation(
     provider: Provider,
     executable: tuple[str, ...] | None,
-    requirements: list[Requirement],
+    launches: list[Launch],
     cwd: Path,
     stop: asyncio.Future[None],
     deadline: float,
@@ -74,15 +75,19 @@ async def _find_installation(
             )
         argv = (str(binary), *executable[1:])
         installation = Installation(provider, argv, cwd, stop, deadline)
-        await installation.check(requirements)
+        await installation.check(launches)
         return installation
 
     first_incompatible = None
+    first_denial = None
     for binary in executable_candidates(provider, os.environ):
         installation = Installation(provider, (str(binary),), cwd, stop, deadline)
         try:
-            await installation.check(requirements)
-        except OSError:
+            await installation.check(launches)
+        except OSError as error:
+            # A later candidate may still work; a vanished one explains nothing.
+            if first_denial is None and not isinstance(error, FileNotFoundError):
+                first_denial = error
             continue
         if installation.compatible:
             return installation
@@ -90,13 +95,9 @@ async def _find_installation(
             first_incompatible = installation
     if first_incompatible is not None:
         return first_incompatible
+    if first_denial is not None:
+        raise first_denial
     raise Failure("cli_missing", "Install the requested official provider CLI.")
-
-
-def _run_requirement(provider: Provider, options: list[str]) -> Requirement:
-    if provider == "codex":
-        return Requirement(tuple(options[:1]), options[1:])
-    return Requirement((), options)
 
 
 def _os_error(error: OSError) -> RunError:
@@ -123,16 +124,17 @@ async def _provider_info(
             cwd = Path(directory).resolve()
             # Compatible means: account status and a prompt_only run can launch.
             run = (
-                codex_run_options("prompt_only", None, None, cwd)
+                codex_run_launch("prompt_only", None, None, cwd)
                 if provider == "codex"
-                else claude_command_options("prompt_only", None, None)
+                else claude_launch("prompt_only", None, None)
             )
-            requirements = [
-                *account_requirements(provider, cwd),
-                _run_requirement(provider, run),
-            ]
             installation = await _find_installation(
-                provider, executable, requirements, cwd, stop, deadline
+                provider,
+                executable,
+                [account_launch(provider, cwd), run],
+                cwd,
+                stop,
+                deadline,
             )
             info = replace(
                 info,
@@ -143,7 +145,7 @@ async def _provider_info(
             if installation.problem:
                 raise Failure("unsupported_setting", installation.problem)
             usage = include_usage and not await installation.missing(
-                usage_requirements(provider)
+                usage_launches(provider)
             )
             account = await check_subscription(
                 provider,
@@ -303,7 +305,7 @@ class Session:
     async def _execute(self, decoder: Decoder, started_at: float) -> None:
         _check_platform()
         cwd, content, seconds = self._prepare()
-        options = command_options(self._request, cwd)
+        run = run_launch(self._request, cwd)
         deadline = started_at + seconds
         with TemporaryDirectory(prefix="provider-cli-check-") as directory:
             check_cwd = Path(directory).resolve()
@@ -311,10 +313,7 @@ class Session:
             installation = await _find_installation(
                 provider,
                 self._executable,
-                [
-                    *account_requirements(provider, check_cwd),
-                    _run_requirement(provider, options),
-                ],
+                [account_launch(provider, check_cwd), run],
                 check_cwd,
                 self._stop,
                 deadline,
@@ -326,7 +325,7 @@ class Session:
                 self._request.provider, argv, check_cwd, self._stop, deadline
             )
         returncode, stderr = await run_child(
-            [*argv, *options],
+            [*argv, *run.argv],
             cwd,
             content,
             lambda record: self._record(decoder, record),

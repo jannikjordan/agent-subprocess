@@ -174,6 +174,14 @@ impl Case<'_> {
                 let script = format!("echo ran > '{}'\n", marker.display());
                 fs::write(&binary, script).unwrap();
                 make_executable(&binary);
+            } else if let Some(error) = entry.get("launch_error") {
+                // The kernel reports the interpreter's error for the launch.
+                let interpreter = directory.join("interpreter");
+                if error == "permission_denied" {
+                    fs::write(&interpreter, "not executable\n").unwrap();
+                }
+                fs::write(&binary, format!("#!{}\n", interpreter.display())).unwrap();
+                make_executable(&binary);
             } else {
                 fs::copy(fake_cli(), &binary).unwrap();
                 let sidecar = directory.join(format!("{name}.scenario.json"));

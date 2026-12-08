@@ -1,6 +1,6 @@
-Synthetic Claude Code help for tests.
+Synthetic help for tests.
 
-Usage: claude [options]
+Usage: claude
 
 Options:
   --print
@@ -40,6 +40,4 @@ Options:
   --model <model>
       --restricted is mentioned in a wrapped description
   --effort <level>
-      --restricted is mentioned in a wrapped description
-  --json
       --restricted is mentioned in a wrapped description

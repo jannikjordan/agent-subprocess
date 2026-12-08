@@ -6,9 +6,11 @@ _EXTENDED_LIMIT_INFORMATION = 9
 _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
+# The bootstrap reports a failed launch as this plus errno, far from CLI exit codes.
+_SPAWN_FAILED = 0x5AF00000
 
 # Consume only the start byte. The provider inherits the remaining stdin.
-_BOOTSTRAP = """
+_BOOTSTRAP = f"""
 import msvcrt
 import os
 import subprocess
@@ -22,8 +24,8 @@ try:
         sys.argv[1:], executable=sys.argv[1], stdin=sys.stdin, stdout=sys.stdout,
         stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW,
     )
-except OSError:
-    sys.exit(125)
+except OSError as error:
+    sys.exit({_SPAWN_FAILED} + (error.errno or 0))
 sys.exit(result.returncode)
 """
 
@@ -112,6 +114,13 @@ class WindowsJob:
         if self._job:
             _close_handle(self._job)
             self._job = None
+
+
+def raise_spawn_error(returncode: int) -> None:
+    """Raise the OSError the bootstrap met while launching the CLI, if any."""
+    errno = returncode - _SPAWN_FAILED
+    if 0 <= errno < 4096:
+        raise OSError(errno, "The CLI could not be launched.")
 
 
 def bootstrap_args(interpreter: str, command: list[str]) -> tuple[list[str], int]:

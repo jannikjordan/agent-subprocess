@@ -9,6 +9,9 @@
   passes. A CLI without them reports `unsupported_setting` with their names.
   See `docs/providers.md` for what this check does not detect.
 - Run `codex exec` with `--strict-config`.
+- Pass Codex settings with `--config` instead of `-c`.
+- Report `permission_denied`, not `cli_missing`, when discovery finds only a
+  CLI the host refuses to launch, also behind the Windows bootstrap.
 - Deny the temporary directories in the Codex `workspace_read` profile, except
   for a workspace inside them.
 - Remove `cli_versions` from the protocol's `hello` message. This is a change

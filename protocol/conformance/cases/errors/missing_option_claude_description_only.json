@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An option named only in help descriptions counts as missing.",
+  "description": "A missing global flag is named from root help; the auth subcommand is probed bare, and an option named only in descriptions counts as missing.",
   "operation": "run",
   "request": {
     "provider": "claude",

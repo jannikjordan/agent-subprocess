@@ -57,8 +57,6 @@ class InventoryTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(directory.name).resolve()
 
     def fake(self, provider, *, version=None, status=None, limits=None, help_text=None):
-        if help_text is None:
-            help_text = (HELP_DIR / f"{provider}.txt").read_text(encoding="utf-8")
         version = version or (CODEX_VERSION if provider == "codex" else CLAUDE_VERSION)
         if status is None:
             status = CODEX_PAID if provider == "codex" else CLAUDE_PAID
@@ -80,7 +78,9 @@ limits = {limits!r}
 if sys.argv[1:] == ['--version']:
     print({version!r})
 elif sys.argv[-1] == '--help':
-    print({help_text!r}, end='')
+    scope = '-'.join(sys.argv[1:-1])
+    name = '-'.join(filter(None, [{provider!r}, scope]))
+    print({help_text!r} or (Path({str(HELP_DIR)!r}) / (name + '.txt')).read_text(), end='')
 elif sys.argv[1:2] == ['app-server']:
     Path({str(account_marker)!r}).touch()
     request = json.loads(sys.stdin.readline())

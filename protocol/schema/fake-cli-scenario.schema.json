@@ -25,7 +25,7 @@
       "type": "string"
     },
     "help": {
-      "description": "Changes the answer to --help probes. Absent prints the provider's synthetic help from protocol/conformance/help.",
+      "description": "Changes the answer to --help probes. Absent prints the probed subcommand's synthetic help from protocol/conformance/help.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -40,6 +40,23 @@
         "raw": {
           "description": "Literal stdout instead of the synthetic help.",
           "type": "string"
+        },
+        "padding": {
+          "description": "Text appended after the help, repeated as one write.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stdout",
+            "repeat"
+          ],
+          "properties": {
+            "stdout": {
+              "type": "string"
+            },
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            }
+          }
         },
         "exit_code": {
           "type": "integer"

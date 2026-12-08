@@ -1,35 +1,23 @@
-Synthetic Codex help for tests.
+Synthetic help for tests.
 
-Usage: codex [OPTIONS]
+Usage: codex exec
 
 Options:
       --json
           Mentions --restricted in a description
-
       --ephemeral
           Mentions --restricted in a description
-
       --ignore-user-config
           Mentions --restricted in a description
-
       --strict-config
           Mentions --restricted in a description
-
       --skip-git-repo-check
           Mentions --restricted in a description
-
       --color <COLOR>
           Mentions --restricted in a description
-
   -s, --sandbox <SANDBOX_MODE>
           Mentions --restricted in a description
-
   -c, --config <key=value>
           Mentions --restricted in a description
-
   -m, --model <MODEL>
           Mentions --restricted in a description
-
-      --listen <URL>
-          Mentions --restricted in a description
-

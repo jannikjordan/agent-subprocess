@@ -1,6 +1,7 @@
 import unittest
 
-from agent_subprocess._compat import Requirement, declared_options
+from agent_subprocess._compat import declared_options
+from agent_subprocess._providers import Launch
 
 CODEX_HELP = (
     "Run Codex\n\nUsage: codex exec\n\nCommands:\n  --not-a-command\n\n"
@@ -29,9 +30,12 @@ class CompatibilityTest(unittest.TestCase):
         )
         self.assertEqual(declared_options("claude", "Optionen:\n  --print\n"), set())
 
-    def test_requirements_come_from_the_launched_arguments(self):
-        requirement = Requirement(("exec",), ["-c", "a=1", "--tools", "", "-"])
-        self.assertEqual(requirement.options, {"--config", "--tools"})
+    def test_requirements_are_the_literal_launched_options(self):
+        launch = Launch(("run",), ("-c", "a=1", "--tools", "", "-"), ("--safe",))
+        self.assertEqual(launch.argv, ["--safe", "run", *launch.args])
+        self.assertEqual(
+            launch.required, [((), {"--safe"}), (("run",), {"-c", "--tools"})]
+        )
 
 
 if __name__ == "__main__":

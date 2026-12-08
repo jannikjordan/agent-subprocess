@@ -24,8 +24,25 @@ use std::time::{Duration, Instant};
 
 /// Exit code for a failed scenario assertion. Observations name the cause.
 const ASSERTION_EXIT: i32 = 99;
-const CODEX_HELP: &str = include_str!("../../../../protocol/conformance/help/codex.txt");
-const CLAUDE_HELP: &str = include_str!("../../../../protocol/conformance/help/claude.txt");
+/// Synthetic help by the exact subcommand whose help is probed.
+const HELP: [(&[&str], &str); 4] = [
+    (
+        &["exec"],
+        include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+    ),
+    (
+        &["app-server"],
+        include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+    ),
+    (
+        &[],
+        include_str!("../../../../protocol/conformance/help/claude.txt"),
+    ),
+    (
+        &["auth", "status"],
+        include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+    ),
+];
 /// Exit code when the scenario has no answer for this invocation.
 const UNCONFIGURED_EXIT: i32 = 3;
 const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
@@ -97,7 +114,7 @@ fn main() {
     };
     let outcome = match kind {
         "version" => version(&scenario),
-        "help" => Ok(help(&scenario, cli_args)),
+        "help" => help(&scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -249,28 +266,27 @@ fn version(scenario: &Value) -> Outcome {
     }
 }
 
-/// Print the provider's synthetic help, as the scenario's `help` section changes it.
-fn help(scenario: &Value, args: &[String]) -> i32 {
+/// Print the probed subcommand's synthetic help, as the scenario's `help`
+/// section changes it. An unknown subcommand fails like a real CLI.
+fn help(scenario: &Value, args: &[String]) -> Outcome {
+    let scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    let Some((_, default)) = HELP.iter().find(|(known, _)| *known == scope) else {
+        eprintln!("fake-cli: no help for {scope:?}");
+        return Ok(UNCONFIGURED_EXIT);
+    };
     let spec = section(scenario, "help");
     let field = |name: &str| spec.and_then(|spec| spec.get(name));
-    let codex = matches!(
-        args.first().map(String::as_str),
-        Some("exec" | "app-server")
-    );
-    let default = if codex { CODEX_HELP } else { CLAUDE_HELP };
     let omitted: Vec<&str> = field("omit")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    // Only declaration lines are removed; descriptions stay as decoys.
     let declares = |line: &str, option: &str| {
-        // Only declaration lines are removed; descriptions stay as decoys.
-        !line.starts_with("          ")
-            && !line.contains("description")
-            && line.split([' ', ',']).any(|word| word == option)
+        !line.contains("description") && line.split([' ', ',']).any(|word| word == option)
     };
-    let text = match field("raw").and_then(Value::as_str) {
+    let mut text = match field("raw").and_then(Value::as_str) {
         Some(raw) => raw.to_owned(),
         None => default
             .lines()
@@ -278,11 +294,20 @@ fn help(scenario: &Value, args: &[String]) -> i32 {
             .map(|line| format!("{line}\n"))
             .collect(),
     };
+    if let Some(padding) = field("padding").and_then(Value::as_object) {
+        let chunk = padding
+            .get("stdout")
+            .and_then(Value::as_str)
+            .unwrap_or("\n");
+        let count = padding.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+        let count = usize::try_from(count).map_err(|_| "repeat is too large")?;
+        text.push_str(&repeated(chunk, count)?);
+    }
     write_bytes(&mut io::stdout(), text.as_bytes(), None);
-    field("exit_code")
+    Ok(field("exit_code")
         .and_then(Value::as_i64)
         .and_then(|code| i32::try_from(code).ok())
-        .unwrap_or(0)
+        .unwrap_or(0))
 }
 
 fn section<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {

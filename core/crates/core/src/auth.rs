@@ -1,11 +1,10 @@
 //! Sign-in and usage probes. They read account state without sending a
 //! user prompt, and keep identities and raw status out of results.
 
-use crate::compat::Requirement;
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::{
-    CLAUDE_STATUS_GLOBALS, Permission, Provider, claude_command_options, codex_account_options,
+    Launch, Permission, Provider, claude_launch, claude_status_launch, codex_account_launch,
 };
 use crate::time;
 use serde_json::{Map, Value, json};
@@ -407,8 +406,8 @@ fn is_cancelled(error: &Error) -> bool {
     error.code() == Some("cancelled")
 }
 
-fn claude_usage_options() -> Vec<String> {
-    claude_command_options(
+fn claude_usage_launch() -> Launch {
+    claude_launch(
         Permission::PromptOnly,
         Some("haiku"),
         Some("low"),
@@ -417,34 +416,18 @@ fn claude_usage_options() -> Vec<String> {
 }
 
 /// What reading the account status launches.
-pub fn account_requirements(provider: Provider, cwd: &Path) -> Vec<Requirement> {
+pub fn account_launch(provider: Provider, cwd: &Path) -> Launch {
     match provider {
-        Provider::Codex => {
-            let mut options = codex_account_options(cwd);
-            let args = options.split_off(1);
-            vec![Requirement {
-                command: options,
-                args,
-            }]
-        }
-        Provider::Claude => {
-            let status: Vec<&str> = CLAUDE_STATUS_GLOBALS
-                .into_iter()
-                .chain(["auth", "status"])
-                .collect();
-            vec![
-                Requirement::new(&[], CLAUDE_STATUS_GLOBALS.map(str::to_owned).into()),
-                Requirement::new(&status, vec!["--json".to_owned()]),
-            ]
-        }
+        Provider::Codex => codex_account_launch(cwd),
+        Provider::Claude => claude_status_launch(),
     }
 }
 
 /// What reading usage launches beyond the account status.
-pub fn usage_requirements(provider: Provider) -> Vec<Requirement> {
+pub fn usage_launches(provider: Provider) -> Vec<Launch> {
     match provider {
         Provider::Codex => Vec::new(),
-        Provider::Claude => vec![Requirement::new(&[], claude_usage_options())],
+        Provider::Claude => vec![claude_usage_launch()],
     }
 }
 
@@ -481,7 +464,7 @@ async fn check_codex(
         plan: None,
         limits: Vec::new(),
     };
-    let probe = command(argv, codex_account_options(cwd));
+    let probe = command(argv, account_launch(Provider::Codex, cwd).argv());
     let code = match run_control_probe(&probe, cwd, &mut account, "account", stop, deadline).await {
         Ok(code) => code,
         Err(error) => {
@@ -526,12 +509,7 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let status_command = command(
-        argv,
-        CLAUDE_STATUS_GLOBALS
-            .into_iter()
-            .chain(["auth", "status", "--json"]),
-    );
+    let status_command = command(argv, claude_status_launch().argv());
     let invocation = Invocation {
         argv: &status_command,
         cwd,
@@ -565,7 +543,7 @@ async fn check_claude(
             initialized: false,
             limits: Vec::new(),
         };
-        let usage = command(argv, claude_usage_options());
+        let usage = command(argv, claude_usage_launch().argv());
         match run_control_probe(&usage, cwd, &mut probe, "usage", stop, deadline).await {
             Ok(0) => limits = probe.limits,
             Ok(_) => {}
