@@ -63,6 +63,9 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
         return STARTUP_EXIT;
     }
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    // The SDK sends the budget left at its write, so the core counts it from
+    // the receipt of the complete request frame and only pipe transit stays
+    // uncounted (docs/protocol.md "Deadlines").
     let start = Instant::now();
     let (stop_handle, stop) = stop_channel();
     tokio::spawn(async move {

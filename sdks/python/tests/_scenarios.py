@@ -1,10 +1,12 @@
 """Fake CLI scenarios, sidecar installs and observations shared by the runners."""
 
+import asyncio
 import json
 import shutil
+import time
 from pathlib import Path
 
-from _binaries import fake_cli
+from _binaries import fake_cli, real_core
 
 CODEX_VERSION = "codex-cli 0.171.0"
 CODEX_ACCOUNT = {
@@ -60,7 +62,12 @@ def codex_scenario(*steps: dict) -> dict:
 
 
 def install_fake(root: Path, provider: str, scenario: dict) -> tuple[str, str]:
-    """Write the scenario under `root` and return the executable override that uses it."""
+    """Write the scenario under `root` and return the executable override that uses it.
+
+    The override runs under the real core, which this requires on its own
+    (`real_core`), so a staged fake CLI never stands in for the core's setup.
+    """
+    real_core()
     path = root / f"{provider}.scenario.json"
     write_scenario(path, scenario, f"{provider}.observations.jsonl")
     return str(fake_cli()), str(path)
@@ -74,3 +81,24 @@ def observations(root: Path, provider: str = "codex") -> list[dict]:
 def launches(root: Path, provider: str = "codex") -> list[dict]:
     """The fake's recorded invocations, without its progress entries."""
     return [entry for entry in observations(root, provider) if "argv" in entry]
+
+
+def with_run_id(value, run_id: str):
+    """The scenario with every `{run_id}` replaced, so the core can echo the SDK's ID."""
+    if isinstance(value, str):
+        return value.replace("{run_id}", run_id)
+    if isinstance(value, list):
+        return [with_run_id(item, run_id) for item in value]
+    if isinstance(value, dict):
+        return {key: with_run_id(item, run_id) for key, item in value.items()}
+    return value
+
+
+async def wait_for_path(path: Path, bound: float) -> bool:
+    """Wait until `path` exists; False once `bound` seconds passed."""
+    give_up = time.monotonic() + bound
+    while not path.exists():
+        if time.monotonic() > give_up:
+            return False
+        await asyncio.sleep(0.01)
+    return True

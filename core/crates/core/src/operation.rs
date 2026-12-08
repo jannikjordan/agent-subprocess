@@ -22,10 +22,20 @@ const MAX_ANSWER_BYTES: usize = 4_194_304;
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The operation deadline, counted from receipt of the operation frame.
+/// The operation deadline, counted from `start`, the receipt of the request
+/// frame whose budget the SDK measured at its write.
 pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     let budget = Duration::try_from_secs_f64(seconds).unwrap_or(LONGEST_DEADLINE);
     start + budget.min(LONGEST_DEADLINE)
+}
+
+/// A frame that arrived after its budget times out before anything else is
+/// checked, so a late request never reports a settings or path error.
+fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout());
+    }
+    Ok(())
 }
 
 fn check_platform() -> std::result::Result<Platform, Failure> {
@@ -202,6 +212,7 @@ async fn execute(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    check_deadline(deadline)?;
     let platform = check_platform()?;
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
@@ -398,6 +409,7 @@ async fn probe_provider(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    check_deadline(deadline)?;
     let platform = check_platform()?;
     check_executable(executable)?;
     let check = TemporaryDirectory::new()?;

@@ -1,7 +1,10 @@
-"""Run the shared conformance cases in protocol/conformance against this package.
+"""Run the shared conformance cases in protocol/conformance through the public API.
 
-Each case file becomes one test. Process cases drive the public API with the
-Rust fake CLI from core/crates/fake-cli, located or built by _binaries.
+Each run or inventory case becomes one test that drives `Client` with the
+Rust fake CLI from core/crates/fake-cli, located or built by _binaries, and
+the core the SDK resolves: the debug core in a checkout, the bundled release
+core in the release smoke. Discovery cases call the core's discovery code in
+process with a simulated host, so only the Rust harness runs them.
 """
 
 import errno
@@ -10,15 +13,16 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import chdir, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_cli
+import _case_outcomes
+from _binaries import EXPECT_CORE, fake_cli, needs_debug_core, real_core
 from _process_fixture import lock_byte
 from _repository import CASES
 from _scenarios import install_fake, install_sidecar, read_observations
-from agent_subprocess import Client, Prompt, RunRequest, _client, _discovery
+from agent_subprocess import Client, Prompt, RunRequest
 
 DEFAULT_RUN_DEADLINE = 10
 DEFAULT_INVENTORY_DEADLINE = 15
@@ -43,19 +47,41 @@ DISCOVERY_ROOTS = (
     "HOMEBREW_PREFIX",
     "CODEX_INSTALL_DIR",
 )
+# The debug core's hooks (core/crates/core/src/hooks.rs) that replace the
+# fixed system and application directories and drop any candidate outside
+# the case. A release core ignores them, so it runs only the cases that
+# leave nothing to discovery.
+SYSTEM_BIN_DIRS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS"
+APPLICATIONS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS"
+CONFINE_HOOK = "AGENT_SUBPROCESS_CORE_TEST_CONFINE"
+# Left by a PATH entry that something ran through a shell.
+SHELL_RAN = "shell-ran"
+DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
+# The case paths whose check passed in this process.
+PASSED: set[str] = set()
 
 
-def load_cases() -> list[tuple[str, dict]]:
-    """Return (test name, case) pairs in a stable order."""
-    cases = []
-    for path in sorted(CASES.rglob("*.json")):
-        relative = path.relative_to(CASES).with_suffix("")
-        cases.append(("test_" + "_".join(relative.parts), json.loads(path.read_text("utf-8"))))
-    return cases
+def load_cases() -> list[tuple[str, str, dict]]:
+    """Return (test name, case path, case) triples in a stable order."""
+    return _case_outcomes.load(CASES)
 
 
 def excluded_tags(case: dict) -> list[str]:
     return [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
+
+
+def needs_hooks(case: dict) -> bool:
+    """The release rule of docs/protocol.md: a wire case that leaves a provider to discovery."""
+    return case["operation"] != "discover" and "path_executables" in case.get("setup", {})
+
+
+def runs_here(case: dict) -> bool:
+    """Whether this host and core run the case: wire cases only, hooks only on a debug core."""
+    return (
+        case["operation"] != "discover"
+        and not excluded_tags(case)
+        and not (EXPECT_CORE and needs_hooks(case))
+    )
 
 
 def event_view(event) -> dict:
@@ -135,6 +161,60 @@ class _CaseMixin:
         for secret in redacted:
             self.assertNotIn(secret, text)
 
+    def assert_stream(self, session, request, events, result):
+        """Public sequences run from 1, carry the run's identity and end in one `finished`."""
+        self.assertEqual([e.sequence for e in events], list(range(1, len(events) + 1)))
+        self.assertTrue(all(event.run_id == session.run_id for event in events))
+        self.assertTrue(all(event.provider == request.provider for event in events))
+        self.assertEqual([event.kind for event in events].count("finished"), 1)
+        self.assertEqual(events[-1].kind, "finished")
+        self.assertIs(events[-1].result, result)
+        self.assertEqual((result.run_id, result.provider), (session.run_id, request.provider))
+
+    def assert_events(self, expected, events):
+        views = [event_view(event) for event in events]
+        kinds = [view["kind"] for view in views]
+        if "kinds" in expected:
+            self.assertEqual(kinds, expected["kinds"])
+        for matches, selected in (
+            (expected.get("head", []), views[: len(expected.get("head", []))]),
+            (expected.get("tail", []), views[len(views) - len(expected.get("tail", [])) :]),
+        ):
+            self.assertEqual(len(selected), len(matches))
+            for match, view in zip(matches, selected):
+                self.assertEqual({key: view[key] for key in match}, match, kinds)
+        if "texts" in expected:
+            texts = [view["text"] for view in views if view["text"] is not None]
+            self.assertEqual(texts, expected["texts"])
+        for kind in expected.get("contains_kinds", ()):
+            self.assertIn(kind, kinds)
+        self.assertGreaterEqual(len(views), expected.get("min_count", 1))
+        self.assertLessEqual(len(views), expected.get("max_count", len(views)))
+
+    def assert_result(self, expected, result):
+        view = result_view(result)
+        context = view["error"]
+        self.assertEqual(view["status"], expected["status"], context)
+        if "error" in expected:
+            self.assert_error(view["error"], expected["error"], context)
+        for key in ("text", "native_session_id", "actual_model", "usage"):
+            if key in expected:
+                self.assertEqual(view[key], expected[key], key)
+        if repeat := expected.get("text_repeat"):
+            self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
+
+    def assert_providers(self, expected, providers, fake):
+        """The codex then claude entries match the case's, key by key."""
+        views = [provider_view(info, fake, self.root) for info in providers]
+        self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
+        for view, entry in zip(views, expected):
+            for key, value in entry.items():
+                if key == "error":
+                    self.assert_error(view["error"], value, view["provider"])
+                else:
+                    self.assertEqual(view[key], value, f"{view['provider']} {key}")
+        return views
+
 
 class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """Run and inventory cases through the public API with the fake CLI."""
@@ -142,6 +222,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.fake = fake_cli()
+        real_core()
 
     def executables(self, case):
         """Overrides for every provider not left to discovery."""
@@ -159,36 +240,26 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     @contextmanager
     def confined_discovery(self, setup):
-        """Confine executable discovery to the case directory and fail on any escape.
+        """Confine the core's executable discovery to the case directory.
 
-        Environment roots point into the case, the fixed system and application
-        directories are replaced, and a guard drops (and later reports) every
-        candidate outside the case, so a host CLI is never launched.
+        The core inherits this environment: discovery roots and PATH point
+        into the case, and the debug core's hooks replace the fixed system
+        and application directories and drop any candidate outside the case,
+        so a host CLI is never launched. The core reports a dropped
+        candidate on stderr, which the SDK discards; the Rust harness runs
+        the same cases and asserts that report is absent.
         """
-        outside = []
-        search = _client.executable_candidates
-
-        def guarded(provider, env):
-            for candidate in search(provider, env):
-                if candidate.is_relative_to(self.root):
-                    yield candidate
-                else:
-                    outside.append(candidate)
-
         elsewhere = str(self.root / "elsewhere")
         environment = {
             **setup.get("host_env", {}),
             **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
             "PATH": self.path_directories(setup) or elsewhere,
+            SYSTEM_BIN_DIRS_HOOK: "",
+            APPLICATIONS_HOOK: str(self.root / "Applications"),
+            CONFINE_HOOK: str(self.root),
         }
-        with (
-            patch.dict(os.environ, environment),
-            patch.object(_discovery, "_SYSTEM_BIN_DIRS", {}),
-            patch.object(_discovery, "_MAC_APPLICATIONS", self.root / "Applications"),
-            patch.object(_client, "executable_candidates", guarded),
-        ):
+        with patch.dict(os.environ, environment):
             yield
-        self.assertEqual(outside, [], "discovery considered a candidate outside the case")
 
     def path_directories(self, setup):
         """Lay out the PATH directories of `path_executables` and return them as PATH."""
@@ -201,7 +272,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             directory = self.root / f"path-{index}"
             directory.mkdir()
             binary = directory / name
-            if "unusable" in entry:
+            if "batch_shim" in entry:
+                # Only a batch file: anything that ran it would leave the marker.
+                shim = directory / (spec["provider"] + ".cmd")
+                shim.write_text(f'@echo ran > "{self.root / SHELL_RAN}"\r\n', "utf-8")
+            elif "unusable" in entry:
                 binary.write_bytes(b"not an executable\n")
                 binary.chmod(0o700)
             elif "launch_error" in entry:
@@ -311,44 +386,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             terminal()
             events.extend([event async for event in stream])
         result = await session.wait()
-        self.assertEqual([e.sequence for e in events], list(range(1, len(events) + 1)))
-        self.assertTrue(all(event.run_id == session.run_id for event in events))
-        self.assertTrue(all(event.provider == request.provider for event in events))
-        self.assertEqual([event.kind for event in events].count("finished"), 1)
-        self.assertEqual(events[-1].kind, "finished")
-        self.assertIs(events[-1].result, result)
-        self.assertEqual((result.run_id, result.provider), (session.run_id, request.provider))
+        self.assert_stream(session, request, events, result)
         return events, result
-
-    def assert_events(self, expected, events):
-        views = [event_view(event) for event in events]
-        kinds = [view["kind"] for view in views]
-        if "kinds" in expected:
-            self.assertEqual(kinds, expected["kinds"])
-        for matches, selected in (
-            (expected.get("head", []), views[: len(expected.get("head", []))]),
-            (expected.get("tail", []), views[len(views) - len(expected.get("tail", [])) :]),
-        ):
-            self.assertEqual(len(selected), len(matches))
-            for match, view in zip(matches, selected):
-                self.assertEqual({key: view[key] for key in match}, match, kinds)
-        if "texts" in expected:
-            texts = [view["text"] for view in views if view["text"] is not None]
-            self.assertEqual(texts, expected["texts"])
-        for kind in expected.get("contains_kinds", ()):
-            self.assertIn(kind, kinds)
-        self.assertGreaterEqual(len(views), expected.get("min_count", 1))
-        self.assertLessEqual(len(views), expected.get("max_count", len(views)))
-
-    def assert_result(self, expected, result):
-        view = result_view(result)
-        context = view["error"]
-        self.assertEqual(view["status"], expected["status"], context)
-        if "error" in expected:
-            self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage"):
-            if key in expected:
-                self.assertEqual(view[key], expected[key], key)
 
     async def check_run(self, case):
         setup = case.get("setup", {})
@@ -375,6 +414,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 client, request, case.get("control", {}), lambda: self.assert_released(locks)
             )
         self.assert_observed(case, workspace)
+        self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
         self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
@@ -391,81 +431,48 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
             )
         self.assert_observed(case, None)
-        views = [provider_view(info, self.fake, self.root) for info in providers]
-        self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
-        for view, expected in zip(views, expect["providers"]):
-            for key, value in expected.items():
-                if key == "error":
-                    self.assert_error(view["error"], value, view["provider"])
-                else:
-                    self.assertEqual(view[key], value, f"{view['provider']} {key}")
+        views = self.assert_providers(expect["providers"], providers, self.fake)
         self.assert_redacted(views, expect.get("redacted", ()))
-
-
-class DiscoveryConformanceTest(_CaseMixin, unittest.TestCase):
-    """Discovery cases simulate a host layout and check the search order."""
-
-    def check_discovery(self, case):
-        request = case["request"]
-        root = self.root
-
-        def expand(value):
-            return value.replace("{root}", str(root))
-
-        for directory in request.get("directories", ()):
-            (root / directory).mkdir(parents=True, exist_ok=True)
-        for name in request.get("files", ()):
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"fixture")
-            path.chmod(0o700)
-        for link in request.get("symlinks", ()):
-            (root / link["path"]).symlink_to(root / link["target"])
-        env = {
-            key: os.pathsep.join(map(expand, value)) if isinstance(value, list) else expand(value)
-            for key, value in request.get("env", {}).items()
-        }
-        platform = request["platform"]
-        system_dirs = {platform: tuple(map(expand, request.get("system_bin_dirs", ())))}
-        with (
-            chdir(root),
-            patch.object(_discovery.sys, "platform", platform),
-            patch.object(_discovery, "_machine", return_value=request.get("machine", "x64")),
-            patch.object(_discovery, "_SYSTEM_BIN_DIRS", system_dirs),
-            patch.object(_discovery, "_MAC_APPLICATIONS", root / "Applications"),
-        ):
-            candidates = list(_discovery.executable_candidates(request["provider"], env))
-        self.assertEqual(candidates, [root / name for name in case["expect"]["candidates"]])
 
 
 class CaseFilesTest(unittest.TestCase):
     def test_every_area_has_cases(self):
-        areas = {path.parent.name for path in CASES.rglob("*.json")}
+        areas = {path.split("/")[0] for _, path, _ in load_cases()}
         self.assertTrue(
             {"argv", "decode", "discovery", "errors", "inventory", "lifecycle"} <= areas
         )
 
 
-def _case_test(case):
-    skipped = excluded_tags(case)
-    if case["operation"] == "discover":
+def tearDownModule():
+    """Every case this host and core can run passed; the smoke also gets the rest.
 
-        def test(self):
-            self.check_discovery(case)
+    The wire cases for this host that did not pass are exactly the release
+    skip set in the smoke, which compares them with the Rust harness's record.
+    """
+    cases = load_cases()
+    wire = {path for _, path, case in cases if case["operation"] != "discover" and not excluded_tags(case)}
+    _case_outcomes.write_unpassed(wire - PASSED)
+    expected = {path for _, path, case in cases if runs_here(case)}
+    _case_outcomes.check("process conformance", expected, PASSED)
 
-    else:
-        check = "check_run" if case["operation"] == "run" else "check_inventory"
 
-        async def test(self):
-            await getattr(self, check)(case)
+def _case_test(name: str, path: str, case: dict):
+    check = "check_run" if case["operation"] == "run" else "check_inventory"
+
+    async def test(self):
+        await getattr(self, check)(case)
+        PASSED.add(path)
 
     test.__doc__ = case["description"]
-    if skipped:
-        test = unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
-    return test
+    # The release smoke records deselected tests by this name.
+    test.__name__, test.__qualname__ = name, f"ProcessConformanceTest.{name}"
+    if case["operation"] == "discover":
+        return unittest.skip(DISCOVER_REASON)(test)
+    if skipped := excluded_tags(case):
+        return unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
+    return needs_debug_core(test) if needs_hooks(case) else test
 
 
-for _name, _case in load_cases():
-    _target = DiscoveryConformanceTest if _case["operation"] == "discover" else ProcessConformanceTest
-    setattr(_target, _name, _case_test(_case))
-del _name, _case, _target  # A module-level class alias would load every test twice.
+for _name, _path, _case in load_cases():
+    setattr(ProcessConformanceTest, _name, _case_test(_name, _path, _case))
+del _name, _path, _case  # A module-level class alias would load every test twice.

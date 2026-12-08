@@ -162,12 +162,16 @@ def encode_run(run_id: str, request: RunRequest, executable: object = None) -> b
         raise _bad_request("Supply a Prompt with text for the provider.")
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise _bad_request("The run ID must be 1 to 128 safe characters.")
+    # The wire carries only codex, claude and text profiles; any other value
+    # is a setting the SDK does not support, as before the core existed.
     if not isinstance(request.permissions, str):
-        raise _bad_request("The permissions must be text.")
+        raise WireError("unsupported_setting", "Unknown permission profile.")
+    if request.provider not in _PROVIDERS or not isinstance(request.provider, str):
+        raise WireError("unsupported_setting", "Choose the codex or claude provider.")
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
-        "provider": _provider(request.provider),
+        "provider": request.provider,
         "cwd": _working_directory(request.cwd),
         "prompt": prompt.content,
         "model": _optional_text(request.model, "model"),

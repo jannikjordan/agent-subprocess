@@ -119,7 +119,8 @@ events and cancellation from the first moment. The core echoes the ID in
 every event and in the result. `prompt` is text: the SDK reads prompt files
 (a regular file, at most 1 MiB plus one byte read, strict UTF-8) and the
 core never opens them. `deadline_seconds` is the remaining budget when the
-SDK writes the frame. An SDK rejects a deadline that is not a finite
+SDK writes the frame; the core counts it from before it queued `hello`
+(see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
 number above zero with `invalid_request` before it starts the core, because
 JSON cannot carry infinity or NaN.
 
@@ -204,12 +205,30 @@ The SDK turns frames into the public session contract:
 
 ## Deadlines and cancellation
 
-- The SDK starts a monotonic deadline when the public operation is called
-  and sends the remaining budget, so startup and the handshake count. The
-  frame is encoded before the core starts; the last clock check stamps the
-  remaining budget into a fixed-width slot and the frame is written at
-  once. A deadline that passes before that check means no request is
-  written and the operation times out.
+- The SDK starts a monotonic deadline when the public operation is called,
+  so startup and the handshake count. It sends as `deadline_seconds` the
+  budget left at the write, measured on its own clock. The core starts its
+  clock when it has received the complete request frame, not at `hello`.
+  Each side counts the time before the write once, on its own clock: time
+  the SDK spends before reading `hello` or before writing does not shorten
+  the run a second time. Only pipe transit of the request goes uncounted.
+- The frame is encoded before the core starts and the budget is stamped
+  into a fixed-width slot. The last clock check before the write only
+  authorizes it: a deadline that passes before that check means no request
+  is written and the operation times out.
+- The core checks the deadline before anything else in the request. A
+  budget that ran out before the core acts on the frame times out (for an
+  inventory, in both entries) before any setting, path or override is
+  validated and before any provider process starts.
+- A request still not fully written when the deadline passes is aborted:
+  the SDK closes stdin, so the core sees a truncated first frame and exits
+  without `finished`, and the operation settles `timed_out` at EOF and exit.
+- The deadline bounds provider processes until they exit, not the cleanup
+  after them. A CLI that exited within the budget completes the operation
+  even when draining a stream a descendant holds, settling orphans or
+  writing `finished` ends after the deadline. Such a `finished` is within
+  the budget by these rules, so the SDK accepts it when it reads it after
+  its own deadline, up to watchdog expiry.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
@@ -289,7 +308,7 @@ core writes a frame.
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
-| `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package 0.3 never reports it. |
+| `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 Error messages are short fixed summaries. They never contain raw provider
 records, stderr, prompt text or account identity.
@@ -519,6 +538,12 @@ harnesses and the Python runner read, and none of those loads them. The
 areas are `handshake` (the `hello` frame and the order of writes), `frames`
 (frame errors and ordering after `hello`), `settle` (EOF, exit, watchdog
 and cancellation) and `public` (what the public events show).
+
+A runner validates every case it discovers against the schema before it
+routes the case by `scope`, with the validator the Rust schema tests use
+(`fake-core --check-sdk-cases`), and fails a case the schema rejects. It
+then fails a valid case with a member, value or variant it cannot execute,
+so no obligation passes unchecked.
 
 A case names the `operation`, its `request` and the `core` the SDK starts:
 a fake-core `scenario`, a path with nothing behind it (`missing`), or a

@@ -7,12 +7,12 @@ Import the public types from `agent_subprocess`. See the
 
 | Field | Meaning |
 | --- | --- |
-| `provider` | `codex` or `claude` |
+| `provider` | `codex` or `claude`; any other value is `unsupported_setting` |
 | `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors. Compare the reported actual model when the provider resolves an alias. |
-| `cwd` | An existing host directory selected by the caller. Relative paths inside the task resolve from this workspace. |
-| `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile fails before inference. |
+| `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
+| `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile, or a value that is not text, fails before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
-| `deadline_seconds` | Positive time limit for the run, including startup. Terminal completion follows cleanup. |
+| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
@@ -20,11 +20,20 @@ workspace and the requested permission profile independently of prompt text.
 
 ## Run and cancellation
 
+- Every operation runs on one `agent-subprocess-core` process: the core
+  that the platform wheel bundles, or the absolute path in
+  `AGENT_SUBPROCESS_CORE_PATH`. That variable is trusted deployment
+  input, it takes precedence over the bundled core, and the core is never
+  searched on PATH. An empty or relative value raises `ValueError` from
+  `Client()` and from a directly built `Session`; a core that is missing
+  or cannot start gives `core_error` and starts no provider.
 - `Client()` resolves the official CLI using PATH and the known locations in
   the [provider guide](providers.md#binary-discovery). The optional
   `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments. Choose
-  executables in deployment configuration. Windows uses native `.exe`
+  executables in deployment configuration. A directly built
+  `Session(request, executable)` also accepts a relative program, which
+  resolves against the host's working directory when the session is built. Windows uses native `.exe`
   launchers and the default Proactor event loop. Each run checks that the
   CLI declares the options it needs and the subscription sign-in before
   sending the prompt. See
@@ -33,16 +42,43 @@ workspace and the requested permission profile independently of prompt text.
 - `async with client.start(request) as session` starts a run. Use
   `session.events()` for one async event iterator, `await session.wait()` for
   the result and `await session.cancel()` to request cancellation. Events
-  and `wait()` refer to the same run. Leaving the context requests cleanup
+  and `wait()` refer to the same run. A directly built `Session` resolves
+  a relative program against the working directory in effect when its
+  operation is prepared, on the session's first loop step. Leaving the
+  context requests cleanup
   of a still-active run. Expected startup failures yield a session with a
-  failed result and a `finished` event.
+  failed result and a `finished` event. A request the wire cannot carry
+  (an invalid deadline, prompt text or run ID, an unknown provider, a
+  permission profile that is not text) settles that way before the core
+  starts, so no process is launched for it.
+- A valid `finished` from the core settles the run at once, even while the
+  core is still exiting; the SDK reaps it in the background under the
+  watchdog below. When the event loop shuts down first (`asyncio.run`
+  cancelling the tasks it leaves behind), the SDK treats that as a cancel:
+  it keeps serving the core until it exits or the watchdog expires, so
+  shutdown waits at most that long, and a session nobody awaited still
+  publishes its terminal `finished` and result, which a later loop can
+  read. The core process has one owner from launch until it is reaped and
+  its pipes are closed, a thread of the SDK's own that reaps it on every
+  platform whether or not the event loop still runs, so asyncio's child
+  watcher is never involved. If the caller closes the loop before the SDK
+  closed the core's pipes, that owner closes them. A
+  POSIX core still running at expiry keeps running to finish its provider
+  cleanup: the SDK closes its pipes and drops the operation's state, and
+  the owner reaps the core later, even after the loop closed, without
+  calling back into a closed loop. On Windows the SDK kills the core at
+  expiry and keeps serving it until the exit confirms the kill; a core the
+  OS refuses to kill is left to its owner the same way as on POSIX.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
-- The process runner continually drains stdout and stderr. A client waiting
+- The core continually drains provider stdout and stderr, and the SDK
+  drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending
   events, the remaining live updates are dropped and `stream_truncated`
-  precedes `finished`. The final result remains authoritative. The runner
+  precedes `finished`. The core bounds its own output buffer too, so a
+  reader that stalls the core can also get `stream_truncated` while the
+  SDK queue still had room; it is one marker either way. The final result remains authoritative. The runner
   caps native records at 1 MiB and total emitted answer text at 4 MiB.
   Cancellation and deadline handling stop the managed process group on POSIX
   or the Win32 Job Object on Windows, then resolve the same terminal outcome
@@ -58,6 +94,15 @@ workspace and the requested permission profile independently of prompt text.
   only; other POSIX systems fail with `provider_error` the same way. An exit
   status above 255 counts by its low byte, as
   `waitpid` reports it.
+- Watchdog exception: from the first of cancellation, the deadline, a
+  broken protocol, the core's exit or the closing of its stdin, the SDK
+  waits 30 s for its `finished`. If none
+  comes, the result is `failed` with `core_error` and the SDK stops
+  waiting. On Windows it kills the core, whose Job Object ends the
+  provider tree, and waits for that exit. On POSIX, or when Windows
+  refuses the kill, cleanup then stays with the core and is not awaited:
+  the SDK closes its pipes to the core, drops the operation's state and
+  leaves the process to its owner thread, which outlives the event loop.
 
 ## Provider inventory
 
@@ -93,7 +138,9 @@ Unsuccessful results carry a normalized `error` with `code` and `message`.
 Expected codes include `cli_missing`, `invalid_request`,
 `unsupported_setting`, `permission_denied`, `auth_required`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
-`protocol_error`, `timeout` and `cancelled`. Provider
+`protocol_error`, `core_error`, `timeout` and `cancelled`. `core_error`
+means the core is missing, failed the protocol, or missed the watchdog.
+Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized
 provider failure explains the exit, even if the process exit code is zero.
