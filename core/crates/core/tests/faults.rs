@@ -755,11 +755,20 @@ fn a_descendant_that_left_the_group_is_killed_before_finished() {
     let harness = Harness::new("setsid");
     let mut scenario = long_run(false);
     let steps = scenario["run"]["steps"].as_array_mut().unwrap();
+    // A detached helper with its own detached child: the child is adopted
+    // only once the helper dies, while the core confirms.
     steps.insert(
         3,
         json!({ "spawn": { "steps": [
             { "setsid": true },
             { "hold_lock": "escapee.lock" },
+            { "spawn": { "steps": [
+                { "setsid": true },
+                { "hold_lock": "nested.lock" },
+                { "touch": "nested.started" },
+                { "sleep_ms": 60000 }
+            ] } },
+            { "wait_for_file": "nested.started" },
             { "touch": "escapee.started" },
             { "sleep_ms": 60000 }
         ] } }),
@@ -772,11 +781,52 @@ fn a_descendant_that_left_the_group_is_killed_before_finished() {
     let waited = cancelled.elapsed();
     assert!(waited < Duration::from_secs(5), "finished after {waited:?}");
     assert!(
-        harness.released("escapee.lock"),
+        harness.released("escapee.lock") && harness.released("nested.lock"),
         "a descendant outside the group outlived finished"
     );
     assert!(harness.released("leader.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+/// The codex probe leaves a detached helper and ends while the claude
+/// probe is still held at its exec gate; the deadline then stops that probe
+/// before it ever runs. The helper must still be gone at `finished`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_inventory_kills_a_probe_helper_when_the_last_probe_never_ran() {
+    let harness = Harness::new("orphan-inventory");
+    let mut scenario = codex(json!([]));
+    scenario["account"]["before"] = json!([
+        { "spawn": { "steps": [
+            { "setsid": true },
+            { "hold_lock": "helper.lock" },
+            { "touch": "helper.started" },
+            { "sleep_ms": 60000 }
+        ] } },
+        { "wait_for_file": "helper.started" }
+    ]);
+    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let mut core = harness.launch(&[(hooks::GATE_DELAY, "version:60000:claude")], None);
+    let started = Instant::now();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": 3,
+        "executables": {
+            "codex": fake_override(&harness.root.path, "codex", &scenario),
+            "claude": fake_override(&harness.root.path, "claude", &claude),
+        },
+    }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(harness.path("helper.started").exists());
+    assert!(
+        harness.released("helper.lock"),
+        "the probe helper outlived finished"
+    );
+    assert_eq!(frame["providers"][0]["auth_status"], "signed_in", "{frame}");
+    assert_eq!(frame["providers"][1]["error"]["code"], "timeout", "{frame}");
     assert_exits_cleanly(&mut core);
 }
 
@@ -1077,6 +1127,33 @@ fn an_unretained_member_is_terminated_at_once_but_withholds_finished() {
     assert!(
         waited >= window,
         "finished after {waited:?}, while a member was unresolved"
+    );
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_job_list_is_terminated_at_once_but_withholds_finished() {
+    let harness = Harness::new("list-fault");
+    let window = Duration::from_millis(3000);
+    let mut core = harness.running(
+        &long_run(true),
+        &[(hooks::LIST_FAULT, &format!("run:{}", window.as_millis()))],
+    );
+    let watch = harness.watch_tree();
+    let cancelled = Instant::now();
+    core.send(&json!({ "type": "cancel" }));
+    assert!(
+        eventually(Duration::from_millis(1500), || watch.terminated()),
+        "the job was not terminated while its list could not be read"
+    );
+    let (frame, _) = finished(&core, PATIENCE);
+    let waited = cancelled.elapsed();
+    assert!(
+        waited >= window,
+        "finished after {waited:?}, while the job list was unreadable"
     );
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");

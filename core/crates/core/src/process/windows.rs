@@ -35,6 +35,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
     OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
@@ -55,6 +58,11 @@ use windows_sys::Win32::System::Threading::{
 /// The core is never a POSIX group leader on Windows; its job ties
 /// provider lifetime to the core instead.
 pub fn lead_own_group() {}
+
+/// Windows has no orphans: every descendant stays in its invocation's job.
+pub fn orphans_gone() -> bool {
+    true
+}
 
 /// Nothing to do on Windows: an aborting core closes its job handles and
 /// Windows ends every provider tree.
@@ -93,6 +101,9 @@ pub struct Tree {
     /// PIDs seen in the job that could not be retained yet. Cleanup is not
     /// confirmed while any is left.
     unresolved: Vec<u32>,
+    /// True once the job's process list could not be read: a member may
+    /// have gone unseen, so confirmation also needs a system-wide sweep.
+    blind: bool,
     code: Option<i32>,
     /// The invocation label, for test hooks.
     label: &'static str,
@@ -451,6 +462,8 @@ enum Retained {
     /// The process no longer exists: its ID is free, belongs to a process
     /// outside the job (so the original was deleted), or it terminated.
     Gone,
+    /// It could not be opened for lack of access.
+    Denied,
     /// It could not be opened or checked; try again later.
     Unknown,
 }
@@ -470,11 +483,10 @@ fn retain(job: HANDLE, pid: u32, label: &str) -> Retained {
     };
     if handle.is_null() {
         // A process ID is freed only when the process object is deleted.
-        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
-        {
-            Retained::Gone
-        } else {
-            Retained::Unknown
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Retained::Gone,
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => Retained::Denied,
+            _ => Retained::Unknown,
         };
     }
     let handle = Owned(handle);
@@ -488,6 +500,27 @@ fn retain(job: HANDLE, pid: u32, label: &str) -> Retained {
     } else {
         Retained::Member(handle)
     }
+}
+
+/// The IDs of every process on the system, from a ToolHelp snapshot.
+fn system_process_ids() -> Option<Vec<u32>> {
+    // SAFETY: a process snapshot takes no process ID.
+    let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if snapshot.0 == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: an all-zero entry is valid once its size is set.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut pids = Vec::new();
+    // SAFETY: the snapshot is open and the entry's size is set.
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        pids.push(entry.th32ProcessID);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    Some(pids)
 }
 
 /// The process IDs the job lists now.
@@ -593,6 +626,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
             job: Some(job),
             members: vec![(information.dwProcessId, leader)],
             unresolved: Vec::new(),
+            blind: false,
             code: None,
             label: spec.label,
         },
@@ -660,7 +694,12 @@ impl Tree {
         let Some(job) = self.job.as_ref() else {
             return false;
         };
-        let listed = process_ids(job.0);
+        let listed = if hooks::list_fault(self.label) {
+            None
+        } else {
+            process_ids(job.0)
+        };
+        self.blind |= listed.is_none();
         let mut candidates: Vec<u32> = listed.iter().flatten().copied().collect();
         candidates.append(&mut self.unresolved);
         candidates.sort_unstable();
@@ -676,10 +715,43 @@ impl Tree {
             match retain(job.0, pid, self.label) {
                 Retained::Member(handle) => self.members.push((pid, handle)),
                 Retained::Gone => {}
-                Retained::Unknown => self.unresolved.push(pid),
+                Retained::Denied | Retained::Unknown => self.unresolved.push(pid),
             }
         }
         listed.is_some() && self.unresolved.is_empty()
+    }
+
+    /// Retain every process on the system that is in the job, for a
+    /// confirmation after the job's own list could not be read.
+    ///
+    /// The system's process list keeps a process until its object is
+    /// deleted, which is after its handle signals, so a member that the
+    /// job's list or count no longer shows is still found here. A process
+    /// the core may not open at all is not a member: members run as the
+    /// core's user and are opened with the same rights elsewhere. False
+    /// when the sweep could not complete.
+    fn sweep(&mut self) -> bool {
+        let Some(job) = self.job.as_ref() else {
+            return false;
+        };
+        let Some(pids) = system_process_ids() else {
+            return false;
+        };
+        for pid in pids {
+            if self
+                .members
+                .iter()
+                .any(|(known, handle)| *known == pid && !handle.signaled())
+            {
+                continue;
+            }
+            match retain(job.0, pid, self.label) {
+                Retained::Member(handle) => self.members.push((pid, handle)),
+                Retained::Gone | Retained::Denied => {}
+                Retained::Unknown => return false,
+            }
+        }
+        true
     }
 
     /// True when every process seen in the job has terminated, the job has
@@ -691,7 +763,10 @@ impl Tree {
         let Some((total, _)) = self.accounting() else {
             return false;
         };
-        if !self.track() || !self.members.iter().all(|(_, handle)| handle.signaled()) {
+        if !self.track() || (self.blind && !self.sweep()) {
+            return false;
+        }
+        if !self.members.iter().all(|(_, handle)| handle.signaled()) {
             return false;
         }
         self.accounting() == Some((total, 0))

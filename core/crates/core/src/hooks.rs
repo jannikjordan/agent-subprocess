@@ -14,8 +14,9 @@ pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.
 pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";
-/// `<label>:<milliseconds>`: on POSIX, hold that invocation after its group
-/// is registered and before the exec gate opens, so the CLI has not run.
+/// `<label>:<milliseconds>[:<text>]`: on POSIX, hold that invocation after
+/// its group is registered and before the exec gate opens, so the CLI has
+/// not run. With `<text>`, only invocations with an argument containing it.
 pub const GATE_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_GATE_DELAY";
 /// Panic when the run decodes its first activity event.
 pub const PANIC_ON_ACTIVITY: &str = "AGENT_SUBPROCESS_CORE_TEST_PANIC_ON_ACTIVITY";
@@ -32,6 +33,10 @@ pub const CLEANUP_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT";
 /// invocation collects its job's members on, no new member can be
 /// retained, for that long.
 pub const TRACK_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_TRACK_FAULT";
+/// `<label>:<milliseconds>`: on Windows, from the first time that
+/// invocation reads its job's process list on, the read fails, for that
+/// long.
+pub const LIST_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_LIST_FAULT";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
@@ -72,6 +77,13 @@ pub fn cleanup_fault(label: &str) -> bool {
     window_open(CLEANUP_FAULT, label, &START)
 }
 
+/// True while the [`LIST_FAULT`] window for `label` is open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn list_fault(label: &str) -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    window_open(LIST_FAULT, label, &START)
+}
+
 /// True while the [`TRACK_FAULT`] window for `label` is open.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn track_fault(label: &str) -> bool {
@@ -85,6 +97,16 @@ pub fn spawn_delay(label: &str) -> Option<std::time::Duration> {
 }
 
 /// The exec gate delay for an invocation label, if the hook names it.
-pub fn gate_delay(label: &str) -> Option<std::time::Duration> {
-    labeled_duration(GATE_DELAY, label)
+pub fn gate_delay(label: &str, argv: &[OsString]) -> Option<std::time::Duration> {
+    let value = get(GATE_DELAY)?.into_string().ok()?;
+    let mut parts = value.splitn(3, ':');
+    let (hook_label, millis, text) = (parts.next()?, parts.next()?, parts.next());
+    let matches = hook_label == label
+        && text.is_none_or(|text| {
+            argv.iter()
+                .any(|argument| argument.to_string_lossy().contains(text))
+        });
+    matches
+        .then(|| millis.parse().ok().map(std::time::Duration::from_millis))
+        .flatten()
 }

@@ -202,17 +202,17 @@ runs in its own process group:
 - **Descendants outside the group (Linux):** the core is a child
   subreaper, so every descendant whose parent died, also one that started
   its own session, becomes the core's child, whatever `/proc` shows of
-  it. Cleanup reads the core's own child list (`/proc/self/task/*/children`,
-  readable under `hidepid`), reaps exited orphans and stays unconfirmed
-  while any child other than a held group leader runs. Every such child
-  descends from one of the operation's provider trees, so the core owns
-  it: the last tree to confirm its cleanup kills each living orphan, with
-  the process group it leads, and reaps it before `finished`. While
-  another tree of the operation still runs, for example the second probe
-  of an inventory, orphans are left to that final confirmation. Without the
-  child lists (a kernel built without `CONFIG_PROC_CHILDREN`) cleanup
-  relies on the group scan alone. On macOS a CLI that starts its own
-  session still escapes cleanup.
+  it. Every such child descends from one of the operation's provider
+  trees, so the core owns it. Once per operation, after every provider
+  tree was confirmed and released and before `finished`, the core reaps
+  whatever exited with `waitid(P_ALL)`, kills each living child named in
+  its own child list (`/proc/self/task/*/children`, readable under
+  `hidepid`) together with the process group it leads, and repeats until
+  `waitid` reports that the core has no child left. An orphan adopted
+  while this runs, such as the child of a helper that was just killed, is
+  caught by the next pass. Without the child lists (a kernel built
+  without `CONFIG_PROC_CHILDREN`) cleanup relies on the group scan alone.
+  On macOS a CLI that starts its own session still escapes cleanup.
 
 On Linux the direct CLI child also receives SIGKILL through
 `PR_SET_PDEATHSIG` when the core dies. If the core alone is killed with
@@ -241,7 +241,12 @@ terminated at once. A PID that could not be opened stays unresolved until a
 later attempt opens it or shows that it no longer exists, and `finished`
 waits until then. If that never succeeds, cleanup retries without limit,
 as on POSIX, and the SDK watchdog reports `core_error`; the processes are
-already terminated. It confirms the tree is gone only when every
+already terminated. If the job's process list could not be read, a member
+may have gone unseen, so confirmation then also sweeps the system's
+process list, which keeps a process until its object is deleted, and
+retains every process there that is in the job. A process the core may
+not open at all is not a member, since members run as the core's user. It
+confirms the tree is gone only when every
 handle has signaled, the job reports no active process and no process
 joined the job during the check. A process that joins and leaves the job
 between two checks, before Windows signals its handle, is not observed.

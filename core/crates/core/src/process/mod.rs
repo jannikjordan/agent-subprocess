@@ -444,6 +444,26 @@ async fn cleanup(child: &mut Child) {
     child.tree.release();
 }
 
+/// End every descendant the core adopted during an operation.
+///
+/// Called once per operation, after all its provider trees were confirmed
+/// and released and before `finished`. On Linux the core is a child
+/// subreaper, so a descendant that left its group or lost its parent is
+/// the core's child; this kills and reaps those until the core has no
+/// child left. Like tree cleanup it retries without limit. Elsewhere it
+/// has nothing to do.
+pub async fn settle_orphans() {
+    let started = Instant::now();
+    while !sys::orphans_gone() {
+        let pause = if started.elapsed() < BACKOFF_AFTER {
+            POLL
+        } else {
+            SLOW_POLL
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Poll `gone` every few milliseconds until it holds or `limit` passes.
 async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + limit;
