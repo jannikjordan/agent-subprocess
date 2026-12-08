@@ -668,6 +668,67 @@ fn unattributable_first_frames_exit_with_status_2() {
 }
 
 #[test]
+fn the_budget_counts_from_hello_so_a_late_frame_times_out_without_launch() {
+    let harness = Harness::new("late-frame");
+    let mut core = harness.launch(&[], None);
+    // The SDK stamps the budget after reading `hello`; a frame that arrives
+    // later than that budget allows was already out of time at the SDK.
+    std::thread::sleep(Duration::from_millis(600));
+    core.send(&harness.run_frame(&codex(json!([])), "Hi", 0.3));
+    let (finished, events) = finished(&core, PATIENCE);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(finished["result"]["status"], "timed_out", "{finished}");
+    assert_eq!(finished["result"]["error"]["code"], "timeout");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn a_native_image_the_os_rejects_fails_as_provider_error() {
+    // Not a valid program for the platform: Windows CreateProcess refuses it
+    // as a bad image, POSIX execve as ENOEXEC. No shell or interpreter runs.
+    let harness = Harness::new("bad-image");
+    let launcher = harness.path(if cfg!(windows) { "codex.exe" } else { "codex" });
+    std::fs::write(&launcher, b"not a program\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["executable"] = json!([launcher.to_string_lossy()]);
+    core.send(&frame);
+    let (finished, events) = finished(&core, PATIENCE);
+    assert_exits_cleanly(&mut core);
+    assert!(events.is_empty());
+    assert_eq!(
+        finished["result"]["error"]["code"], "provider_error",
+        "{finished}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_native_launch_without_execute_permission_fails_as_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = Harness::new("no-exec");
+    let launcher = harness.path("codex");
+    std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["executable"] = json!([launcher.to_string_lossy()]);
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_exits_cleanly(&mut core);
+    assert_eq!(
+        finished["result"]["error"]["code"], "permission_denied",
+        "{finished}"
+    );
+}
+
+#[test]
 fn an_invalid_run_frame_with_an_id_gets_a_failed_finished_without_launch() {
     let harness = Harness::new("invalid-run");
     let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);

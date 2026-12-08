@@ -119,7 +119,8 @@ events and cancellation from the first moment. The core echoes the ID in
 every event and in the result. `prompt` is text: the SDK reads prompt files
 (a regular file, at most 1 MiB plus one byte read, strict UTF-8) and the
 core never opens them. `deadline_seconds` is the remaining budget when the
-SDK writes the frame. An SDK rejects a deadline that is not a finite
+SDK writes the frame; the core counts it from before it queued `hello`
+(see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
 number above zero with `invalid_request` before it starts the core, because
 JSON cannot carry infinity or NaN.
 
@@ -210,6 +211,17 @@ The SDK turns frames into the public session contract:
   remaining budget into a fixed-width slot and the frame is written at
   once. A deadline that passes before that check means no request is
   written and the operation times out.
+- The core counts `deadline_seconds` from an instant before it queues
+  `hello`, not from receipt of the request. The SDK stamps the remaining
+  budget only after it read `hello`, so the core's deadline never falls
+  after the caller's, however long the frame takes to cross the pipe. A
+  frame that arrives after that budget times out without a provider launch.
+- A request still not fully written when the deadline passes is aborted:
+  the SDK closes stdin, so the core sees a truncated first frame and exits
+  without `finished`, and the operation settles `timed_out` at EOF and exit.
+- A `finished` the core wrote is within its budget by the rule above, so
+  the SDK accepts it when it reads it after its own deadline, up to
+  watchdog expiry.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
