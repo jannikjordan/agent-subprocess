@@ -186,12 +186,13 @@ fn peek(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Peek> {
     }
 }
 
-/// Peek a handle that `GetFileType` calls a pipe. A socket fails the peek
-/// and is no named pipe either.
+/// Peek a handle that `GetFileType` calls a pipe. A socket fails the peek,
+/// but so does a real pipe without read access; only a handle that Winsock
+/// confirms as a socket is unsupported, and any other failure is an error.
 #[cfg(windows)]
 fn peek_pipe(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Peek> {
     use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
-    use windows_sys::Win32::System::Pipes::{GetNamedPipeInfo, PeekNamedPipe};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     let null = std::ptr::null_mut();
     let mut pending = 0u32;
     // SAFETY: the one out pointer is valid; the others are null, as allowed.
@@ -202,13 +203,38 @@ fn peek_pipe(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Peek>
     if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
         return Ok(Peek::Ended);
     }
-    // SAFETY: every out pointer may be null.
-    let named =
-        unsafe { GetNamedPipeInfo(handle, null.cast(), null.cast(), null.cast(), null.cast()) };
-    if named == 0 {
+    if is_socket(handle) {
         Ok(Peek::Unsupported)
     } else {
         Err(error)
+    }
+}
+
+/// True when Winsock knows the handle as a socket.
+#[cfg(windows)]
+fn is_socket(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_TYPE, SOCKET, SOL_SOCKET, WSADATA, WSAStartup, getsockopt,
+    };
+    // Winsock answers only after a start. Starts are counted and the fake
+    // never stops Winsock, so a repeated start is harmless.
+    // SAFETY: WSADATA is plain data that the call fills.
+    let mut data: WSADATA = unsafe { std::mem::zeroed() };
+    // SAFETY: the out pointer is valid.
+    if unsafe { WSAStartup(0x0202, &mut data) } != 0 {
+        return false;
+    }
+    let mut kind = 0i32;
+    let mut size = size_of::<i32>() as i32;
+    // SAFETY: the option buffer holds `size` bytes; any handle may be asked.
+    unsafe {
+        getsockopt(
+            handle as SOCKET,
+            SOL_SOCKET,
+            SO_TYPE,
+            (&raw mut kind).cast(),
+            &mut size,
+        ) == 0
     }
 }
 
@@ -309,14 +335,14 @@ mod peek_tests {
         assert_eq!(peek(handle).unwrap(), Peek::Unsupported);
     }
 
-    /// A named pipe that waits for its client cannot be peeked, and that
-    /// failure is an error, not a reason to read.
-    #[test]
-    fn a_pipe_that_fails_to_peek_is_an_error() {
+    /// A new inbound named pipe server and its NUL-terminated name.
+    fn inbound_server() -> (OwnedHandle, Vec<u16>) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
         use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
-        let name: Vec<u16> = format!(r"\\.\pipe\fake-cli-peek-{}", std::process::id())
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name: Vec<u16> = format!(r"\\.\pipe\fake-cli-peek-{}-{unique}", std::process::id())
             .encode_utf16()
             .chain([0])
             .collect();
@@ -335,8 +361,25 @@ mod peek_tests {
         };
         assert_ne!(server, INVALID_HANDLE_VALUE);
         // SAFETY: the handle is open and owned by nothing else.
-        let server = unsafe { OwnedHandle::from_raw_handle(server) };
+        (unsafe { OwnedHandle::from_raw_handle(server) }, name)
+    }
+
+    /// A named pipe that waits for its client cannot be peeked, and that
+    /// failure is an error, not a reason to read.
+    #[test]
+    fn a_listening_pipe_is_an_error() {
+        let (server, _name) = inbound_server();
         assert!(peek(server.as_raw_handle()).is_err());
+    }
+
+    /// The client end of an inbound pipe is write-only, so it can be neither
+    /// peeked nor read: an error, not an unsupported handle to skip.
+    #[test]
+    fn a_write_only_pipe_is_an_error() {
+        let (_server, name) = inbound_server();
+        let name = String::from_utf16(&name[..name.len() - 1]).unwrap();
+        let client = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+        assert!(peek(client.as_raw_handle()).is_err());
     }
 }
 

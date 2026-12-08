@@ -1245,11 +1245,7 @@ mod tests {
             // SAFETY: getpid has no preconditions.
             Ok(vec![(group, true), (unsafe { libc::getpid() }, true)])
         }
-        let passed = spawn_after(listed);
-        assert!(
-            matches!(&passed, crate::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "{passed:?}"
-        );
+        assert_passed(spawn_after(listed));
         assert_refused(|_| Ok(Vec::new()));
         assert_refused(|_| {
             Err(std::io::Error::other(
@@ -1258,43 +1254,61 @@ mod tests {
         });
     }
 
-    /// A table with one entry whose stat line cannot be parsed.
+    fn assert_passed(error: crate::failure::Error) {
+        assert!(
+            matches!(&error, crate::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            "{error:?}"
+        );
+    }
+
+    /// A process table that lists the core in its own group, as a good scan
+    /// sees it, plus entry 100 with the stat line `bad`. Only entry 100 can
+    /// make spawn refuse, so a scan that swallowed its failure would pass.
     #[cfg(target_os = "linux")]
-    fn garbled_table() -> std::path::PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("core-proc-garbled-spawn-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("100")).unwrap();
-        std::fs::write(root.join("100").join("stat"), "100 (cli) S 1 x").unwrap();
+    fn table_with_bad_entry(name: &str, bad: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("core-proc-{name}-{}", std::process::id()));
+        let entry = |pid: &str, line: &str| {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            std::fs::write(root.join(pid).join("stat"), line).unwrap();
+        };
+        // SAFETY: getpgrp and getpid have no preconditions.
+        let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
+        entry(
+            &own.to_string(),
+            &format!("{own} (core) S 1 {group} {group} {TAIL} 1 0"),
+        );
+        entry("100", bad);
         root
     }
 
-    /// A table with one entry whose stat line may not be read.
+    /// Scan `root` as `members` scans `/proc`, with a refused group lookup.
     #[cfg(target_os = "linux")]
-    fn hidden_table() -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let root =
-            std::env::temp_dir().join(format!("core-proc-hidden-spawn-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("100")).unwrap();
-        let stat = root.join("100").join("stat");
-        std::fs::write(&stat, format!("100 (cli) S 1 7 7 {TAIL} 1 0")).unwrap();
-        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o000)).unwrap();
-        root
+    fn scan_of(root: &std::path::Path) -> impl FnOnce(i32) -> super::Members + 'static {
+        let root = root.to_path_buf();
+        move |group| {
+            super::members_in(
+                &root,
+                group,
+                |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                |_| false,
+            )
+        }
     }
 
-    /// A stat line that cannot be parsed fails the scan, so spawn refuses.
+    /// A stat line that cannot be parsed fails the scan, so spawn refuses;
+    /// without it the same table lets spawn through.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unparsable_stat_makes_spawn_refuse() {
-        let root = garbled_table();
-        let table = root.clone();
-        assert_refused(move |group| {
-            super::members_in(&table, group, |_| Ok(Some(group)), |_| false)
-        });
+        let root = table_with_bad_entry("garbled", "100 (cli) S 1 x");
+        assert_refused(scan_of(&root));
+        std::fs::remove_dir_all(root.join("100")).unwrap();
+        assert_passed(spawn_after(scan_of(&root)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// An unreadable stat whose group lookup is refused fails the scan, so
-    /// spawn refuses.
+    /// spawn refuses; without it the same table lets spawn through.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_refused_group_lookup_makes_spawn_refuse() {
@@ -1304,18 +1318,13 @@ mod tests {
             // Root reads every file, so the denied entry cannot be faked.
             return;
         }
-        let root = hidden_table();
-        let table = root.clone();
-        assert_refused(move |group| {
-            super::members_in(
-                &table,
-                group,
-                |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-                |_| false,
-            )
-        });
+        let root = table_with_bad_entry("denied", &format!("100 (cli) S 1 7 7 {TAIL} 1 0"));
         let stat = root.join("100").join("stat");
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_refused(scan_of(&root));
         std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(root.join("100")).unwrap();
+        assert_passed(spawn_after(scan_of(&root)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

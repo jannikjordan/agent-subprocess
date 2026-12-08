@@ -280,10 +280,10 @@ impl Shared {
     /// data or has ended, so it never blocks and shutdown can wait for it.
     /// On a handle it cannot wait on no read can be known not to block, so
     /// the reader records `stdin_unsupported` and stops before the first: an
-    /// output-only run goes on, and `read_until` fails.
+    /// output-only run goes on, and `read_until` fails. Stdin is duplicated
+    /// only for the first read: a socket may refuse the duplication.
     fn read_loop(&self) -> Result<(), String> {
-        let mut input =
-            stdio::unbuffered_stdin().map_err(|error| format!("open stdin: {error}"))?;
+        let mut input: Option<File> = None;
         let mut buffer = [0u8; READ_CHUNK];
         while let Some(limit) = self.begin_read() {
             let readiness = stdio::wait_for_stdin(READ_POLL_MS)
@@ -296,6 +296,13 @@ impl Shared {
             let mut taken = 0;
             let mut newlines = 0;
             if readiness == Readiness::Ready {
+                let input = match &mut input {
+                    Some(input) => input,
+                    None => input.insert(
+                        stdio::unbuffered_stdin()
+                            .map_err(|error| format!("open stdin: {error}"))?,
+                    ),
+                };
                 match input.read(&mut buffer[..limit]) {
                     Ok(0) => {
                         self.record("eof", Value::Null)?;

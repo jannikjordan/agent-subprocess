@@ -16,10 +16,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Write `contents` to `path` as an executable only its owner may use.
+/// Write `contents` to `path` as an executable only its owner may use. The
+/// bytes go through a sibling file first, which nobody executes.
 #[cfg(unix)]
 pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_while(path, contents, || {})
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".source");
+    let source = path.with_file_name(name);
+    fs::write(&source, contents)?;
+    let copied = copy(&source, path);
+    fs::remove_file(&source)?;
+    copied
+}
+
+/// Copy the executable `source` to `path`, as [`write`] does.
+#[cfg(unix)]
+pub fn copy(source: &Path, path: &Path) -> io::Result<()> {
+    copy_while(source, path, || {})
 }
 
 /// std opens files on Windows without handle inheritance, so no child can
@@ -30,28 +43,34 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// Copy the executable `source` to `path`, as [`write`] does.
+#[cfg(windows)]
 pub fn copy(source: &Path, path: &Path) -> io::Result<()> {
-    write(path, &fs::read(source)?)
+    fs::copy(source, path).map(drop)
 }
 
-/// [`write`], calling `meanwhile` while the write is in progress: the moment
-/// at which another test thread may fork.
+/// [`copy`], calling `meanwhile` while the destination is open for writing:
+/// the writer opens it, says so on stdout and waits for a line on stdin
+/// before it copies, so a test can fork at exactly that moment.
 #[cfg(unix)]
-fn write_while(path: &Path, contents: &[u8], meanwhile: impl FnOnce()) -> io::Result<()> {
-    use std::io::Write;
+fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    const SCRIPT: &str = r#"exec 3>"$1" && echo && read -r go && cat "$2" >&3 && chmod 700 "$1""#;
     let mut writer = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .args(["-c", SCRIPT, "sh"])
         .arg(path)
+        .arg(source)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()?;
-    let written = writer
+    let mut line = String::new();
+    let opened = BufReader::new(writer.stdout.take().expect("the writer's stdout is piped"))
+        .read_line(&mut line);
+    meanwhile();
+    let released = writer
         .stdin
         .take()
         .expect("the writer's stdin is piped")
-        .write_all(contents);
-    // After the pipe is closed, so a child forked here cannot keep the
-    // writer waiting for the end of its input.
-    meanwhile();
+        .write_all(b"\n");
     let status = writer.wait()?;
     if !status.success() {
         // The writer's own error is on stderr; a broken pipe here says less.
@@ -60,7 +79,7 @@ fn write_while(path: &Path, contents: &[u8], meanwhile: impl FnOnce()) -> io::Re
             path.display()
         )));
     }
-    written
+    opened.and(released)
 }
 
 /// The fake CLI for a test suite: the file `AGENT_SUBPROCESS_FAKE_CLI`
@@ -91,13 +110,18 @@ pub fn fake_cli(directory: &Path) -> PathBuf {
 }
 
 /// The regression for issue #30, made deterministic: a child is forked while
-/// the write is in progress and held before any exec, so it keeps every
-/// descriptor it inherited, and the fixture must run while it lives.
+/// the destination is open for writing and held before any exec, so it keeps
+/// every descriptor it inherited, and the fixture must run while it lives.
+/// An in-process write under the same schedule must fail, which shows that
+/// the check can see the race at all.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::write_while;
-    use std::path::Path;
-    use std::process::Command;
+    use super::copy_while;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus};
+
+    const SOURCE: &str = "/bin/true";
 
     /// A child of this process forked at the moment `fork` is called and held
     /// there, before any exec, until the value is dropped.
@@ -144,17 +168,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_written_executable_runs_while_a_child_forked_during_the_write_lives() {
-        let directory = std::env::temp_dir().join(format!("executable-{}", std::process::id()));
+    /// Write a copy of `SOURCE` with `write`, which calls its hook while the
+    /// destination is open, fork a held child there, and run the copy while
+    /// that child lives.
+    fn run_written_copy(
+        name: &str,
+        write: impl FnOnce(&Path, &mut dyn FnMut()) -> io::Result<()>,
+    ) -> io::Result<ExitStatus> {
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("executable-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let fixture = directory.join("true");
-        let contents = std::fs::read(Path::new("/bin/true")).unwrap();
         let mut held = None;
-        write_while(&fixture, &contents, || held = Some(HeldChild::fork())).unwrap();
+        write(&fixture, &mut || held = Some(HeldChild::fork())).unwrap();
+        assert!(held.is_some(), "the hook never ran");
         let ran = Command::new(&fixture).status();
         drop(held);
         std::fs::remove_dir_all(&directory).unwrap();
+        ran
+    }
+
+    #[test]
+    fn a_written_executable_runs_while_a_child_forked_during_the_write_lives() {
+        let ran = run_written_copy("child", |path, hook| {
+            copy_while(Path::new(SOURCE), path, hook)
+        });
         assert!(ran.unwrap().success());
+    }
+
+    #[test]
+    fn an_in_process_write_fails_under_the_same_schedule() {
+        let ran = run_written_copy("parent", |path, hook| {
+            use std::os::unix::fs::PermissionsExt;
+            let mut file = std::fs::File::create(path)?;
+            file.write_all(&std::fs::read(SOURCE)?)?;
+            hook();
+            drop(file);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        });
+        assert_eq!(ran.unwrap_err().kind(), io::ErrorKind::ExecutableFileBusy);
     }
 }

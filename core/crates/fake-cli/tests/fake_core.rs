@@ -720,18 +720,43 @@ fn a_console_stdin_is_never_read() {
             .unwrap();
         Stdio::from(input)
     };
-    // The run may end only after the reader has decided against the
-    // console, so shutdown never races ahead of that decision.
+    unsupported_stdin_is_never_read(console);
+}
+
+/// A socket stdin cannot be waited on either, and is never duplicated, which
+/// some Winsock providers refuse.
+#[cfg(windows)]
+#[test]
+fn a_socket_stdin_is_never_read() {
+    use std::os::windows::io::{FromRawHandle, IntoRawSocket, OwnedHandle};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // The accepted ends stay open, so the fake's socket never sees an end.
+    let accepted = Mutex::new(Vec::new());
+    unsupported_stdin_is_never_read(|| {
+        // The connection waits in the backlog, so accept returns at once.
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        accepted.lock().unwrap().push(listener.accept().unwrap().0);
+        // SAFETY: the raw socket is a handle this test owns from here on.
+        Stdio::from(unsafe { OwnedHandle::from_raw_handle(socket.into_raw_socket() as _) })
+    });
+}
+
+/// With stdin from `stdin`, an output-only run ends normally once the reader
+/// has decided against reading, and a read step fails at once. The run may
+/// end only after that decision, so shutdown never races ahead of it.
+#[cfg(windows)]
+fn unsupported_stdin_is_never_read(stdin: impl Fn() -> Stdio) {
     let output_only = json!({ "steps": [{ "emit": hello() }, { "wait_for_file": "go" }] });
-    let mut core = Core::run(scratch(&output_only, true), console());
+    let mut core = Core::run(scratch(&output_only, true), stdin());
     assert_eq!(core.stdout().frame(), hello());
     core.wait_for_record("stdin_unsupported");
     core.create("go");
     assert_eq!(core.exit_code(), Some(0));
     let reads = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
-    let mut core = Core::run(scratch(&reads, true), console());
+    let mut core = Core::run(scratch(&reads, true), stdin());
     assert_eq!(core.exit_code(), Some(99));
-    assert!(core.stderr().contains("stdin is a console"));
+    assert!(core.stderr().contains("read_stdin needs a pipe"));
 }
 
 #[test]
