@@ -1,12 +1,23 @@
 """Run one operation on the core: locate it, start it and speak protocol 1.
 
-One `CoreTransport` owns one core process from start to reaping. Its parts
+One `CoreTransport` runs one operation on one core process. Its parts
 follow docs/protocol.md: the resolver (`resolve_core`), the launch
 (`_spawn`), the single stdin writer (`_write`), the handshake (`_on_hello`),
 the stdout reader (`_read`) and the decision (`decide`), which alone turns
 the recorded facts into an outcome, watchdog included. Every path, internal
-failures included, settles the operation exactly once; reaping continues in
-the background under the same watchdog and never delays the caller.
+failures included, settles the operation exactly once. The process itself
+has one owner from launch to reaping, `_CoreProcess`, whose thread reaps it
+on every platform whether or not the caller's loop still runs; reaping never
+delays the caller.
+
+Loop shutdown (`asyncio.run` cancelling the remaining tasks) and any other
+cancellation of the lifecycle count as a cancel of the operation: the
+lifecycle stays the owner until the core exits or the watchdog expires, so
+shutdown waits at most that long. On Windows expiry kills the core and the
+lifecycle serves it until the exit confirms the kill. A POSIX core still
+running at expiry, left to finish its own provider cleanup, and a Windows
+core the OS refused to kill are let go: the SDK closes its pipes, forgets
+the operation and leaves the process to its `_CoreProcess`.
 
 Frames hold prompts and answers, so nothing here logs or raises their
 contents. Core stderr is drained and discarded.
@@ -17,9 +28,13 @@ import itertools
 import logging
 import math
 import os
+import select
 import stat
 import subprocess
-from collections.abc import Callable, Mapping
+import threading
+import time
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -35,6 +50,9 @@ from ._wire import (
     encode_run,
 )
 from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
+
+if os.name == "nt":
+    from asyncio import windows_utils
 
 CORE_NAME = "agent-subprocess-core.exe" if os.name == "nt" else "agent-subprocess-core"
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
@@ -67,8 +85,8 @@ _EXITED = "The core exited without a result."
 _EXPIRED = "The core did not finish within the watchdog period."
 _INTERNAL = "The SDK failed while it handled the core."
 _LOG = logging.getLogger("agent_subprocess")
-# asyncio keeps only weak references to tasks; a core being reaped must not
-# lose its task to garbage collection, which would kill a live child.
+# asyncio keeps only weak references to tasks; a lifecycle still serving a
+# core must not be collected while it waits.
 _LIVE: set[asyncio.Task] = set()
 
 
@@ -124,7 +142,7 @@ class RunOperation:
 
     def frame(self, seconds: float) -> bytes:
         request = replace(self.request, deadline_seconds=seconds)
-        return encode_run(self.run_id, request, self.executable)
+        return encode_run(self.run_id, request, _host_relative(self.executable))
 
     def inbound(self) -> InboundFrames:
         return InboundFrames(self.run_id, self.request.provider)
@@ -132,6 +150,39 @@ class RunOperation:
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
         return Finished(RunResult(self.run_id, self.request.provider, status, error=error))
+
+
+def _host_relative(executable: object) -> object:
+    """Resolve a relative program against the host's directory, as before the core.
+
+    `Client` accepts only absolute programs; a session built directly may
+    still name one relative to the host process, which the core, whose
+    path checks are absolute-only, could not resolve. It is resolved when
+    the operation is prepared, against the directory in effect then. The
+    path is not required to exist: the core reports a missing one as
+    `cli_missing`. A value that is not a path is left for the wire to reject.
+    """
+    if executable is None:
+        return None
+    items = (
+        tuple(executable)
+        if isinstance(executable, Sequence) and not isinstance(executable, str)
+        else (executable,)
+    )
+    if not items:
+        return executable
+    try:
+        program = os.fspath(items[0])  # type: ignore[call-overload]
+    except Exception:  # __fspath__ is the caller's code, so anything can fail
+        return executable
+    if not isinstance(program, str) or not program or "\0" in program:
+        return executable
+    if not Path(program).is_absolute():
+        try:
+            program = str(Path(program).resolve())
+        except (OSError, RuntimeError):
+            program = os.path.abspath(program)
+    return (program, *items[1:])
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +302,8 @@ class Decision:
     at: str = ""
     # The handshake succeeded.
     greeted: bool = False
-    # The deadline left for the request, if it may be written now.
+    # The budget to send, if the request may be written now: what is left
+    # now, on the SDK's clock. The core counts it from the frame's receipt.
     budget: float | None = None
     # The handshake failed: kill the core once it is attached.
     terminate: bool = False
@@ -278,9 +330,10 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     the cancel write, giving up stdin and the core's exit arms the watchdog,
     and the operation settles at a validated `finished` or once stdout EOF
     and the exit were both observed. The request may be written only before
-    the deadline, with the budget left at `now`. Expiry settles as
-    `core_error` and takes precedence; until stdout is closed and the core
-    reaped, the watchdog keeps running after any settlement.
+    the deadline, with the budget left at that instant.
+    Expiry settles as `core_error` and takes precedence; until stdout is
+    closed and the core reaped, the watchdog keeps running after any
+    settlement.
     """
     if facts.rejected is not None:
         return Decision(facts.rejected, "request")
@@ -370,37 +423,340 @@ def _handshake_failure(facts: Facts) -> list[tuple[Instant, RunError]]:
     return [(at, RunError("core_error", message))]
 
 
-class _CoreProtocol(asyncio.SubprocessProtocol):
-    """Forwards the process callbacks to its transport; stderr is dropped."""
+class _CorePipe(asyncio.Protocol):
+    """Connects one of the core's pipes to its transport; stderr is dropped.
 
-    def __init__(self, owner: "CoreTransport"):
+    The transport learns of the pipe at `connection_made`, before the
+    launch attaches the core, so an EOF while a later pipe still connects
+    is never lost; the core's owner learns when the loop closed it.
+    """
+
+    def __init__(self, owner: "CoreTransport", process: "_CoreProcess", fd: int):
         self._owner = owner
+        self._process = process
+        self._fd = fd
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self._owner._connected(transport)  # type: ignore[arg-type]
+        self._owner._on_pipe_made(self._fd, transport)
 
-    def pipe_data_received(self, fd: int, data: bytes) -> None:
-        if fd == 1:
+    def data_received(self, data: bytes) -> None:
+        if self._fd == 1:
             self._owner._stdout.feed_data(data)
 
-    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
-        if fd == 1:
-            self._owner._stdout.feed_eof()
-
-    def process_exited(self) -> None:
-        self._owner._on_exit()
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._owner._on_pipe_closed(self._fd)
+        self._process.unpiped(self._fd)
 
     def resume_writing(self) -> None:
         self._owner._on_flushed()
+
+
+def _spawn_core(core: Path) -> tuple[subprocess.Popen, tuple]:
+    """Start the core with three pipes; return it and the SDK's pipe ends."""
+    if os.name == "nt":
+        return _spawn_overlapped([str(core)], bufsize=0, **_NEW_GROUP)
+    popen = subprocess.Popen(
+        [str(core)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        **_NEW_GROUP,
+    )
+    return popen, (popen.stdin, popen.stdout, popen.stderr)
+
+
+def _spawn_overlapped(argv: list[str], **options) -> tuple[subprocess.Popen, tuple]:
+    """Windows: start `argv` with overlapped parent ends, as the proactor needs.
+
+    Every handle is owned from its creation, so a pipe or launch that fails
+    part way closes all that were made before it.
+    """
+    import msvcrt
+    import _winapi
+
+    owned: list[int] = []  # raw handles to close on failure
+    parents: list[int] = []
+    child_fds: list[int] = []
+    try:
+        for fd in (0, 1, 2):
+            # The SDK writes stdin and reads stdout and stderr.
+            pair = windows_utils.pipe(overlapped=(False, True) if fd == 0 else (True, False), duplex=fd == 0)
+            owned.extend(pair)
+            child, parent = pair if fd == 0 else pair[::-1]
+            child_fds.append(msvcrt.open_osfhandle(child, os.O_RDONLY if fd == 0 else 0))
+            owned.remove(child)  # the descriptor owns it now
+            parents.append(parent)
+        popen = subprocess.Popen(argv, stdin=child_fds[0], stdout=child_fds[1], stderr=child_fds[2], **options)
+    except BaseException:
+        for handle in owned:
+            _winapi.CloseHandle(handle)
+        raise
+    finally:
+        for descriptor in child_fds:
+            os.close(descriptor)
+    return popen, tuple(windows_utils.PipeHandle(handle) for handle in parents)
+
+
+class _ExitWatch:
+    """Waits for a POSIX child's exit, with a timeout, without reaping it.
+
+    A pidfd on Linux, a kqueue exit filter on macOS (whose Python lacks
+    `waitid` before 3.13). A child that already exited cannot be watched
+    (`ESRCH`) and counts as exited. `open` returns None where no watch can
+    be set up, and `wait` raises `OSError` when the watch fails: the owner
+    then polls instead.
+    """
+
+    @classmethod
+    def open(cls, pid: int) -> "_ExitWatch | None":
+        try:
+            if hasattr(os, "pidfd_open"):
+                try:
+                    return cls(pidfd=os.pidfd_open(pid))
+                except ProcessLookupError:
+                    return cls(exited=True)
+            if hasattr(select, "kqueue"):
+                queue = select.kqueue()
+                watch = select.kevent(
+                    pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                try:
+                    queue.control([watch], 0, 0)
+                except ProcessLookupError:
+                    queue.close()
+                    return cls(exited=True)
+                except BaseException:
+                    queue.close()
+                    raise
+                return cls(queue=queue)
+        except OSError:
+            pass  # no pidfds or no descriptor to spare
+        return None
+
+    def __init__(self, pidfd: int | None = None, queue=None, exited: bool = False):
+        self._exited = exited
+        self._pidfd = pidfd
+        self._queue = queue
+        self._poll = None
+        if pidfd is not None:
+            # `poll`, as `select` rejects descriptors past FD_SETSIZE.
+            self._poll = select.poll()
+            self._poll.register(pidfd, select.POLLIN)
+
+    def wait(self, timeout: float) -> bool:
+        """True once the child exited; False after `timeout` seconds."""
+        if not self._exited:
+            if self._poll is not None:
+                events = self._poll.poll(timeout * 1000)
+                failed = any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in events)
+            elif self._queue is not None:
+                events = self._queue.control(None, 1, timeout)
+                failed = any(event.flags & select.KQ_EV_ERROR for event in events)
+            else:
+                return False
+            if failed:
+                raise OSError("the exit watch failed")  # not an exit: the owner polls instead
+            self._exited = bool(events)
+        return self._exited
+
+    def close(self) -> None:
+        if self._pidfd is not None:
+            os.close(self._pidfd)
+            self._pidfd = self._poll = None
+        if self._queue is not None:
+            self._queue.close()
+            self._queue = None
+
+
+class _CoreProcess:
+    """The one owner of a started core, until it is reaped and its pipes are closed.
+
+    Its thread starts before the core does, so no core is ever left without
+    an owner, and acts only once the constructor published the core. It
+    waits for the exit without reaping (`_ExitWatch`, or the process handle
+    on Windows), then reaps under the lock `kill` holds, so a kill never
+    reaches a reused PID, and drops the `Popen`, whose Windows process handle
+    closes with it. Without a working watch it polls `Popen.poll` under that
+    lock. Reaping never depends on the caller's event loop.
+
+    `watch` asks for the exit to be reported on the loop; the callback is
+    held weakly, so a core that runs on keeps no operation state alive. The
+    owner stays responsible for the pipe ends until the loop confirms each
+    one closed (`unpiped`). Should the caller close the loop before that,
+    this owner closes them and calls `on_orphaned`, so nothing stays open
+    for a loop that is gone. asyncio has no hook for a loop's closing, so the
+    owner checks for it every `CHECK` seconds.
+    """
+
+    CHECK = 0.25
+    # Without a watch, the poll interval doubles from the first to the second.
+    POLL = (0.005, 0.05)
+
+    def __init__(self, core: Path, loop: asyncio.AbstractEventLoop, on_orphaned: Callable[[], None]):
+        self._loop = loop
+        self._on_orphaned = weakref.WeakMethod(on_orphaned)  # type: ignore[arg-type]
+        self._lock = threading.Lock()
+        self._on_exit: weakref.WeakMethod | None = None
+        self._popen: subprocess.Popen | None = None
+        self._pipes: tuple = ()
+        self._watch: _ExitWatch | None = None
+        self._returncode: int | None = None
+        self._open = {0, 1, 2}  # pipe ends the loop has not confirmed closed
+        self._unpiped = threading.Event()
+        self._released = False
+        self._published = threading.Event()
+        self._reported = threading.Event()  # the loop ran the exit report
+        self._thread = threading.Thread(target=self._run, name="agent-subprocess-core", daemon=True)
+        self._thread.start()
+        try:
+            popen, self._pipes = _spawn_core(core)
+            self._popen, self.pid = popen, popen.pid
+            self._thread.name = f"agent-subprocess-core-{self.pid}"
+            # The one ordering against PID reuse: the watch opens before any
+            # `kill` can see (and, inside `Popen`, reap) the child, so its PID
+            # is still the core's own.
+            if os.name != "nt":
+                self._watch = _ExitWatch.open(self.pid)
+        finally:
+            self._published.set()  # without a core the thread just ends
+
+    @property
+    def returncode(self) -> int | None:
+        """The exit status once reaped, `Popen`-style; None while it runs."""
+        return self._returncode
+
+    def pipe(self, fd: int):
+        """The SDK's end of stdin (0), stdout (1) or stderr (2)."""
+        return self._pipes[fd]
+
+    def kill(self) -> None:
+        """Kill the core unless it was reaped; raises `OSError` if the OS refuses."""
+        with self._lock:
+            if self._popen is not None:
+                self._popen.kill()
+
+    def watch(self, on_exit: Callable[[], None]) -> None:
+        """Call `on_exit` on the loop once the core is reaped; call it on the loop's thread."""
+        with self._lock:
+            self._on_exit = weakref.WeakMethod(on_exit)  # type: ignore[arg-type]
+            reaped = self._returncode is not None
+        if reaped:
+            self._loop.call_soon(self._exited_on_loop)
+
+    def unpiped(self, fd: int) -> None:
+        """The SDK's end of pipe `fd` is closed; the last one ends this owner's duty."""
+        with self._lock:
+            self._open.discard(fd)
+            if not self._open:
+                self._unpiped.set()
+
+    def abandon(self, adopted: set[int]) -> None:
+        """Kill a core whose launch failed; close the pipe ends no transport adopted.
+
+        The loop closes the adopted ones and confirms each (`unpiped`).
+        """
+        for fd in (0, 1, 2):
+            if fd not in adopted:
+                self.pipe(fd).close()
+                self.unpiped(fd)
+        try:
+            self.kill()
+        except OSError:
+            pass  # it ends at stdin EOF; this owner still reaps it
+
+    def _run(self) -> None:
+        self._published.wait()
+        if self._popen is None:
+            return
+        self._await_exit()
+        with self._lock:
+            self._returncode = self._popen.wait()
+            self._popen = None
+            report = self._on_exit is not None
+        if report and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._exited_on_loop)
+            except RuntimeError:
+                pass  # the loop closed; released below
+        # Until the loop confirms every pipe end closed and took the report,
+        # a loop closed meanwhile (even with every pipe closed but the report
+        # still queued) leaves the release to this owner.
+        while not (self._unpiped.is_set() and (not report or self._reported.is_set())):
+            if self._release_if_orphaned():
+                return
+            (self._reported if self._unpiped.is_set() else self._unpiped).wait(self.CHECK)
+
+    def _await_exit(self) -> None:
+        """Return once the core exited, unreaped on POSIX unless polled under the lock."""
+        assert self._popen is not None
+        delay = self.POLL[0]
+        try:
+            while True:
+                if os.name == "nt":
+                    try:
+                        self._popen.wait(self.CHECK)
+                        return
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif self._watch is not None:
+                    try:
+                        if self._watch.wait(self.CHECK):
+                            return
+                    except OSError:
+                        self._drop_watch()  # a failed watch must not end the reaper
+                        continue
+                else:
+                    with self._lock:
+                        if self._popen.poll() is not None:
+                            return
+                    time.sleep(delay)
+                    delay = min(2 * delay, self.POLL[1])
+                self._release_if_orphaned()
+        finally:
+            self._drop_watch()
+
+    def _drop_watch(self) -> None:
+        """Dispose of the exit watch; a failure to close it never ends the reaper."""
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            try:
+                watch.close()
+            except OSError:
+                pass  # the descriptor is lost either way
+
+    def _exited_on_loop(self) -> None:
+        self._reported.set()
+        on_exit = self._on_exit() if self._on_exit is not None else None
+        if on_exit is not None:
+            on_exit()
+
+    def _release_if_orphaned(self) -> bool:
+        """Close the pipe ends and tell the operation once the loop closed; True then."""
+        if not self._loop.is_closed():
+            return False
+        if not self._released:
+            self._released = True
+            for pipe in self._pipes:
+                pipe.close()
+            on_orphaned = self._on_orphaned()
+            if on_orphaned is not None:
+                on_orphaned()
+        return True
 
 
 class CoreTransport:
     """One operation over one core process.
 
     Start it inside a running loop. `sink` receives each validated event and
-    the `finished` frame that settles the operation. `result` returns the
-    settled `Finished`; `closed` waits for the cleanup; `cancel` asks the
-    core to stop. `watchdog_seconds` and `trace` exist for tests: a trace has
+    the `finished` frame that settles the operation. `on_settled` is called
+    once with the settled `Finished`, synthesized ones included, at the
+    moment it settles, so a result reaches it even while the loop shuts
+    down. `result` returns the settled `Finished`; `closed` waits for the
+    cleanup; `cancel` asks the core to stop. `watchdog_seconds` and `trace` exist for tests: a trace has
     `record(event, **detail)` and an awaitable `frame(line)`, called with
     each complete line before it is validated.
 
@@ -418,6 +774,7 @@ class CoreTransport:
         sink: Sink,
         *,
         watchdog_seconds: float = WATCHDOG_SECONDS,
+        on_settled: Callable[[Finished], None] | None = None,
         trace=None,
     ):
         self._loop = asyncio.get_running_loop()
@@ -427,21 +784,29 @@ class CoreTransport:
         self._core = core
         self._operation = operation
         self._sink = sink
+        self._on_settled = on_settled
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
         self._facts = Facts()
         self._settled: asyncio.Future[Finished] = self._loop.create_future()
         self._cleaned: asyncio.Future[None] = self._loop.create_future()
         self._stdout = asyncio.StreamReader(limit=_STREAM_LIMIT)
-        # Set only by the exit callback; awaited through a shield, so a
-        # cancelled lifecycle never mistakes its own cancellation for an exit.
+        # Set only by the exit callback, the one proof that the core is gone.
         self._exited: asyncio.Future[None] = self._loop.create_future()
-        self._process: asyncio.SubprocessTransport | None = None
+        # Set at the exit or the expiry: the lifecycle owns the core until then.
+        self._released: asyncio.Future[None] = self._loop.create_future()
+        # Set once every pipe of a started core is connected.
+        self._process: _CoreProcess | None = None
+        self._pipes: dict[int, asyncio.BaseTransport] = {}
+        self._open_pipes: set[int] = set()
+        self._disposed = False
+        # Set once the SDK's ends of the core's pipes are all closed.
+        self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         self._inbound = operation.inbound()
         self._request: RequestFrame | None = None
         self._timer: asyncio.TimerHandle | None = None
-        self._launching = False
+        self._launching: asyncio.Task | None = None
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -462,8 +827,9 @@ class CoreTransport:
     async def closed(self) -> None:
         """Wait until the core has exited and every handle is closed.
 
-        After a watchdog expiry on POSIX the SDK leaves the core running, so
-        this then waits for the core's own exit.
+        After a watchdog expiry on POSIX, or on Windows when the OS refused
+        the kill, the SDK leaves the core running, so this then waits for the
+        core's own exit, which its `_CoreProcess` reports.
         """
         await asyncio.shield(self._cleaned)
 
@@ -494,11 +860,11 @@ class CoreTransport:
     # Lifecycle -------------------------------------------------------------
 
     async def _lifecycle(self) -> None:
-        """Run the operation, then stay the reaping owner until the core exits."""
+        """Run the operation, then stay the owner until the core exits or expires."""
         try:
             if await self._spawn():
                 await self._read()
-                await asyncio.shield(self._exited)
+                await self._outlast(self._released)
         except Exception as error:  # a defect here or in the caller's sink
             _LOG.error("The core transport failed: %s.", type(error).__name__)
             self._facts.internal_at = self._now()
@@ -506,17 +872,41 @@ class CoreTransport:
             self._abandon()
             self._evaluate()
             if self._process is not None:
-                await asyncio.shield(self._exited)
+                await self._outlast(self._released)
         finally:
             self._dispose()
+        # The pipes close on later loop turns; a loop that shut down before
+        # them would leak their handles. The core's own owner reaps it.
+        await self._outlast(self._unpiped)
+
+    async def _outlast(self, future: asyncio.Future) -> None:
+        """Wait until `future` is done, ignoring its result.
+
+        A cancellation of the lifecycle meanwhile counts as a cancel of the
+        operation, and the wait goes on.
+        """
+        while not future.done():
+            try:
+                await asyncio.wait((future,))
+            except asyncio.CancelledError:
+                self._cancelled_from_outside()
+
+    def _cancelled_from_outside(self) -> None:
+        """Loop shutdown or a caller cancelled the lifecycle: cancel the operation.
+
+        The lifecycle goes on draining stdout and waiting for the exit, so
+        the core's own cleanup runs and the process is reaped; the watchdog
+        bounds the wait.
+        """
+        self._task.uncancel()
+        self.cancel()
 
     def _on_done(self, task: asyncio.Task) -> None:
-        """A cancelled lifecycle is a cancel with stdout abandoned.
+        """A lifecycle cancelled before its first step is a cancel; no core was started.
 
-        Loop shutdown cancels it, and so does expiry while the launch is
-        still awaited. It may be cancelled before its first step; then no
-        core was started. The exit callback and the timer stay the owners of
-        what remains.
+        Every later cancellation is absorbed by `_outlast`, so this is the
+        only way the lifecycle ends cancelled. The exit callback and the
+        timer stay the owners of anything else.
         """
         _LIVE.discard(task)
         if not task.cancelled():
@@ -532,29 +922,68 @@ class CoreTransport:
     def _abandon(self) -> None:
         """Stop serving the core: no more reads or writes, and no launch.
 
-        asyncio kills and reaps a child it started for a cancelled launch.
+        A cancelled launch kills the core it started (`_open`), and the
+        core's `_CoreProcess` reaps it.
         """
         self._give_up_stdin()
         self._close_pipe(1, "stdout_closed")
         self._facts.eof = True
-        if self._launching:
-            self._task.cancel()
+        if self._launching is not None:
+            self._launching.cancel()
 
     def _dispose(self) -> None:
-        """Release the handles; the process transport only once the core is gone.
+        """Close the SDK's ends of the pipes once the lifecycle lets go of the core.
 
-        Closing it while the core runs would kill the core on POSIX, so a core
-        left running here keeps its process handle until `_on_exit`.
+        A core still running here keeps running under its `_CoreProcess`,
+        which reaps it on any platform, loop or not; the operation's state
+        is dropped, so the core keeps none of it alive. A loop the caller
+        closed meanwhile (the lifecycle is then collected unfinished) leaves
+        nothing to do here: the core's owner released the pipe ends.
         """
+        if self._loop.is_closed():
+            return
+        self._disposed = True
         if self._process is not None and not self._reaped():
             self._give_up_stdin()
             self._close_pipe(1, "stdout_closed")
             self._close_pipe(2, "stderr_closed")
+            self._drop_operation()
+        else:
+            for fd in (0, 1, 2):
+                self._close_pipe(fd)
+        self._finish_cleanup()
+
+    def _on_pipe_closed(self, fd: int) -> None:
+        """asyncio closed the SDK's end of one of the core's pipes."""
+        if fd not in self._open_pipes:
+            return  # a pipe of a launch that never attached
+        self._open_pipes.discard(fd)
+        if fd == 1:
+            self._stdout.feed_eof()
+        self._finish_cleanup()
+
+    def _finish_cleanup(self) -> None:
+        """Cleanup ends once the lifecycle let go, every pipe is closed and the core was reaped."""
+        if not self._disposed or self._open_pipes:
             return
-        if self._process is not None:
-            self._process.close()
-        if not self._cleaned.done():
+        if not self._unpiped.done():
+            self._unpiped.set_result(None)
+        if not self._cleaned.done() and (self._process is None or self._reaped()):
             self._cleaned.set_result(None)
+
+    def _drop_operation(self) -> None:
+        """Forget the request, the caller's callbacks and unread output.
+
+        Only a core that outlived its lifecycle needs this: the process handle
+        and the facts that decide its cleanup are all that stay reachable.
+        """
+        self._operation = self._request = None  # type: ignore[assignment]
+        self._sink = lambda frame: None
+        self._on_settled = None
+        self._inbound = None  # type: ignore[assignment]
+        self._facts.finished = None
+        self._stdout = asyncio.StreamReader()
+        self._stdout.feed_eof()
 
     async def _spawn(self) -> bool:
         """Validate and encode the request, then start the core with three pipes."""
@@ -567,20 +996,7 @@ class CoreTransport:
         self._facts.deadline = self._started + budget
         # Scheduled before the launch, so the deadline also bounds the launch.
         if not self._evaluate().terminate and _runnable(self._core):
-            self._launching = True
-            try:
-                await self._loop.subprocess_exec(
-                    lambda: _CoreProtocol(self),
-                    str(self._core),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    **_NEW_GROUP,
-                )
-            except (OSError, NotImplementedError):
-                pass
-            finally:
-                self._launching = False
+            await self._launch()
         if self._process is None:
             self._facts.process = "never"
             self._request = None
@@ -592,14 +1008,69 @@ class CoreTransport:
         self._evaluate()
         return True
 
-    def _connected(self, process: asyncio.SubprocessTransport) -> None:
+    async def _launch(self) -> None:
+        """Start the core in a task of its own and wait for it.
+
+        A cancellation of the lifecycle meanwhile is a cancel and leaves the
+        launch to finish, so a core it started is served and reaped. Only
+        expiry, or loop shutdown cancelling every task, cancels the launch
+        itself; `_open` then kills the core it started.
+        """
+        launch = self._loop.create_task(self._open())
+        self._launching = launch
+        try:
+            await self._outlast(launch)
+        finally:
+            self._launching = None
+        if not launch.cancelled():
+            error = launch.exception()
+            if error is not None and not isinstance(error, (OSError, NotImplementedError)):
+                raise error
+
+    async def _open(self) -> None:
+        """Start the core, connect its three pipes to the loop, then attach it.
+
+        A failure or cancellation before every pipe is connected kills the
+        core and closes what was opened; its `_CoreProcess` still reaps it.
+        A loop without pipe support raises `NotImplementedError`.
+        """
+        process = _CoreProcess(self._core, self._loop, self._orphaned)
+        try:
+            for fd, connect in (
+                (0, self._loop.connect_write_pipe),
+                (1, self._loop.connect_read_pipe),
+                (2, self._loop.connect_read_pipe),
+            ):
+                await connect(lambda fd=fd: _CorePipe(self, process, fd), process.pipe(fd))
+        except BaseException:
+            for fd in (0, 1, 2):
+                self._close_pipe(fd)
+            process.abandon(set(self._pipes))
+            raise
+        self._connected(process)
+
+    def _on_pipe_made(self, fd: int, pipe: asyncio.BaseTransport) -> None:
+        """A pipe of the core connected; it counts as open from now on."""
+        self._pipes[fd] = pipe
+        self._open_pipes.add(fd)
+
+    def _orphaned(self) -> None:
+        """The caller closed the loop under this operation; called on the core owner's thread.
+
+        The owner closed the pipe ends. Nothing of the loop runs any more,
+        so the lifecycle is released for collection.
+        """
+        _LIVE.discard(self._task)
+
+    def _connected(self, process: _CoreProcess) -> None:
         self._process = process
-        self._stdout.set_transport(process.get_pipe_transport(1))  # type: ignore[arg-type]
-        self._stdin = process.get_pipe_transport(0)  # type: ignore[assignment]
+        self._stdout.set_transport(self._pipes[1])  # type: ignore[arg-type]
+        self._stdin = self._pipes[0]  # type: ignore[assignment]
         # Pause at any unsent byte, so `_on_flushed` means "all written".
         self._stdin.set_write_buffer_limits(high=0)  # type: ignore[union-attr]
         if self._trace is not None:
-            self._trace.record("spawn", pid=process.get_pid(), stdin=self._stdin)
+            self._trace.record("spawn", pid=process.pid, stdin=self._stdin)
+        process.watch(self._on_exit)
         self._evaluate()  # a cancel or the deadline during the launch kills it now
 
     def _reaped(self) -> bool:
@@ -607,14 +1078,16 @@ class CoreTransport:
         return self._facts.exited_at is not None
 
     def _on_exit(self) -> None:
+        """The core's owner reaped it: the one proof that it is gone."""
         assert self._process is not None
         self._facts.exited_at = self._now()
         if self._trace is not None:
-            self._trace.record("exit", code=self._process.get_returncode())
+            self._trace.record("exit", code=self._process.returncode)
         self._exited.set_result(None)
+        if not self._released.done():
+            self._released.set_result(None)
         self._evaluate()
-        if self._task.done():  # the lifecycle was abandoned; this is the last owner
-            self._dispose()
+        self._finish_cleanup()
 
     # Writer ----------------------------------------------------------------
 
@@ -655,11 +1128,11 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("stdin_closed")
 
-    def _close_pipe(self, fd: int, event: str) -> None:
-        pipe = self._process.get_pipe_transport(fd) if self._process is not None else None
+    def _close_pipe(self, fd: int, event: str | None = None) -> None:
+        pipe = self._pipes.get(fd)
         if pipe is not None and not pipe.is_closing():
             pipe.close()
-            if self._trace is not None:
+            if self._trace is not None and event is not None:
                 self._trace.record(event)
 
     # Handshake -------------------------------------------------------------
@@ -673,7 +1146,7 @@ class CoreTransport:
             self._trace.record("hello")
         self._log_hello(hello)
         self._evaluate()  # timer and trace bookkeeping, before the last clock sample
-        # Authorized with the budget left now; nothing runs before the write.
+        # Authorized only before the deadline; nothing runs before the write.
         budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
         self._greeted = True
         if budget is None:
@@ -689,12 +1162,12 @@ class CoreTransport:
         _LOG.debug(
             "Core %s (pid %s) speaks protocol %s as version %s.",
             self._core,
-            self._process.get_pid(),
+            self._process.pid,
             hello.protocol,
             hello.core_version,
             extra={
                 "core_path": str(self._core),
-                "core_pid": self._process.get_pid(),
+                "core_pid": self._process.pid,
                 "protocol": hello.protocol,
                 "core_version": hello.core_version,
             },
@@ -716,10 +1189,13 @@ class CoreTransport:
         self._terminating = True
         self._kill("handshake")
 
-    def _kill(self, reason: str) -> None:
-        """Kill a live core once per `reason`; if the OS refuses, stdin EOF and the watchdog remain."""
+    def _kill(self, reason: str) -> bool:
+        """Kill a live core once per `reason`; True when the kill was sent.
+
+        If the OS refuses, stdin EOF and the watchdog remain.
+        """
         if self._process is None or self._reaped() or reason in self._kills:
-            return
+            return False
         self._kills.add(reason)
         if self._trace is not None:
             self._trace.record("kill", reason=reason)
@@ -729,13 +1205,15 @@ class CoreTransport:
             if self._trace is not None:
                 self._trace.record("kill_failed")
             self._give_up_stdin()
+            return False
+        return True
 
     # Reader ----------------------------------------------------------------
 
     async def _read(self) -> None:
         """Drain stdout to EOF; after a bad frame, keep draining and discard."""
         lines = LineReader()
-        while chunk := await self._stdout.read(_READ_CHUNK):
+        while chunk := await self._chunk():
             try:
                 for line in lines.feed(chunk):
                     await self._frame(line)
@@ -754,6 +1232,14 @@ class CoreTransport:
         else:
             self._give_up_stdin()
             self._evaluate()
+
+    async def _chunk(self) -> bytes:
+        """The next stdout chunk; a cancellation meanwhile is a cancel, and reading goes on."""
+        while True:
+            try:
+                return await self._stdout.read(_READ_CHUNK)
+            except asyncio.CancelledError:
+                self._cancelled_from_outside()
 
     async def _frame(self, line: bytearray) -> None:
         if self._trace is not None:
@@ -800,11 +1286,19 @@ class CoreTransport:
             return decision
         if self._trace is not None:
             self._tell(decision)
+        if decision.deadline_passed and self._request_pending:
+            # A request still crossing the pipe is out of time: the core sees
+            # a truncated frame and exits, and EOF and exit settle `timed_out`.
+            self._give_up_stdin()
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
-            if _KILL_AT_EXPIRY:
-                self._kill("expiry")
+            # A killed core is still served until its exit confirms the kill;
+            # a core left running, or one the OS refused to kill, is left to
+            # its `_CoreProcess` now.
+            killed = _KILL_AT_EXPIRY and self._kill("expiry")
+            if not killed and not self._released.done():
+                self._released.set_result(None)
         if decision.terminate:
             self._terminate()
         if decision.outcome is not None and not self._settled.done():
@@ -838,3 +1332,5 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("settle", at=at, alive=not self._reaped())
         self._settled.set_result(finished)
+        if self._on_settled is not None:
+            self._on_settled(finished)

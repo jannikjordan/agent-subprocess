@@ -667,6 +667,158 @@ fn unattributable_first_frames_exit_with_status_2() {
     assert_unattributable(&oversized, false);
 }
 
+/// A budget that has run out by the time the core acts on the frame.
+const SPENT: f64 = 1e-6;
+
+#[test]
+fn a_budget_spent_in_transit_times_out_without_launch() {
+    let harness = Harness::new("late-frame");
+    let mut core = harness.launch(&[], None);
+    // The SDK sends the budget left at its write; one that runs out before
+    // the core acts on the frame times out without launching anything.
+    core.send(&harness.run_frame(&codex(json!([])), "Hi", SPENT));
+    let (finished, events) = finished(&core, PATIENCE);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(finished["result"]["status"], "timed_out", "{finished}");
+    assert_eq!(finished["result"]["error"]["code"], "timeout");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn a_late_run_frame_times_out_before_its_settings_are_checked() {
+    let harness = Harness::new("late-settings");
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", SPENT);
+    frame["permissions"] = json!("full_access");
+    frame["cwd"] = json!(harness.path("missing").to_string_lossy());
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["error"]["code"], "timeout", "{finished}");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn a_late_inventory_frame_times_out_before_its_overrides_are_checked() {
+    let harness = Harness::new("late-inventory");
+    let mut core = harness.launch(&[], None);
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": SPENT,
+        "executables": { "codex": ["relative-codex"], "claude": ["relative-claude"] },
+    }));
+    let (finished, _) = finished(&core, PATIENCE);
+    let providers = finished["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2, "{finished}");
+    for entry in providers {
+        assert_eq!(entry["error"]["code"], "timeout", "{finished}");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn work_that_fits_the_budget_after_a_slow_request_succeeds() {
+    // The SDK took 800 ms between `hello` and its write and then sent the
+    // 2 s it had left. The CLI needs 1.4 s: counted from `hello` it would
+    // end at 2.2 s and time out; counted from the frame's receipt it fits.
+    let harness = Harness::new("slow-request");
+    let mut core = harness.launch(&[], None);
+    std::thread::sleep(Duration::from_millis(800));
+    let mut steps = vec![json!({ "read_stdin": {} }), json!({ "sleep_ms": 1400 })];
+    steps.extend(answer());
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 2.0));
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+    assert_exits_cleanly(&mut core);
+}
+
+/// A CLI that exits within its budget succeeds, even though a descendant
+/// holding its stdout delays the drain, and so `finished`, past the deadline.
+#[cfg(unix)]
+#[test]
+fn a_cli_that_exits_within_its_budget_succeeds_when_cleanup_crosses_the_deadline() {
+    let harness = Harness::new("drain-past-deadline");
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "grandchild.started" }),
+        json!({ "wait_for_file": "go", "timeout_ms": 20000 }),
+    ];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let budget = Duration::from_secs(3);
+    let mut core = harness.launch(&[], None);
+    // The core's clock starts when it receives the frame sent here.
+    let launched = Instant::now();
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", budget.as_secs_f64()));
+    assert!(eventually(PATIENCE, || harness
+        .path("grandchild.started")
+        .exists()));
+    // The CLI exits about 120 ms before the deadline; the grandchild ignores
+    // SIGTERM, so the drain waits one 250 ms grace before it kills it.
+    let go = launched + budget - Duration::from_millis(120);
+    std::thread::sleep(go.saturating_duration_since(Instant::now()));
+    std::fs::File::create(harness.path("go")).unwrap();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        launched.elapsed() > budget,
+        "cleanup ended before the deadline"
+    );
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn a_native_image_the_os_rejects_fails_as_provider_error() {
+    // Not a valid program for the platform: Windows CreateProcess refuses it
+    // as a bad image, POSIX execve as ENOEXEC. No shell or interpreter runs.
+    let harness = Harness::new("bad-image");
+    let launcher = harness.path(if cfg!(windows) { "codex.exe" } else { "codex" });
+    std::fs::write(&launcher, b"not a program\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["executable"] = json!([launcher.to_string_lossy()]);
+    core.send(&frame);
+    let (finished, events) = finished(&core, PATIENCE);
+    assert_exits_cleanly(&mut core);
+    assert!(events.is_empty());
+    assert_eq!(
+        finished["result"]["error"]["code"], "provider_error",
+        "{finished}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_native_launch_without_execute_permission_fails_as_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = Harness::new("no-exec");
+    let launcher = harness.path("codex");
+    std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["executable"] = json!([launcher.to_string_lossy()]);
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_exits_cleanly(&mut core);
+    assert_eq!(
+        finished["result"]["error"]["code"], "permission_denied",
+        "{finished}"
+    );
+}
+
 #[test]
 fn an_invalid_run_frame_with_an_id_gets_a_failed_finished_without_launch() {
     let harness = Harness::new("invalid-run");

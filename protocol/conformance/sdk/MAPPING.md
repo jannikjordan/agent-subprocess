@@ -1,14 +1,14 @@
 # Replacement mapping for the removed Python tests (P-g)
 
-Legend: B5 = `sdks/python/tests/test_public_contract.py` (test name given); NEW marks a test or case added for this mapping; case = `protocol/conformance/cases/<area>/<name>`; unit = Rust unit test in `core/crates/core/src`; fault = `core/crates/core/tests/faults.rs`. B7 completes the table when the files are deleted.
+Legend: B5 = `sdks/python/tests/test_public_contract.py` (test name given); NEW marks a test or case added for this mapping; case = `protocol/conformance/cases/<area>/<name>`; unit = Rust unit test in `core/crates/core/src`; fault = `core/crates/core/tests/faults.rs`. Completed in B7: the five files are deleted and every replacement passes. Wire cases (`run`, `list_providers`) run through the public `Client` in `sdks/python/tests/test_conformance.py` and in the Rust harness; `discover` cases call the core's discovery in process, so only the Rust harness runs them.
 
-This file is the reviewable copy of the table in PR #27. B7 completes it when the files are deleted.
+This file is the reviewable copy of the table in PR #27, completed in PR #34.
 
 ### test_sessions.py (30)
 
 | Test | Replacement |
 | --- | --- |
-| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); `sdks/python/tests/test_conformance.py:314-320` (contiguous sequences from 1, run ID and provider on every event, exactly one finished and it comes last, result identity); B5 `test_run_id_correlates_the_session_events_and_result` (the run ID itself) |
+| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); `_CaseMixin.assert_stream` in `sdks/python/tests/test_conformance.py`, also applied to every public `sdk` case (contiguous sequences from 1, run ID and provider on every event, exactly one finished and it comes last, result identity); B5 `test_run_id_correlates_the_session_events_and_result` (the run ID itself) |
 | claude_file_prompt_deltas_and_final_snapshot | case argv/claude_file_prompt |
 | read_policy_arguments | cases argv/codex_workspace_read, argv/claude_workspace_read |
 | unreadable_help_never_receives_prompt | cases errors/help_failed, errors/help_unreadable, errors/help_too_large |
@@ -20,16 +20,16 @@ This file is the reviewable copy of the table in PR #27. B7 completes it when th
 | claude_auth_and_quota_failure_before_init | cases errors/claude_result_login_required, errors/claude_result_usage_limit |
 | expected_startup_failures_have_terminal_events | cases errors/cli_missing, errors/invalid_model, errors/invalid_deadline; infinite deadline is an SDK check (JSON cannot carry it): B5 `test_invalid_deadlines_fail_before_any_launch` |
 | no_discovery_candidate_returns_cli_missing | NEW case discovery/run_with_only_missing_candidate; unit `a_denied_candidate_is_not_reported_as_missing` (`code(None)` is cli_missing) |
-| path_with_only_batch_shim_returns_cli_missing | same new case (launcher that finds nothing); the Windows shim search itself: cases discovery/windows_path_and_installer_codex and _claude |
+| path_with_only_batch_shim_returns_cli_missing | NEW case discovery/run_with_only_batch_shim (windows_only: a PATH holding only `codex.cmd` gives cli_missing through the public `Client`, and the shim never runs); the shim search itself: cases discovery/windows_path_and_installer_codex and _claude |
 | auto_discovery_skips_unusable_and_unsupported_launchers | cases discovery/run_falls_back_to_compatible_candidate, discovery/run_falls_back_past_launch_errors |
 | discovery_keeps_the_denial_of_a_candidate | cases discovery/run_prefers_denial_over_launch_error, discovery/run_falls_back_past_launch_errors; unit `a_denied_candidate_is_not_reported_as_missing` |
-| windows_bootstrap_preserves_the_launch_error | case errors/cli_missing (Windows runs it); the Python bootstrap itself is retired with the Python launcher |
+| windows_bootstrap_preserves_the_launch_error | NEW faults `a_native_image_the_os_rejects_fails_as_provider_error` (every platform: an image the OS refuses at the native launch boundary, `CreateProcess` on Windows) and `a_native_launch_without_execute_permission_fails_as_permission_denied` (POSIX); case errors/cli_missing; the Python bootstrap itself is retired with the Python launcher |
 | unverified_subscription_never_receives_prompt | cases errors/auth_codex_signed_out, _api_key, _free_plan, _no_openai_auth, _unreadable and errors/auth_claude_signed_out, _api_key, _free_plan, _unreadable (each asserts no prompt and no private text) |
 | normalizes_provider_failure_without_disclosing_details | cases errors/codex_stderr_login_required, _usage_limit, _unknown_option |
 | invalid_protocol_and_missing_terminal_are_failures | cases decode/codex_malformed_record, lifecycle/record_cap, decode/codex_unknown_event_only, decode/codex_duplicate_terminal |
 | stream_and_result_survive_stderr_and_backlog | case lifecycle/stream_truncated_backlog; B5 `test_provider_stderr_flood_neither_blocks_nor_leaks`; sdk case public/core_truncation_merged_with_sdk_overflow |
 | stdout_split_at_arbitrary_byte_boundaries | case decode/codex_split_bytes |
-| explicit_cancel_and_context_cleanup | cases lifecycle/cancel_after_started, lifecycle/leave_scope_cancels; B5 `test_repeated_cancel_returns_the_identical_result`, `test_cancel_after_the_result_returns_the_result`; sequence, terminal count and result identity of every case: `test_conformance.py:314-320`; fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
+| explicit_cancel_and_context_cleanup | cases lifecycle/cancel_after_started, lifecycle/leave_scope_cancels; B5 `test_repeated_cancel_returns_the_identical_result`, `test_cancel_after_the_result_returns_the_result`; sequence, terminal count and result identity of every case: `_CaseMixin.assert_stream`; fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
 | process_tree_is_cleaned_up_when_leader_exits | case lifecycle/leader_exit_stops_descendants (released_locks); fault `a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished` |
 | timeout_terminates_active_process | case lifecycle/deadline_stops_process |
 | timeout_after_early_pipe_close_does_not_cancel_process_exit | case lifecycle/deadline_after_early_pipe_close; the empty exception-handler log: NEW B5 `SessionBehaviorTest.test_deadline_after_early_pipe_close_leaves_the_loop_handler_silent` |
@@ -93,4 +93,4 @@ Retired mechanisms (the Python mechanism disappears; nothing to port):
 Retired with the Python implementation:
 - test_invisible_process_table_refuses_to_start (`spawn` refusing to start when the process table is invisible): retired with the Python implementation; Rust coverage tracked in #28. `processes_visible` is a process-wide `OnceLock`, so no unit test can flip it without a seam.
 
-Not verified on this host (no cargo): the new unit tests `process::tests::*`, `unix::tests::this_host_can_see_its_own_group`, `an_unparsable_stat_makes_the_scan_fail` and `a_refused_group_lookup_makes_the_scan_fail`, and the claim that the `cases/` entries `discovery/run_with_only_missing_candidate` and `errors/windows_exit_code_beyond_a_byte` pass on the current Python package and on the debug core, rest on CI.
+Verified in B7 (macOS arm64, cargo): `cargo test --locked` runs the unit tests named above, and `discovery/run_with_only_missing_candidate` passes through `Client` on the debug core. `errors/windows_exit_code_beyond_a_byte` is `windows_only`; it runs in the Windows tests workflow.

@@ -218,7 +218,12 @@ impl Case<'_> {
             let directory = self.root.path.join(format!("path-{index}"));
             fs::create_dir(&directory).unwrap();
             let binary = directory.join(&name);
-            if entry.get("unusable").is_some() {
+            if entry.get("batch_shim").is_some() {
+                // Running it through cmd.exe would leave the marker.
+                let marker = self.root.path.join(SHELL_RAN);
+                let shim = directory.join(format!("{}.cmd", spec["provider"].as_str().unwrap()));
+                fs::write(&shim, format!("@echo ran > \"{}\"\r\n", marker.display())).unwrap();
+            } else if entry.get("unusable").is_some() {
                 // No shebang, so exec fails with ENOEXEC. A libc that falls
                 // back to /bin/sh would run it and leave the marker.
                 let marker = self.root.path.join(SHELL_RAN);

@@ -435,9 +435,14 @@ def smoke(harness: Path) -> None:
     """Check an installed platform wheel on this host without Rust.
 
     Tests that need the debug core are deselected and listed by name. The
-    harness directory must hold `RELEASE_SKIPS` from `cargo test --release`,
-    and the bundled core's conformance run must skip exactly those cases.
+    harness directory must hold `RELEASE_SKIPS` from `cargo test --release`;
+    the Python conformance runner must leave unpassed exactly those cases,
+    and the bundled core's conformance run must skip exactly them too. A
+    deployment core override would test another core than the wheel's, so
+    it is refused.
     """
+    if CORE_PATH_VARIABLE in os.environ:
+        raise ValueError(f"unset {CORE_PATH_VARIABLE}: the smoke tests the wheel's own core")
     record = harness / RELEASE_SKIPS
     if not record.is_file():
         raise ValueError(f"{record} is missing: the release skip set cannot be compared")
@@ -449,12 +454,14 @@ def smoke(harness: Path) -> None:
         path.chmod(path.stat().st_mode | 0o111)
     with tempfile.TemporaryDirectory() as temporary:
         deselected = Path(temporary) / "deselected"
+        unpassed = Path(temporary) / "unpassed"
         env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key != CORE_PATH_VARIABLE},
             "AGENT_SUBPROCESS_FAKE_CLI": str(fake.resolve()),
             "AGENT_SUBPROCESS_FAKE_CORE": str(fake_core.resolve()),
             "AGENT_SUBPROCESS_EXPECT_CORE": "1",
             "AGENT_SUBPROCESS_DESELECTED": str(deselected),
+            "AGENT_SUBPROCESS_UNPASSED_CASES": str(unpassed),
         }
         commands = (
             [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
@@ -466,6 +473,7 @@ def smoke(harness: Path) -> None:
             subprocess.run(command, cwd=ROOT, env=env, check=True)
         names = deselected.read_text("utf-8").split() if deselected.exists() else []
         print(f"Deselected (needs_debug_core): {', '.join(sorted(set(names))) or 'none'}")
+        check_python_skips(unpassed, record)
     print(f"+ conformance against {core}", flush=True)
     env["AGENT_SUBPROCESS_RELEASE_CORE"] = str(core)
     env["AGENT_SUBPROCESS_REPOSITORY"] = str(ROOT)
@@ -476,6 +484,25 @@ def smoke(harness: Path) -> None:
         env=env,
         check=True,
     )
+
+
+def check_python_skips(unpassed: Path, record: Path) -> None:
+    """The Python conformance runner passed every wire case but those the Rust harness recorded.
+
+    Both name cases by their path below protocol/conformance/cases. The
+    runner writes `unpassed` from its actual outcomes, so a case it skipped
+    or failed for any other reason, or never ran, shows as a difference.
+    """
+    if not unpassed.is_file():
+        raise ValueError("the Python conformance runner reported no outcomes")
+    python = set(unpassed.read_text("utf-8").split())
+    rust = set(record.read_text("utf-8").split())
+    if python != rust:
+        raise ValueError(
+            f"the Python release skip set differs from {record}: "
+            f"only Python {sorted(python - rust)}, only Rust {sorted(rust - python)}"
+        )
+    print(f"Python and Rust release skip sets match ({len(python)}).")
 
 
 class ArgumentParser(argparse.ArgumentParser):

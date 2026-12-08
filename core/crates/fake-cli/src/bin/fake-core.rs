@@ -34,6 +34,11 @@
 //! protocol's message schema, with the same validator as the Rust schema
 //! tests, so every SDK runner judges its request frame by one implementation.
 //!
+//! `fake-core --check-sdk-cases` validates SDK conformance cases instead:
+//! it reads one JSON array of cases on stdin and prints one JSON array with
+//! the `sdk-case.schema.json` errors of each, in order, so an SDK runner
+//! checks every case it discovers by the same validator as the Rust tests.
+//!
 //! What stays undetectable: with a running reader, bytes that arrive after
 //! the `write` record and before the output is flushed cannot be told from a
 //! reply to the frame's first bytes. An SDK runner must record its own first
@@ -55,7 +60,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "fake-core <scenario.json>";
+const USAGE: &str = "fake-core <scenario.json> | fake-core --check-sdk-cases";
+/// Validate SDK conformance cases on stdin instead of running a scenario.
+const CHECK_SDK_CASES_FLAG: &str = "--check-sdk-cases";
 /// Started by `spawn`: `--fake-core-holder <milliseconds> [<ready> <release>
 /// [acknowledge] [--done <done>]]` keeps the output pipes it inherited open
 /// until the release file exists or the time is up, and creates the ready
@@ -89,6 +96,15 @@ fn main() {
         .collect();
     if args.first().map(String::as_str) == Some(HOLDER_FLAG) {
         process::exit(hold(&args[1..]));
+    }
+    if args == [CHECK_SDK_CASES_FLAG] {
+        process::exit(match check_sdk_cases() {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("fake-core: {message}");
+                2
+            }
+        });
     }
     let opened = match scenario::open(&args, USAGE) {
         Ok(opened) => opened,
@@ -527,6 +543,28 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
 /// Validate the first complete line read so far against the message schema
 /// and record the verdict. Invalid JSON or UTF-8 is a verdict, not a failure;
 /// a missing line fails the step.
+/// Print the schema errors of each SDK case in the JSON array on stdin.
+fn check_sdk_cases() -> Result<(), String> {
+    let mut text = String::new();
+    io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|error| format!("stdin: {error}"))?;
+    let cases: Vec<Value> =
+        serde_json::from_str(&text).map_err(|error| format!("not a JSON array: {error}"))?;
+    let validator = schemas::validator(&schemas::registry()?, "sdk-case.schema.json")?;
+    let report: Vec<Vec<String>> = cases
+        .iter()
+        .map(|case| {
+            validator
+                .iter_errors(case)
+                .map(|error| format!("{error} at {}", error.instance_path()))
+                .collect()
+        })
+        .collect();
+    println!("{}", json!(report));
+    Ok(())
+}
+
 fn check_frame(shared: &Shared) -> Result<(), String> {
     let first_line = lock(&shared.first_line);
     let line = first_line
