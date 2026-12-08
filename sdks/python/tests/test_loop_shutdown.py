@@ -10,12 +10,17 @@ core the OS refused to kill).
 """
 
 import asyncio
+import contextlib
 import gc
 import logging
 import os
+import select
+import signal
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import uuid
 import warnings
@@ -254,6 +259,69 @@ class LoopShutdownTest(unittest.TestCase):
         self.assert_reaped(process)
         self.assertEqual(late_calls, [])
 
+    def start_then_close_the_loop(self, steps: list[dict], before_close=lambda transport: None):
+        """Start an operation on a loop the caller then closes with it still active.
+
+        Returns the core's process owner and the lifecycle task.
+        """
+        run_id = uuid.uuid4().hex
+        self.install(run_id, steps)
+        operation = _core.RunOperation(run_id, self.request, self.executable)
+        loop = asyncio.new_event_loop()
+
+        async def start():
+            transport = _core.CoreTransport(self.core, operation, lambda value: None)
+            await self.ready()
+            return transport
+
+        transport = loop.run_until_complete(start())
+        process, task = transport._process, transport._task
+        before_close(transport)
+        loop.close()
+        return transport, process, task
+
+    def assert_released_by_the_owner(self, process, task) -> None:
+        """Once the loop closed, the owner closed every pipe end and let the lifecycle go."""
+        give_up = time.monotonic() + READY_BOUND
+        while not (all(_closed(process.pipe(fd)) for fd in (0, 1, 2)) and task not in _core._LIVE):
+            self.assertLess(time.monotonic(), give_up, "the closed loop kept the pipes or the lifecycle")
+            time.sleep(0.01)
+
+    def test_a_loop_closed_under_a_live_core_leaves_the_cleanup_to_its_owner(self):
+        # The core runs until stdin ends, which only the owner can close now.
+        steps = [HELLO, {"read_stdin": {"lines": 1}}, {"touch": "ready"}, {"read_stdin": {}}]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)  # the abandoned loop's own objects
+            _, process, task = self.start_then_close_the_loop(steps)
+            self.assert_released_by_the_owner(process, task)
+            self.assert_reaped(process)
+            del task
+            gc.collect()  # the abandoned loop's transports and task warn here, not in a later test
+        events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
+        self.assertIn("exit", events, "the core never saw stdin end")
+
+    def test_an_exit_report_queued_in_a_loop_closed_before_it_ran_leaves_the_cleanup_to_its_owner(self):
+        steps = [HELLO, {"read_stdin": {"lines": 1}}, {"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}]
+
+        def exit_while_the_loop_stands_still(transport):
+            # The owner reaps the core and queues its report; nothing runs the loop.
+            (self.root / "release").touch()
+            process = transport._process
+            give_up = time.monotonic() + READY_BOUND
+            while process.returncode is None:
+                self.assertLess(time.monotonic(), give_up, "the core was never reaped")
+                time.sleep(0.01)
+            time.sleep(0.2)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            transport, process, task = self.start_then_close_the_loop(steps, exit_while_the_loop_stands_still)
+            self.assertIsNone(transport._facts.exited_at, "the queued report ran")
+            self.assert_released_by_the_owner(process, task)
+            self.assert_reaped(process)
+            del transport, task
+            gc.collect()
+
     def assert_reaped(self, process) -> None:
         """The core's owner recorded its exit and let go; on POSIX the PID is gone, not a zombie."""
         give_up = time.monotonic() + READY_BOUND
@@ -275,6 +343,180 @@ class LoopShutdownTest(unittest.TestCase):
         self.assertEqual((result.status, result.error.code), (code, code))
         self.assertEqual(events[-1].kind, "finished")
         self.assertIs(events[-1].result, result)
+
+
+class _Operation:
+    """Stands in for the transport a core's owner reports to."""
+
+    def __init__(self):
+        self.exits: list[int | None] = []
+        self.orphaned = 0
+        self.process = None
+
+    def on_exit(self) -> None:
+        self.exits.append(self.process.returncode)
+
+    def on_orphaned(self) -> None:
+        self.orphaned += 1
+
+
+@unittest.skipIf(os.name == "nt", "the exit wait without reaping is POSIX only")
+class CoreProcessTest(unittest.TestCase):
+    """The core's owner reaps it exactly once, whatever wait the host offers.
+
+    macOS Python before 3.13 has no `waitid` and Linux has pidfds; the owner
+    waits for the exit without reaping through whichever exists and reaps
+    only under its lock, so the status is the core's own, no zombie is left
+    and the exit is reported once. It also owns cleanup for a loop the
+    caller closed under it.
+    """
+
+    # What the host lacks for each wait the owner can fall back to. The SDK
+    # loses kqueue alone: asyncio's own selector still needs it.
+    VARIANTS = {
+        "native": lambda: contextlib.nullcontext(),
+        "without waitid": lambda: _removed((os, "waitid")),
+        "waitid polling": lambda: contextlib.ExitStack(),
+    }
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def script(self, body: str) -> Path:
+        path = self.root / "core"
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    def run_owned(self, core: Path, kill: bool) -> _Operation:
+        """Start `core` under its owner on a loop and wait for the exit report."""
+        operation = _Operation()
+
+        async def main():
+            process = operation.process = _core._CoreProcess(core, asyncio.get_running_loop(), operation.on_orphaned)
+            for fd in (0, 1, 2):
+                process.pipe(fd).close()
+            process.watch(operation.on_exit)
+            if kill:
+                process.kill()
+            for _ in range(int(READY_BOUND / 0.01)):
+                if operation.exits:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.3)  # a second report would arrive now
+
+        asyncio.run(main())
+        return operation
+
+    def check_every_wait(self, body: str, expected: int, kill: bool = False) -> None:
+        for variant, removed in self.VARIANTS.items():
+            with self.subTest(wait=variant), removed() as stack:
+                if variant == "waitid polling":
+                    if not hasattr(os, "waitid"):
+                        self.skipTest("this host has no waitid to poll")
+                    stack.enter_context(_removed((os, "pidfd_open")))
+                    stack.enter_context(patch.object(_core, "select", types.SimpleNamespace(select=select.select)))
+                operation = self.run_owned(self.script(body), kill)
+                process = operation.process
+                self.assertEqual(operation.exits, [expected], "the exit was not reported once with the core's status")
+                with self.assertRaises(ChildProcessError, msg="the core was left unreaped"):
+                    os.waitpid(process.pid, os.WNOHANG)
+                self.assertIsNone(process._popen, "the Popen outlived the reaping")
+                self.assertEqual(operation.orphaned, 0)
+
+    def test_an_exiting_core_is_reaped_once_with_its_status(self):
+        self.check_every_wait("exit 3", 3)
+
+    def test_a_killed_core_is_reaped_once_with_its_signal(self):
+        self.check_every_wait("exec sleep 30", -signal.SIGKILL, kill=True)
+
+    def test_an_owner_that_cannot_start_spawns_no_core(self):
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        operation = _Operation()
+        with (
+            patch.object(_core, "_spawn_core") as spawn,
+            patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")),
+        ):
+            with self.assertRaises(RuntimeError):
+                _core._CoreProcess(self.script("exit 0"), loop, operation.on_orphaned)
+        spawn.assert_not_called()
+
+
+@unittest.skipUnless(os.name == "nt", "overlapped pipes are a Windows launch")
+class OverlappedSpawnTest(unittest.TestCase):
+    """A Windows launch that fails part way leaves no pipe handle open."""
+
+    def test_a_pipe_or_launch_failing_part_way_closes_every_handle_made_before_it(self):
+        import _winapi
+        import msvcrt
+        from asyncio import windows_utils
+
+        pipe, close_handle, open_handle, close_fd = (
+            windows_utils.pipe, _winapi.CloseHandle, msvcrt.open_osfhandle, os.close
+        )
+        for failing in ("second pipe", "third pipe", "launch"):
+            with self.subTest(failing=failing):
+                made: list[int] = []
+                closed: set[int] = set()
+                descriptor_of: dict[int, int] = {}
+                closed_descriptors: set[int] = set()
+
+                def counted(*args, **kwargs):
+                    if failing.endswith("pipe") and len(made) == (2 if failing == "second pipe" else 4):
+                        raise OSError(f"no {failing}")
+                    pair = pipe(*args, **kwargs)
+                    made.extend(pair)
+                    return pair
+
+                def closing(handle):
+                    closed.add(handle)
+                    return close_handle(handle)
+
+                def adopting(handle, flags):
+                    descriptor_of[handle] = open_handle(handle, flags)
+                    return descriptor_of[handle]
+
+                def closing_descriptor(descriptor):
+                    closed_descriptors.add(descriptor)
+                    return close_fd(descriptor)
+
+                argv = [str(self.missing())] if failing == "launch" else [sys.executable, "-c", "pass"]
+                with (
+                    patch.object(windows_utils, "pipe", counted),
+                    patch.object(_winapi, "CloseHandle", closing),
+                    patch.object(msvcrt, "open_osfhandle", adopting),
+                    patch.object(os, "close", closing_descriptor),
+                ):
+                    with self.assertRaises(OSError):
+                        _core._spawn_overlapped(argv)
+                self.assertTrue(made, "no pipe was made before the failure")
+                leaked = [
+                    handle
+                    for handle in made
+                    if handle not in closed and descriptor_of.get(handle) not in closed_descriptors
+                ]
+                self.assertEqual(leaked, [], "a handle made before the failure stayed open")
+
+    def missing(self) -> Path:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return Path(temporary.name) / "missing-core.exe"
+
+
+@contextlib.contextmanager
+def _removed(*places):
+    """Each (object, attribute) removed while the block runs, as on a host without it."""
+    saved = [(owner, name, getattr(owner, name)) for owner, name in places if hasattr(owner, name)]
+    for owner, name, _ in saved:
+        delattr(owner, name)
+    try:
+        yield
+    finally:
+        for owner, name, value in saved:
+            setattr(owner, name, value)
 
 
 def _closed(pipe) -> bool:
