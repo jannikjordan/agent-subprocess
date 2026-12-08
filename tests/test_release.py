@@ -18,6 +18,8 @@ SPEC.loader.exec_module(release)
 
 BEFORE = "a" * 40
 AFTER = "b" * 40
+NEW_METADATA = "sdks/python/pyproject.toml"
+OLD_METADATA = "pyproject.toml"
 TAG = "v0.2.1"
 REPO = "example/agent-subprocess"
 NOTES = "### Added\n\n- Café release notes.\n"
@@ -59,10 +61,11 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("merge-base", "--is-ancestor", BEFORE, AFTER): "",
-            ("show", f"{BEFORE}:pyproject.toml"): '[project]\nversion="0.2.0"',
-            ("show", f"{AFTER}:pyproject.toml"): '[project]\nversion="0.2.1"',
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
         }
+        # The push that moves the package: the old layout before, the new one after.
+        self.set_version(BEFORE, "0.2.0", OLD_METADATA)
+        self.set_version(AFTER, "0.2.1")
         self.git = self.enterContext(patch.object(release, "git", self.read_git))
         self.target = None
         # The fake repository: its releases and their assets by name.
@@ -131,6 +134,16 @@ class ReleaseTest(unittest.TestCase):
 
     def save_event(self):
         self.event_path.write_text(json.dumps(self.event), encoding="utf-8")
+
+    def set_version(self, revision, version, path=NEW_METADATA, metadata=None):
+        """Lay out the package metadata of `revision` at `path` only."""
+        for candidate in (NEW_METADATA, OLD_METADATA):
+            self.git_output["ls-tree", "--name-only", revision, "--", candidate] = (
+                candidate if candidate == path else ""
+            )
+        self.git_output["show", f"{revision}:{path}"] = (
+            metadata or f'[project]\nversion="{version}"'
+        )
 
     def read_git(self, *args):
         if args not in self.git_output:
@@ -217,21 +230,38 @@ class ReleaseTest(unittest.TestCase):
         self.github.assert_not_called()
 
     def test_unchanged_versions_skip_the_changelog(self):
-        self.git_output["show", f"{AFTER}:pyproject.toml"] = (
-            '[project]\nversion="0.2.0"'
-        )
+        self.set_version(AFTER, "0.2.0")
         del self.git_output["show", f"{AFTER}:CHANGELOG.md"]
         release.prepare(self.plan, self.output)
         self.assertFalse(self.plan.exists())
         self.assertEqual(self.output.read_text(encoding="utf-8"), "publish=false\n")
         self.github.assert_not_called()
 
+    def test_the_old_layout_still_releases_before_the_move(self):
+        self.set_version(AFTER, "0.2.1", OLD_METADATA)
+        metadata = release.release_metadata()
+        self.assertEqual(metadata["tag"], TAG)
+
+    def test_missing_metadata_fails(self):
+        for candidate in (NEW_METADATA, OLD_METADATA):
+            self.git_output["ls-tree", "--name-only", AFTER, "--", candidate] = ""
+        with self.assertRaisesRegex(ValueError, "no package metadata"):
+            release.prepare(self.plan, self.output)
+        self.github.assert_not_called()
+
+    def test_malformed_new_metadata_does_not_fall_back(self):
+        self.set_version(AFTER, "", metadata="[project\nversion=")
+        # A valid root file at the same revision must stay unread.
+        self.git_output["ls-tree", "--name-only", AFTER, "--", OLD_METADATA] = OLD_METADATA
+        self.git_output["show", f"{AFTER}:{OLD_METADATA}"] = '[project]\nversion="0.2.1"'
+        with self.assertRaises(ValueError):
+            release.prepare(self.plan, self.output)
+        self.assertFalse(self.plan.exists())
+
     def test_invalid_or_backward_versions_fail(self):
         for version in ("0.1.9", "0.2.1-rc1", "00.2.1"):
             with self.subTest(version=version):
-                self.git_output["show", f"{AFTER}:pyproject.toml"] = (
-                    f'[project]\nversion="{version}"'
-                )
+                self.set_version(AFTER, version)
                 with self.assertRaisesRegex(ValueError, "version"):
                     release.prepare(self.plan, self.output)
         self.assertFalse(self.plan.exists())
@@ -440,7 +470,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_manual_runs_rehearse_the_checkout_without_credentials(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-        self.git_output["show", "HEAD:pyproject.toml"] = '[project]\nversion="0.2.1"'
+        self.set_version("HEAD", "0.2.1")
         self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG
         with self.assertRaisesRegex(ValueError, "dry runs"):
             release.prepare(self.plan, self.output)
@@ -459,7 +489,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_rehearsal_falls_back_to_unreleased_notes(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-        self.git_output["show", "HEAD:pyproject.toml"] = '[project]\nversion="0.2.2"'
+        self.set_version("HEAD", "0.2.2")
         self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG.replace(
             "## 0.2.10", "## Unreleased\n\n- Next.\n\n## 0.2.10"
         )

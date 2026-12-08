@@ -12,6 +12,8 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 
 For changes awaiting a release, replace the tag with a full commit SHA
 you have reviewed.
+From the revision that moved the package (after `v0.3.0`), append
+`#subdirectory=sdks/python` to the URL.
 
 ## Install a release wheel
 
@@ -54,7 +56,7 @@ unsigned executables.
 `v0.3.0` stays the pure Python rollback pin: install it from its Git tag as
 shown above.
 
-The package version in `pyproject.toml` tracks the Python API. Provider CLI
+The package version in `sdks/python/pyproject.toml` tracks the Python API. Provider CLI
 versions are not pinned. The library checks the options it needs against the
 installed CLI, and the [provider guide](providers.md#compatibility-checks)
 records what was tested.
@@ -76,7 +78,7 @@ prompts out of issues.
 
 - Add public changes to the [changelog](../CHANGELOG.md) with the change.
   Use `Unreleased` between release preparations.
-- Choose the next version in `pyproject.toml` and the changelog in the
+- Choose the next version in `sdks/python/pyproject.toml` and the changelog in the
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
@@ -165,9 +167,9 @@ The pinned setuptools 84.2.1 is covered by
 [CVE-2026-145817](https://osv.dev/vulnerability/CVE-2026-145817): exclusion
 patterns can miss file names that differ in Unicode normalization. It lists
 every release up to 84.2.1, and no later release existed on 2026-12-08. It
-does not apply to this build: `pyproject.toml` sets no `exclude` or
-`exclude-package-data` patterns, and the one `MANIFEST.in` rule and all
-package file names are ASCII. Bump the pin in `pyproject.toml` and
+does not apply to this build: `sdks/python/pyproject.toml` sets no `exclude` or
+`exclude-package-data` patterns, and the one `sdks/python/MANIFEST.in` rule and all
+package file names are ASCII. Bump the pin in `sdks/python/pyproject.toml` and
 `scripts/build-requirements.txt` once a fixed release exists, and check this
 again before adding an exclusion pattern.
 

@@ -57,6 +57,18 @@ def main_push() -> tuple[str, str]:
     return before, after
 
 
+def revision_version(revision: str) -> str:
+    """Read the package version as `revision` lays it out.
+
+    The metadata moved to the Python SDK in 0.4.0. Only a revision without that
+    file falls back to the root file, so a malformed new file never does.
+    """
+    for path in package.METADATA_PATHS:
+        if git("ls-tree", "--name-only", revision, "--", path):
+            return package_version(git("show", f"{revision}:{path}"))
+    raise ValueError(f"{revision} has no package metadata.")
+
+
 def package_version(metadata: str) -> str:
     """Read a stable three-part version from TOML package metadata."""
     version = tomllib.loads(metadata)["project"]["version"]
@@ -83,8 +95,8 @@ def release_notes(changelog: str, version: str) -> str:
 def release_metadata() -> dict[str, str] | None:
     """Return release metadata only when the pushed version advances."""
     before, after = main_push()
-    previous = package_version(git("show", f"{before}:pyproject.toml"))
-    current = package_version(git("show", f"{after}:pyproject.toml"))
+    previous = revision_version(before)
+    current = revision_version(after)
     if current == previous:
         return None
     if tuple(map(int, current.split("."))) < tuple(map(int, previous.split("."))):
@@ -98,7 +110,7 @@ def rehearsal_metadata() -> dict[str, str]:
 
     Uses the version's changelog entry, or `Unreleased` before one exists.
     """
-    version = package_version(git("show", "HEAD:pyproject.toml"))
+    version = revision_version("HEAD")
     changelog = git("show", "HEAD:CHANGELOG.md")
     try:
         notes = release_notes(changelog, version)

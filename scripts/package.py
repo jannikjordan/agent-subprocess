@@ -21,6 +21,10 @@ from pathlib import Path
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[1]
+# The Python package, with its own pyproject.toml, README and LICENSE.
+PYTHON = ROOT / "sdks/python"
+# Where a revision keeps the package version: the SDK, then the root before the move.
+METADATA_PATHS = ("sdks/python/pyproject.toml", "pyproject.toml")
 CORE = "agent-subprocess-core"
 DISTRIBUTION = "agent_subprocess"
 # Strings that exist only in builds that read the test hooks.
@@ -111,7 +115,7 @@ def asset_names(version: str) -> set[str]:
 
 def project_version() -> str:
     """The Python package version, which the bundled core must match."""
-    python = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+    python = tomllib.loads((PYTHON / "pyproject.toml").read_text("utf-8"))
     core = tomllib.loads((ROOT / "core/crates/core/Cargo.toml").read_text("utf-8"))
     version, core_version = python["project"]["version"], core["package"]["version"]
     if version != core_version:
@@ -218,12 +222,12 @@ def record_hash(data: bytes) -> str:
 
 
 def setuptools_build(hook: str, out: Path) -> Path:
-    """Run one setuptools PEP 517 hook from the checkout and return its output."""
-    # The hook runs from the checkout, so a relative path would move with it.
+    """Run one setuptools PEP 517 hook from the package directory and return its output."""
+    # The hook runs from the package directory, so a relative path would move with it.
     out = out.resolve()
     script = f"import sys, setuptools.build_meta as b; print(b.{hook}(sys.argv[1]))"
     name = subprocess.check_output(
-        [sys.executable, "-c", script, str(out)], cwd=ROOT, encoding="utf-8"
+        [sys.executable, "-c", script, str(out)], cwd=PYTHON, encoding="utf-8"
     ).splitlines()[-1]
     return out / name
 
@@ -375,6 +379,7 @@ def smoke(harness: Path) -> None:
         "AGENT_SUBPROCESS_EXPECT_CORE": "1",
     }
     commands = (
+        [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
         [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
         [sys.executable, "-m", "unittest", "discover", "-s", "examples/analysis_job"],
     )

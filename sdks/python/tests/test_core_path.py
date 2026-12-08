@@ -5,16 +5,15 @@ import io
 import os
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
 
 import agent_subprocess
+from _repository import PACKAGE_SCRIPT
 from agent_subprocess import _bundle, _core_path
 
 # Set by the release smoke tests, which install a platform wheel.
 EXPECT_CORE = os.environ.get("AGENT_SUBPROCESS_EXPECT_CORE") == "1"
 # The release scripts check a launched core the same way.
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
-SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
+SPEC = importlib.util.spec_from_file_location("package_script", PACKAGE_SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
 

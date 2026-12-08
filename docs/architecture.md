@@ -255,7 +255,7 @@ sdks/dotnet/       AgentSubprocess, net8.0
 docs/              shared docs, one page per SDK for API details
 ```
 
-`src/agent_subprocess` moves to `sdks/python` in the Python cutover phase.
+The Python package lives in `sdks/python/src/agent_subprocess`.
 
 ## Testing
 
@@ -277,8 +277,8 @@ docs/              shared docs, one page per SDK for API details
 Each phase is one or more PRs into `dev` with independent review.
 
 1. **Protocol and conformance.** Write `protocol/schema` and
-   `docs/protocol.md`. Turn the scenarios in `tests/test_sessions.py`,
-   `tests/test_inventory.py` and `tests/test_discovery.py` into
+   `docs/protocol.md`. Turn the scenarios in `sdks/python/tests/test_sessions.py`,
+   `sdks/python/tests/test_inventory.py` and `sdks/python/tests/test_discovery.py` into
    conformance cases. Run them against the current Python package, which
    is the reference behavior.
 2. **Rust core at parity.** `agent-subprocess-core` and `fake-cli` pass all
