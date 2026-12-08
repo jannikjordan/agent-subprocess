@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -11,7 +12,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
 import zipfile
+from collections import Counter
 from contextlib import redirect_stdout
 from importlib import metadata
 from pathlib import Path
@@ -193,36 +196,62 @@ class PackageTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 package.stage(triple, release, messages, cores / f"core-{triple}")
             self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
-        with redirect_stdout(io.StringIO()):
+        # Built from a copy, so the checkout gets no build state and none is reused.
+        source = self.root / "source"
+        shutil.copytree(package.PYTHON, source, ignore=shutil.ignore_patterns("build", "*.egg-info"))
+        before = sorted(package.PYTHON.rglob("*"))
+        with patch.object(package, "PYTHON", source), redirect_stdout(io.StringIO()):
             package.wheels(cores, python)
             package.assets(cores, python, out)
+        self.assertEqual(sorted(package.PYTHON.rglob("*")), before, "the build wrote into the checkout")
         version = package.project_version()
         shipped = {path.name for path in out.iterdir()}
         self.assertEqual(shipped, package.asset_names(version) | {"SHA256SUMS"})
         for path in out.iterdir():
-            members = dict(self.members(path))
-            for name, data in members.items():
+            entries = self.entries(path)
+            for name, data in entries:
                 self.assertNotIn("fake-c", name, path.name)
                 self.assertNotIn("conformance", Path(name).name, path.name)
                 self.assertNotIn(marker, data, f"{path.name}: {name}")
             if path.suffix == ".whl":
-                cores_shipped = [name for name in members if "/_core/" in name]
+                cores_shipped = [name for name, _ in entries if "/_core/" in name]
                 self.assertEqual(len(cores_shipped), 1, path.name)
 
-    @staticmethod
-    def members(path: Path):
-        """Yield (name, bytes) for each file in a wheel or sdist, or the file itself."""
+    def test_an_archive_with_a_shadowed_member_is_rejected(self):
+        wheel = self.root / "shadowed.whl"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # zipfile warns about the duplicate name
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("agent_subprocess/_core/core", b"fake")
+                archive.writestr("agent_subprocess/_core/core", b"core")
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            self.entries(wheel)
+
+    def entries(self, path: Path) -> list[tuple[str, bytes]]:
+        """Every entry of a wheel or sdist with its content, read entry by entry.
+
+        A name may occur once: an archive reader that looks names up would
+        see only one of two entries with the same name.
+        """
+        entries = []
         if path.suffix == ".whl":
             with zipfile.ZipFile(path) as archive:
-                for name in archive.namelist():
-                    yield name, archive.read(name)
+                entries = [(info.filename, archive.open(info).read()) for info in archive.infolist()]
         elif path.name.endswith(".tar.gz"):
             with tarfile.open(path) as archive:
                 for member in archive.getmembers():
                     if member.isfile():
-                        yield member.name, archive.extractfile(member).read()
+                        data = archive.extractfile(member).read()
+                    elif member.isdir():
+                        data = b""
+                    else:
+                        self.fail(f"{path.name}: {member.name} is neither a file nor a directory")
+                    entries.append((member.name, data))
         else:
-            yield path.name, path.read_bytes()
+            entries = [(path.name, path.read_bytes())]
+        duplicates = [name for name, count in Counter(name for name, _ in entries).items() if count > 1]
+        self.assertEqual(duplicates, [], f"{path.name} has duplicate entries")
+        return entries
 
     def harness(self, record: bool) -> Path:
         harness = self.root / "harness"

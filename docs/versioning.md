@@ -158,7 +158,8 @@ it publishes:
    cases that need the debug core are deselected and listed by name, and
    the release conformance run must skip exactly the cases recorded in
    `release-skips.txt` by `cargo test --release` on the build runner; a
-   missing record fails the smoke. The Linux
+   missing record fails the smoke. Every conformance run also fails on a
+   skip that is neither a host exclusion nor the release rule. The Linux
    jobs also install the wheel and launch the core in a glibc 2.17
    (`manylinux2014`) and an Alpine (musl) container.
 

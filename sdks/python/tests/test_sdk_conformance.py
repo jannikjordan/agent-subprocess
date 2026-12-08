@@ -1050,6 +1050,25 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
 
+    async def test_a_deadline_crossed_during_frame_preparation_writes_nothing(self):
+        # Encoding and copying the frame is the slow part; it must come before
+        # the last clock check, so a deadline it crosses is seen there.
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        trace = RunnerTrace(self.root, {})
+        prepare = _core.RequestFrame.__init__
+        transport = None
+
+        def slow_preparation(frame, data):
+            prepare(frame, data)
+            time.sleep(max(0.0, transport._started + 1.1 - transport._loop.time()))
+
+        with patch.object(_core.RequestFrame, "__init__", slow_preparation):
+            transport = self.start(core, self.run_operation(run_id, deadline=1), trace=trace)
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "timeout")
+        self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
     async def test_a_refused_handshake_kill_leaves_the_expiry_kill(self):
         run_id, core = self.scenario([{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})

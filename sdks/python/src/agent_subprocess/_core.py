@@ -163,22 +163,44 @@ Operation = RunOperation | InventoryOperation
 Sink = Callable[[RunEvent | Finished], None]
 
 
-def prepare(operation: Operation) -> tuple[float, bytes]:
+class RequestFrame:
+    """The encoded request, with a fixed-width slot for the deadline.
+
+    All encoding and copying happens here, before the core starts; stamping
+    the remaining budget only overwrites the slot in place, so nothing slow
+    runs between the last clock check and the write.
+    """
+
+    __slots__ = ("data", "_slot")
+
+    def __init__(self, frame: bytes):
+        if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
+            raise AssertionError("The request frame does not hold one deadline.")
+        start = frame.index(_TOKEN_TEXT) + len(_DEADLINE_KEY)
+        self.data = bytearray(frame)
+        self._slot = slice(start, start + len(_TOKEN_TEXT) - len(_DEADLINE_KEY))
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def stamp(self, seconds: float) -> bytearray:
+        """The frame with `seconds` in the slot, padded to the same size."""
+        self.data[self._slot] = repr(seconds).encode().ljust(self._slot.stop - self._slot.start)
+        return self.data
+
+
+def prepare(operation: Operation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
     """
     budget = _deadline(operation.budget)
-    frame = operation.frame(_DEADLINE_TOKEN)
-    if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
-        raise AssertionError("The request frame does not hold one deadline.")
-    return budget, frame
+    return budget, RequestFrame(operation.frame(_DEADLINE_TOKEN))
 
 
-def with_deadline(frame: bytes, seconds: float) -> bytes:
-    """`frame` with the remaining budget in place of the token, same size."""
-    number = repr(seconds).encode().ljust(len(_TOKEN_TEXT) - len(_DEADLINE_KEY))
-    return frame.replace(_TOKEN_TEXT, _DEADLINE_KEY + number, 1)
+def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
+    """A copy of `frame` stamped with `seconds`."""
+    return bytes(frame.stamp(seconds))
 
 
 # An instant is (loop time, observation number): events on one clock tick
@@ -417,7 +439,7 @@ class CoreTransport:
         self._process: asyncio.SubprocessTransport | None = None
         self._stdin: asyncio.WriteTransport | None = None
         self._inbound = operation.inbound()
-        self._request = b""
+        self._request: RequestFrame | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching = False
         self._greeted = False
@@ -561,7 +583,7 @@ class CoreTransport:
                 self._launching = False
         if self._process is None:
             self._facts.process = "never"
-            self._request = b""
+            self._request = None
             if self._facts.handshake_error is None:
                 self._facts.handshake_error = (self._now(), _cannot_run(self._core))
             self._evaluate()
@@ -602,9 +624,11 @@ class CoreTransport:
         self._stdin.write(data)
 
     def _send_request(self, remaining: float) -> None:
+        """Stamp the budget the caller just authorized and write at once."""
+        assert self._request is not None
         self._request_pending = True
-        request, self._request = self._request, b""
-        self._write(with_deadline(request, remaining))
+        request, self._request = self._request, None
+        self._write(request.stamp(remaining))
         self._on_flushed()
 
     def _on_flushed(self) -> None:
@@ -624,7 +648,7 @@ class CoreTransport:
             return
         self._gave_up_stdin = True
         self._request_pending = False
-        self._request = b""
+        self._request = None
         if not self._stdin.is_closing():
             self._stdin.abort()
         self._facts.stdin_closed_at = self._now()

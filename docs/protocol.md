@@ -206,8 +206,9 @@ The SDK turns frames into the public session contract:
 
 - The SDK starts a monotonic deadline when the public operation is called
   and sends the remaining budget, so startup and the handshake count. The
-  budget is taken when the request is authorized, with nothing run between
-  that and the write; a deadline that passes before it means no request is
+  frame is encoded before the core starts; the last clock check stamps the
+  remaining budget into a fixed-width slot and the frame is written at
+  once. A deadline that passes before that check means no request is
   written and the operation times out.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
@@ -262,10 +263,11 @@ core writes a frame.
   closed. A core that stays alive past expiry is given up as above, closed
   pipes and, on Windows, the kill, while the settled result stays as it was.
   The same holds after the SDK settled on its own failure.
-- On POSIX the SDK never kills a live core, so the core stays the owner of
-  provider cleanup until it exits on its own. On Windows the SDK kills the
-  core at watchdog expiry, and the core's job object ends the provider
-  tree.
+- After a successful handshake, watchdog expiry on POSIX does not kill the
+  core, so the core stays the owner of provider cleanup until it exits on
+  its own. (Before `hello` the SDK kills the core on every platform, as
+  described under the handshake.) On Windows the SDK kills the core at
+  watchdog expiry, and the core's job object ends the provider tree.
 - Partial answer text never turns an interrupted run into a success, and
   public sequence numbers stay contiguous.
 - For an inventory, a core failure yields the usual two entries, `codex`
