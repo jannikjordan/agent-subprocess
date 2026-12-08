@@ -56,9 +56,10 @@
   `.rules` files, whose allow rules could run a command outside the sandbox
   without approval. A Codex CLI without the option is refused as
   `unsupported_setting`.
-- Pin `chatgpt_base_url` and `openai_base_url` on every Codex launch. The
-  account probe reads the user's Codex home, whose configuration could
-  otherwise send the account's credentials to another endpoint.
+- Pin `chatgpt_base_url` and `openai_base_url` on every Codex launch, and
+  the OpenAI model catalog URL on the account probe. The probe reads the
+  user's Codex home, whose configuration could otherwise send the account's
+  credentials to another endpoint.
 - Accept a run's output only until its deadline, checked by the clock.
   When a descendant held the CLI's output open after the CLI exited, the
   core kept decoding during cleanup, so a terminal record sent after the

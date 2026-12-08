@@ -42,7 +42,8 @@
             "features.shell_tool=false",
             "approval_policy='never'",
             "chatgpt_base_url='https://chatgpt.com/backend-api/'",
-            "openai_base_url=''"
+            "openai_base_url=''",
+            "model_providers.openai.model_catalog_url='https://chatgpt.com/backend-api/codex/models'"
           ],
           "absent_substring": [
             "forced_login_method"
@@ -78,7 +79,10 @@
           "options": {
             "--sandbox": "read-only",
             "--color": "never"
-          }
+          },
+          "absent_substring": [
+            "model_catalog_url"
+          ]
         },
         "steps": [
           {
