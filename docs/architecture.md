@@ -26,7 +26,7 @@ Rejected options, with reasons:
 | Component | Owns |
 | --- | --- |
 | Core (Rust) | Request validation, `cwd` checks, CLI discovery, exact version pins, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
-| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and the cleanup authority described under [process containment](#process-containment). |
+| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and killing the core process when it misses its grace period. |
 | Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
 
 ## Protocol
@@ -42,7 +42,6 @@ stderr, which the SDK drains and discards unless a debug option is set.
 | SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
 | SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
-| core to SDK, POSIX only | `process` | `pgid` of a provider process group, sent before that process may run |
 | core to SDK | `event` | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
 | core to SDK, last line | `finished` | For a run: the full `RunResult` (`run_id`, `provider`, `status`, `text`, `error` with `code` and `message`, `native_session_id`, `actual_model`, `usage`). For an inventory: `providers`, two entries in the order `codex`, `claude`, each with its own `error`, `limits` and `usage_status`. |
 
@@ -63,10 +62,13 @@ Rules:
   covers a 4 MiB answer snapshot with worst-case escaping. A longer or
   unterminated line is a `core_error` for the SDK, and an `invalid_request`
   for the core.
-- `stream_truncated` stays an SDK behavior. When the SDK queue first
-  overflows at 128 pending events, the SDK drops further live updates,
-  emits one `activity` event with `stream_truncated`, then the shared
-  `finished` event. Public sequence numbers stay contiguous.
+- `stream_truncated` is public exactly once. When the SDK queue first
+  overflows at 128 pending events, the SDK drops further live updates.
+  The core reports its own writer overflow with a `truncated: true` field
+  on `finished`, never as an event. If either side truncated, the SDK emits
+  one `activity` event with `stream_truncated` immediately before
+  `finished`. Public sequence numbers stay contiguous. A conformance case
+  overflows both queues in one run.
 
 ## Deadlines and cancellation
 
@@ -81,9 +83,8 @@ Rules:
   cannot stop cleanup.
 - The core's writer queue holds at most 256 frames. When it is full, the
   core drops further `activity` and `answer_delta` frames, keeps the latest
-  `answer_snapshot` and the reserved slot for `finished`, and sends one
-  `activity` with `stream_truncated` once space returns. The final result
-  stays authoritative.
+  `answer_snapshot` and the reserved slot for `finished`, and sets
+  `truncated: true` on `finished`. The final result stays authoritative.
 - If cleanup finishes but `finished` cannot arrive (pipe stalled, core
   dead, frame error), the SDK synthesizes the one public terminal result:
   `cancelled` when the caller cancelled, `timed_out` when the deadline
@@ -94,31 +95,33 @@ Rules:
 
 ## Process containment
 
-Cleanup authority sits outside the core's failure domain, so a crashed core
-leaves no provider process behind.
+The core owns provider cleanup. The OS covers the core's own death where it
+can: the Windows job closes with the core, and on Linux the direct CLI
+child receives a parent-death signal.
 
 **POSIX.** Each provider invocation, including version and account
-probes, runs in its own process group, as it does today. The core cleans
-up each group on the normal paths, so concurrent inventory probes do not
-affect each other. The SDK is the cleanup owner that survives a core crash:
+probes, runs in its own process group, as it does today. The core owns
+those groups and cleans each one up on every path it controls:
 
-1. The core makes itself a process-group leader as its first action.
-2. The forked child calls `setpgid(0, 0)`, then blocks on a release pipe
-   before `exec`.
-3. The core writes a `process` frame with the new group ID to the SDK and
-   only then releases the child. If the core dies first, the child reads
-   EOF on the release pipe and exits without running the CLI.
-4. The SDK records every announced group. When the core exits without
-   `finished`, misses the grace period, or the operation is cancelled or
-   disposed, the SDK signals every announced group and the core's group
-   (SIGTERM, then SIGKILL).
+- normal completion, cancellation, deadline and protocol errors;
+- stdin EOF, which covers the SDK host dying (an improvement on 0.3, where
+  a killed Python host leaves the CLI group running);
+- a Rust panic: the core builds with `panic = "abort"` and a panic hook that
+  signals every live provider group before the process ends.
 
-On cancellation the SDK first sends `cancel` and waits the grace period for
-`finished`, so forced termination of the core is only the fallback. On
-Linux the core also sets `PR_SET_PDEATHSIG` on each provider child as
-defense in depth. If the SDK host itself dies, the core sees stdin EOF and
-kills every provider group. A CLI that starts its own session escapes this
-model, as it does today; the provider guide records that limit.
+On Linux the core also sets `PR_SET_PDEATHSIG` on each provider child, so
+the direct CLI process receives SIGKILL when the core dies. The SDK signals
+only the core process itself, never provider groups, so there are no stale
+group IDs to reuse.
+
+Residual risk: if the core alone is killed with SIGKILL (for example by the
+OOM killer), descendants of the CLI on Linux and the whole CLI group on
+macOS can outlive it. Version 0.3 has the same exposure when its Python
+host is killed. Closing it would need a supervisor process that outlives
+the core with its own crash exposure, which is not worth the complexity
+now. The provider guide records the residual, and a later phase can add a
+supervisor if a consuming project needs it. A CLI that starts its own
+session escapes this model, as it does today.
 
 **Windows.** The core creates a non-inheritable Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns it at process creation
@@ -133,7 +136,8 @@ the provider tree. This replaces the Python bootstrap launcher in
 
 Fault tests on macOS, Linux and Windows: kill the core during a probe and
 during a run, kill the SDK host, hit the deadline with a fake CLI that
-ignores SIGTERM and spawns a grandchild, run a probe whose grandchild holds
+ignores SIGTERM and spawns a grandchild, panic the core during a run
+(test build only), run a probe whose grandchild holds
 the pipes open during a concurrent probe, stall the SDK pipe during an
 activity flood, inject a job assignment failure on Windows, and run inside
 a parent job that denies breakaway.
@@ -161,7 +165,9 @@ each with conformance cases:
   capability checks on init carry over unchanged.
 - Prompts, provider output and tool output are data. Raw provider records
   and stderr stay out of protocol errors and default logs.
-- The project never signs its binaries. macOS Gatekeeper can block a
+- The project never signs its binaries with an Apple or Microsoft
+  identity. The only signature is the ad hoc one the Rust linker adds on
+  macOS arm64, which the OS requires to launch native code. Gatekeeper can block a
   quarantined download and Windows Smart App Control can block unsigned
   executables. The install guide documents both and how to check for them.
 
@@ -171,10 +177,10 @@ each with conformance cases:
 | --- | --- |
 | Core binary missing, not executable or wrong platform | Failed result with `core_error` and an actionable message. No provider process starts. |
 | Core failure during `list_providers` | The usual two entries, `codex` then `claude`, each with `error.code` `core_error`. |
-| `hello` missing within the budget, malformed or incompatible | `core_error`. The SDK kills the core's group or the core process. |
-| Core exits without `finished` | `core_error` with the exit status, after the SDK cleans up the group. Partial text keeps its interrupted status. |
+| `hello` missing within the budget, malformed or incompatible | `core_error`. The SDK kills the core process. |
+| Core exits without `finished` | The SDK synthesizes the terminal result described under deadlines and cancellation. Provider cleanup follows [process containment](#process-containment), including its residual risk. |
 | Oversized or unterminated frame | `core_error`, then cleanup. |
-| SDK host dies | stdin EOF reaches the core, which kills its group or closes its job, then exits. |
+| SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
 | Consumer stops reading events | The SDK keeps draining core stdout and applies `stream_truncated`. |
 | Deadline | Enforced by the core, backed by the SDK grace timer and group cleanup. |
 
@@ -265,4 +271,5 @@ Each phase is one or more PRs into `dev` with independent review.
 ## Owner decisions
 
 - Releases go to GitHub Releases only.
-- Binaries are never signed.
+- Binaries are never signed with a developer identity. The linker's ad hoc
+  signature on macOS arm64 stays, because the OS needs it to run them.
