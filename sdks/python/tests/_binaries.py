@@ -11,6 +11,10 @@ from _repository import REPOSITORY
 
 FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
 FAKE_CORE_VARIABLE = "AGENT_SUBPROCESS_FAKE_CORE"
+DEBUG_CORE_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
+# The release smoke names the tests it deselects in this file, one ID a line.
+DESELECTED_VARIABLE = "AGENT_SUBPROCESS_DESELECTED"
+NEEDS_DEBUG_CORE = "needs_debug_core: the release smoke has no core with test hooks"
 # Set by the release smoke tests, which install a platform wheel and have no
 # Rust: the test binaries must then be staged, never skipped.
 EXPECT_CORE = os.environ.get("AGENT_SUBPROCESS_EXPECT_CORE") == "1"
@@ -27,8 +31,31 @@ def fake_core() -> Path:
     return _binary("fake-core", FAKE_CORE_VARIABLE)
 
 
+def debug_core() -> Path:
+    """The debug core with its test hooks: AGENT_SUBPROCESS_CORE_PATH, else cargo, else skipped.
+
+    Only tests marked `needs_debug_core` call it, so the release smoke never
+    reaches it and never falls back to the release core.
+    """
+    return _binary("agent-subprocess-core", DEBUG_CORE_VARIABLE)
+
+
+def needs_debug_core(test):
+    """Mark a test that needs the debug core's hooks.
+
+    The release smoke deselects it and records its ID, so the smoke log
+    names every test it left out.
+    """
+    if not EXPECT_CORE:
+        return test
+    if deselected := os.environ.get(DESELECTED_VARIABLE):
+        with open(deselected, "a", encoding="utf-8") as names:
+            names.write(f"{test.__module__}.{test.__qualname__}\n")
+    return unittest.skip(NEEDS_DEBUG_CORE)(test)
+
+
 def _binary(name: str, variable: str) -> Path:
-    """Use the absolute path in `variable`, or build the fake-cli package once.
+    """Use the absolute path in `variable`, or build the core and the fakes once.
 
     Without either, the test is skipped, unless the release smoke expects the
     binaries to be staged.
@@ -49,23 +76,26 @@ def _binary(name: str, variable: str) -> Path:
             f"cargo is not on PATH. Install Rust or set {variable} "
             f"to a built {name} binary to run the tests that need it."
         )
-    _build_fakes(cargo)
+    _build(cargo)
     if name not in _built:
         raise RuntimeError(f"cargo did not report the {name} executable.")
     return _built[name]
 
 
-def _build_fakes(cargo: str) -> None:
-    """Build both binaries of the fake-cli package and remember where they are."""
+def _build(cargo: str) -> None:
+    """Build the debug core and the fake-cli binaries and remember where they are."""
     build = subprocess.run(
-        [cargo, "build", "--locked", "--quiet", "--package", "fake-cli", "--message-format", "json"],
+        [
+            cargo, "build", "--locked", "--quiet", "--package", "agent-subprocess-core",
+            "--package", "fake-cli", "--message-format", "json",
+        ],
         cwd=REPOSITORY / "core",
         capture_output=True,
         text=True,
         check=False,
     )
     if build.returncode != 0:
-        raise RuntimeError(f"Building fake-cli failed:\n{build.stderr}")
+        raise RuntimeError(f"Building the test binaries failed:\n{build.stderr}")
     for line in build.stdout.splitlines():
         message = json.loads(line)
         if message.get("reason") == "compiler-artifact" and message.get("executable"):

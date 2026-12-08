@@ -87,6 +87,15 @@ No provider process starts before the operation message, so in each of
 these cases the SDK kills the core on every platform and has made no write
 attempt. Conformance cases assert both, and that no fake CLI was launched.
 
+The first of these causes wins, in the order the SDK observed them; a
+deadline that falls on the same clock tick as an observation counts first.
+The deadline also bounds starting the core: a launch still in progress when
+it passes is abandoned, and a core it already started is killed. The result
+settles once the core has exited. The first cause, or an earlier exit of
+the core, arms the [watchdog](#watchdog): when the OS refuses the kill, or a
+descendant keeps stdout open after the core exited, expiry settles the
+operation as `failed` with `core_error`.
+
 ## Messages
 
 | Direction | Frame | Schema | Content |
@@ -243,6 +252,12 @@ core writes a frame.
   on a full pipe could otherwise never finish cleanup and exit.
 - A settled result is final. A `finished` frame that arrives after the
   watchdog expired is never read as a result.
+- Settling ends the caller's wait, not the watchdog. After a `finished`
+  frame the SDK closes the core's stdin, which arms the watchdog if nothing
+  did before, and the watchdog runs until the core has exited and stdout is
+  closed. A core that stays alive past expiry is given up as above, closed
+  pipes and, on Windows, the kill, while the settled result stays as it was.
+  The same holds after the SDK settled on its own failure.
 - On POSIX the SDK never kills a live core, so the core stays the owner of
   provider cleanup until it exits on its own. On Windows the SDK kills the
   core at watchdog expiry, and the core's job object ends the provider
@@ -538,7 +553,8 @@ fake-core read:
   case instead of passing by expiry. Every spawned handshake failure checks
   it.
 - `settle` names how the operation settled: `armed_by` (what armed the
-  watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`), `at` (what
+  watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`, and before
+  `hello` `terminate`, the first cause that made the SDK kill the core), `at` (what
   settled it: `finished`, `expiry`, or `eof_and_exit`), `core_alive` (the
   core still ran when the result returned), `stdout_closed` (the SDK had
   closed its read handle when the watchdog expired) and `once` (it settled
