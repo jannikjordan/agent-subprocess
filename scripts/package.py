@@ -23,8 +23,10 @@ SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[1]
 # The Python package, with its own pyproject.toml, README and LICENSE.
 PYTHON = ROOT / "sdks/python"
-# Where a revision keeps the package version: the SDK, then the root before the move.
-METADATA_PATHS = ("sdks/python/pyproject.toml", "pyproject.toml")
+PYTHON_METADATA = PYTHON / "pyproject.toml"
+# Where a revision keeps the package version, relative to the repository root:
+# the SDK, then the root file of revisions before the move.
+METADATA_PATHS = (PYTHON_METADATA.relative_to(ROOT).as_posix(), "pyproject.toml")
 CORE = "agent-subprocess-core"
 DISTRIBUTION = "agent_subprocess"
 # Strings that exist only in builds that read the test hooks.
@@ -115,7 +117,7 @@ def asset_names(version: str) -> set[str]:
 
 def project_version() -> str:
     """The Python package version, which the bundled core must match."""
-    python = tomllib.loads((PYTHON / "pyproject.toml").read_text("utf-8"))
+    python = tomllib.loads(PYTHON_METADATA.read_text("utf-8"))
     core = tomllib.loads((ROOT / "core/crates/core/Cargo.toml").read_text("utf-8"))
     version, core_version = python["project"]["version"], core["package"]["version"]
     if version != core_version:

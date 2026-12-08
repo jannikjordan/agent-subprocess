@@ -138,7 +138,7 @@ class ReleaseTest(unittest.TestCase):
     def set_version(self, revision, version, path=NEW_METADATA, metadata=None):
         """Lay out the package metadata of `revision` at `path` only."""
         for candidate in (NEW_METADATA, OLD_METADATA):
-            self.git_output["ls-tree", "--name-only", revision, "--", candidate] = (
+            self.git_output["ls-tree", "--full-tree", "--name-only", revision, "--", candidate] = (
                 candidate if candidate == path else ""
             )
         self.git_output["show", f"{revision}:{path}"] = (
@@ -244,7 +244,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_missing_metadata_fails(self):
         for candidate in (NEW_METADATA, OLD_METADATA):
-            self.git_output["ls-tree", "--name-only", AFTER, "--", candidate] = ""
+            self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", candidate] = ""
         with self.assertRaisesRegex(ValueError, "no package metadata"):
             release.prepare(self.plan, self.output)
         self.github.assert_not_called()
@@ -252,7 +252,7 @@ class ReleaseTest(unittest.TestCase):
     def test_malformed_new_metadata_does_not_fall_back(self):
         self.set_version(AFTER, "", metadata="[project\nversion=")
         # A valid root file at the same revision must stay unread.
-        self.git_output["ls-tree", "--name-only", AFTER, "--", OLD_METADATA] = OLD_METADATA
+        self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", OLD_METADATA] = OLD_METADATA
         self.git_output["show", f"{AFTER}:{OLD_METADATA}"] = '[project]\nversion="0.2.1"'
         with self.assertRaises(ValueError):
             release.prepare(self.plan, self.output)
@@ -496,3 +496,36 @@ class ReleaseTest(unittest.TestCase):
         release.prepare(self.plan, self.output, dry_run=True)
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
         self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
+
+
+class RevisionVersionTest(unittest.TestCase):
+    def test_reads_both_layouts_from_a_subdirectory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core").mkdir()
+
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                    cwd=root,
+                    check=True,
+                )
+
+            def commit(path, version):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(f'[project]\nversion="{version}"\n', "utf-8")
+                git("add", "-A")
+                git("commit", "-q", "-m", version)
+
+            git("init", "-q")
+            commit(OLD_METADATA, "0.2.0")
+            (root / OLD_METADATA).unlink()
+            commit(NEW_METADATA, "0.2.1")
+            # Git resolves pathspecs from the working directory unless told otherwise.
+            previous = os.getcwd()
+            os.chdir(root / "core")
+            try:
+                self.assertEqual(release.revision_version("HEAD"), "0.2.1")
+                self.assertEqual(release.revision_version("HEAD~1"), "0.2.0")
+            finally:
+                os.chdir(previous)

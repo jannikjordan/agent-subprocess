@@ -12,7 +12,7 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 
 For changes awaiting a release, replace the tag with a full commit SHA
 you have reviewed.
-From the revision that moved the package (after `v0.3.0`), append
+For revisions that contain `sdks/python/pyproject.toml`, append
 `#subdirectory=sdks/python` to the URL.
 
 ## Install a release wheel
@@ -147,7 +147,7 @@ requests into `main`, on manual dispatch and from **Publish release**:
 2. Build the sdist with the pinned setuptools in
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).
-   The sdist holds no repository tests (`MANIFEST.in`), and
+   The sdist holds no repository tests (`sdks/python/MANIFEST.in`), and
    `scripts/package.py check-sdist` installs it into a fresh venv.
 3. On a clean runner of each OS and architecture, remove the preinstalled
    Rust toolchain, install the matching wheel from the built files into a

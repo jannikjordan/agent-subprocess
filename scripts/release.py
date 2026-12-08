@@ -64,7 +64,7 @@ def revision_version(revision: str) -> str:
     file falls back to the root file, so a malformed new file never does.
     """
     for path in package.METADATA_PATHS:
-        if git("ls-tree", "--name-only", revision, "--", path):
+        if git("ls-tree", "--full-tree", "--name-only", revision, "--", path):
             return package_version(git("show", f"{revision}:{path}"))
     raise ValueError(f"{revision} has no package metadata.")
 
