@@ -19,7 +19,8 @@
   the run. When the host process dies, the core stops the provider processes.
   On macOS and Linux, killing the core itself can leave some of them running;
   see `docs/providers.md`.
-- Move the offline example to `examples/python/analysis_job`.
+- Move the offline example to `examples/python/analysis_job` and add a
+  streaming example in `examples/python/stream_run`.
 - Accept any installed Codex and Claude Code version. Exact version checks are
   replaced by a check that each CLI's help declares the options the operation
   passes. A CLI without them reports `unsupported_setting` with their names.

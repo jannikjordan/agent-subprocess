@@ -130,7 +130,9 @@ python examples/python/analysis_job/minimal.py
 The script loads a synthetic ticket report and prints the answer returned
 by a fake CLI. It needs no provider account. The
 [example project](examples/python/analysis_job/README.md) also shows streaming with
-both providers, PowerShell setup and how to opt into a live run.
+both providers, PowerShell setup and how to opt into a live run. The
+[streaming example](examples/python/stream_run/README.md) prints each event
+as it arrives and handles Ctrl-C.
 
 ## Repository layout
 
