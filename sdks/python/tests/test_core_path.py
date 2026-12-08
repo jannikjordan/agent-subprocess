@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -276,11 +277,13 @@ class RequestFrameTest(unittest.TestCase):
 
             def __fspath__(self):
                 Changing.calls += 1
-                return f"/opt/codex-{Changing.calls}"
+                # Absolute on every platform, so it reaches the frame as given.
+                return os.path.join(os.path.abspath(os.sep), "opt", f"codex-{Changing.calls}")
 
         _, frame = self.request("Synthetic.", Changing())
         self.assertEqual(Changing.calls, 1)
-        self.assertIn(b"/opt/codex-1", _core.with_deadline(frame, 2.5))
+        executable = json.loads(_core.with_deadline(frame, 2.5))["executable"]
+        self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
 
 if __name__ == "__main__":

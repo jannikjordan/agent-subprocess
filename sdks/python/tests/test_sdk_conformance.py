@@ -773,7 +773,8 @@ class CoreTransportTest(_CoreCase):
 
             def __fspath__(self):
                 Changing.calls += 1
-                return f"/opt/codex-{Changing.calls}"
+                # Absolute on every platform, so it reaches the frame as given.
+                return os.path.join(os.path.abspath(os.sep), "opt", f"codex-{Changing.calls}")
 
         run_id, core = self.scenario(
             [HELLO, {"read_stdin": {"lines": 1}}, {"emit": {"type": "finished", "result": READY}}]
@@ -782,7 +783,8 @@ class CoreTransportTest(_CoreCase):
         transport = self.start(core, self.run_operation(run_id, executable=Changing()), trace=trace)
         await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual(Changing.calls, 1)
-        self.assertIn(b"/opt/codex-1", trace.writes()[0])
+        executable = json.loads(trace.writes()[0])["executable"]
+        self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
     async def crossing(self, steps, *, deadline, watchdog, past, first_line=False):
         """Run `steps` while validation of one line blocks the loop `past` the deadline.
