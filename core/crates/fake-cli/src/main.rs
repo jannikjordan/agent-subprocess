@@ -493,6 +493,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {
         close_stdio();
+    } else if step.contains_key("setsid") {
+        start_session()?;
     } else if step.contains_key("exit_main_thread") {
         exit_main_thread()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
@@ -768,6 +770,24 @@ fn ignore_sigterm() {
     unsafe {
         signal(SIGTERM, SIG_IGN);
     }
+}
+
+/// Start a new session, which also leaves the provider's process group.
+#[cfg(unix)]
+fn start_session() -> Result<(), String> {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: setsid only changes this process's session and group.
+    if unsafe { setsid() } < 0 {
+        return Err(format!("setsid: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start_session() -> Result<(), String> {
+    Err("setsid is POSIX only".to_owned())
 }
 
 /// End only the main thread while another thread keeps the process alive,

@@ -196,8 +196,9 @@ The SDK turns frames into the public session contract:
   `cancel` frames, and any frame after `finished`, have no effect. The
   core reads stdin and writes stdout on separate tasks, so cancellation,
   deadlines and cleanup never wait on a stalled stdout reader.
-- Stdin EOF also covers a dead SDK host: the core stops every provider
-  process it owns and exits.
+- Stdin EOF also covers a dead SDK host: the core requests termination
+  of every provider process it owns at once, and exits once that cleanup
+  is confirmed.
 
 ## Watchdog
 
@@ -312,7 +313,7 @@ each invocation:
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
-stdio, hold a file lock, write its PID to a file, end its main thread while
+stdio, hold a file lock, write its PID to a file, start a new session, end its main thread while
 another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.

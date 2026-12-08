@@ -187,7 +187,9 @@ runs in its own process group:
   On Linux a process whose status the core may not read, for example under
   `hidepid=1` or `hidepid=2` or a non-dumpable process, is placed with
   `getpgid`: outside a provider group it is skipped whoever owns it, and
-  inside one it counts as still running, so cleanup keeps retrying.
+  inside one it counts as still running, so cleanup keeps retrying. With
+  `hidepid=2` a process can be missing from `/proc` altogether, which the
+  child subreaper below covers.
 - **Confirmation:** the group leader stays unreaped until the group is
   confirmed empty, so its group ID cannot be reused while the core or its
   panic hook may still signal it. On Linux a group SIGKILL and a fork
@@ -195,8 +197,19 @@ runs in its own process group:
   zombies remain whose thread count in `/proc/<pid>/stat` is at most one:
   a zombie leader can still have a live thread, for example one stuck in
   kernel I/O. Process status is read as bytes, so an unusual name of any
-  process cannot break the scan. On macOS a dying member can still finish a fork, so the listing
-  must show the leader and nothing else.
+  process cannot break the scan. On macOS a dying member can still finish
+  a fork, so the listing must show the leader and nothing else.
+- **Descendants outside the group (Linux):** the core is a child
+  subreaper, so every descendant whose parent died, also one that started
+  its own session, becomes the core's child, whatever `/proc` shows of
+  it. Cleanup reads the core's own child list (`/proc/self/task/*/children`,
+  readable under `hidepid`), reaps exited orphans and stays unconfirmed
+  while any child other than a held group leader runs. Such a descendant
+  therefore delays `finished` until it exits; it is not signalled, since
+  it may belong to another invocation of the same operation. Without the
+  child lists (a kernel built without `CONFIG_PROC_CHILDREN`) cleanup
+  relies on the group scan alone. On macOS a CLI that starts its own
+  session still escapes cleanup.
 
 On Linux the direct CLI child also receives SIGKILL through
 `PR_SET_PDEATHSIG` when the core dies. If the core alone is killed with
@@ -219,11 +232,13 @@ The job's active process count can reach zero before a process has
 terminated, so cleanup does not rely on it alone. The core keeps the CLI's
 process handle and, before every termination of the job (also the one
 that frees output pipes a descendant holds after the CLI exited), opens a
-handle to every process the job lists. The job is not terminated while any
-process seen in it could not be opened: a PID stays unresolved until a
-later attempt opens it or shows that it no longer exists. If that never
-succeeds, cleanup retries without limit, as on POSIX, and the SDK watchdog
-reports `core_error`. It confirms the tree is gone only when every
+handle to every process the job lists. Requesting termination is separate
+from confirming it: after that best-effort pass the job is always
+terminated at once. A PID that could not be opened stays unresolved until a
+later attempt opens it or shows that it no longer exists, and `finished`
+waits until then. If that never succeeds, cleanup retries without limit,
+as on POSIX, and the SDK watchdog reports `core_error`; the processes are
+already terminated. It confirms the tree is gone only when every
 handle has signaled, the job reports no active process and no process
 joined the job during the check. A process that joins and leaves the job
 between two checks, before Windows signals its handle, is not observed.

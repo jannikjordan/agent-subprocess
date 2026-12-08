@@ -702,14 +702,17 @@ impl Tree {
     /// their termination can be confirmed later. Windows has no polite
     /// stop, so `force` changes nothing.
     ///
-    /// Returns true when the job was terminated. Until every process seen
-    /// in the job is retained, the job is not terminated: a process killed
-    /// without a handle could leave the job's list before its termination
-    /// is observable. The cleanup retries without limit, like on POSIX.
+    /// Requesting termination is separate from confirming it: one
+    /// best-effort tracking pass runs first, then the job is always
+    /// terminated, so a member that cannot be opened never keeps the tree
+    /// running. A PID that could not be retained stays unresolved, and
+    /// [`Self::gone`] confirms nothing until it is resolved. Returns true
+    /// when the job was terminated.
     pub async fn stop(&mut self, _force: bool) -> bool {
-        if hooks::cleanup_fault(self.label) || !self.track() {
+        if hooks::cleanup_fault(self.label) {
             return false;
         }
+        self.track();
         let Some(job) = &self.job else { return false };
         // SAFETY: the job handle is open.
         unsafe { TerminateJobObject(job.0, 1) != 0 }

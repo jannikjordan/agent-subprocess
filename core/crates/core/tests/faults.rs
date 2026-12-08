@@ -745,6 +745,37 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
 
 // ---- Cleanup confirmation ---------------------------------------------------
 
+/// A descendant that starts its own session leaves the provider group, so
+/// no group signal or scan reaches it. As the child subreaper the core
+/// inherits it once its parent dies and withholds `finished` until it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn finished_waits_for_a_descendant_that_left_the_group() {
+    let harness = Harness::new("setsid");
+    let mut scenario = long_run(false);
+    let steps = scenario["run"]["steps"].as_array_mut().unwrap();
+    steps.insert(
+        3,
+        json!({ "spawn": { "steps": [
+            { "setsid": true },
+            { "hold_lock": "escapee.lock" },
+            { "touch": "escapee.started" },
+            { "sleep_ms": 2000 }
+        ] } }),
+    );
+    steps.insert(4, json!({ "wait_for_file": "escapee.started" }));
+    let mut core = harness.running(&scenario, &[]);
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        harness.released("escapee.lock"),
+        "a descendant outside the group outlived finished"
+    );
+    assert!(harness.released("leader.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
 #[test]
 fn a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished() {
     let harness = Harness::new("leader-first");
@@ -1020,7 +1051,7 @@ fn cancel_interrupts_a_start_up_held_at_the_exec_gate() {
 
 #[cfg(windows)]
 #[test]
-fn the_job_is_not_terminated_until_every_member_is_retained() {
+fn an_unretained_member_is_terminated_at_once_but_withholds_finished() {
     let harness = Harness::new("track-fault");
     let window = Duration::from_millis(3000);
     let mut core = harness.running(
@@ -1030,22 +1061,38 @@ fn the_job_is_not_terminated_until_every_member_is_retained() {
     let watch = harness.watch_tree();
     let cancelled = Instant::now();
     core.send(&json!({ "type": "cancel" }));
-    // The grandchild cannot be retained yet, so nothing is terminated.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Termination is requested at once, although the grandchild cannot be
+    // retained; its handle, opened by the test, signals well inside the
+    // window.
     assert!(
-        harness.held("grandchild.lock"),
-        "the job was terminated blind"
+        eventually(Duration::from_millis(1500), || watch.terminated()),
+        "the job was not terminated while a member was unresolved"
     );
     let (frame, _) = finished(&core, PATIENCE);
     let waited = cancelled.elapsed();
     assert!(
         waited >= window,
-        "finished after {waited:?}, inside the fault window"
+        "finished after {waited:?}, while a member was unresolved"
     );
-    assert!(watch.terminated(), "a provider process outlived finished");
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
     assert_exits_cleanly(&mut core);
+}
+
+#[cfg(windows)]
+#[test]
+fn stdin_eof_terminates_the_job_even_when_a_member_is_never_retained() {
+    let harness = Harness::new("track-fault-eof");
+    let mut core = harness.running(&long_run(true), &[(hooks::TRACK_FAULT, "run:600000")]);
+    let watch = harness.watch_tree();
+    core.close_stdin();
+    assert!(
+        eventually(Duration::from_secs(2), || watch.terminated()),
+        "the job kept running after stdin EOF"
+    );
+    // The core keeps retrying the confirmation; the job dies with it.
+    core.child.kill().unwrap();
+    let _ = core.child.wait();
 }
 
 #[cfg(windows)]

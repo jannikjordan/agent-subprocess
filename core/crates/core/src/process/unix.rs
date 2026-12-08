@@ -60,6 +60,19 @@ static GROUPS: [AtomicI32; 256] = [const { AtomicI32::new(0) }; 256];
 const RESERVED: i32 = -1;
 /// Set by the panic hook before it claims the registry.
 static PANICKING: AtomicBool = AtomicBool::new(false);
+/// Every child the core forked and has not reaped yet. A spawn holds the
+/// lock across its fork, so the stray check never mistakes a new leader for
+/// an orphan.
+static HELD: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+/// True when the core is a child subreaper and can list its children
+/// (Linux), so descendants that left their group are still observed.
+#[cfg(target_os = "linux")]
+static ADOPTS_ORPHANS: AtomicBool = AtomicBool::new(false);
+
+fn held() -> std::sync::MutexGuard<'static, Vec<i32>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Child status messages on the status pipe. A failure tag is followed by
 /// the errno.
@@ -76,16 +89,122 @@ fn reserve() -> Option<usize> {
     })
 }
 
-/// Make the core the leader of its own process group.
+/// Make the core the leader of its own process group and, on Linux, a
+/// child subreaper.
 ///
 /// The core then never shares a group with its host, and signals the host
 /// sends to its own group do not depend on the core's descendants. A core
 /// that already leads a session cannot change groups, which is harmless.
+///
+/// As a subreaper the core inherits every orphaned descendant, also one
+/// that started its own session, so cleanup can wait for it without seeing
+/// it in `/proc`. That needs the per-thread `children` list in `/proc`;
+/// without it, or if the call fails, cleanup relies on the group scan.
 pub fn lead_own_group() {
     // SAFETY: setpgid on the calling process has no memory effects.
     unsafe {
         libc::setpgid(0, 0);
     }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl with an integer flag changes only this process.
+        let adopted = unsafe {
+            libc::prctl(
+                libc::PR_SET_CHILD_SUBREAPER,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } == 0;
+        if adopted && own_children().is_ok() {
+            ADOPTS_ORPHANS.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The core's children, from the `children` list of each of its threads.
+/// Its own `/proc` entry stays readable under `hidepid`.
+#[cfg(target_os = "linux")]
+fn own_children() -> io::Result<Vec<i32>> {
+    // Without the calling thread's list the kernel keeps no child lists,
+    // and an empty result would be wrong.
+    if !is_own_thread_listed() {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let mut found = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let text = match std::fs::read_to_string(task?.path().join("children")) {
+            Ok(text) => text,
+            // The thread ended since the listing.
+            Err(error) if vanished(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        for pid in text.split_ascii_whitespace() {
+            found.push(
+                pid.parse()
+                    .map_err(|_| io::Error::other("unreadable child list"))?,
+            );
+        }
+    }
+    Ok(found)
+}
+
+/// True when the calling thread's `children` list exists.
+#[cfg(target_os = "linux")]
+fn is_own_thread_listed() -> bool {
+    // SAFETY: gettid has no preconditions.
+    let thread = unsafe { libc::gettid() };
+    std::path::Path::new(&format!("/proc/self/task/{thread}/children")).exists()
+}
+
+/// True when the core has no living child besides the leaders it holds.
+///
+/// As a subreaper the core is the parent of every descendant that left its
+/// group or lost its parent, whatever `/proc` shows of it. Exited orphans
+/// are reaped here; a living one keeps the cleanup unconfirmed.
+#[cfg(target_os = "linux")]
+fn strays_gone() -> bool {
+    if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
+        return true;
+    }
+    let held = held();
+    let Ok(children) = own_children() else {
+        return false;
+    };
+    for pid in children {
+        if held.contains(&pid) {
+            continue;
+        }
+        // SAFETY: a zeroed siginfo_t is a valid output buffer.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: checks our own child without reaping it.
+        let found = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if found != 0 {
+            // Reaped since the listing.
+            if last_error().raw_os_error() == Some(libc::ECHILD) {
+                continue;
+            }
+            return false;
+        }
+        // SAFETY: waitid filled the SIGCHLD fields when it found the child.
+        if unsafe { info.si_pid() } != pid {
+            return false;
+        }
+        let mut status = 0;
+        // SAFETY: reaps an exited orphan that no tree holds.
+        unsafe {
+            libc::waitpid(pid, &mut status, libc::WNOHANG);
+        }
+    }
+    true
 }
 
 /// Install a panic hook that kills every live provider group.
@@ -440,6 +559,7 @@ fn reap_blocking(pid: i32) {
     while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
         && last_error().kind() == io::ErrorKind::Interrupted
     {}
+    held().retain(|&held| held != pid);
 }
 
 /// A reserved registry slot, freed unless the spawn commits it.
@@ -540,6 +660,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
         // SAFETY: getpid has no preconditions.
         core: unsafe { libc::getpid() },
     };
+    let mut held = held();
     // SAFETY: the child branch only runs `exec_child`, which is
     // async-signal-safe and never returns.
     let pid = unsafe { libc::fork() };
@@ -550,6 +671,8 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
         // SAFETY: this is the forked child.
         unsafe { exec_child(&exec) }
     }
+    held.push(pid);
+    drop(held);
     drop((
         stdin_read,
         stdout_write,
@@ -780,12 +903,15 @@ impl Tree {
             return true;
         }
         let leader = self.pid;
-        members(leader).is_ok_and(|found| {
+        let scanned = members(leader).is_ok_and(|found| {
             found.iter().any(|&(pid, _)| pid == leader)
                 && found
                     .iter()
                     .all(|&(pid, live)| pid == leader || (cfg!(target_os = "linux") && !live))
-        })
+        });
+        #[cfg(target_os = "linux")]
+        let scanned = scanned && strays_gone();
+        scanned
     }
 
     /// Signal the group. Returns true when a signal was delivered.

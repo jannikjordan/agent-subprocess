@@ -308,6 +308,19 @@
           }
         },
         {
+          "description": "Start a new session, leaving the process group (POSIX only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "setsid"
+          ],
+          "properties": {
+            "setsid": {
+              "const": true
+            }
+          }
+        },
+        {
           "description": "End the main thread while another thread keeps the process alive (Linux only).",
           "type": "object",
           "additionalProperties": false,
