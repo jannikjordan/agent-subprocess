@@ -15,7 +15,7 @@ you have reviewed.
 
 ## Install a release wheel
 
-Releases after `v0.3.0` attach one Python wheel per platform. Each wheel
+Releases from `v0.4.0` on attach one Python wheel per platform. Each wheel
 bundles the `agent-subprocess-core` executable for its platform as package
 data at `agent_subprocess/_core/`. Until the Python SDK switches to the
 core, the package runs its pure Python runtime and does not start the
