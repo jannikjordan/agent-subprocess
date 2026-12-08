@@ -61,9 +61,12 @@ const RESERVED: i32 = -1;
 /// Set by the panic hook before it claims the registry.
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
-/// Child status messages on the status pipe.
+/// Child status messages on the status pipe. A failure tag is followed by
+/// the errno.
 const READY: u8 = b'R';
 const FAILED: u8 = b'E';
+/// An inherited descriptor could not be marked close-on-exec.
+const UNMARKED: u8 = b'D';
 
 /// Reserve a registry slot before a spawn starts.
 fn reserve() -> Option<usize> {
@@ -283,13 +286,22 @@ unsafe fn child_write(descriptor: i32, bytes: &[u8]) {
 /// # Safety
 /// Async-signal-safe; for the forked child.
 unsafe fn fail_child(status: i32) -> ! {
+    // SAFETY: as for `report_failure`.
+    unsafe { report_failure(status, FAILED) }
+}
+
+/// Report `errno` with `tag` on the status pipe and end the forked child.
+///
+/// # Safety
+/// Async-signal-safe; for the forked child.
+unsafe fn report_failure(status: i32, tag: u8) -> ! {
     let code = io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO);
     let [a, b, c, d] = code.to_ne_bytes();
     // SAFETY: async-signal-safe calls.
     unsafe {
-        child_write(status, &[FAILED, a, b, c, d]);
+        child_write(status, &[tag, a, b, c, d]);
         libc::_exit(127)
     }
 }
@@ -299,8 +311,7 @@ unsafe fn fail_child(status: i32) -> ! {
 /// # Safety
 /// Async-signal-safe; for the forked child.
 unsafe fn close_inherited(exec: &Exec) {
-    // SAFETY: close_range and fcntl only touch the descriptor table. A
-    // listed descriptor that was closed since only fails with EBADF.
+    // SAFETY: close_range and fcntl only touch the descriptor table.
     unsafe {
         #[cfg(target_os = "linux")]
         if exec.close_range
@@ -311,10 +322,16 @@ unsafe fn close_inherited(exec: &Exec) {
                 libc::CLOSE_RANGE_CLOEXEC,
             ) != 0
         {
-            fail_child(exec.status);
+            report_failure(exec.status, UNMARKED);
         }
         for &descriptor in &exec.descriptors {
-            libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+            // A listed descriptor that was closed since fails with EBADF
+            // and can no longer be inherited.
+            if libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) == -1
+                && io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+            {
+                report_failure(exec.status, UNMARKED);
+            }
         }
     }
 }
@@ -391,6 +408,8 @@ enum Status {
     /// The pipe closed: after `Ready`, the exec succeeded.
     Closed,
     Failed(i32),
+    /// A descriptor could not be kept from the CLI.
+    Unmarked,
 }
 
 /// Read the next start-up report without blocking the runtime.
@@ -401,9 +420,14 @@ async fn read_status(status: &mut Receiver) -> Status {
         Ok(_) if tag[0] == READY => Status::Ready,
         Ok(_) => {
             let mut code = [0u8; 4];
-            match status.read_exact(&mut code).await {
-                Ok(_) => Status::Failed(i32::from_ne_bytes(code)),
-                Err(_) => Status::Failed(libc::EIO),
+            let code = match status.read_exact(&mut code).await {
+                Ok(_) => i32::from_ne_bytes(code),
+                Err(_) => libc::EIO,
+            };
+            if tag[0] == UNMARKED {
+                Status::Unmarked
+            } else {
+                Status::Failed(code)
             }
         }
         Err(error) => Status::Failed(error.raw_os_error().unwrap_or(libc::EIO)),
@@ -562,48 +586,62 @@ fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
     }
 }
 
-/// The state and process group in a `/proc/<pid>/stat` line.
-///
-/// The command name may hold any bytes, `)` and invalid UTF-8 included, so
-/// the fields are read after the last `)`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
-    let name_end = stat.iter().rposition(|&byte| byte == b')')?;
-    let mut fields = stat[name_end + 1..]
-        .split(u8::is_ascii_whitespace)
-        .filter(|field| !field.is_empty());
-    let state = *fields.next()?.first()?;
-    let group = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
-    Some((state, group))
+/// The fields of a `/proc/<pid>/stat` line that the scan reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    state: u8,
+    group: i32,
+    threads: u32,
 }
 
-/// True when the zombie process at `process` has no thread left besides its
-/// exited leader. A zombie leader can still have live threads, for example
-/// one stuck in kernel I/O.
-#[cfg(target_os = "linux")]
-fn threads_done(process: &std::path::Path, pid: i32) -> io::Result<bool> {
-    let tasks = match std::fs::read_dir(process.join("task")) {
-        Ok(tasks) => tasks,
-        Err(error) if vanished(&error) => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    let leader = pid.to_string();
-    for task in tasks {
-        if task?.file_name().to_str() != Some(leader.as_str()) {
-            return Ok(false);
-        }
+impl Stat {
+    /// Parse a stat line. The command name may hold any bytes, `)` and
+    /// invalid UTF-8 included, so the fields are read after the last `)`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn parse(stat: &[u8]) -> Option<Self> {
+        let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+        let fields: Vec<&[u8]> = stat[name_end + 1..]
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty())
+            .collect();
+        let number = |index: usize| std::str::from_utf8(fields.get(index)?).ok()?.parse().ok();
+        Some(Self {
+            // Fields 3, 5 and 20 of proc(5), counted from 1.
+            state: *fields.first()?.first()?,
+            group: number(2)?,
+            threads: u32::try_from(number(17)?).ok()?,
+        })
     }
-    Ok(true)
+
+    /// True when the process has exited completely. A zombie leader can
+    /// still have live threads, for example one stuck in kernel I/O; the
+    /// thread count includes the exited leader until it is reaped.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn exited(&self) -> bool {
+        matches!(self.state, b'Z' | b'X' | b'x') && self.threads <= 1
+    }
 }
 
 /// The members of group `pgid`, each with whether it may still run.
-///
-/// A process that leaves the system during the scan is skipped; any other
-/// failure to read the process table is an error.
 #[cfg(target_os = "linux")]
 fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
+    // SAFETY: geteuid has no preconditions.
+    let own = unsafe { libc::geteuid() };
+    members_in(std::path::Path::new("/proc"), pgid, own)
+}
+
+/// The members of group `pgid` in the process table at `root`.
+///
+/// A process that leaves the system during the scan is skipped. So is one
+/// whose status the core may not read and that belongs to another user:
+/// `/proc` mounted with `hidepid` hides other users' processes, and
+/// provider processes run as the core's user. Any other failure to read
+/// the table is an error.
+#[cfg(target_os = "linux")]
+fn members_in(root: &std::path::Path, pgid: i32, own: u32) -> io::Result<Vec<(i32, bool)>> {
+    use std::os::unix::fs::MetadataExt;
     let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
+    for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let Some(pid) = entry
             .file_name()
@@ -615,15 +653,20 @@ fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
         let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if vanished(&error) => continue,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                match std::fs::metadata(entry.path()) {
+                    Ok(owner) if owner.uid() != own => continue,
+                    Err(gone) if vanished(&gone) => continue,
+                    _ => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         };
-        let (state, group) =
-            parse_stat(&stat).ok_or_else(|| io::Error::other("unreadable process status"))?;
-        if group != pgid {
-            continue;
+        let stat =
+            Stat::parse(&stat).ok_or_else(|| io::Error::other("unreadable process status"))?;
+        if stat.group == pgid {
+            found.push((pid, !stat.exited()));
         }
-        let exited = matches!(state, b'Z' | b'X' | b'x') && threads_done(&entry.path(), pid)?;
-        found.push((pid, !exited));
     }
     Ok(found)
 }
@@ -765,6 +808,9 @@ impl Tree {
             match read_status(status).await {
                 Status::Ready => {}
                 Status::Failed(errno) => return Err(io::Error::from_raw_os_error(errno).into()),
+                Status::Unmarked => {
+                    return Err(io::Error::other("unexpected provider start-up report").into());
+                }
                 Status::Closed => {
                     return Err(
                         io::Error::other("the provider process ended during start-up").into(),
@@ -802,6 +848,11 @@ impl Tree {
                 Ok(())
             }
             Status::Failed(errno) => Err(io::Error::from_raw_os_error(errno).into()),
+            Status::Unmarked => Err(Failure::new(
+                "provider_error",
+                "The core could not keep its open descriptors from the provider process.",
+            )
+            .into()),
             Status::Ready => Err(io::Error::other("unexpected provider start-up report").into()),
         }
     }
@@ -870,17 +921,74 @@ impl Drop for Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stat;
+    use super::Stat;
+
+    fn stat(state: u8, group: i32, threads: u32) -> Option<Stat> {
+        Some(Stat {
+            state,
+            group,
+            threads,
+        })
+    }
+
+    /// Fields 7 to 19: tty through nice.
+    const TAIL: &str = "0 0 0 0 0 0 0 0 0 0 0 20 0";
 
     #[test]
     fn stat_fields_follow_the_last_parenthesis_of_any_name() {
-        assert_eq!(parse_stat(b"42 (cli) S 1 42 42 0"), Some((b'S', 42)));
-        assert_eq!(
-            parse_stat(b"42 (a) Z 1 7) R 1 99 99 0 -1"),
-            Some((b'R', 99))
-        );
-        assert_eq!(parse_stat(b"42 (\xff\xfe bad) Z 1 5 5 0"), Some((b'Z', 5)));
-        assert_eq!(parse_stat(b"42 (cli"), None);
-        assert_eq!(parse_stat(b"42 (cli) S 1 x 0"), None);
+        let line = |name: &[u8], state: &str| {
+            [
+                b"42 (".as_slice(),
+                name,
+                format!(") {state} 1 7 7 {TAIL} 3 0").as_bytes(),
+            ]
+            .concat()
+        };
+        assert_eq!(Stat::parse(&line(b"cli", "S")), stat(b'S', 7, 3));
+        assert_eq!(Stat::parse(&line(b"a) Z 1 9", "R")), stat(b'R', 7, 3));
+        assert_eq!(Stat::parse(&line(b"\xff\xfe bad", "Z")), stat(b'Z', 7, 3));
+        assert_eq!(Stat::parse(b"42 (cli"), None);
+        assert_eq!(Stat::parse(b"42 (cli) S 1 x 0"), None);
+        assert_eq!(Stat::parse(b"42 (cli) S 1 7 7"), None);
+    }
+
+    #[test]
+    fn a_zombie_with_a_live_thread_has_not_exited() {
+        assert!(stat(b'Z', 7, 1).unwrap().exited());
+        assert!(!stat(b'Z', 7, 2).unwrap().exited());
+        assert!(!stat(b'S', 7, 1).unwrap().exited());
+    }
+
+    /// A fake process table: an own member, a zombie with a live thread,
+    /// and an entry whose status cannot be read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scan_skips_unreadable_processes_of_other_users_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads every file, so the denied entry cannot be faked.
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("core-proc-{}", std::process::id()));
+        let entry = |pid: &str, line: &str| {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            std::fs::write(root.join(pid).join("stat"), line).unwrap();
+        };
+        entry("100", &format!("100 (cli) S 1 7 7 {TAIL} 1 0"));
+        entry("101", &format!("101 (helper) Z 100 7 7 {TAIL} 2 0"));
+        entry("102", &format!("102 (other) S 1 9 9 {TAIL} 1 0"));
+        std::fs::create_dir_all(root.join("self")).unwrap();
+        let hidden = root.join("102").join("stat");
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let owner = std::fs::metadata(root.join("102")).unwrap().uid();
+
+        let found = super::members_in(&root, 7, owner + 1).unwrap();
+        let mut found = found;
+        found.sort_unstable();
+        assert_eq!(found, [(100, true), (101, true)]);
+        assert!(super::members_in(&root, 7, owner).is_err());
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

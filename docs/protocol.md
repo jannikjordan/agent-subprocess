@@ -312,7 +312,8 @@ each invocation:
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
-stdio, hold a file lock, write its PID to a file, wait for a file, record whether a file descriptor
+stdio, hold a file lock, write its PID to a file, end its main thread while
+another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
 `expect_argv` checks the received arguments. The fake

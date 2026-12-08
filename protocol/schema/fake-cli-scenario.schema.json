@@ -308,6 +308,19 @@
           }
         },
         {
+          "description": "End the main thread while another thread keeps the process alive (Linux only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "exit_main_thread"
+          ],
+          "properties": {
+            "exit_main_thread": {
+              "const": true
+            }
+          }
+        },
+        {
           "description": "Write this process's PID to the given file.",
           "type": "object",
           "additionalProperties": false,

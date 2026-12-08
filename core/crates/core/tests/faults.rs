@@ -746,6 +746,83 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
 // ---- Cleanup confirmation ---------------------------------------------------
 
 #[test]
+fn a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished() {
+    let harness = Harness::new("leader-first");
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "write_pid": "leader.pid" }),
+        json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "hold_lock": "grandchild.lock" },
+            { "write_pid": "grandchild.pid" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "grandchild.started" }),
+        // The test opens its process handles before the leader exits.
+        json!({ "wait_for_file": "watching" }),
+    ];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 30.0));
+    assert!(eventually(PATIENCE, || harness
+        .path("grandchild.started")
+        .exists()));
+    let watch = harness.watch_tree();
+    std::fs::File::create(harness.path("watching")).unwrap();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(watch.terminated(), "a provider process outlived finished");
+    assert!(harness.released("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+/// A group member whose main thread exited while another thread runs shows
+/// as a zombie in `/proc`; cleanup must still wait for its last thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_waits_for_a_zombie_leader_with_a_live_thread() {
+    let harness = Harness::new("zombie-thread");
+    let mut scenario = long_run(false);
+    let steps = scenario["run"]["steps"].as_array_mut().unwrap();
+    steps.insert(
+        2,
+        json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "hold_lock": "zombie.lock" },
+            { "write_pid": "zombie.pid" },
+            { "exit_main_thread": true }
+        ] } }),
+    );
+    let mut core = harness.running(&scenario, &[]);
+    assert!(eventually(PATIENCE, || harness.path("zombie.pid").exists()));
+    let pid = std::fs::read_to_string(harness.path("zombie.pid")).unwrap();
+    let stat = || std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // The scenario is real: the member is a zombie leader with two threads.
+    assert!(eventually(PATIENCE, || {
+        let stat = stat();
+        let Some(end) = stat.iter().rposition(|&byte| byte == b')') else {
+            return false;
+        };
+        let fields: Vec<&[u8]> = stat[end + 1..]
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty())
+            .collect();
+        fields.first() == Some(&b"Z".as_slice()) && fields.get(17) == Some(&b"2".as_slice())
+    }));
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        harness.released("zombie.lock"),
+        "the live thread outlived finished"
+    );
+    assert!(harness.released("leader.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
 fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
     let harness = Harness::new("cleanup-fault");
     // Longer than the 2 second confirmation limit: a core that gives up

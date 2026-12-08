@@ -172,23 +172,30 @@ runs in its own process group:
 - **Descriptors:** the core lists its open descriptors before the fork
   (`/proc/self/fd` on Linux, `proc_pidinfo` on macOS) and the child marks
   exactly those. Linux also applies `close_range(CLOSE_RANGE_CLOEXEC)` in
-  the child, which covers the whole table at exec time. Without a complete
-  list, and on Linux without `close_range`, the run fails with
-  `provider_error`. On macOS a descriptor that another core thread opens
+  the child when the kernel supports it, which covers the whole table at
+  exec time. On Linux either the list or `close_range` is enough; the run
+  fails with `provider_error` only without both. On macOS it fails without
+  a complete list. A descriptor the child cannot mark also fails the run
+  with `provider_error` before the CLI starts, unless it was closed since
+  the listing. On macOS a descriptor that another core thread opens
   without close-on-exec between the listing and the fork would still be
   inherited. The core's own code opens every descriptor close-on-exec, so
   only descriptors the SDK passed in at start-up need the listing.
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
   `proc_listpids` on macOS). Without that it fails with `provider_error`.
+  On Linux the scan skips processes of other users whose status it may not
+  read, so `/proc` mounted with `hidepid=1` or `hidepid=2` works. Provider
+  processes run as the core's user and stay readable, except one that
+  makes itself non-dumpable on such a host, which the scan cannot see.
 - **Confirmation:** the group leader stays unreaped until the group is
   confirmed empty, so its group ID cannot be reused while the core or its
   panic hook may still signal it. On Linux a group SIGKILL and a fork
   complete atomically, so after the SIGKILL the group is empty when only
-  zombies remain whose threads have all ended: a zombie leader can still
-  have a live thread, for example one stuck in kernel I/O. Process status
-  is read as bytes, so an unusual name of any process cannot break the
-  scan. On macOS a dying member can still finish a fork, so the listing
+  zombies remain whose thread count in `/proc/<pid>/stat` is at most one:
+  a zombie leader can still have a live thread, for example one stuck in
+  kernel I/O. Process status is read as bytes, so an unusual name of any
+  process cannot break the scan. On macOS a dying member can still finish a fork, so the listing
   must show the leader and nothing else.
 
 On Linux the direct CLI child also receives SIGKILL through
@@ -210,8 +217,10 @@ probe is inconclusive the launch also fails with `provider_error`.
 
 The job's active process count can reach zero before a process has
 terminated, so cleanup does not rely on it alone. The core keeps the CLI's
-process handle and, before each termination of the job, opens a handle to
-every process the job lists. It confirms the tree is gone only when every
+process handle and, before every termination of the job (also the one
+that frees output pipes a descendant holds after the CLI exited), opens a
+handle to every process the job lists. A termination whose tracking failed
+still happens but confirms nothing. It confirms the tree is gone only when every
 handle has signaled, the job reports no active process and no process
 joined the job during the check. A process that joins and leaves the job
 between two checks, before Windows signals its handle, is not observed.

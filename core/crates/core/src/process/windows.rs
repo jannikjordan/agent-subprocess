@@ -661,15 +661,23 @@ impl Tree {
         self.accounting() == Some((total, 0))
     }
 
-    /// Terminate every process in the job. Windows has no polite stop, so
-    /// `force` changes nothing. Returns true when the job was terminated.
+    /// Terminate every process in the job. Every termination path comes
+    /// here, so handles to the job's members are always opened first and
+    /// their termination can be confirmed later. Windows has no polite
+    /// stop, so `force` changes nothing.
+    ///
+    /// Returns true when the members were tracked and the job was
+    /// terminated. A failed tracking still terminates the job, which is
+    /// the safer choice, but that round confirms nothing.
     pub async fn stop(&mut self, _force: bool) -> bool {
         if hooks::cleanup_fault(self.label) {
             return false;
         }
+        let tracked = self.track();
         let Some(job) = &self.job else { return false };
         // SAFETY: the job handle is open.
-        unsafe { TerminateJobObject(job.0, 1) != 0 }
+        let terminated = unsafe { TerminateJobObject(job.0, 1) != 0 };
+        tracked && terminated
     }
 
     /// Wait until the tree is gone, at most `limit`. A failed query is not
@@ -678,12 +686,11 @@ impl Tree {
         poll_until(limit, || self.gone()).await
     }
 
-    /// Track the job's members, terminate the job and check that every
-    /// tracked process has terminated.
+    /// Terminate the job and check that every tracked process has
+    /// terminated. A round whose tracking or termination failed is not a
+    /// confirmation.
     pub async fn kill_and_confirm(&mut self) -> bool {
-        self.track();
-        self.stop(true).await;
-        self.gone()
+        self.stop(true).await && self.gone()
     }
 
     /// Close the job, which also ends anything still inside it.

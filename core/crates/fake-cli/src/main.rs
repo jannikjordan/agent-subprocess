@@ -493,6 +493,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {
         close_stdio();
+    } else if step.contains_key("exit_main_thread") {
+        exit_main_thread()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
         hold_lock(&context.path(path))?;
     } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
@@ -766,6 +768,37 @@ fn ignore_sigterm() {
     unsafe {
         signal(SIGTERM, SIG_IGN);
     }
+}
+
+/// End only the main thread while another thread keeps the process alive,
+/// so the process shows as a zombie leader with a live thread. Linux only.
+///
+/// The raw `exit` system call ends the calling thread without unwinding,
+/// so no Rust frame is skipped; the process's descriptors and locks stay.
+#[cfg(target_os = "linux")]
+fn exit_main_thread() -> Result<(), String> {
+    unsafe extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_EXIT: i64 = 60;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_EXIT: i64 = 93;
+    thread::spawn(|| {
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    });
+    // SAFETY: ends this thread only; nothing on its stack is used again.
+    unsafe {
+        syscall(SYS_EXIT, 0i64);
+    }
+    Err("the main thread did not exit".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exit_main_thread() -> Result<(), String> {
+    Err("exit_main_thread is Linux only".to_owned())
 }
 
 #[cfg(not(unix))]
