@@ -112,22 +112,28 @@ class WatchdogKillTest(unittest.IsolatedAsyncioTestCase):
             lambda: not any(lock_held(self.root / lock) for lock in LOCKS),
             bound=kill[0] + RELEASE_BOUND - time.monotonic(),
         )
-        self.assertTrue(released, "the job did not end the provider tree within 10 s of the kill")
+        # A late wake can observe the release after the bound; its time decides.
+        self.assertTrue(
+            released and released - kill[0] <= RELEASE_BOUND,
+            "the job did not end the provider tree within 10 s of the kill",
+        )
         await asyncio.wait_for(transport.closed(), RELEASE_BOUND)
 
     @staticmethod
-    async def eventually(condition, bound: float = READY_BOUND) -> bool:
+    async def eventually(condition, bound: float = READY_BOUND) -> float | None:
+        """When `condition` was first seen true, or None once `bound` ran out."""
         give_up = time.monotonic() + bound
-        while not condition():
+        while True:
+            if condition():
+                return time.monotonic()  # taken after the check, so never early
             if time.monotonic() > give_up:
-                return False
+                return None
             await asyncio.sleep(0.05)
-        return True
 
     async def stop(self, transport) -> None:
         """End the core on any path, so a failed test leaves no process behind."""
         if transport._process is not None:
-            transport._kill()
+            transport._kill("test cleanup")
             await asyncio.wait_for(asyncio.shield(transport._exited), RELEASE_BOUND)
         await asyncio.wait({transport._task}, timeout=RELEASE_BOUND)
 

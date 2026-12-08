@@ -151,9 +151,11 @@ class PackageTest(unittest.TestCase):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
 
+    @unittest.skipUnless(importlib.util.find_spec("setuptools"), "needs scripts/build-requirements.txt")
     def test_staged_test_binaries_never_reach_the_release_assets(self):
         # Each staged directory holds the core next to fake-cli, fake-core and
-        # the harness, as `stage` leaves it for the smoke job.
+        # the harness, as `stage` leaves it; the wheels and the sdist are
+        # built from it by the real packaging path.
         headers = {
             "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
             "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
@@ -162,15 +164,16 @@ class PackageTest(unittest.TestCase):
             "x86_64-pc-windows-msvc": pe(0x8664),
             "aarch64-pc-windows-msvc": pe(0xAA64),
         }
+        marker = b"staged-test-binary-7f3c"
         cores, python, out = self.root / "cores", self.root / "python", self.root / "assets"
-        python.mkdir()
         for triple, header in headers.items():
             spec = package.TARGETS[triple]
             release = self.root / "release" / triple
             release.mkdir(parents=True)
-            for name in (package.CORE, "fake-cli", "fake-core"):
-                (release / spec.executable(name)).write_bytes(header + name.encode())
-            harness = self.write(f"conformance-{triple}", b"harness")
+            (release / spec.executable(package.CORE)).write_bytes(header)
+            for name in ("fake-cli", "fake-core"):
+                (release / spec.executable(name)).write_bytes(header + marker)
+            harness = self.write(f"conformance-{triple}", marker)
             messages = self.write(f"messages-{triple}.json", json.dumps({
                 "reason": "compiler-artifact", "target": {"name": "conformance"},
                 "profile": {"test": True}, "executable": str(harness),
@@ -178,16 +181,66 @@ class PackageTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 package.stage(triple, release, messages, cores / f"core-{triple}")
             self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
-            (python / package.wheel_name("1.2.3", spec)).write_bytes(b"wheel")
-        (python / package.sdist_name("1.2.3")).write_bytes(b"sdist")
-        with patch.object(package, "project_version", return_value="1.2.3"), redirect_stdout(io.StringIO()):
+        with redirect_stdout(io.StringIO()):
+            package.wheels(cores, python)
             package.assets(cores, python, out)
+        version = package.project_version()
         shipped = {path.name for path in out.iterdir()}
-        self.assertEqual(shipped, package.asset_names("1.2.3") | {"SHA256SUMS"})
+        self.assertEqual(shipped, package.asset_names(version) | {"SHA256SUMS"})
         for path in out.iterdir():
-            data = path.read_bytes()
-            self.assertNotIn(b"fake-c", data, path.name)
-            self.assertNotIn(b"harness", data, path.name)
+            members = dict(self.members(path))
+            for name, data in members.items():
+                self.assertNotIn("fake-c", name, path.name)
+                self.assertNotIn("conformance", Path(name).name, path.name)
+                self.assertNotIn(marker, data, f"{path.name}: {name}")
+            if path.suffix == ".whl":
+                cores_shipped = [name for name in members if "/_core/" in name]
+                self.assertEqual(len(cores_shipped), 1, path.name)
+
+    @staticmethod
+    def members(path: Path):
+        """Yield (name, bytes) for each file in a wheel or sdist, or the file itself."""
+        if path.suffix == ".whl":
+            with zipfile.ZipFile(path) as archive:
+                for name in archive.namelist():
+                    yield name, archive.read(name)
+        elif path.name.endswith(".tar.gz"):
+            with tarfile.open(path) as archive:
+                for member in archive.getmembers():
+                    if member.isfile():
+                        yield member.name, archive.extractfile(member).read()
+        else:
+            yield path.name, path.read_bytes()
+
+    def harness(self, record: bool) -> Path:
+        harness = self.root / "harness"
+        harness.mkdir()
+        suffix = ".exe" if sys.platform == "win32" else ""
+        for name in ("fake-cli", "fake-core", "conformance"):
+            (harness / f"{name}{suffix}").write_bytes(b"")
+        if record:
+            (harness / package.RELEASE_SKIPS).write_text("a\n", "utf-8")
+        return harness
+
+    def test_smoke_refuses_a_harness_without_the_release_skip_record(self):
+        harness = self.harness(record=False)
+        with patch.object(package, "launch") as launch, patch.object(package.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, package.RELEASE_SKIPS):
+                package.smoke(harness)
+        launch.assert_not_called()
+        run.assert_not_called()
+
+    def test_smoke_compares_the_release_skip_record(self):
+        harness = self.harness(record=True)
+        with (
+            patch.object(package, "launch", return_value=Path("core")),
+            patch.object(package.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            package.smoke(harness)
+        env = run.call_args.kwargs["env"]
+        record = (harness / package.RELEASE_SKIPS).resolve()
+        self.assertEqual(env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"], str(record))
 
     def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
         hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'

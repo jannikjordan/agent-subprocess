@@ -3,13 +3,10 @@ name: Build artifacts
 # Builds the core for every supported target, the platform wheels and the
 # sdist, then installs each wheel on a clean runner of its OS and
 # architecture. The release workflow calls this before it publishes, and
-# Release checks calls it for every pull request.
+# Release checks calls it for every pull request; it has no trigger of its
+# own, so a pull request runs the matrix once.
 on:
   workflow_call:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
   contents: read

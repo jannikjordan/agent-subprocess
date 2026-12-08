@@ -315,8 +315,8 @@
       "additionalProperties": false,
       "properties": {
         "armed_by": {
-          "description": "What armed the watchdog: the deadline passing, a cancel, the SDK closing stdin (abort of a write, frame error or stdout EOF) or the core exiting.",
-          "enum": ["deadline", "cancel", "stdin_close", "core_exit"]
+          "description": "What armed the watchdog: the deadline passing, a cancel, the SDK closing stdin (abort of a write, frame error or stdout EOF), the core exiting, or, before hello, the first handshake cause (cancel, deadline or a bad hello) that made the SDK terminate the core.",
+          "enum": ["deadline", "cancel", "stdin_close", "core_exit", "terminate"]
         },
         "at": {
           "description": "What settled it: a valid finished frame, the watchdog expiring (measured from the moment the watchdog was actually armed), or stdout EOF together with the core's exit.",

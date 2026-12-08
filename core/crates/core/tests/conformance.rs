@@ -888,12 +888,39 @@ fn compare_skip_sets(skipped: &[String]) {
         fs::write(&path, &listed).expect("record the release skip set");
     }
     if let Some(path) = std::env::var_os(SKIP_EXPECT) {
-        let recorded = fs::read_to_string(&path).expect("read the recorded release skip set");
-        assert_eq!(
-            listed, recorded,
-            "this release skip set differs from the recorded one"
-        );
+        check_skip_set(&listed, Path::new(&path)).unwrap_or_else(|problem| panic!("{problem}"));
     }
+}
+
+/// Compare a listed skip set with the record at `path`; a missing or
+/// unreadable record is a failure, never a pass.
+fn check_skip_set(listed: &str, path: &Path) -> Result<(), String> {
+    let recorded = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "read the recorded release skip set {}: {error}",
+            path.display()
+        )
+    })?;
+    if listed != recorded {
+        return Err(format!(
+            "this release skip set differs from the recorded one:\n{listed}recorded:\n{recorded}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_release_skip_set_must_match_an_existing_record() {
+    let directory = TempDir::new("skip-record");
+    let record = directory.path.join("release-skips.txt");
+    let missing = check_skip_set("a\n", &record);
+    assert!(missing.is_err(), "a missing record passed");
+    fs::write(&record, "a\nb\n").expect("write the record");
+    assert!(check_skip_set("a\nb\n", &record).is_ok());
+    let smaller = check_skip_set("a\n", &record);
+    assert!(smaller.is_err(), "a smaller set passed");
+    let larger = check_skip_set("a\nb\nc\n", &record);
+    assert!(larger.is_err(), "a larger set passed");
 }
 
 /// Whether an environment variable name is one that confines discovery.

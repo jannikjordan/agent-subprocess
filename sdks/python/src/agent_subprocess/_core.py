@@ -39,6 +39,8 @@ from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
 CORE_NAME = "agent-subprocess-core.exe" if os.name == "nt" else "agent-subprocess-core"
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 WATCHDOG_SECONDS = 30.0
+# Windows kills the core at watchdog expiry; POSIX leaves it to exit on its own.
+_KILL_AT_EXPIRY = os.name == "nt"
 _READ_CHUNK = 256 * 1024
 # The stdout reader pauses the pipe at twice this many unread bytes.
 _STREAM_LIMIT = 64 * 1024
@@ -225,10 +227,14 @@ class Decision:
 
     outcome: RunError | Finished | None = None
     at: str = ""
-    # The handshake succeeded: the SDK may write the request.
+    # The handshake succeeded.
     greeted: bool = False
-    # The handshake failed: kill the core, or stop a launch still in flight.
+    # The deadline left for the request, if it may be written now.
+    budget: float | None = None
+    # The handshake failed: kill the core once it is attached.
     terminate: bool = False
+    # The code of the first handshake cause, which a `terminate` arm stands for.
+    cause: str | None = None
     # The watchdog ran out: stop serving the core.
     expire: bool = False
     # (instant, trigger) of the one watchdog arm, once there is one.
@@ -249,9 +255,10 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     cause settles once no core runs. After it, the first of the deadline,
     the cancel write, giving up stdin and the core's exit arms the watchdog,
     and the operation settles at a validated `finished` or once stdout EOF
-    and the exit were both observed. Expiry settles as `core_error` and
-    takes precedence; until stdout is closed and the core reaped, the
-    watchdog keeps running after any settlement.
+    and the exit were both observed. The request may be written only before
+    the deadline, with the budget left at `now`. Expiry settles as
+    `core_error` and takes precedence; until stdout is closed and the core
+    reaped, the watchdog keeps running after any settlement.
     """
     if facts.rejected is not None:
         return Decision(facts.rejected, "request")
@@ -291,11 +298,14 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     wakes = [] if cleaned or expired or expiry is None else [expiry]
     if outcome is None and not passed:
         wakes.append(facts.deadline)
+    writable = greeted and outcome is None and not passed
     return Decision(
         outcome,
         at,
         greeted=greeted,
+        budget=facts.deadline - now if writable else None,
         terminate=first is not None and started and facts.exited_at is None,
+        cause=None if first is None else first[1].code,
         expire=expired,
         armed=armed,
         deadline_passed=passed,
@@ -401,6 +411,8 @@ class CoreTransport:
         self._settled: asyncio.Future[Finished] = self._loop.create_future()
         self._cleaned: asyncio.Future[None] = self._loop.create_future()
         self._stdout = asyncio.StreamReader(limit=_STREAM_LIMIT)
+        # Set only by the exit callback; awaited through a shield, so a
+        # cancelled lifecycle never mistakes its own cancellation for an exit.
         self._exited: asyncio.Future[None] = self._loop.create_future()
         self._process: asyncio.SubprocessTransport | None = None
         self._stdin: asyncio.WriteTransport | None = None
@@ -411,7 +423,8 @@ class CoreTransport:
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
-        self._killed = False
+        # Why the core was killed: the failed handshake, the expiry, or both.
+        self._kills: set[str] = set()
         self._terminating = False
         self._expired = False
         # What the trace was already told, so each is recorded once.
@@ -463,7 +476,7 @@ class CoreTransport:
         try:
             if await self._spawn():
                 await self._read()
-                await self._exited
+                await asyncio.shield(self._exited)
         except Exception as error:  # a defect here or in the caller's sink
             _LOG.error("The core transport failed: %s.", type(error).__name__)
             self._facts.internal_at = self._now()
@@ -471,7 +484,7 @@ class CoreTransport:
             self._abandon()
             self._evaluate()
             if self._process is not None:
-                await self._exited
+                await asyncio.shield(self._exited)
         finally:
             self._dispose()
 
@@ -511,7 +524,7 @@ class CoreTransport:
         Closing it while the core runs would kill the core on POSIX, so a core
         left running here keeps its process handle until `_on_exit`.
         """
-        if self._process is not None and not self._exited.done():
+        if self._process is not None and not self._reaped():
             self._give_up_stdin()
             self._close_pipe(1, "stdout_closed")
             self._close_pipe(2, "stderr_closed")
@@ -566,6 +579,10 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("spawn", pid=process.get_pid(), stdin=self._stdin)
         self._evaluate()  # a cancel or the deadline during the launch kills it now
+
+    def _reaped(self) -> bool:
+        """The core's exit was observed: the only proof that it is gone."""
+        return self._facts.exited_at is not None
 
     def _on_exit(self) -> None:
         assert self._process is not None
@@ -628,9 +645,22 @@ class CoreTransport:
         self._facts.hello_at = self._now()
         if not self._evaluate().greeted or self._greeted or self._settled.done():
             return
-        self._greeted = True
         if self._trace is not None:
             self._trace.record("hello")
+        self._log_hello(hello)
+        # Authorized with the budget left now; nothing runs before the write.
+        budget = self._evaluate().budget
+        self._greeted = True
+        if budget is None:
+            self._give_up_stdin()  # too late for a request; stdin EOF ends the core
+            self._evaluate()
+            return
+        self._send_request(budget)
+        if self._facts.cancelled_at is not None:
+            self.cancel()  # a cancel that came while the handshake finished
+
+    def _log_hello(self, hello: Hello) -> None:
+        assert self._process is not None
         _LOG.debug(
             "Core %s (pid %s) speaks protocol %s as version %s.",
             self._core,
@@ -644,11 +674,12 @@ class CoreTransport:
                 "core_version": hello.core_version,
             },
         )
-        self._send_request(self._facts.deadline - self._loop.time())
 
     def _fail_handshake(self, message: str) -> None:
         if self._facts.handshake_error is None:
             self._facts.handshake_error = (self._now(), message)
+            if self._trace is not None:
+                self._trace.record("handshake_failed")
         self._evaluate()
 
     def _terminate(self) -> None:
@@ -658,15 +689,15 @@ class CoreTransport:
         core it attaches, and expiry gives up a launch that never does.
         """
         self._terminating = True
-        self._kill()
+        self._kill("handshake")
 
-    def _kill(self) -> None:
-        """Kill a live core once. If the OS refuses, stdin EOF and the watchdog remain."""
-        if self._process is None or self._exited.done() or self._killed:
+    def _kill(self, reason: str) -> None:
+        """Kill a live core once per `reason`; if the OS refuses, stdin EOF and the watchdog remain."""
+        if self._process is None or self._reaped() or reason in self._kills:
             return
-        self._killed = True
+        self._kills.add(reason)
         if self._trace is not None:
-            self._trace.record("kill")
+            self._trace.record("kill", reason=reason)
         try:
             self._process.kill()
         except OSError:
@@ -747,8 +778,8 @@ class CoreTransport:
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
-            if os.name == "nt":
-                self._kill()
+            if _KILL_AT_EXPIRY:
+                self._kill("expiry")
         if decision.terminate:
             self._terminate()
         if decision.outcome is not None and not self._settled.done():
@@ -771,12 +802,14 @@ class CoreTransport:
             self._trace.record("deadline", at=self._facts.deadline)
         if decision.armed is not None and "armed" not in self._told:
             self._told.add("armed")
-            self._trace.record("armed", by=decision.armed[1], at=decision.armed[0][0])
+            self._trace.record(
+                "armed", by=decision.armed[1], cause=decision.cause, at=decision.armed[0][0]
+            )
         if decision.expire and "expired" not in self._told:
             self._told.add("expired")
             self._trace.record("expired", at=decision.armed[0][0] + self._watchdog_seconds)
 
     def _settle(self, finished: Finished, at: str) -> None:
         if self._trace is not None:
-            self._trace.record("settle", at=at, alive=not self._exited.done())
+            self._trace.record("settle", at=at, alive=not self._reaped())
         self._settled.set_result(finished)

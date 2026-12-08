@@ -89,8 +89,9 @@ attempt. Conformance cases assert both, and that no fake CLI was launched.
 
 The first of these causes wins, in the order the SDK observed them; a
 deadline that falls on the same clock tick as an observation counts first.
-The deadline also bounds starting the core: a launch still in progress when
-it passes is abandoned, and a core it already started is killed. The result
+A cause does not interrupt a launch still in progress: the launch stays
+pending, and a core that attaches after a cause is killed at once, on POSIX
+too. Only watchdog expiry abandons a launch that never attaches. The result
 settles once the core has exited. The first cause, or an earlier exit of
 the core, arms the [watchdog](#watchdog): when the OS refuses the kill, or a
 descendant keeps stdout open after the core exited, expiry settles the
@@ -204,7 +205,10 @@ The SDK turns frames into the public session contract:
 ## Deadlines and cancellation
 
 - The SDK starts a monotonic deadline when the public operation is called
-  and sends the remaining budget, so startup and the handshake count.
+  and sends the remaining budget, so startup and the handshake count. The
+  budget is taken when the request is authorized, with nothing run between
+  that and the write; a deadline that passes before it means no request is
+  written and the operation times out.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
@@ -554,7 +558,9 @@ fake-core read:
   it.
 - `settle` names how the operation settled: `armed_by` (what armed the
   watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`, and before
-  `hello` `terminate`, the first cause that made the SDK kill the core), `at` (what
+  `hello` `terminate`, the first cause that made the SDK kill the core; the
+  runner matches the arm to that cause's own trace record, not to the kill,
+  which can follow much later during a pending launch), `at` (what
   settled it: `finished`, `expiry`, or `eof_and_exit`), `core_alive` (the
   core still ran when the result returned), `stdout_closed` (the SDK had
   closed its read handle when the watchdog expired) and `once` (it settled

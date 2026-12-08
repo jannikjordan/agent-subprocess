@@ -160,6 +160,30 @@ class DecideTest(unittest.TestCase):
                 )
                 self.assertEqual(actual, expected)
 
+    def test_the_request_is_authorized_with_the_budget_left(self):
+        cases = [
+            ("greeted before the deadline", GREETED, 3, 7.0),
+            ("greeted, but the deadline passed before the write", {**GREETED}, 10, None),
+            ("not greeted", RUNNING, 3, None),
+            ("settled", {**GREETED, "internal_at": (2, 0)}, 3, None),
+        ]
+        for name, facts, now, budget in cases:
+            with self.subTest(name):
+                decision = _core.decide(_core.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
+                self.assertEqual(decision.budget, budget)
+
+    def test_a_terminate_arm_names_its_cause(self):
+        cases = [
+            ({**RUNNING, "cancelled_at": (1, 0)}, 2, "cancelled"),
+            (RUNNING, 10, "timeout"),
+            ({**RUNNING, "handshake_error": ((2, 0), BAD)}, 2, "core_error"),
+            (GREETED, 3, None),
+        ]
+        for facts, now, cause in cases:
+            with self.subTest(cause):
+                decision = _core.decide(_core.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
+                self.assertEqual(decision.cause, cause)
+
     def test_a_problem_keeps_its_message(self):
         facts = _core.Facts(
             deadline=DEADLINE, **GREETED, problem="Bad frame.", eof=True, exited_at=(3, 0)

@@ -374,10 +374,13 @@ def launch() -> Path:
 def smoke(harness: Path) -> None:
     """Check an installed platform wheel on this host without Rust.
 
-    Tests that need the debug core are deselected and listed by name. When
-    the harness directory holds `RELEASE_SKIPS` from `cargo test --release`,
-    the bundled core's conformance run must skip exactly those cases.
+    Tests that need the debug core are deselected and listed by name. The
+    harness directory must hold `RELEASE_SKIPS` from `cargo test --release`,
+    and the bundled core's conformance run must skip exactly those cases.
     """
+    record = harness / RELEASE_SKIPS
+    if not record.is_file():
+        raise ValueError(f"{record} is missing: the release skip set cannot be compared")
     core = launch()
     suffix = ".exe" if os.name == "nt" else ""
     fake, fake_core = harness / f"fake-cli{suffix}", harness / f"fake-core{suffix}"
@@ -406,8 +409,7 @@ def smoke(harness: Path) -> None:
     print(f"+ conformance against {core}", flush=True)
     env["AGENT_SUBPROCESS_RELEASE_CORE"] = str(core)
     env["AGENT_SUBPROCESS_REPOSITORY"] = str(ROOT)
-    if (harness / RELEASE_SKIPS).is_file():
-        env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"] = str((harness / RELEASE_SKIPS).resolve())
+    env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"] = str(record.resolve())
     subprocess.run(
         [str(conformance.resolve()), "--test-threads", "1", "--show-output"],
         cwd=ROOT,
