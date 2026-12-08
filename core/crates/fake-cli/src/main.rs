@@ -1,0 +1,669 @@
+//! Scripted stand-in for the `codex` and `claude` CLIs.
+//!
+//! Usage: `fake-cli <scenario.json> [provider arguments...]`
+//!
+//! The scenario path is a fixed launcher argument, because the library passes
+//! only an allowlisted environment to provider processes. The fake classifies
+//! each invocation from the provider arguments, answers it from the scenario
+//! and appends what it observed to a JSON-lines file next to the scenario.
+//! The scenario format is `protocol/schema/fake-cli-scenario.schema.json`.
+
+use serde_json::{Map, Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Exit code for a failed scenario assertion. Observations name the cause.
+const ASSERTION_EXIT: i32 = 99;
+/// Exit code when the scenario has no answer for this invocation.
+const UNCONFIGURED_EXIT: i32 = 3;
+const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
+const DEFAULT_OBSERVATIONS: &str = "observations.jsonl";
+const DEFAULT_WAIT_MS: u64 = 10_000;
+
+type Outcome = Result<i32, String>;
+
+fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if args.first().map(String::as_str) == Some(GRANDCHILD_FLAG) {
+        process::exit(grandchild(&args[1..]));
+    }
+    let Some(scenario_path) = args.first() else {
+        eprintln!("fake-cli: usage: fake-cli <scenario.json> [provider arguments...]");
+        process::exit(2);
+    };
+    let scenario_path = absolute(Path::new(scenario_path));
+    let scenario = match load_scenario(&scenario_path) {
+        Ok(scenario) => scenario,
+        Err(message) => {
+            eprintln!("fake-cli: {message}");
+            process::exit(2);
+        }
+    };
+    let base = scenario_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let cli_args = &args[1..];
+    let kind = classify(cli_args);
+    let observe = scenario
+        .get("observe")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_OBSERVATIONS);
+    let observer = Observer {
+        path: base.join(observe),
+        kind,
+    };
+    observer.record(json!({
+        "argv": cli_args,
+        "cwd": std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).ok(),
+        "ppid": parent_pid(),
+        "env": std::env::vars_os()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), Value::String(value.to_string_lossy().into_owned())))
+            .collect::<Map<String, Value>>(),
+    }));
+    let context = Context {
+        base,
+        observer: Some(&observer),
+    };
+    let outcome = match kind {
+        "version" => version(&scenario),
+        "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
+            codex_account(&context, &scenario, cli_args)
+        }
+        "account" => claude_account(&context, &scenario, cli_args),
+        "usage" => claude_usage(&context, &scenario, cli_args),
+        _ => run(&context, &scenario, cli_args),
+    };
+    match outcome {
+        Ok(code) => process::exit(code),
+        Err(message) => {
+            observer.record(json!({ "assertion_failed": message }));
+            eprintln!("fake-cli: assertion failed: {message}");
+            process::exit(ASSERTION_EXIT);
+        }
+    }
+}
+
+/// Where relative scenario paths resolve, and where observations go.
+struct Context<'a> {
+    base: PathBuf,
+    observer: Option<&'a Observer>,
+}
+
+impl Context<'_> {
+    fn path(&self, value: &str) -> PathBuf {
+        self.base.join(value)
+    }
+
+    fn record(&self, entry: Value) {
+        if let Some(observer) = self.observer {
+            observer.record(entry);
+        }
+    }
+}
+
+/// Appends one JSON object per line, tagged with the invocation kind and PID.
+struct Observer {
+    path: PathBuf,
+    kind: &'static str,
+}
+
+impl Observer {
+    fn record(&self, entry: Value) {
+        let mut entry = match entry {
+            Value::Object(map) => map,
+            other => Map::from_iter([("value".to_owned(), other)]),
+        };
+        entry.insert("kind".to_owned(), json!(self.kind));
+        entry.insert("pid".to_owned(), json!(process::id()));
+        let mut line = Value::Object(entry).to_string();
+        line.push('\n');
+        // One write per line keeps entries whole when processes append concurrently.
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn load_scenario(path: &Path) -> Result<Value, String> {
+    let text =
+        fs::read_to_string(path).map_err(|error| format!("cannot read scenario: {error}"))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|error| format!("invalid scenario JSON: {error}"))?;
+    if !value.is_object() {
+        return Err("the scenario must be a JSON object".to_owned());
+    }
+    Ok(value)
+}
+
+/// Name the invocation the way the library issues it.
+fn classify(args: &[String]) -> &'static str {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args == ["--version"] {
+        "version"
+    } else if args.first() == Some(&"app-server") || args.ends_with(&["auth", "status", "--json"]) {
+        "account"
+    } else if args
+        .windows(2)
+        .any(|pair| pair == ["--input-format", "stream-json"])
+    {
+        "usage"
+    } else {
+        "run"
+    }
+}
+
+#[cfg(unix)]
+fn parent_pid() -> Value {
+    json!(std::os::unix::process::parent_id())
+}
+
+#[cfg(not(unix))]
+fn parent_pid() -> Value {
+    Value::Null
+}
+
+fn version(scenario: &Value) -> Outcome {
+    match scenario.get("version").and_then(Value::as_str) {
+        Some(text) => {
+            write_bytes(&mut io::stdout(), format!("{text}\n").as_bytes(), None);
+            Ok(0)
+        }
+        None => {
+            eprintln!("fake-cli: no version configured");
+            Ok(UNCONFIGURED_EXIT)
+        }
+    }
+}
+
+fn section<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {
+    scenario.get(name).and_then(Value::as_object)
+}
+
+/// Answer the Codex App Server `account/read` probe and the optional rate limit read.
+fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let Some(account) = section(scenario, "account") else {
+        eprintln!("fake-cli: no account configured");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    check_argv(account.get("expect_argv"), args)?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout();
+
+    let initialize = read_message(&mut input)?;
+    expect_field(&initialize, "method", &json!("initialize"))?;
+    write_json(
+        &mut output,
+        &json!({ "id": initialize["id"], "result": {} }),
+    );
+    let initialized = read_message(&mut input)?;
+    expect_equal(
+        "initialized notification",
+        &initialized,
+        &json!({ "method": "initialized" }),
+    )?;
+    let read = read_message(&mut input)?;
+    expect_field(&read, "method", &json!("account/read"))?;
+    expect_field(&read, "params", &json!({ "refreshToken": false }))?;
+    answer_account(
+        &mut output,
+        account,
+        |result| json!({ "id": read["id"], "result": result }),
+    );
+
+    if let Some(request) = read_optional_message(&mut input)? {
+        expect_field(&request, "method", &json!("account/rateLimits/read"))?;
+        context.record(json!({ "usage_requested": true }));
+        let response = match section(scenario, "usage").and_then(|usage| usage.get("result")) {
+            Some(result) => json!({ "id": request["id"], "result": result }),
+            None => json!({ "id": request["id"], "error": { "message": usage_error(scenario) } }),
+        };
+        write_json(&mut output, &response);
+        expect_eof(&mut input)?;
+    }
+    context.record(json!({ "control_eof": true }));
+    Ok(exit_code(account, 0))
+}
+
+/// Answer `claude auth status --json`.
+fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let Some(account) = section(scenario, "account") else {
+        eprintln!("fake-cli: no account configured");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    check_argv(account.get("expect_argv"), args)?;
+    let stdin = read_stdin(context)?;
+    if !stdin.is_empty() {
+        return Err("the account status probe received stdin".to_owned());
+    }
+    let mut output = io::stdout();
+    answer_account(&mut output, account, |result| {
+        // Pretty output checks that the reader accepts a multi-line document.
+        Value::String(serde_json::to_string_pretty(&result).unwrap_or_default())
+    });
+    let signed_out = account
+        .get("result")
+        .and_then(|result| result.get("loggedIn"))
+        == Some(&Value::Bool(false));
+    Ok(exit_code(account, i32::from(signed_out)))
+}
+
+/// Answer the Claude `initialize` and `get_usage` control requests.
+fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let usage = section(scenario, "usage");
+    if let Some(usage) = usage {
+        check_argv(usage.get("expect_argv"), args)?;
+    }
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout();
+    let initialize = read_message(&mut input)?;
+    expect_field(&initialize, "type", &json!("control_request"))?;
+    expect_field(&initialize, "request", &json!({ "subtype": "initialize" }))?;
+    write_json(
+        &mut output,
+        &json!({ "type": "control_response", "response": {
+            "request_id": initialize["request_id"], "subtype": "success", "response": {},
+        }}),
+    );
+    let request = read_message(&mut input)?;
+    expect_field(&request, "type", &json!("control_request"))?;
+    expect_field(
+        &request,
+        "request",
+        &json!({ "subtype": "get_usage", "skip_behaviors": true }),
+    )?;
+    context.record(json!({ "usage_requested": true }));
+    let response = match usage.and_then(|usage| usage.get("result")) {
+        Some(result) => json!({
+            "request_id": request["request_id"], "subtype": "success", "response": result,
+        }),
+        None => json!({
+            "request_id": request["request_id"], "subtype": "error", "error": usage_error(scenario),
+        }),
+    };
+    write_json(
+        &mut output,
+        &json!({ "type": "control_response", "response": response }),
+    );
+    expect_eof(&mut input)?;
+    context.record(json!({ "control_eof": true }));
+    Ok(usage.map_or(0, |usage| exit_code(usage, 0)))
+}
+
+fn usage_error(scenario: &Value) -> String {
+    section(scenario, "usage")
+        .and_then(|usage| usage.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or("usage unavailable")
+        .to_owned()
+}
+
+/// Write `raw` verbatim, or the wrapped `result`, as one stdout line.
+fn answer_account(
+    output: &mut impl Write,
+    account: &Map<String, Value>,
+    wrap: impl FnOnce(Value) -> Value,
+) {
+    let line = match account.get("raw").and_then(Value::as_str) {
+        Some(raw) => raw.to_owned(),
+        None => match wrap(account.get("result").cloned().unwrap_or(Value::Null)) {
+            Value::String(text) => text,
+            message => message.to_string(),
+        },
+    };
+    write_bytes(output, format!("{line}\n").as_bytes(), None);
+}
+
+fn exit_code(section: &Map<String, Value>, default: i32) -> i32 {
+    section
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .map_or(default, |code| code as i32)
+}
+
+fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let Some(run) = section(scenario, "run") else {
+        eprintln!("fake-cli: no run configured");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    check_argv(run.get("expect_argv"), args)?;
+    let steps = run
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    run_steps(context, &steps)
+}
+
+/// Run a grandchild started by a `spawn` step: `--fake-cli-grandchild <base> <steps>`.
+fn grandchild(args: &[String]) -> i32 {
+    let (Some(base), Some(steps)) = (args.first(), args.get(1)) else {
+        return 2;
+    };
+    let Ok(Value::Array(steps)) = serde_json::from_str(steps) else {
+        return 2;
+    };
+    let context = Context {
+        base: PathBuf::from(base),
+        observer: None,
+    };
+    run_steps(&context, &steps).unwrap_or(ASSERTION_EXIT)
+}
+
+fn run_steps(context: &Context, steps: &[Value]) -> Outcome {
+    for step in steps {
+        let step = step.as_object().ok_or("each step must be an object")?;
+        if let Some(code) = run_step(context, step)? {
+            return Ok(code);
+        }
+    }
+    Ok(0)
+}
+
+/// Perform one step. `Some(code)` ends the process with that code.
+fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>, String> {
+    let repeat = step.get("repeat").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let chunk = step
+        .get("chunk_bytes")
+        .and_then(Value::as_u64)
+        .map(|size| size.max(1) as usize);
+    if let Some(value) = step.get("emit") {
+        let mut line = expand(value).to_string();
+        line.push('\n');
+        let mut output = io::stdout();
+        for _ in 0..repeat {
+            if !write_bytes(&mut output, line.as_bytes(), chunk) {
+                break;
+            }
+        }
+    } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
+        write_bytes(&mut io::stdout(), text.repeat(repeat).as_bytes(), chunk);
+    } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
+        write_bytes(&mut io::stderr(), text.repeat(repeat).as_bytes(), chunk);
+    } else if let Some(expectation) = step.get("read_stdin") {
+        let stdin = read_stdin(context)?;
+        if let Some(expected) = expectation.get("expect").and_then(Value::as_str)
+            && stdin != expected
+        {
+            return Err(format!("stdin was {stdin:?}, expected {expected:?}"));
+        }
+        if let Some(prefix) = expectation.get("expect_prefix").and_then(Value::as_str)
+            && !stdin.starts_with(prefix)
+        {
+            return Err(format!("stdin does not start with {prefix:?}"));
+        }
+    } else if let Some(millis) = step.get("sleep_ms").and_then(Value::as_u64) {
+        thread::sleep(Duration::from_millis(millis));
+    } else if step.contains_key("ignore_sigterm") {
+        ignore_sigterm();
+    } else if step.contains_key("close_stdio") {
+        close_stdio();
+    } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
+        hold_lock(&context.path(path))?;
+    } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
+        File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
+    } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
+        let limit = step
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_WAIT_MS);
+        wait_for_file(&context.path(path), Duration::from_millis(limit))?;
+    } else if let Some(spawn) = step.get("spawn") {
+        let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
+        spawn_grandchild(&context.base, &steps)?;
+    } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
+        return Ok(Some(code as i32));
+    } else {
+        return Err(format!("unknown step {}", Value::Object(step.clone())));
+    }
+    Ok(None)
+}
+
+/// Replace `{"$repeat": text, "count": n}` objects with the repeated text.
+fn expand(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            if map.len() == 2
+                && let (Some(text), Some(count)) = (
+                    map.get("$repeat").and_then(Value::as_str),
+                    map.get("count").and_then(Value::as_u64),
+                )
+            {
+                return Value::String(text.repeat(count as usize));
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(key, item)| (key.clone(), expand(item)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(expand).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Write and flush, optionally in chunks. Returns false once the reader is gone.
+fn write_bytes(output: &mut impl Write, data: &[u8], chunk: Option<usize>) -> bool {
+    let size = chunk.unwrap_or(data.len().max(1));
+    for part in data.chunks(size) {
+        if output
+            .write_all(part)
+            .and_then(|()| output.flush())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_json(output: &mut impl Write, value: &Value) {
+    write_bytes(output, format!("{value}\n").as_bytes(), None);
+}
+
+fn read_stdin(context: &Context) -> Result<String, String> {
+    let mut data = Vec::new();
+    io::stdin()
+        .lock()
+        .read_to_end(&mut data)
+        .map_err(|error| format!("reading stdin failed: {error}"))?;
+    let text = String::from_utf8(data).map_err(|_| "stdin was not valid UTF-8".to_owned())?;
+    context.record(json!({ "stdin": text }));
+    Ok(text)
+}
+
+fn read_optional_message(input: &mut impl BufRead) -> Result<Option<Value>, String> {
+    let mut line = String::new();
+    let size = input
+        .read_line(&mut line)
+        .map_err(|error| format!("reading stdin failed: {error}"))?;
+    if size == 0 {
+        return Ok(None);
+    }
+    serde_json::from_str(&line)
+        .map(Some)
+        .map_err(|error| format!("stdin line is not JSON: {error}"))
+}
+
+fn read_message(input: &mut impl BufRead) -> Result<Value, String> {
+    read_optional_message(input)?
+        .ok_or_else(|| "stdin closed before an expected message".to_owned())
+}
+
+fn expect_eof(input: &mut impl Read) -> Result<(), String> {
+    let mut rest = Vec::new();
+    input
+        .read_to_end(&mut rest)
+        .map_err(|error| format!("reading stdin failed: {error}"))?;
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err("stdin carried data after the last expected message".to_owned())
+    }
+}
+
+fn expect_field(message: &Value, field: &str, expected: &Value) -> Result<(), String> {
+    expect_equal(field, message.get(field).unwrap_or(&Value::Null), expected)
+}
+
+fn expect_equal(what: &str, actual: &Value, expected: &Value) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("{what} was {actual}, expected {expected}"))
+    }
+}
+
+/// Check received arguments against an `expect_argv` object.
+fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let strings = |key: &str| -> Vec<&str> {
+        spec.get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if spec.get("equals").is_some() && args != strings("equals") {
+        return Err(format!("argv {args:?} differs from the expected list"));
+    }
+    if !args.starts_with(&strings("prefix")) {
+        return Err(format!("argv {args:?} lacks the expected prefix"));
+    }
+    if !args.ends_with(&strings("suffix")) {
+        return Err(format!("argv {args:?} lacks the expected suffix"));
+    }
+    for item in strings("contains") {
+        if !args.contains(&item) {
+            return Err(format!("argv lacks {item:?}"));
+        }
+    }
+    for item in strings("absent") {
+        if args.contains(&item) {
+            return Err(format!("argv contains {item:?}"));
+        }
+    }
+    for item in strings("contains_substring") {
+        if !args.iter().any(|arg| arg.contains(item)) {
+            return Err(format!("no argument contains {item:?}"));
+        }
+    }
+    for item in strings("absent_substring") {
+        if args.iter().any(|arg| arg.contains(item)) {
+            return Err(format!("an argument contains {item:?}"));
+        }
+    }
+    if let Some(options) = spec.get("options").and_then(Value::as_object) {
+        for (flag, expected) in options {
+            let actual = args
+                .iter()
+                .position(|arg| arg == flag)
+                .and_then(|index| args.get(index + 1));
+            if actual.copied() != expected.as_str() {
+                return Err(format!("option {flag} was {actual:?}, expected {expected}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hold_lock(path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("open lock {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("lock {}: {error}", path.display()))?;
+    // The lock must last as long as this process, so its handle is never closed.
+    std::mem::forget(file);
+    Ok(())
+}
+
+fn wait_for_file(path: &Path, limit: Duration) -> Result<(), String> {
+    let started = Instant::now();
+    while !path.exists() {
+        if started.elapsed() > limit {
+            return Err(format!("{} did not appear", path.display()));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Start a copy of this binary that shares stdout and stderr, as a CLI's helper would.
+fn spawn_grandchild(base: &Path, steps: &Value) -> Result<(), String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("locate fake-cli: {error}"))?;
+    Command::new(executable)
+        .arg(GRANDCHILD_FLAG)
+        .arg(base)
+        .arg(steps.to_string())
+        .stdin(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("spawn grandchild: {error}"))
+}
+
+#[cfg(unix)]
+fn ignore_sigterm() {
+    // Declared here to avoid a libc dependency. SIGTERM is 15 on Linux and macOS.
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGTERM: i32 = 15;
+    const SIG_IGN: usize = 1;
+    // SAFETY: installs the predefined ignore disposition; no Rust handler runs.
+    unsafe {
+        signal(SIGTERM, SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn ignore_sigterm() {
+    // Windows ends job members without a signal, so there is nothing to ignore.
+}
+
+#[cfg(unix)]
+fn close_stdio() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    for fd in 0..3 {
+        // SAFETY: the standard descriptors are open and nothing else owns them.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+}
+
+#[cfg(windows)]
+fn close_stdio() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        if !handle.is_null() {
+            // SAFETY: the standard handles are open and nothing else closes them.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        }
+    }
+}
