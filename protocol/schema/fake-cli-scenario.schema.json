@@ -36,6 +36,10 @@
           "description": "A literal stdout line to return instead of a JSON result.",
           "type": "string"
         },
+        "before": {
+          "description": "Steps to run before the probe reads stdin, such as starting a helper that shares the output pipes.",
+          "$ref": "#/$defs/steps"
+        },
         "exit_code": {
           "description": "Defaults to 0, or to 1 for a Claude result with loggedIn false.",
           "type": "integer"
@@ -284,6 +288,73 @@
           ],
           "properties": {
             "hold_lock": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "description": "Record whether this process has the given file descriptor open (POSIX only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "record_descriptor"
+          ],
+          "properties": {
+            "record_descriptor": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "description": "Start a new session, leaving the process group (POSIX only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "setsid"
+          ],
+          "properties": {
+            "setsid": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "End the main thread while another thread keeps the process alive (Linux only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "exit_main_thread"
+          ],
+          "properties": {
+            "exit_main_thread": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Make this process non-dumpable, which hides it under hidepid (Linux only).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "non_dumpable"
+          ],
+          "properties": {
+            "non_dumpable": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Write this process's PID to the given file.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "write_pid"
+          ],
+          "properties": {
+            "write_pid": {
               "type": "string",
               "minLength": 1
             }

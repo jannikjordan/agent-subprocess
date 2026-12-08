@@ -152,8 +152,9 @@ macOS can outlive it. Version 0.3 has the same exposure when its Python
 host is killed. Closing it would need a supervisor process that outlives
 the core with its own crash exposure, which is not worth the complexity
 now. The provider guide records the residual, and a later phase can add a
-supervisor if a consuming project needs it. A CLI that starts its own
-session escapes this model, as it does today.
+supervisor if a consuming project needs it. On Linux the core is a child
+subreaper, so a CLI descendant that starts its own session is still the
+core's to kill and reap; on macOS it escapes this model, as it does today.
 
 **Windows.** The core creates a non-inheritable Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns it at process creation

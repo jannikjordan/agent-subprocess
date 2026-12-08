@@ -37,7 +37,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Core tests
         working-directory: core
-        run: cargo test --locked
+        run: cargo test --locked -- --show-output
       - run: python -m venv .venv
       - name: Select the Windows venv
         if: runner.os == 'Windows'

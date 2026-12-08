@@ -51,7 +51,7 @@ the core exchange JSON lines over the core's stdin and stdout:
 | SDK | After a valid `finished` | Ignored. The result is already settled. |
 | Core | The operation frame, attributable | A `run` frame with a valid `run_id` and `provider`, or any `list_providers` frame: the core writes a failed `finished` with `invalid_request` and starts no provider. For an inventory both entries carry `invalid_request`. |
 | Core | The operation frame, not attributable | The core writes nothing more and exits with status 2. The SDK sees a core that exits without `finished` and reports `core_error`. |
-| Core | After the operation frame, before `finished` | Not a cancellation. The core stops every provider process it started, waits for cleanup, and writes a failed `finished` with `invalid_request` (for an inventory, on both entries). |
+| Core | After the operation frame, before `finished` | Not a cancellation. The core stops every provider process it started, waits for cleanup, and writes a failed `finished` with `invalid_request` (for an inventory, on both entries). This also holds while the core is still cleaning up after a `cancel`. |
 | Core | After `finished` | Ignored. The core is exiting. |
 
 An SDK that follows this page never sends an invalid frame, so the core
@@ -196,8 +196,9 @@ The SDK turns frames into the public session contract:
   `cancel` frames, and any frame after `finished`, have no effect. The
   core reads stdin and writes stdout on separate tasks, so cancellation,
   deadlines and cleanup never wait on a stalled stdout reader.
-- Stdin EOF also covers a dead SDK host: the core stops every provider
-  process it owns and exits.
+- Stdin EOF also covers a dead SDK host: the core requests termination
+  of every provider process it owns at once, and exits once that cleanup
+  is confirmed.
 
 ## Watchdog
 
@@ -312,8 +313,11 @@ each invocation:
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
-stdio, hold a file lock, wait for a file and spawn a grandchild that shares
-the output pipes. `expect_argv` checks the received arguments. The fake
+stdio, hold a file lock, write its PID to a file, start a new session, end its main thread while
+another thread runs (Linux), wait for a file, record whether a file descriptor
+is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
+answer, for example to start such a helper during a probe.
+`expect_argv` checks the received arguments. The fake
 appends what it observed (arguments, working directory, parent PID, stdin,
 probe progress and failed assertions) to its observations file. It records
 only the environment variables the scenario lists in `record_env`, and a

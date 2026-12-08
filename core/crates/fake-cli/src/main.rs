@@ -15,7 +15,7 @@
 //! `protocol/schema/fake-cli-scenario.schema.json`.
 
 use serde_json::{Map, Value, json};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -255,6 +255,9 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(account.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, account)? {
+        return Ok(code);
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout();
 
@@ -300,6 +303,9 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(account.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, account)? {
+        return Ok(code);
+    }
     let stdin = read_stdin(context)?;
     if !stdin.is_empty() {
         return Err("the account status probe received stdin".to_owned());
@@ -356,6 +362,22 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
     expect_eof(&mut input)?;
     context.record(json!({ "control_eof": true }));
     Ok(usage.map_or(0, |usage| exit_code(usage, 0)))
+}
+
+/// Run the section's `before` steps. `Some(code)` ends the process.
+fn run_before(context: &Context, section: &Map<String, Value>) -> Result<Option<i32>, String> {
+    for step in section
+        .get("before")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let step = step.as_object().ok_or("each step must be an object")?;
+        if let Some(code) = run_step(context, step)? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 fn usage_error(scenario: &Value) -> String {
@@ -471,8 +493,22 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {
         close_stdio();
+    } else if step.contains_key("setsid") {
+        start_session()?;
+    } else if step.contains_key("exit_main_thread") {
+        exit_main_thread()?;
+    } else if step.contains_key("non_dumpable") {
+        non_dumpable()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
         hold_lock(&context.path(path))?;
+    } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
+        context.record(json!({
+            "descriptor": descriptor,
+            "open": descriptor_open(descriptor),
+        }));
+    } else if let Some(path) = step.get("write_pid").and_then(Value::as_str) {
+        fs::write(context.path(path), process::id().to_string())
+            .map_err(|error| format!("write_pid {path}: {error}"))?;
     } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
         File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
     } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
@@ -490,6 +526,13 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+/// True when this process has file descriptor `descriptor` open. POSIX only;
+/// Windows reports false.
+fn descriptor_open(descriptor: u64) -> bool {
+    // Linux links /dev/fd to /proc/self/fd; macOS serves it from fdesc.
+    cfg!(unix) && fs::symlink_metadata(format!("/dev/fd/{descriptor}")).is_ok()
 }
 
 /// Repeat text after checking the result size, so nothing large is allocated first.
@@ -729,6 +772,76 @@ fn ignore_sigterm() {
     unsafe {
         signal(SIGTERM, SIG_IGN);
     }
+}
+
+/// Start a new session, which also leaves the provider's process group.
+#[cfg(unix)]
+fn start_session() -> Result<(), String> {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: setsid only changes this process's session and group.
+    if unsafe { setsid() } < 0 {
+        return Err(format!("setsid: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start_session() -> Result<(), String> {
+    Err("setsid is POSIX only".to_owned())
+}
+
+/// End only the main thread while another thread keeps the process alive,
+/// so the process shows as a zombie leader with a live thread. Linux only.
+///
+/// The raw `exit` system call ends the calling thread without unwinding,
+/// so no Rust frame is skipped; the process's descriptors and locks stay.
+#[cfg(target_os = "linux")]
+fn exit_main_thread() -> Result<(), String> {
+    unsafe extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_EXIT: i64 = 60;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_EXIT: i64 = 93;
+    thread::spawn(|| {
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    });
+    // SAFETY: ends this thread only; nothing on its stack is used again.
+    unsafe {
+        syscall(SYS_EXIT, 0i64);
+    }
+    Err("the main thread did not exit".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exit_main_thread() -> Result<(), String> {
+    Err("exit_main_thread is Linux only".to_owned())
+}
+
+/// Make this process non-dumpable, which hides it under `hidepid` and
+/// denies its `/proc` files to its own user.
+#[cfg(target_os = "linux")]
+fn non_dumpable() -> Result<(), String> {
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_DUMPABLE: i32 = 4;
+    // SAFETY: prctl with an integer flag changes only this process.
+    if unsafe { prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("prctl failed: {}", io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_dumpable() -> Result<(), String> {
+    Err("non_dumpable is Linux only".to_owned())
 }
 
 #[cfg(not(unix))]

@@ -53,6 +53,21 @@ and synthetic account responses. Review the three `Release checks` results
 before approving a release PR. Signed-in provider checks run on an
 authorized local host.
 
+Run the core tests from `core/` with `cargo test --locked`. They build the
+core and the fake CLI and cover:
+
+- the unit tests;
+- every conformance case in `protocol/conformance`, run through a Rust
+  harness that acts as a minimal SDK;
+- the fault tests in `core/crates/core/tests/faults.rs`, which also cover
+  handshake and frame cap cases.
+
+Set `CONFORMANCE_FILTER` to a substring of a case name to run a subset, and
+`AGENT_SUBPROCESS_FAKE_CLI` to reuse a fake CLI you built. The tests steer
+the core through `AGENT_SUBPROCESS_CORE_TEST_*` variables (see
+`core/crates/core/src/hooks.rs`). Only debug builds read them, so a release
+core ignores them.
+
 Release automation tests use synthetic GitHub responses. After an approved
 version bump reaches `main`, open the **Publish source release** run. Verify
 the tag points to the merged commit and the notes match `CHANGELOG.md`.

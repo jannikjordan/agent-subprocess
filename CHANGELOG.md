@@ -13,6 +13,11 @@
   the fake CLI, built with cargo or named by `AGENT_SUBPROCESS_FAKE_CLI`,
   and are skipped without it. Release checks now run the core tests and
   the conformance cases on pull requests into `dev` and `main`.
+- Add the `agent-subprocess-core` binary in `core/crates/core`. It speaks
+  protocol version 1 and matches the Python package's adapters, discovery,
+  subscription checks and process cleanup. No SDK uses it yet. Its tests
+  run the conformance cases and fault tests on Linux, macOS and Windows.
+  The fake CLI can run `before` steps in account probes.
 
 ### Fixed
 
