@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Claude using an unapproved tool after a valid init fails the run without exposing the tool input.",
+  "description": "Claude using an unapproved tool after a valid init fails the run without exposing the tool input. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "claude",
@@ -97,6 +97,9 @@
                 "internal": 42
               }
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

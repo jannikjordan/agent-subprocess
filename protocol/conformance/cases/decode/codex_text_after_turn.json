@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Assistant text after the terminal event fails the run.",
+  "description": "Assistant text after the terminal event fails the run. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "codex",
@@ -38,6 +38,9 @@
                 "text": "Late."
               }
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

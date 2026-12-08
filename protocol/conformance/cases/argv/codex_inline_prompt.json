@@ -17,6 +17,12 @@
   },
   "fake": {
     "codex": {
+      "record_env": [
+        "FAKE_APP_PRIVATE_VAR",
+        "DO_NOT_TRACK",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
+      ],
       "version": "codex-cli 0.171.0",
       "account": {
         "result": {

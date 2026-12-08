@@ -4,7 +4,13 @@
   "title": "event",
   "description": "Core to SDK. One live update from a run. The SDK assigns public sequence numbers.",
   "type": "object",
-  "required": ["type", "run_id", "provider", "sequence", "kind"],
+  "required": [
+    "type",
+    "run_id",
+    "provider",
+    "sequence",
+    "kind"
+  ],
   "properties": {
     "type": {
       "const": "event"
@@ -27,7 +33,19 @@
       "$ref": "common.schema.json#/$defs/optional_string"
     },
     "activity": {
-      "$ref": "common.schema.json#/$defs/optional_string"
+      "description": "Names the work status. Never stream_truncated, which only the SDK emits.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "$ref": "common.schema.json#/$defs/sdk_activity"
+          }
+        }
+      ]
     }
   },
   "allOf": [
@@ -35,12 +53,17 @@
       "if": {
         "properties": {
           "kind": {
-            "enum": ["answer_delta", "answer_snapshot"]
+            "enum": [
+              "answer_delta",
+              "answer_snapshot"
+            ]
           }
         }
       },
       "then": {
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "properties": {
           "text": {
             "type": "string"
@@ -57,7 +80,9 @@
         }
       },
       "then": {
-        "required": ["activity"],
+        "required": [
+          "activity"
+        ],
         "properties": {
           "activity": {
             "type": "string",

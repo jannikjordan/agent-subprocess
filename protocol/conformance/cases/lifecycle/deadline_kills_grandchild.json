@@ -30,6 +30,9 @@
             "ignore_sigterm": true
           },
           {
+            "hold_lock": "leader.lock"
+          },
+          {
             "spawn": {
               "steps": [
                 {
@@ -71,6 +74,7 @@
       "text": null
     },
     "released_locks": [
+      "leader.lock",
       "grandchild.lock"
     ]
   }

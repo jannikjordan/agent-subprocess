@@ -38,16 +38,24 @@ the core exchange JSON lines over the core's stdin and stdout:
   | SDK to core | 8 MiB | A 1 MiB prompt after worst-case JSON escaping |
   | Core to SDK | 32 MiB | A 4 MiB answer snapshot after worst-case JSON escaping |
 
-- The SDK treats an oversized frame, an unterminated final line, invalid
-  UTF-8, invalid JSON, or a frame that does not match its schema as a
-  `core_error`, then cleans up as for a core that exits without `finished`.
-- The core treats a bad operation message as an invalid request. If the
-  frame parses and names a `run_id` and `provider` (for `run`), or is a
-  `list_providers` frame, the core answers with a failed `finished` that
-  carries `invalid_request`. Otherwise it exits with status 2 and writes
-  nothing more, which the SDK reports as `core_error`. After the operation
-  message, the core treats any oversized, malformed or unknown frame as a
-  `cancel`.
+- A frame is invalid when it is over the cap, the final line is
+  unterminated, it is not UTF-8 or not a JSON object, its `type` is unknown
+  or out of order, or it does not match its schema.
+
+### Frame errors
+
+| Reader | When | Outcome |
+| --- | --- | --- |
+| SDK | Before a valid `hello` | `core_error`. No provider has started, so the SDK kills the core on every platform. |
+| SDK | After `hello`, before a valid `finished` | The SDK stops reading frames and closes the core's stdin, which requests cancellation and cleanup. It settles as described under [watchdog](#watchdog): `cancelled` if the caller had cancelled, `timed_out` if the deadline had passed, otherwise `failed` with `core_error`. |
+| SDK | After a valid `finished` | Ignored. The result is already settled. |
+| Core | The operation frame, attributable | A `run` frame with a valid `run_id` and `provider`, or any `list_providers` frame: the core writes a failed `finished` with `invalid_request` and starts no provider. For an inventory both entries carry `invalid_request`. |
+| Core | The operation frame, not attributable | The core writes nothing more and exits with status 2. The SDK sees a core that exits without `finished` and reports `core_error`. |
+| Core | After the operation frame, before `finished` | Not a cancellation. The core stops every provider process it started, waits for cleanup, and writes a failed `finished` with `invalid_request` (for an inventory, on both entries). |
+| Core | After `finished` | Ignored. The core is exiting. |
+
+An SDK that follows this page never sends an invalid frame, so the core
+rows guard against SDK defects and protect the provider processes.
 
 ## Versioning
 
@@ -171,7 +179,8 @@ The SDK turns frames into the public session contract:
   most 256 frames. When it is full, the core drops further `activity` and
   `answer_delta` frames, keeps the latest `answer_snapshot` and a reserved
   slot for `finished`, and sets `truncated: true` on `finished`. It never
-  reports truncation as an event.
+  reports truncation as an event: `stream_truncated` is reserved for the
+  SDK, and the event schema rejects it from the core.
 - If either side truncated, the SDK emits exactly one `activity` event with
   `stream_truncated` immediately before `finished`. The result stays
   authoritative.
@@ -192,21 +201,33 @@ The SDK turns frames into the public session contract:
 
 ## Watchdog
 
-A core that has not written `finished` 30 seconds after the deadline or
-after the SDK requested cancellation is a core defect.
+The watchdog is defined by what the SDK can observe: frames it has read
+and validated, and the core process exiting. It cannot observe when the
+core writes a frame.
 
-- Watchdog expiry takes precedence over every other outcome. The SDK
-  reports one `failed` result with `core_error` and closes the core's
-  stdin. The synthetic result is final: a later `finished` frame is
-  discarded.
+- The SDK starts one 30 second watchdog at the first of: the deadline
+  passing, the SDK writing `cancel`, or the SDK closing the core's stdin
+  (for caller cancellation or after a [frame error](#frame-errors)).
+- The operation settles at the first of these observations:
+  1. The SDK reads and validates `finished` before the watchdog expires.
+     That frame is the result.
+  2. The core exits, or its stdout ends or carries an invalid frame,
+     without a validated `finished`. The SDK closes the core's stdin if it
+     is still open and waits until the core has exited or the watchdog
+     expires. If the core exits first, the SDK synthesizes the result:
+     `cancelled` when the caller cancelled, `timed_out` when the deadline
+     had passed, otherwise `failed` with `core_error`.
+  3. The watchdog expires. This takes precedence over every other outcome:
+     the result is `failed` with `core_error`, and the SDK closes the
+     core's stdin.
+- A settled result is final. A `finished` frame read after the watchdog
+  expired, or after a frame error, is discarded.
 - On POSIX the SDK never kills a live core, so the core stays the owner of
   provider cleanup until it exits on its own. On Windows the SDK kills the
-  core, and the core's job object ends the provider tree.
-- If the core exits, or its stdout fails, without a valid `finished` before
-  the watchdog expires, the SDK synthesizes the result: `cancelled` when
-  the caller cancelled, `timed_out` when the deadline forced the stop,
-  otherwise `failed` with `core_error`. Partial answer text never turns an
-  interrupted run into a success.
+  core at watchdog expiry, and the core's job object ends the provider
+  tree.
+- Partial answer text never turns an interrupted run into a success, and
+  public sequence numbers stay contiguous.
 - For an inventory, a core failure yields the usual two entries, `codex`
   then `claude`, each with `error.code` `core_error`.
 
@@ -244,7 +265,7 @@ Every SDK and the core must pass them. Areas:
 | `errors` | Error classification, request validation, version and sign-in checks |
 | `inventory` | `list_providers` results, usage normalization and probe behavior |
 | `lifecycle` | Cancellation, deadlines, process cleanup, queue overflow, record and answer caps |
-| `discovery` | CLI search order on a simulated host layout |
+| `discovery` | CLI search order on a simulated host layout, and a run that falls back past unusable and incompatible CLIs without an override |
 
 A case names an `operation`, an optional `setup`, the `request`, an
 optional `control` for how the runner consumes a run, one fake CLI
@@ -263,7 +284,10 @@ exclude its host and reports the skip.
 `core/crates/fake-cli` is a scripted stand-in for both CLIs. A runner writes
 each provider's scenario to a file and passes the fake as an executable
 override with the scenario path as its fixed launcher argument, because the
-provider environment is allowlisted. The fake classifies each invocation:
+provider environment is allowlisted. For discovery without an override, a
+copy of the fake reads the sidecar `<executable>.scenario.json` next to it
+instead, and every argument is a provider argument. The fake classifies
+each invocation:
 
 | Kind | Arguments | Behavior |
 | --- | --- | --- |
@@ -277,18 +301,36 @@ Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
 stdio, hold a file lock, wait for a file and spawn a grandchild that shares
 the output pipes. `expect_argv` checks the received arguments. The fake
-appends what it observed (arguments, working directory, environment, parent
-PID, stdin, probe progress and failed assertions) to its observations file.
-A failed assertion fails the case. The schema is
+appends what it observed (arguments, working directory, parent PID, stdin,
+probe progress and failed assertions) to its observations file. It records
+only the environment variables the scenario lists in `record_env`, and a
+case may only assert variables it declared there. A failed assertion fails
+the case. The schema is
 [`fake-cli-scenario.schema.json`](../protocol/schema/fake-cli-scenario.schema.json).
+
+The fake bounds its work so a mistaken scenario fails instead of
+exhausting memory: scenarios up to 4 MiB, stdin records up to 2 MiB,
+control messages up to 1 MiB, one generated string or raw write up to
+16 MiB, 64 MiB of expanded text per emitted record and 100,000 repeated
+records per step. It checks a size before allocating. A step over a limit
+is a failed assertion.
 
 ### Runners
 
+- Each case runs in a fresh temporary directory that only the current user
+  can open. Scenarios and observations live there and are removed after
+  the case.
 - A provider without a scenario gets an override that points to a missing
   absolute path, so no case can reach an installed CLI.
+- `setup.path_executables` runs a provider without an override. Each entry
+  becomes a directory on `PATH`, in order, holding an unusable file or a
+  copy of the fake with a sidecar scenario. The other discovery roots
+  (home, install and package manager directories) point into the case
+  directory. `expect.observed_path` checks what each entry saw.
 - `released_locks` name files a fake process locked. The runner checks
-  that no process holds them after the operation, which proves cleanup of
-  descendants.
+  them once, when it receives the terminal result, with no grace period.
+  This proves that the leader and its descendants are gone before the
+  result settles.
 - Discovery cases describe files, environment and platform. They run
   through a test hook into discovery rather than the wire protocol. The
   Python runner patches the platform the way `tests/test_discovery.py`

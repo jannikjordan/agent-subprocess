@@ -3,13 +3,19 @@
 //! Usage: `fake-cli <scenario.json> [provider arguments...]`
 //!
 //! The scenario path is a fixed launcher argument, because the library passes
-//! only an allowlisted environment to provider processes. The fake classifies
-//! each invocation from the provider arguments, answers it from the scenario
-//! and appends what it observed to a JSON-lines file next to the scenario.
-//! The scenario format is `protocol/schema/fake-cli-scenario.schema.json`.
+//! only an allowlisted environment to provider processes. A copy of the binary
+//! placed for discovery cannot receive launcher arguments, so a sidecar file
+//! named `<executable>.scenario.json` takes precedence when it exists, and
+//! then every argument is a provider argument.
+//!
+//! The fake classifies each invocation from the provider arguments, answers
+//! it from the scenario and appends what it observed to a JSON-lines file next
+//! to the scenario. It records only the environment variables the scenario
+//! names in `record_env`. The scenario format is
+//! `protocol/schema/fake-cli-scenario.schema.json`.
 
 use serde_json::{Map, Value, json};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -23,6 +29,19 @@ const UNCONFIGURED_EXIT: i32 = 3;
 const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
 const DEFAULT_OBSERVATIONS: &str = "observations.jsonl";
 const DEFAULT_WAIT_MS: u64 = 10_000;
+const SIDECAR_SUFFIX: &str = ".scenario.json";
+
+// Limits keep a mistaken scenario from exhausting memory. Each stays well
+// above the deliberate overflow fixtures (1.2 MB records, 4 MiB+ answers).
+const MAX_SCENARIO_BYTES: u64 = 4 * 1024 * 1024;
+/// Prompts are capped at 1 MiB by the library; this leaves room for a bug report.
+const MAX_STDIN_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
+/// Largest single generated string or raw write.
+const MAX_GENERATED_BYTES: usize = 16 * 1024 * 1024;
+/// Total text one `emit` payload may expand to.
+const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REPEAT: u64 = 100_000;
 
 type Outcome = Result<i32, String>;
 
@@ -34,11 +53,16 @@ fn main() {
     if args.first().map(String::as_str) == Some(GRANDCHILD_FLAG) {
         process::exit(grandchild(&args[1..]));
     }
-    let Some(scenario_path) = args.first() else {
-        eprintln!("fake-cli: usage: fake-cli <scenario.json> [provider arguments...]");
-        process::exit(2);
+    let (scenario_path, cli_args) = match sidecar() {
+        Some(path) => (path, &args[..]),
+        None => match args.first() {
+            Some(path) => (absolute(Path::new(path)), &args[1..]),
+            None => {
+                eprintln!("fake-cli: usage: fake-cli <scenario.json> [provider arguments...]");
+                process::exit(2);
+            }
+        },
     };
-    let scenario_path = absolute(Path::new(scenario_path));
     let scenario = match load_scenario(&scenario_path) {
         Ok(scenario) => scenario,
         Err(message) => {
@@ -50,7 +74,6 @@ fn main() {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let cli_args = &args[1..];
     let kind = classify(cli_args);
     let observe = scenario
         .get("observe")
@@ -64,9 +87,7 @@ fn main() {
         "argv": cli_args,
         "cwd": std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).ok(),
         "ppid": parent_pid(),
-        "env": std::env::vars_os()
-            .map(|(key, value)| (key.to_string_lossy().into_owned(), Value::String(value.to_string_lossy().into_owned())))
-            .collect::<Map<String, Value>>(),
+        "env": declared_env(&scenario),
     }));
     let context = Context {
         base,
@@ -140,9 +161,41 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The sidecar scenario of this executable, when one exists.
+fn sidecar() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let mut name = executable.file_name()?.to_os_string();
+    name.push(SIDECAR_SUFFIX);
+    let path = executable.with_file_name(name);
+    path.is_file().then_some(path)
+}
+
+/// Values of the variables the scenario names, null when unset. Nothing else
+/// from the environment is written to disk.
+fn declared_env(scenario: &Value) -> Map<String, Value> {
+    scenario
+        .get("record_env")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| {
+            let value = std::env::var_os(name)
+                .map(|value| Value::String(value.to_string_lossy().into_owned()));
+            (name.to_owned(), value.unwrap_or(Value::Null))
+        })
+        .collect()
+}
+
 fn load_scenario(path: &Path) -> Result<Value, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("cannot read scenario: {error}"))?;
+    let file = File::open(path).map_err(|error| format!("cannot read scenario: {error}"))?;
+    let mut text = String::new();
+    file.take(MAX_SCENARIO_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot read scenario: {error}"))?;
+    if text.len() as u64 > MAX_SCENARIO_BYTES {
+        return Err(format!("the scenario exceeds {MAX_SCENARIO_BYTES} bytes"));
+    }
     let value: Value =
         serde_json::from_str(&text).map_err(|error| format!("invalid scenario JSON: {error}"))?;
     if !value.is_object() {
@@ -377,13 +430,18 @@ fn run_steps(context: &Context, steps: &[Value]) -> Outcome {
 
 /// Perform one step. `Some(code)` ends the process with that code.
 fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>, String> {
-    let repeat = step.get("repeat").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let repeat = step.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+    if step.contains_key("emit") && repeat > MAX_REPEAT {
+        return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} lines"));
+    }
+    let repeat = usize::try_from(repeat).map_err(|_| "repeat is too large")?;
     let chunk = step
         .get("chunk_bytes")
         .and_then(Value::as_u64)
         .map(|size| size.max(1) as usize);
     if let Some(value) = step.get("emit") {
-        let mut line = expand(value).to_string();
+        let mut budget = MAX_EXPANSION_BYTES;
+        let mut line = expand(value, &mut budget)?.to_string();
         line.push('\n');
         let mut output = io::stdout();
         for _ in 0..repeat {
@@ -392,9 +450,9 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
             }
         }
     } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
-        write_bytes(&mut io::stdout(), text.repeat(repeat).as_bytes(), chunk);
+        write_bytes(&mut io::stdout(), repeated(text, repeat)?.as_bytes(), chunk);
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
-        write_bytes(&mut io::stderr(), text.repeat(repeat).as_bytes(), chunk);
+        write_bytes(&mut io::stderr(), repeated(text, repeat)?.as_bytes(), chunk);
     } else if let Some(expectation) = step.get("read_stdin") {
         let stdin = read_stdin(context)?;
         if let Some(expected) = expectation.get("expect").and_then(Value::as_str)
@@ -434,9 +492,20 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
     Ok(None)
 }
 
-/// Replace `{"$repeat": text, "count": n}` objects with the repeated text.
-fn expand(value: &Value) -> Value {
-    match value {
+/// Repeat text after checking the result size, so nothing large is allocated first.
+fn repeated(text: &str, count: usize) -> Result<String, String> {
+    match text.len().checked_mul(count) {
+        Some(size) if size <= MAX_GENERATED_BYTES => Ok(text.repeat(count)),
+        _ => Err(format!(
+            "generated text would exceed {MAX_GENERATED_BYTES} bytes"
+        )),
+    }
+}
+
+/// Replace `{"$repeat": text, "count": n}` objects with the repeated text,
+/// charging each expansion against `budget`.
+fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
+    Ok(match value {
         Value::Object(map) => {
             if map.len() == 2
                 && let (Some(text), Some(count)) = (
@@ -444,17 +513,30 @@ fn expand(value: &Value) -> Value {
                     map.get("count").and_then(Value::as_u64),
                 )
             {
-                return Value::String(text.repeat(count as usize));
+                let count = usize::try_from(count).map_err(|_| "count is too large")?;
+                let size = text.len().saturating_mul(count);
+                if size > *budget {
+                    return Err(format!(
+                        "expansion would exceed {MAX_EXPANSION_BYTES} bytes"
+                    ));
+                }
+                *budget -= size;
+                return repeated(text, count).map(Value::String);
             }
             Value::Object(
                 map.iter()
-                    .map(|(key, item)| (key.clone(), expand(item)))
-                    .collect(),
+                    .map(|(key, item)| Ok((key.clone(), expand(item, budget)?)))
+                    .collect::<Result<_, String>>()?,
             )
         }
-        Value::Array(items) => Value::Array(items.iter().map(expand).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand(item, budget))
+                .collect::<Result<_, _>>()?,
+        ),
         other => other.clone(),
-    }
+    })
 }
 
 /// Write and flush, optionally in chunks. Returns false once the reader is gone.
@@ -480,8 +562,12 @@ fn read_stdin(context: &Context) -> Result<String, String> {
     let mut data = Vec::new();
     io::stdin()
         .lock()
+        .take(MAX_STDIN_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|error| format!("reading stdin failed: {error}"))?;
+    if data.len() as u64 > MAX_STDIN_BYTES {
+        return Err(format!("stdin exceeds {MAX_STDIN_BYTES} bytes"));
+    }
     let text = String::from_utf8(data).map_err(|_| "stdin was not valid UTF-8".to_owned())?;
     context.record(json!({ "stdin": text }));
     Ok(text)
@@ -490,10 +576,15 @@ fn read_stdin(context: &Context) -> Result<String, String> {
 fn read_optional_message(input: &mut impl BufRead) -> Result<Option<Value>, String> {
     let mut line = String::new();
     let size = input
+        .by_ref()
+        .take(MAX_MESSAGE_BYTES + 1)
         .read_line(&mut line)
         .map_err(|error| format!("reading stdin failed: {error}"))?;
     if size == 0 {
         return Ok(None);
+    }
+    if size as u64 > MAX_MESSAGE_BYTES {
+        return Err(format!("a stdin message exceeds {MAX_MESSAGE_BYTES} bytes"));
     }
     serde_json::from_str(&line)
         .map(Some)
@@ -508,6 +599,8 @@ fn read_message(input: &mut impl BufRead) -> Result<Value, String> {
 fn expect_eof(input: &mut impl Read) -> Result<(), String> {
     let mut rest = Vec::new();
     input
+        .by_ref()
+        .take(MAX_MESSAGE_BYTES)
         .read_to_end(&mut rest)
         .map_err(|error| format!("reading stdin failed: {error}"))?;
     if rest.is_empty() {

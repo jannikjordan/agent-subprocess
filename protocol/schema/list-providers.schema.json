@@ -4,7 +4,11 @@
   "title": "list_providers",
   "description": "SDK to core. Reads installation and account snapshots for both providers without inference.",
   "type": "object",
-  "required": ["type", "include_usage", "deadline_seconds"],
+  "required": [
+    "type",
+    "include_usage",
+    "deadline_seconds"
+  ],
   "properties": {
     "type": {
       "const": "list_providers"

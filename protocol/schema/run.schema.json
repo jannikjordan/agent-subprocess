@@ -4,7 +4,15 @@
   "title": "run",
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
   "type": "object",
-  "required": ["type", "run_id", "provider", "cwd", "prompt", "permissions", "deadline_seconds"],
+  "required": [
+    "type",
+    "run_id",
+    "provider",
+    "cwd",
+    "prompt",
+    "permissions",
+    "deadline_seconds"
+  ],
   "properties": {
     "type": {
       "const": "run"

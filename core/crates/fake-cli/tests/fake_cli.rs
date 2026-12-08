@@ -2,12 +2,60 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+const FAKE: &str = env!("CARGO_BIN_EXE_fake-cli");
+
+/// Create a new directory only this user can open. Creation fails rather
+/// than reuses a directory that already exists, so the name cannot be
+/// planted in advance.
+fn private_directory() -> PathBuf {
+    for _ in 0..32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.subsec_nanos());
+        let directory = std::env::temp_dir().join(format!(
+            "fake-cli-test-{}-{}-{nanos:09}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&directory) {
+            Ok(()) => return directory,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create {}: {error}", directory.display()),
+        }
+    }
+    panic!("no unique temporary directory");
+}
+
+/// Run a binary with only fixture variables, as the library's allowlist would.
+fn invoke(binary: &Path, args: &[&str], directory: &Path, stdin: &str) -> Output {
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .current_dir(directory)
+        .env_clear()
+        .env("FAKE_FIXTURE_VAR", "fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(root) = std::env::var_os("SYSTEMROOT") {
+        // Windows needs SYSTEMROOT to start processes.
+        command.env("SYSTEMROOT", root);
+    }
+    let mut child = command.spawn().unwrap();
+    // A fake that rejects its input can exit before reading all of it.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
 
 struct Scenario {
     directory: PathBuf,
@@ -16,34 +64,18 @@ struct Scenario {
 
 impl Scenario {
     fn new(scenario: Value) -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "fake-cli-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&directory).unwrap();
+        let directory = private_directory();
         let path = directory.join("scenario.json");
         fs::write(&path, scenario.to_string()).unwrap();
         Self { directory, path }
     }
 
     fn invoke(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fake-cli"))
-            .arg(&self.path)
-            .args(args)
-            .current_dir(&self.directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        let path = self.path.to_string_lossy().into_owned();
+        let args: Vec<&str> = std::iter::once(path.as_str())
+            .chain(args.iter().copied())
+            .collect();
+        invoke(Path::new(FAKE), &args, &self.directory, stdin)
     }
 
     fn observations(&self) -> Vec<Value> {
@@ -195,4 +227,63 @@ fn claude_probes_answer_auth_status_and_usage() {
         .map(|entry| entry["kind"].clone())
         .collect();
     assert!(kinds.contains(&json!("usage")));
+}
+
+#[test]
+fn only_declared_environment_is_recorded() {
+    let scenario = Scenario::new(json!({
+        "version": "codex-cli 0.171.0",
+        "record_env": ["FAKE_FIXTURE_VAR", "FAKE_UNSET_VAR"],
+    }));
+    scenario.invoke(&["--version"], "");
+    assert_eq!(
+        scenario.observations()[0]["env"],
+        json!({ "FAKE_FIXTURE_VAR": "fixture", "FAKE_UNSET_VAR": null })
+    );
+    let unrecorded = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
+    unrecorded.invoke(&["--version"], "");
+    assert_eq!(unrecorded.observations()[0]["env"], json!({}));
+}
+
+#[test]
+fn sidecar_scenario_takes_every_argument_as_provider_argument() {
+    let directory = private_directory();
+    let binary = directory.join(Path::new(FAKE).file_name().unwrap());
+    fs::copy(FAKE, &binary).unwrap();
+    let mut sidecar = binary.file_name().unwrap().to_os_string();
+    sidecar.push(".scenario.json");
+    let scenario = json!({ "version": "2.1.330 (Claude Code)" });
+    fs::write(binary.with_file_name(sidecar), scenario.to_string()).unwrap();
+    let output = invoke(&binary, &["--version"], &directory, "");
+    assert_eq!(output.stdout, b"2.1.330 (Claude Code)\n");
+    let observed = fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+    let observed: Value = serde_json::from_str(observed.trim()).unwrap();
+    assert_eq!(observed["argv"], json!(["--version"]));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn oversized_generation_and_input_are_refused() {
+    let big = |text: &str, count: u64| json!({ "$repeat": text, "count": count });
+    let steps = [
+        json!({ "emit": { "text": big("a", 17_000_000) } }),
+        json!({ "emit": {
+            "a": big("a", 16_000_000), "b": big("b", 16_000_000), "c": big("c", 16_000_000),
+            "d": big("d", 16_000_000), "e": big("e", 16_000_000),
+        } }),
+        json!({ "emit": {}, "repeat": 100_001 }),
+        json!({ "stdout": "ab", "repeat": 9_000_000 }),
+        json!({ "emit": { "text": big("a", u64::MAX) } }),
+    ];
+    for step in steps {
+        let scenario = Scenario::new(json!({ "run": { "steps": [step] } }));
+        let output = scenario.invoke(&["exec"], "");
+        assert_eq!(output.status.code(), Some(99), "{step}");
+        assert!(output.stdout.is_empty(), "{step}");
+    }
+    let scenario = Scenario::new(json!({ "run": { "steps": [{ "read_stdin": {} }] } }));
+    let output = scenario.invoke(&["exec"], &"x".repeat(2 * 1024 * 1024 + 1));
+    assert_eq!(output.status.code(), Some(99));
+    let observed = scenario.observations();
+    assert!(observed.iter().all(|entry| entry.get("stdin").is_none()));
 }

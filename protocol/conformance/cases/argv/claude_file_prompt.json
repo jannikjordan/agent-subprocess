@@ -12,6 +12,11 @@
   },
   "fake": {
     "claude": {
+      "record_env": [
+        "DO_NOT_TRACK",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
+      ],
       "version": "2.1.330 (Claude Code)",
       "account": {
         "result": {

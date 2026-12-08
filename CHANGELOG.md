@@ -6,8 +6,10 @@
   JSON Schemas for every message in `protocol/schema`. The protocol adds
   the `core_error` code, which the Python package does not report yet.
 - Add a shared conformance suite in `protocol/conformance` and a Rust fake
-  CLI in `core/crates/fake-cli`. The Python test suite runs every case
-  against the current package. Release checks now run the core tests and
+  CLI in `core/crates/fake-cli`. The Python test suite runs the cases that
+  apply to its host against the current package; the process cases need
+  the fake CLI, built with cargo or named by `AGENT_SUBPROCESS_FAKE_CLI`,
+  and are skipped without it. Release checks now run the core tests and
   the conformance cases on pull requests into `dev` and `main`.
 
 ## 0.3.0

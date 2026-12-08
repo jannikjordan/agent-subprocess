@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A native record over 1 MiB fails the run.",
+  "description": "A native record over 1 MiB fails the run. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "codex",
@@ -69,6 +69,9 @@
                 "internal": 42
               }
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

@@ -11,6 +11,15 @@
       "type": "string",
       "minLength": 1
     },
+    "record_env": {
+      "description": "Environment variables to record for each invocation, null when unset. Nothing else from the environment is written.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      }
+    },
     "version": {
       "description": "Printed as one line for --version. Absent means the probe exits with code 3 and no output.",
       "type": "string"
@@ -37,10 +46,14 @@
       },
       "oneOf": [
         {
-          "required": ["result"]
+          "required": [
+            "result"
+          ]
         },
         {
-          "required": ["raw"]
+          "required": [
+            "raw"
+          ]
         }
       ]
     },
@@ -62,10 +75,14 @@
       },
       "oneOf": [
         {
-          "required": ["result"]
+          "required": [
+            "result"
+          ]
         },
         {
-          "required": ["error"]
+          "required": [
+            "error"
+          ]
         }
       ]
     },
@@ -146,7 +163,9 @@
           "description": "Write one compact JSON line. {\"$repeat\": text, \"count\": n} objects inside expand to repeated text.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["emit"],
+          "required": [
+            "emit"
+          ],
           "properties": {
             "emit": {},
             "repeat": {
@@ -161,7 +180,9 @@
           "description": "Write raw text to stdout, repeated as one write.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["stdout"],
+          "required": [
+            "stdout"
+          ],
           "properties": {
             "stdout": {
               "type": "string"
@@ -178,7 +199,9 @@
           "description": "Write raw text to stderr, repeated as one write.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["stderr"],
+          "required": [
+            "stderr"
+          ],
           "properties": {
             "stderr": {
               "type": "string"
@@ -195,7 +218,9 @@
           "description": "Read stdin to EOF, record it and optionally compare it.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["read_stdin"],
+          "required": [
+            "read_stdin"
+          ],
           "properties": {
             "read_stdin": {
               "type": "object",
@@ -214,7 +239,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["sleep_ms"],
+          "required": [
+            "sleep_ms"
+          ],
           "properties": {
             "sleep_ms": {
               "type": "integer",
@@ -226,7 +253,9 @@
           "description": "Ignore SIGTERM on POSIX. No effect on Windows.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["ignore_sigterm"],
+          "required": [
+            "ignore_sigterm"
+          ],
           "properties": {
             "ignore_sigterm": {
               "const": true
@@ -237,7 +266,9 @@
           "description": "Close stdin, stdout and stderr while the process keeps running.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["close_stdio"],
+          "required": [
+            "close_stdio"
+          ],
           "properties": {
             "close_stdio": {
               "const": true
@@ -248,7 +279,9 @@
           "description": "Take an exclusive lock on a file for the rest of the process lifetime.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["hold_lock"],
+          "required": [
+            "hold_lock"
+          ],
           "properties": {
             "hold_lock": {
               "type": "string",
@@ -259,7 +292,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["touch"],
+          "required": [
+            "touch"
+          ],
           "properties": {
             "touch": {
               "type": "string",
@@ -270,7 +305,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["wait_for_file"],
+          "required": [
+            "wait_for_file"
+          ],
           "properties": {
             "wait_for_file": {
               "type": "string",
@@ -286,12 +323,16 @@
           "description": "Start a grandchild that shares stdout and stderr and runs these steps.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["spawn"],
+          "required": [
+            "spawn"
+          ],
           "properties": {
             "spawn": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["steps"],
+              "required": [
+                "steps"
+              ],
               "properties": {
                 "steps": {
                   "$ref": "#/$defs/steps"
@@ -303,7 +344,9 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["exit"],
+          "required": [
+            "exit"
+          ],
           "properties": {
             "exit": {
               "type": "integer"

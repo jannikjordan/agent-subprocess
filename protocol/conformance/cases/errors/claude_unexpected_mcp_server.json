@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Claude reporting a tool or tool server outside the requested profile is refused.",
+  "description": "Claude reporting a tool or tool server outside the requested profile is refused. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "claude",
@@ -84,6 +84,9 @@
                 "internal": 42
               }
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

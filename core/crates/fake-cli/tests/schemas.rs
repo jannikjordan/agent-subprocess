@@ -173,6 +173,13 @@ fn invalid_frames_are_rejected() {
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "finished" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 0, "kind": "started" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "answer_delta" }),
+        // stream_truncated is reserved for the SDK; the core uses finished.truncated.
+        json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 2, "kind": "activity",
+                "activity": "stream_truncated" }),
+        json!({ "type": "list_providers", "include_usage": false, "deadline_seconds": 15,
+                "executables": { "codex": ["", "--profile"] } }),
+        json!({ "type": "list_providers", "include_usage": false, "deadline_seconds": 15,
+                "executables": { "codex": [] } }),
         json!({ "type": "run", "run_id": "r1", "provider": "codex", "cwd": "/w", "prompt": "Hi",
                 "permissions": "prompt_only", "deadline_seconds": 0 }),
         json!({ "type": "finished", "result": result, "providers": [] }),
@@ -190,6 +197,25 @@ fn invalid_frames_are_rejected() {
         validator.is_valid(&unknown_fields),
         "readers ignore unknown fields"
     );
+}
+
+#[test]
+fn valid_edge_frames_are_accepted() {
+    let registry = registry();
+    let validator = validator(&registry, "message.schema.json");
+    let valid = [
+        // The Python Client accepts empty fixed launcher arguments after the path.
+        json!({ "type": "run", "run_id": "r1", "provider": "codex", "cwd": "/w", "prompt": "Hi",
+                "permissions": "prompt_only", "deadline_seconds": 1, "executable": ["/opt/codex", ""] }),
+        json!({ "type": "list_providers", "include_usage": false, "deadline_seconds": 15,
+                "executables": { "claude": ["/opt/launcher", "", "claude"] } }),
+        json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "activity",
+                "activity": "turn_started" }),
+    ];
+    for frame in valid {
+        let problems = errors(&validator, &frame);
+        assert!(problems.is_empty(), "{frame}\n{}", problems.join("\n"));
+    }
 }
 
 #[test]

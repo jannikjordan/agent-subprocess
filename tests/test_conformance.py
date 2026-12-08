@@ -6,7 +6,6 @@ use. Set AGENT_SUBPROCESS_FAKE_CLI to an absolute path to use a prebuilt
 binary instead. Without either, the process cases are skipped.
 """
 
-import asyncio
 import errno
 import json
 import os
@@ -35,7 +34,25 @@ HOST_TAGS = {
     "non_macos": sys.platform != "darwin",
 }
 PROVIDERS = ("codex", "claude")
+# Discovery roots besides PATH. A discovery case points them into its own
+# directory so an installed CLI is never a candidate.
+DISCOVERY_ROOTS = (
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMFILES",
+    "PROGRAMW6432",
+    "NPM_CONFIG_PREFIX",
+    "HOMEBREW_PREFIX",
+    "CODEX_INSTALL_DIR",
+)
 _fake_cli: Path | None = None
+
+
+def write_scenario(path: Path, scenario: dict, observe: str) -> None:
+    """Write a fake CLI scenario whose observations land at `observe`, relative to it."""
+    path.write_text(json.dumps({**scenario, "observe": observe}), "utf-8")
 
 
 def load_cases() -> list[tuple[str, dict]]:
@@ -140,6 +157,8 @@ class _CaseMixin:
     """Shared temporary directory and assertions for one case."""
 
     def setUp(self):
+        # mkdtemp creates a fresh directory that only this user can open, so
+        # scenarios and observations are never shared or predictable.
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -167,68 +186,110 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         cls.fake = fake_cli()
 
     def executables(self, case):
+        """Overrides for every provider not left to discovery."""
+        discovered = case.get("setup", {}).get("path_executables", {}).get("provider")
         executables = {}
         for provider in PROVIDERS:
+            if provider == discovered:
+                continue
             scenario = case.get("fake", {}).get(provider)
             if scenario is None:
                 executables[provider] = self.root / "absent.exe"
                 continue
             path = self.root / f"{provider}.scenario.json"
-            observe = f"{provider}.observations.jsonl"
-            path.write_text(json.dumps({**scenario, "observe": observe}), "utf-8")
+            write_scenario(path, scenario, f"{provider}.observations.jsonl")
             executables[provider] = (str(self.fake), str(path))
         return executables
 
-    def observations(self, provider):
-        path = self.root / f"{provider}.observations.jsonl"
+    def discovery_environment(self, setup):
+        """Lay out PATH directories for discovery and confine its search to the case."""
+        spec = setup.get("path_executables")
+        if spec is None:
+            return {}
+        name = spec["provider"] + (".exe" if os.name == "nt" else "")
+        directories = []
+        for index, entry in enumerate(spec["entries"]):
+            directory = self.root / f"path-{index}"
+            directory.mkdir()
+            binary = directory / name
+            if "unusable" in entry:
+                binary.write_bytes(b"not an executable\n")
+                binary.chmod(0o700)
+            else:
+                shutil.copy2(self.fake, binary)
+                sidecar = binary.with_name(binary.name + ".scenario.json")
+                write_scenario(sidecar, entry["scenario"], "observations.jsonl")
+            directories.append(str(directory))
+        elsewhere = str(self.root / "elsewhere")
+        return {
+            "PATH": os.pathsep.join(directories),
+            **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
+        }
+
+    def observations(self, relative):
+        path = self.root / relative
         if not path.exists():
             return []
         entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
         for entry in entries:
             if "assertion_failed" in entry:
-                self.fail(f"fake {provider} {entry['kind']}: {entry['assertion_failed']}")
+                self.fail(f"fake {relative} {entry['kind']}: {entry['assertion_failed']}")
         return entries
 
     def assert_observed(self, case, workspace):
-        expected = case["expect"].get("observed", {})
-        for provider in PROVIDERS:
-            entries = self.observations(provider)
-            spec = expected.get(provider)
-            if spec is None:
-                continue
-            launches = [entry for entry in entries if "argv" in entry]
-            if "invocations" in spec:
-                self.assertEqual(
-                    [entry["kind"] for entry in launches], spec["invocations"], provider
-                )
-            for key, value in spec.get("env", {}).items():
-                for entry in launches:
-                    self.assertEqual(entry["env"].get(key), value, f"{provider} {key}")
-            runs = [entry for entry in launches if entry["kind"] == "run"]
-            if "run_cwd" in spec:
-                self.assertEqual(len(runs), 1, provider)
-                self.assertTrue(os.path.samefile(runs[0]["cwd"], workspace))
-            if "run_stdin" in spec:
-                stdin = [e["stdin"] for e in entries if e["kind"] == "run" and "stdin" in e]
-                self.assertEqual(stdin, [spec["run_stdin"]], provider)
-            for flag in ("usage_requested", "control_eof"):
-                if flag in spec:
-                    seen = any(entry.get(flag) for entry in entries)
-                    self.assertEqual(seen, spec[flag], f"{provider} {flag}")
+        expect = case["expect"]
+        sources = [
+            (
+                f"{provider}.observations.jsonl",
+                case.get("fake", {}).get(provider, {}),
+                expect.get("observed", {}).get(provider),
+            )
+            for provider in PROVIDERS
+        ]
+        path_spec = case.get("setup", {}).get("path_executables", {"entries": []})
+        expected_path = expect.get("observed_path", [])
+        for index, entry in enumerate(path_spec["entries"]):
+            spec = expected_path[index] if index < len(expected_path) else None
+            sources.append(
+                (f"path-{index}/observations.jsonl", entry.get("scenario", {}), spec)
+            )
+        for relative, scenario, spec in sources:
+            entries = self.observations(relative)
+            if spec is not None:
+                self.assert_source(relative, entries, scenario, spec, workspace)
 
-    async def assert_released(self, relative):
-        path = self.root / relative
-        self.assertTrue(path.exists(), f"{relative} was never created")
-        for _ in range(80):
+    def assert_source(self, name, entries, scenario, spec, workspace):
+        launches = [entry for entry in entries if "argv" in entry]
+        if "invocations" in spec:
+            self.assertEqual([entry["kind"] for entry in launches], spec["invocations"], name)
+        for key, value in spec.get("env", {}).items():
+            self.assertIn(key, scenario.get("record_env", ()), f"declare {key} in record_env")
+            for entry in launches:
+                self.assertEqual(entry["env"].get(key), value, f"{name} {key}")
+        runs = [entry for entry in launches if entry["kind"] == "run"]
+        if "run_cwd" in spec:
+            self.assertEqual(len(runs), 1, name)
+            self.assertTrue(os.path.samefile(runs[0]["cwd"], workspace))
+        if "run_stdin" in spec:
+            stdin = [e["stdin"] for e in entries if e["kind"] == "run" and "stdin" in e]
+            self.assertEqual(stdin, [spec["run_stdin"]], name)
+        for flag in ("usage_requested", "control_eof"):
+            if flag in spec:
+                seen = any(entry.get(flag) for entry in entries)
+                self.assertEqual(seen, spec[flag], f"{name} {flag}")
+
+    def assert_released(self, locks):
+        """Check, without a grace period, that no process holds the case's locks."""
+        for relative in locks:
+            path = self.root / relative
+            self.assertTrue(path.exists(), f"{relative} was never created")
             try:
                 with path.open("r+b") as stream:
                     lock_byte(stream)
-                return
             except OSError as error:
                 if error.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
-                await asyncio.sleep(0.025)
-        self.fail(f"A provider process still holds {relative}.")
+                self.fail(f"A provider process still held {relative} at the terminal result.")
 
     def prompt(self, spec):
         if "file" in spec:
@@ -237,16 +298,20 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control):
+    async def drive(self, client, request, control, on_terminal):
+        """Consume the run as `control` says; call `on_terminal` when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
         events = []
         async with client.start(request) as session:
             if control.get("consume") == "after_result":
                 await session.wait()
+                on_terminal()
             stream = session.events()
             async for event in stream:
                 events.append(event)
+                if event.kind == "finished" and control.get("consume") != "after_result":
+                    on_terminal()
                 if len(events) == cancel_after:
                     await session.cancel()
                 if len(events) == leave_after:
@@ -312,8 +377,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             deadline_seconds=spec.get("deadline_seconds", DEFAULT_RUN_DEADLINE),
         )
         client = Client(executables=self.executables(case))
-        with patch.dict(os.environ, setup.get("host_env", {})):
-            events, result = await self.drive(client, request, case.get("control", {}))
+        environment = {**setup.get("host_env", {}), **self.discovery_environment(setup)}
+        locks = expect.get("released_locks", ())
+        with patch.dict(os.environ, environment):
+            events, result = await self.drive(
+                client, request, case.get("control", {}), lambda: self.assert_released(locks)
+            )
         self.assert_observed(case, workspace)
         self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
@@ -321,8 +390,6 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             [[event_view(event) for event in events], result_view(result)],
             expect.get("redacted", ()),
         )
-        for lock in expect.get("released_locks", ()):
-            await self.assert_released(lock)
 
     async def check_inventory(self, case):
         request = case["request"]

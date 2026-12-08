@@ -7,7 +7,10 @@
     {
       "title": "Run finished",
       "type": "object",
-      "required": ["type", "result"],
+      "required": [
+        "type",
+        "result"
+      ],
       "properties": {
         "type": {
           "const": "finished"
@@ -21,13 +24,18 @@
         }
       },
       "not": {
-        "required": ["providers"]
+        "required": [
+          "providers"
+        ]
       }
     },
     {
       "title": "Inventory finished",
       "type": "object",
-      "required": ["type", "providers"],
+      "required": [
+        "type",
+        "providers"
+      ],
       "properties": {
         "type": {
           "const": "finished"
@@ -57,7 +65,9 @@
         }
       },
       "not": {
-        "required": ["result"]
+        "required": [
+          "result"
+        ]
       }
     }
   ]

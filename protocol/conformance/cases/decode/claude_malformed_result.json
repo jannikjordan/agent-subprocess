@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A success result without is_error false fails the run.",
+  "description": "A success result without is_error false fails the run. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "claude",
@@ -40,6 +40,9 @@
               "subtype": "success",
               "result": "Ready."
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An assistant message without string text fails the run.",
+  "description": "An assistant message without string text fails the run. The provider stays alive afterwards, so the failure happens mid-stream.",
   "operation": "run",
   "request": {
     "provider": "codex",
@@ -38,6 +38,9 @@
             "emit": {
               "type": "turn.completed"
             }
+          },
+          {
+            "sleep_ms": 60000
           }
         ]
       }

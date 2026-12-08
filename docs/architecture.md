@@ -59,9 +59,16 @@ Rules:
   core line arrives. The core echoes it in every event and in the result.
 - Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB
   prompt after JSON escaping. The core sends at most 32 MiB per line, which
-  covers a 4 MiB answer snapshot with worst-case escaping. A longer or
-  unterminated line is a `core_error` for the SDK, and an `invalid_request`
-  for the core.
+  covers a 4 MiB answer snapshot with worst-case escaping. A longer,
+  unterminated or otherwise invalid core frame is a `core_error` for the
+  SDK: before `hello` it kills the core, afterwards it closes the core's
+  stdin and settles as described under deadlines and cancellation. An
+  invalid SDK frame is an `invalid_request` for the core: an operation frame
+  the core can attribute gets a failed `finished` before any provider
+  starts, an unattributable one makes the core exit with status 2 (which
+  the SDK reports as `core_error`), and a later frame stops the operation
+  with cleanup and a failed `finished`. [The protocol page](protocol.md#frame-errors)
+  has the full table.
 - `stream_truncated` is public exactly once. When the SDK queue first
   overflows at 128 pending events, the SDK drops further live updates.
   The core reports its own writer overflow with a `truncated: true` field
@@ -80,8 +87,12 @@ Rules:
   does. A validated `finished` settles the public result at once. The SDK
   reaps the core process separately and never makes the caller wait for
   its exit.
-- A core that has not sent `finished` 30 seconds after the deadline or the
-  cancel is treated as a core defect. Watchdog expiry takes precedence over
+- The SDK starts a 30 second watchdog when the deadline passes or when it
+  requests cancellation (a `cancel` frame or closing stdin), whichever comes
+  first. If the SDK has not received and validated a `finished` frame when
+  the watchdog expires, the core is treated as defective. The SDK cannot
+  observe when the core writes a frame, only when it reads one, so receipt
+  is what counts. Watchdog expiry takes precedence over
   every other outcome: the SDK reports one `failed` result with
   `core_error` and closes the core's stdin. On POSIX the SDK never kills a
   live core, so the core stays the cleanup owner until it exits on its own.
@@ -97,8 +108,10 @@ Rules:
   core drops further `activity` and `answer_delta` frames, keeps the latest
   `answer_snapshot` and the reserved slot for `finished`, and sets
   `truncated: true` on `finished`. The final result stays authoritative.
-- If cleanup finishes but `finished` cannot arrive (pipe stalled, core
-  dead, frame error) before the watchdog expires, the SDK synthesizes the one public terminal result:
+- If the core exits, or its stdout ends or carries an invalid frame,
+  without a validated `finished`, the SDK closes the core's stdin, waits
+  for the core to exit or the watchdog to expire, and synthesizes the one
+  public terminal result:
   `cancelled` when the caller cancelled, `timed_out` when the deadline
   forced the stop, otherwise `failed` with `core_error`. Partial text keeps
   that interrupted status, and sequence numbers stay contiguous.
@@ -194,7 +207,8 @@ each with conformance cases:
 | Core failure during `list_providers` | The usual two entries, `codex` then `claude`, each with `error.code` `core_error`. |
 | `hello` missing within the budget, malformed or incompatible | `core_error`. No provider process has started, so the SDK kills the core on every platform. |
 | Core exits without `finished` | The SDK synthesizes the terminal result described under deadlines and cancellation. Provider cleanup follows [process containment](#process-containment), including its residual risk. |
-| Oversized or unterminated frame | `core_error`, then cleanup. |
+| Oversized or unterminated frame from the core | `core_error`, then cleanup. |
+| Oversized or malformed frame from the SDK | `invalid_request` from the core, after cleanup when a provider was running. See [frame errors](protocol.md#frame-errors). |
 | SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
 | Consumer stops reading events | The SDK keeps draining core stdout and applies `stream_truncated`. |
 | Deadline | Enforced by the core, which confirms provider cleanup before `finished`. The SDK's 30 second ceiling catches a hung core. |
