@@ -18,6 +18,13 @@ pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";
 pub const PANIC_ON_ACTIVITY: &str = "AGENT_SUBPROCESS_CORE_TEST_PANIC_ON_ACTIVITY";
 /// Fail Windows job creation before any provider starts.
 pub const FAIL_JOB: &str = "AGENT_SUBPROCESS_CORE_TEST_FAIL_JOB";
+/// Hand `CreateProcessW` a job handle without the right to assign processes,
+/// so the real job assignment fails.
+pub const FAIL_ASSIGN: &str = "AGENT_SUBPROCESS_CORE_TEST_FAIL_ASSIGN";
+/// `<label>:<milliseconds>`: from the first cleanup check of that invocation
+/// on, stop requests are not sent and every check that the tree is gone
+/// fails, for that long.
+pub const CLEANUP_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
@@ -36,11 +43,23 @@ pub fn enabled(name: &str) -> bool {
     get(name).is_some_and(|value| !value.is_empty())
 }
 
-/// The spawn delay for an invocation label, if the hook names it.
-pub fn spawn_delay(label: &str) -> Option<std::time::Duration> {
-    let value = get(SPAWN_DELAY)?.into_string().ok()?;
-    let (name, millis) = value.split_once(':')?;
-    (name == label)
+/// The duration a `<label>:<milliseconds>` hook sets for `label`.
+fn labeled_duration(name: &str, label: &str) -> Option<std::time::Duration> {
+    let value = get(name)?.into_string().ok()?;
+    let (hook_label, millis) = value.split_once(':')?;
+    (hook_label == label)
         .then(|| millis.parse().ok().map(std::time::Duration::from_millis))
         .flatten()
+}
+
+/// True while the [`CLEANUP_FAULT`] window for `label` is open.
+pub fn cleanup_fault(label: &str) -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    labeled_duration(CLEANUP_FAULT, label)
+        .is_some_and(|window| START.get_or_init(std::time::Instant::now).elapsed() < window)
+}
+
+/// The spawn delay for an invocation label, if the hook names it.
+pub fn spawn_delay(label: &str) -> Option<std::time::Duration> {
+    labeled_duration(SPAWN_DELAY, label)
 }

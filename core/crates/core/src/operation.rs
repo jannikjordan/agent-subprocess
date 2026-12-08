@@ -4,10 +4,11 @@ use crate::auth::{Window, check_subscription};
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
-use crate::process::{Invocation, Reply, Stop, StopReason, run_child};
+use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{Decoder, EventKind, Provider, Settings, command_options, recognized_error};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -85,7 +86,7 @@ impl Drop for TemporaryDirectory {
 
 /// A selected CLI and the version it reported.
 struct Installation {
-    argv: Vec<String>,
+    argv: Vec<OsString>,
     version: Option<String>,
 }
 
@@ -126,7 +127,7 @@ fn version_output_matches(provider: Provider, line: &str) -> bool {
 
 async fn read_version(
     provider: Provider,
-    argv: &[String],
+    argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
@@ -145,13 +146,9 @@ async fn read_version(
             _ => Err(unsupported_version(provider)),
         }
     };
-    let command: Vec<String> = argv
-        .iter()
-        .cloned()
-        .chain(Some("--version".to_owned()))
-        .collect();
+    let version_command = command(argv, ["--version"]);
     let invocation = Invocation {
-        argv: &command,
+        argv: &version_command,
         cwd,
         input: Vec::new(),
         interactive: false,
@@ -186,16 +183,13 @@ async fn find_installation(
             )
             .into());
         }
-        let argv: Vec<String> = Some(binary.to_string_lossy().into_owned())
-            .into_iter()
-            .chain(executable[1..].iter().cloned())
-            .collect();
+        let argv = command(&[binary.into_os_string()], &executable[1..]);
         let version = read_version(provider, &argv, cwd, stop, deadline).await?;
         return Ok(Installation { argv, version });
     }
     let mut first_incompatible = None;
     for binary in discovery::host_candidates(provider, platform) {
-        let argv = vec![binary.to_string_lossy().into_owned()];
+        let argv = vec![binary.into_os_string()];
         let version = match read_version(provider, &argv, cwd, stop, deadline).await {
             Ok(version) => version,
             Err(Error::Os(_)) => continue,
@@ -319,12 +313,12 @@ async fn execute(
         .await?;
         installation.argv
     };
-    let command: Vec<String> = argv.into_iter().chain(options).collect();
+    let run_command = command(&argv, options);
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
     let mut on_record = |record: &[u8]| state.record(record);
     let invocation = Invocation {
-        argv: &command,
+        argv: &run_command,
         cwd: &cwd,
         input: prompt.as_bytes().to_vec(),
         interactive: false,
@@ -452,7 +446,10 @@ async fn probe_provider(
         deadline,
     )
     .await?;
-    info.executable = installation.argv.first().cloned();
+    info.executable = installation
+        .argv
+        .first()
+        .map(|path| path.to_string_lossy().into_owned());
     info.version.clone_from(&installation.version);
     info.compatible = installation.compatible(info.provider);
     if !info.compatible {

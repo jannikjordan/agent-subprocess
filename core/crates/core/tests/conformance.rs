@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Left by an unusable PATH entry if a shell ever runs it.
+const SHELL_RAN: &str = "shell-ran";
+
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
 const DEFAULT_RUN_DEADLINE: f64 = 10.0;
 const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
@@ -165,7 +168,11 @@ impl Case<'_> {
             fs::create_dir(&directory).unwrap();
             let binary = directory.join(&name);
             if entry.get("unusable").is_some() {
-                fs::write(&binary, b"not an executable\n").unwrap();
+                // No shebang, so exec fails with ENOEXEC. A libc that falls
+                // back to /bin/sh would run it and leave the marker.
+                let marker = self.root.path.join(SHELL_RAN);
+                let script = format!("echo ran > '{}'\n", marker.display());
+                fs::write(&binary, script).unwrap();
                 make_executable(&binary);
             } else {
                 fs::copy(fake_cli(), &binary).unwrap();
@@ -213,6 +220,10 @@ impl Case<'_> {
         ensure!(
             !stderr.contains(common::hooks::ESCAPE_MARKER),
             "discovery considered a candidate outside the case"
+        );
+        ensure!(
+            !self.root.path.join(SHELL_RAN).exists(),
+            "a file the OS refused to execute ran through a shell"
         );
         Ok(())
     }

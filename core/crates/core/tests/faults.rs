@@ -248,6 +248,7 @@ fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
     scenario["account"]["before"] = json!([
         { "ignore_sigterm": true },
         { "hold_lock": "leader.lock" },
+        { "touch": "leader.started" },
         { "spawn": { "steps": [
             { "ignore_sigterm": true },
             { "hold_lock": "grandchild.lock" },
@@ -268,6 +269,10 @@ fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
         },
     }));
     let (frame, _) = finished(&core, PATIENCE);
+    // Both processes took their locks before the deadline, so released
+    // locks show they were stopped rather than never started.
+    assert!(harness.path("leader.started").exists());
+    assert!(harness.path("grandchild.started").exists());
     assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
     assert_eq!(frame["providers"][0]["error"]["code"], "timeout");
     assert_eq!(frame["providers"][1]["error"]["code"], "cli_missing");
@@ -595,7 +600,142 @@ fn a_frame_near_the_8_mib_cap_with_unknown_fields_is_accepted() {
     assert_exits_cleanly(&mut core);
 }
 
+#[test]
+fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
+    let harness = Harness::new("cancel-then-invalid");
+    // Holding cleanup open keeps the result uncommitted while the frame arrives.
+    let mut core = harness.running(&long_run(false), &[(hooks::CLEANUP_FAULT, "run:1500")]);
+    core.send(&json!({ "type": "cancel" }));
+    let _ = core.send_raw(b"not json\n");
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "failed", "{frame}");
+    assert_eq!(frame["result"]["error"]["code"], "invalid_request");
+    assert!(!harness.held("leader.lock"));
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Cleanup confirmation ---------------------------------------------------
+
+#[test]
+fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
+    let harness = Harness::new("cleanup-fault");
+    // Longer than the 2 second confirmation limit: a core that gives up
+    // after it would report while the tree still runs.
+    let fault = Duration::from_millis(3500);
+    let mut core = harness.running(
+        &long_run(true),
+        &[(hooks::CLEANUP_FAULT, &format!("run:{}", fault.as_millis()))],
+    );
+    let cancelled = Instant::now();
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, _) = finished(&core, PATIENCE);
+    let waited = cancelled.elapsed();
+    assert!(
+        waited >= fault,
+        "finished after {waited:?}, before the tree could be confirmed gone"
+    );
+    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn the_tree_keeps_running_while_its_stop_fails() {
+    // Guards the test above: the fault really withholds the stop.
+    let harness = Harness::new("cleanup-fault-guard");
+    let mut core = harness.running(&long_run(false), &[(hooks::CLEANUP_FAULT, "run:1500")]);
+    core.send(&json!({ "type": "cancel" }));
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(harness.held("leader.lock"));
+    let _ = finished(&core, PATIENCE);
+    assert!(!harness.held("leader.lock"));
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Exec ------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn a_file_the_os_will_not_execute_never_runs_through_a_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = Harness::new("enoexec");
+    let marker = harness.path("shell-ran");
+    // No shebang: execve fails with ENOEXEC. libc's execvp would hand the
+    // file to /bin/sh, which would create the marker.
+    let launcher = harness.path("codex");
+    std::fs::write(&launcher, format!("echo ran > '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut core = harness.launch(&[], None);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["executable"] = json!([launcher.to_string_lossy()]);
+    core.send(&frame);
+    let (finished, events) = finished(&core, PATIENCE);
+    assert_exits_cleanly(&mut core);
+    // The version probe is cleaned up before `finished`, so a shell that ran
+    // the file has written the marker by now.
+    assert!(!marker.exists(), "the launcher ran through a shell");
+    assert!(events.is_empty());
+    assert_eq!(
+        finished["result"]["error"]["code"], "provider_error",
+        "{finished}"
+    );
+}
+
 // ---- Windows containment ----------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn a_rejected_job_assignment_fails_closed_before_any_launch() {
+    let harness = Harness::new("assign-failure");
+    let mut core = harness.launch(&[(hooks::FAIL_ASSIGN, "1")], None);
+    core.send(&harness.run_frame(&codex(json!([])), "Hi", 10.0));
+    let (frame, events) = finished(&core, PATIENCE);
+    assert!(events.is_empty());
+    assert_eq!(
+        frame["result"]["error"]["code"], "provider_error",
+        "{frame}"
+    );
+    assert_eq!(
+        frame["result"]["error"]["message"],
+        "Windows could not contain the provider process."
+    );
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[cfg(windows)]
+#[test]
+fn discovery_does_not_skip_a_candidate_whose_job_assignment_fails() {
+    let harness = Harness::new("assign-discovery");
+    let directory = harness.path("bin");
+    std::fs::create_dir_all(&directory).unwrap();
+    let binary = directory.join("codex.exe");
+    std::fs::copy(common::fake_cli(), &binary).unwrap();
+    common::write_scenario(
+        &directory.join("codex.exe.scenario.json"),
+        &codex(json!([])),
+        "../codex.observations.jsonl",
+    );
+    let mut env = confined_env(
+        &harness.root.path,
+        Some(directory.to_string_lossy().into_owned()),
+        &[],
+    );
+    env.push((hooks::FAIL_ASSIGN.to_owned(), "1".to_owned()));
+    let core = Core::start(Launch { env, gate: None });
+    core.hello();
+    let mut core = core;
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame.as_object_mut().unwrap().remove("executable");
+    core.send(&frame);
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(
+        frame["result"]["error"]["code"], "provider_error",
+        "{frame}"
+    );
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
 
 #[cfg(windows)]
 #[test]

@@ -10,21 +10,23 @@
 use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -34,10 +36,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -69,6 +71,8 @@ pub struct Tree {
     job: Option<Owned>,
     exited: oneshot::Receiver<i32>,
     code: Option<i32>,
+    /// The invocation label, for test hooks.
+    label: &'static str,
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -179,45 +183,56 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
     Ok((server, client))
 }
 
-/// Quote one argument the way the Microsoft C runtime parses it.
-fn quote_argument(argument: &str, line: &mut String) {
-    if !argument.is_empty() && !argument.contains([' ', '\t', '\n', '\u{b}', '"']) {
-        line.push_str(argument);
+/// Append one argument quoted the way the Microsoft C runtime parses it.
+///
+/// Works on UTF-16 units, so a path that is not valid Unicode survives.
+fn quote_argument(argument: &OsStr, line: &mut Vec<u16>) {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let units: Vec<u16> = argument.encode_wide().collect();
+    let plain = !units.is_empty()
+        && !units
+            .iter()
+            .any(|&unit| matches!(unit, 0x20 | 0x09 | 0x0a | 0x0b | QUOTE));
+    if plain {
+        line.extend(units);
         return;
     }
-    line.push('"');
+    line.push(QUOTE);
     let mut backslashes = 0;
-    for character in argument.chars() {
-        if character == '\\' {
+    for unit in units {
+        if unit == BACKSLASH {
             backslashes += 1;
             continue;
         }
-        if character == '"' {
-            line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+        let escapes = if unit == QUOTE {
+            backslashes * 2 + 1
         } else {
-            line.extend(std::iter::repeat_n('\\', backslashes));
-        }
+            backslashes
+        };
+        line.extend(std::iter::repeat_n(BACKSLASH, escapes));
         backslashes = 0;
-        line.push(character);
+        line.push(unit);
     }
-    line.extend(std::iter::repeat_n('\\', backslashes * 2));
-    line.push('"');
+    line.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
+    line.push(QUOTE);
 }
 
-fn command_line(argv: &[String]) -> Vec<u16> {
-    let mut line = String::new();
+fn command_line(argv: &[OsString]) -> Vec<u16> {
+    let mut line = Vec::new();
     for (index, argument) in argv.iter().enumerate() {
         if index == 0 {
             // The program name is parsed without backslash escapes.
-            line.push('"');
-            line.push_str(argument);
-            line.push('"');
+            line.push(u16::from(b'"'));
+            line.extend(argument.encode_wide());
+            line.push(u16::from(b'"'));
         } else {
-            line.push(' ');
+            line.push(u16::from(b' '));
             quote_argument(argument, &mut line);
         }
     }
-    wide(OsStr::new(&line))
+    line.push(0);
+    line
 }
 
 fn environment_block(env: &[(String, String)]) -> Vec<u16> {
@@ -247,11 +262,13 @@ impl Attributes {
         unsafe {
             InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size);
         }
-        let mut attributes = Self {
-            buffer: vec![0; size.div_ceil(size_of::<usize>())],
-        };
+        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: the buffer has at least `size` bytes.
-        check(unsafe { InitializeProcThreadAttributeList(attributes.list(), 2, 0, &mut size) })?;
+        check(unsafe {
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 2, 0, &mut size)
+        })?;
+        // Only an initialized list gets the guard that deletes it.
+        let mut attributes = Self { buffer };
         // SAFETY: the job and handle values outlive CreateProcessW, which
         // reads them; the list is deleted only after that call.
         unsafe {
@@ -289,17 +306,71 @@ impl Drop for Attributes {
     }
 }
 
+/// A handle to `job` without the right to assign processes, for the
+/// [`hooks::FAIL_ASSIGN`] test hook.
+fn query_only(job: &Owned) -> Result<Owned> {
+    // winnt.h; the only job right this handle keeps.
+    const JOB_OBJECT_QUERY: u32 = 0x0004;
+    let mut limited: HANDLE = ptr::null_mut();
+    // SAFETY: duplicates our own open handle within this process.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            job.0,
+            GetCurrentProcess(),
+            &mut limited,
+            JOB_OBJECT_QUERY,
+            0,
+            0,
+        )
+    };
+    check(duplicated).map_err(|_| contain_error())?;
+    Ok(Owned(limited))
+}
+
+/// Explain a failed `CreateProcessW`.
+///
+/// An executable the core can open and that is a valid image leaves the job
+/// assignment as the cause, which fails closed as `provider_error`. Problems
+/// with the executable itself stay OS errors, so discovery can skip them.
+fn creation_error(error: io::Error, program: &OsStr) -> Error {
+    let image = [
+        ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND,
+        ERROR_BAD_EXE_FORMAT,
+    ];
+    if error
+        .raw_os_error()
+        .is_some_and(|code| image.contains(&(code as u32)))
+    {
+        return error.into();
+    }
+    match std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_EXECUTE)
+        .open(program)
+    {
+        Err(open) => open.into(),
+        Ok(_) => contain_error(),
+    }
+}
+
 pub fn spawn(spec: &Spec) -> Result<Child> {
     let program = spec
         .argv
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let job = create_job()?;
+    let assigned = if hooks::enabled(hooks::FAIL_ASSIGN) {
+        Some(query_only(&job)?)
+    } else {
+        None
+    };
     let (stdin_server, stdin_child) = pipe(true)?;
     let (stdout_server, stdout_child) = pipe(false)?;
     let (stderr_server, stderr_child) = pipe(false)?;
     let handles = [stdin_child.0, stdout_child.0, stderr_child.0];
-    let mut attributes = Attributes::new(&job.0, &handles).map_err(|_| contain_error())?;
+    let job_handle = assigned.as_ref().unwrap_or(&job).0;
+    let mut attributes = Attributes::new(&job_handle, &handles).map_err(|_| contain_error())?;
 
     // SAFETY: an all-zero startup structure is valid before the fields are set.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -309,7 +380,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
     startup.StartupInfo.hStdOutput = handles[1];
     startup.StartupInfo.hStdError = handles[2];
     startup.lpAttributeList = attributes.list();
-    let application = wide(Path::new(program).as_os_str());
+    let application = wide(program);
     let mut line = command_line(&spec.argv);
     let environment = environment_block(&spec.env);
     let directory = wide(spec.cwd.as_os_str());
@@ -331,8 +402,11 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
             &mut information,
         )
     };
-    check(created)?;
+    if let Err(error) = check(created) {
+        return Err(creation_error(error, program));
+    }
     drop(attributes);
+    drop(assigned);
     // The child holds its own copies; closing ours lets EOF arrive.
     drop((stdin_child, stdout_child, stderr_child));
     drop(Owned(information.hThread));
@@ -359,6 +433,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
             job: Some(job),
             exited,
             code: None,
+            label: spec.label,
         },
     })
 }
@@ -375,6 +450,9 @@ impl Tree {
     }
 
     fn active_processes(&self) -> Option<u32> {
+        if hooks::cleanup_fault(self.label) {
+            return None;
+        }
         let job = self.job.as_ref()?;
         // SAFETY: a zeroed accounting structure is a valid output buffer.
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -392,27 +470,20 @@ impl Tree {
     }
 
     /// Terminate every process in the job. Windows has no polite stop, so
-    /// this never asks for a grace period.
-    pub async fn stop(&mut self, _force: bool) -> io::Result<bool> {
-        self.kill_now();
-        Ok(false)
-    }
-
-    /// Wait until the job has no active process, at most `limit`.
-    pub async fn wait_gone(&mut self, limit: Duration) -> bool {
-        poll_until(limit, || {
-            self.active_processes().is_none_or(|count| count == 0)
-        })
-        .await
-    }
-
-    pub fn kill_now(&mut self) {
-        if let Some(job) = &self.job {
-            // SAFETY: the job handle is open.
-            unsafe {
-                TerminateJobObject(job.0, 1);
-            }
+    /// `force` changes nothing. Returns true when the job was terminated.
+    pub async fn stop(&mut self, _force: bool) -> bool {
+        if hooks::cleanup_fault(self.label) {
+            return false;
         }
+        let Some(job) = &self.job else { return false };
+        // SAFETY: the job handle is open.
+        unsafe { TerminateJobObject(job.0, 1) != 0 }
+    }
+
+    /// Wait until the job reports no active process, at most `limit`. A
+    /// failed query is not a confirmation.
+    pub async fn wait_gone(&mut self, limit: Duration) -> bool {
+        poll_until(limit, || self.active_processes() == Some(0)).await
     }
 
     /// Close the job, which also ends anything still inside it.

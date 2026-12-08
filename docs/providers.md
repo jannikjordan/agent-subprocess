@@ -149,8 +149,17 @@ process on the paths it controls: completion, cancellation, deadline,
 protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
 aborts after signalling every live provider group.
 
+The core writes `finished` only after it has confirmed that the process tree
+is gone. If a stop or that check fails, it keeps retrying. The SDK watchdog
+may then report `core_error` first, but the core still owns the cleanup
+until it ends.
+
 On macOS and Linux every invocation, including version and account
-probes, runs in its own process group. On Linux the direct CLI child also
+probes, runs in its own process group. The core starts the CLI with
+`execve`, which never searches PATH and never hands a file the OS refuses
+to execute to `/bin/sh`. The group leader stays unreaped until the last
+group signal, so its group ID cannot be reused while the core may still
+signal it. On Linux the direct CLI child also
 receives SIGKILL through `PR_SET_PDEATHSIG` when the core dies. If the core
 alone is killed with SIGKILL, for example by the OOM killer, the CLI's
 descendants on Linux and the whole CLI group on macOS can outlive it.

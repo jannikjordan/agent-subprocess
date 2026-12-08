@@ -8,6 +8,7 @@
 
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -46,7 +47,9 @@ const POLL: Duration = Duration::from_millis(10);
 pub enum StopReason {
     /// A `cancel` frame or stdin EOF.
     Cancel,
-    /// An invalid SDK frame after the operation frame.
+    /// An invalid SDK frame after the operation frame. It overrides an
+    /// earlier cancellation: invalid input decides the result until the
+    /// result is committed.
     Invalid,
 }
 
@@ -54,7 +57,8 @@ pub enum StopReason {
 #[derive(Clone)]
 pub struct Stop(watch::Receiver<Option<StopReason>>);
 
-/// Sets the stop request once; later requests keep the first reason.
+/// Sets the stop request. A later request only replaces a cancellation
+/// with [`StopReason::Invalid`].
 pub struct StopHandle(watch::Sender<Option<StopReason>>);
 
 pub fn stop_channel() -> (StopHandle, Stop) {
@@ -65,12 +69,15 @@ pub fn stop_channel() -> (StopHandle, Stop) {
 impl StopHandle {
     pub fn request(&self, reason: StopReason) {
         self.0.send_if_modified(|current| {
-            if current.is_none() {
+            let replace = match *current {
+                None => true,
+                Some(StopReason::Cancel) => reason == StopReason::Invalid,
+                Some(StopReason::Invalid) => false,
+            };
+            if replace {
                 *current = Some(reason);
-                true
-            } else {
-                false
             }
+            replace
         });
     }
 }
@@ -106,7 +113,7 @@ pub type RecordHandler<'a> = dyn FnMut(&[u8]) -> std::result::Result<Reply, Fail
 
 /// One provider invocation.
 pub struct Invocation<'a> {
-    pub argv: &'a [String],
+    pub argv: &'a [OsString],
     pub cwd: &'a std::path::Path,
     pub input: Vec<u8>,
     /// Keep stdin open for replies from the record handler.
@@ -115,9 +122,20 @@ pub struct Invocation<'a> {
     pub label: &'static str,
 }
 
+/// `argv` followed by `extra`, for a provider command line.
+pub fn command<T: Into<OsString>>(
+    argv: &[OsString],
+    extra: impl IntoIterator<Item = T>,
+) -> Vec<OsString> {
+    argv.iter()
+        .cloned()
+        .chain(extra.into_iter().map(Into::into))
+        .collect()
+}
+
 /// What the spawner thread needs to start a process.
 pub struct Spec {
-    pub argv: Vec<String>,
+    pub argv: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub label: &'static str,
@@ -154,10 +172,9 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
                 if let (Ok(_), Some(delay)) = (&started, delay) {
                     std::thread::sleep(delay);
                 }
-                if let Err(Ok(mut child)) = reply.send(started) {
-                    // Nobody waits for this process any more; stop it at once.
-                    child.tree.kill_now();
-                }
+                // Nobody waits for an unclaimed process; dropping its tree
+                // kills and reaps it.
+                drop(reply.send(started));
             }
         })?;
     SPAWNER
@@ -224,7 +241,7 @@ pub async fn run_child(
             // The OS may still be creating the process. Keep the handle so
             // the tree is reaped before the failure is reported.
             if let Ok(Ok(mut child)) = spawn.await {
-                cleanup(&mut child).await?;
+                cleanup(&mut child).await;
             }
             return Err(failure.into());
         }
@@ -245,7 +262,7 @@ pub async fn run_child(
         .await?
     }
     .await;
-    cleanup(&mut child).await?;
+    cleanup(&mut child).await;
     outcome
 }
 
@@ -290,7 +307,7 @@ async fn interact(
             // A descendant can hold an output stream open after the CLI exits.
             let mut drained = None;
             for force in [false, true] {
-                child.tree.stop(force).await?;
+                child.tree.stop(force).await;
                 if let Ok(result) = timeout(GRACE, &mut pipes).await {
                     drained = Some(result);
                     break;
@@ -397,22 +414,24 @@ async fn read_stderr(stderr: Option<ChildOutput>) -> String {
     String::from_utf8_lossy(&sample).into_owned()
 }
 
-/// Stop the tree, wait for it to leave, and release its OS resources.
-async fn cleanup(child: &mut Child) -> Result<()> {
-    let stopped = async {
-        if child.tree.stop(false).await? {
-            child.tree.wait_gone(GRACE).await;
-            child.tree.stop(true).await?;
-        }
-        let _ = timeout(GRACE, child.tree.wait()).await;
-        io::Result::Ok(())
+/// Stop the tree, confirm it has left the system, and release it.
+///
+/// Only a positive confirmation ends this: a failed stop or an unanswered
+/// query is retried, so no result is reported while a provider process may
+/// still run. An SDK whose watchdog expires stops waiting, but the core
+/// stays the cleanup owner until the tree is gone.
+async fn cleanup(child: &mut Child) {
+    if !child.tree.wait_gone(Duration::ZERO).await && child.tree.stop(false).await {
+        child.tree.wait_gone(GRACE).await;
     }
-    .await;
     drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
-    let _ = timeout(GRACE, child.tree.wait()).await;
-    child.tree.wait_gone(CONFIRM_LIMIT).await;
+    while !child.tree.wait_gone(Duration::ZERO).await {
+        child.tree.stop(true).await;
+        if child.tree.wait_gone(CONFIRM_LIMIT).await {
+            break;
+        }
+    }
     child.tree.release();
-    stopped.map_err(Error::Os)
 }
 
 /// Poll `gone` every few milliseconds until it holds or `limit` passes.

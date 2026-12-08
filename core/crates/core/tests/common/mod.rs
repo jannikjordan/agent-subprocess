@@ -7,11 +7,13 @@ use jsonschema::{Registry, Validator};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use agent_subprocess_core::hooks;
@@ -190,6 +192,118 @@ pub struct Core {
     stdin: Option<ChildStdin>,
     lines: Receiver<Line>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Asks the stdout reader to close its read handle.
+    abandon: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// Wait until `stdout` has data or reached EOF. False once `abandon` is set.
+#[cfg(unix)]
+fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
+    use std::os::fd::AsRawFd;
+    loop {
+        if abandon.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut poll = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for an open descriptor.
+        if unsafe { libc::poll(&mut poll, 1, 20) } != 0 {
+            return true;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    loop {
+        if abandon.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut available = 0u32;
+        // SAFETY: peeks at an open pipe handle without reading.
+        let peeked = unsafe {
+            PeekNamedPipe(
+                stdout.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        // A failed peek is a closed pipe, which the read reports.
+        if peeked == 0 || available > 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Check one core line against the message schema.
+fn parse_line(line: &[u8]) -> Line {
+    match serde_json::from_slice::<Value>(line) {
+        Ok(value) => {
+            let problems: Vec<String> = message_validator()
+                .iter_errors(&value)
+                .map(|error| format!("{error} at {}", error.instance_path()))
+                .collect();
+            if problems.is_empty() {
+                Line::Frame(value)
+            } else {
+                Line::Invalid(format!("{value}: {}", problems.join("; ")))
+            }
+        }
+        Err(error) => Line::Invalid(format!("not JSON: {error}")),
+    }
+}
+
+/// Read core stdout into lines. Reads only when data is ready, so the read
+/// handle closes promptly once `abandon` is set.
+fn read_lines(
+    mut stdout: ChildStdout,
+    sender: &std::sync::mpsc::Sender<Line>,
+    gate: Option<&Gate>,
+    abandon: &AtomicBool,
+) {
+    let mut pending = Vec::new();
+    let mut chunk = vec![0u8; 65_536];
+    let mut delivered = false;
+    loop {
+        if delivered && let Some(gate) = gate {
+            gate.pass();
+        }
+        if !wait_readable(&stdout, abandon) {
+            return;
+        }
+        let size = match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                if !pending.is_empty() {
+                    let _ = sender.send(Line::Invalid("unterminated frame".to_owned()));
+                }
+                let _ = sender.send(Line::Eof);
+                return;
+            }
+            Ok(size) => size,
+        };
+        pending.extend_from_slice(&chunk[..size]);
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            delivered = true;
+            if sender.send(parse_line(&line)).is_err() {
+                return;
+            }
+        }
+        if pending.len() >= MAX_CORE_FRAME {
+            let _ = sender.send(Line::Invalid("oversized or unterminated frame".to_owned()));
+            return;
+        }
+    }
 }
 
 /// How to start a core.
@@ -225,49 +339,16 @@ impl Core {
         });
         let (sender, lines) = channel();
         let gate = launch.gate;
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut first = true;
-            loop {
-                if !first && let Some(gate) = &gate {
-                    gate.pass();
-                }
-                first = false;
-                let mut line = Vec::new();
-                let read = (&mut reader)
-                    .take(MAX_CORE_FRAME as u64)
-                    .read_until(b'\n', &mut line);
-                let item = match read {
-                    Ok(0) | Err(_) => Line::Eof,
-                    Ok(_) if line.last() != Some(&b'\n') => {
-                        Line::Invalid("oversized or unterminated frame".to_owned())
-                    }
-                    Ok(_) => match serde_json::from_slice::<Value>(&line) {
-                        Ok(value) => {
-                            let problems: Vec<String> = message_validator()
-                                .iter_errors(&value)
-                                .map(|error| format!("{error} at {}", error.instance_path()))
-                                .collect();
-                            if problems.is_empty() {
-                                Line::Frame(value)
-                            } else {
-                                Line::Invalid(format!("{value}: {}", problems.join("; ")))
-                            }
-                        }
-                        Err(error) => Line::Invalid(format!("not JSON: {error}")),
-                    },
-                };
-                let end = matches!(item, Line::Eof);
-                if sender.send(item).is_err() || end {
-                    return;
-                }
-            }
-        });
+        let abandon = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&abandon);
+        let reader = std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag));
         Self {
             child,
             stdin,
             lines,
             stderr,
+            abandon,
+            reader: Some(reader),
         }
     }
 
@@ -328,9 +409,13 @@ impl Core {
         }
     }
 
-    /// Stop reading stdout: drop the receiving side so the reader thread
-    /// ends and the read handle closes.
+    /// Stop reading stdout and close the read handle, as an SDK does when
+    /// its watchdog expires. Returns once the handle is closed.
     pub fn abandon_stdout(&mut self) {
+        self.abandon.store(true, Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("the stdout reader ends");
+        }
         let (_, empty) = channel();
         self.lines = empty;
     }

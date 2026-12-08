@@ -2,10 +2,11 @@
 //! user prompt, and keep identities and raw status out of results.
 
 use crate::failure::{Error, Failure, Result};
-use crate::process::{Invocation, Reply, Stop, run_child};
+use crate::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::{Permission, Provider, claude_command_options, codex_config_options};
 use crate::time;
 use serde_json::{Map, Value, json};
+use std::ffi::OsString;
 use std::path::Path;
 use tokio::time::Instant;
 
@@ -363,7 +364,7 @@ impl ControlProbe for CodexAccountRead {
 /// Run a control probe. A rejected answer closes stdin, so the child can
 /// release its working directory, and is reported after cleanup.
 async fn run_control_probe(
-    argv: &[String],
+    argv: &[OsString],
     cwd: &Path,
     probe: &mut dyn ControlProbe,
     label: &'static str,
@@ -405,7 +406,7 @@ fn is_cancelled(error: &Error) -> bool {
 /// Read the selected CLI's account status without sending a user prompt.
 pub async fn check_subscription(
     provider: Provider,
-    argv: &[String],
+    argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
@@ -422,7 +423,7 @@ pub async fn check_subscription(
 }
 
 async fn check_codex(
-    argv: &[String],
+    argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
@@ -444,14 +445,11 @@ async fn check_codex(
             format!("log_dir={directory}"),
         ],
     );
-    let command: Vec<String> = argv
-        .iter()
-        .cloned()
-        .chain(["app-server", "--listen", "stdio://"].map(str::to_owned))
-        .chain(config)
-        .collect();
-    let code = match run_control_probe(&command, cwd, &mut account, "account", stop, deadline).await
-    {
+    let probe = command(
+        &command(argv, ["app-server", "--listen", "stdio://"]),
+        config,
+    );
+    let code = match run_control_probe(&probe, cwd, &mut account, "account", stop, deadline).await {
         Ok(code) => code,
         Err(error) => {
             if is_cancelled(&error) || !include_usage {
@@ -481,7 +479,7 @@ async fn check_codex(
 }
 
 async fn check_claude(
-    argv: &[String],
+    argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
@@ -495,13 +493,12 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let command: Vec<String> = argv
-        .iter()
-        .cloned()
-        .chain(["--safe-mode", "--restricted", "auth", "status", "--json"].map(str::to_owned))
-        .collect();
+    let status_command = command(
+        argv,
+        ["--safe-mode", "--restricted", "auth", "status", "--json"],
+    );
     let invocation = Invocation {
-        argv: &command,
+        argv: &status_command,
         cwd,
         input: Vec::new(),
         interactive: false,
@@ -538,8 +535,8 @@ async fn check_claude(
             Some("low"),
             "stream-json",
         );
-        let command: Vec<String> = argv.iter().cloned().chain(options).collect();
-        match run_control_probe(&command, cwd, &mut probe, "usage", stop, deadline).await {
+        let usage = command(argv, options);
+        match run_control_probe(&usage, cwd, &mut probe, "usage", stop, deadline).await {
             Ok(0) => limits = probe.limits,
             Ok(_) => {}
             Err(error) if is_cancelled(&error) => return Err(error),

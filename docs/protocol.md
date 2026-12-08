@@ -51,7 +51,7 @@ the core exchange JSON lines over the core's stdin and stdout:
 | SDK | After a valid `finished` | Ignored. The result is already settled. |
 | Core | The operation frame, attributable | A `run` frame with a valid `run_id` and `provider`, or any `list_providers` frame: the core writes a failed `finished` with `invalid_request` and starts no provider. For an inventory both entries carry `invalid_request`. |
 | Core | The operation frame, not attributable | The core writes nothing more and exits with status 2. The SDK sees a core that exits without `finished` and reports `core_error`. |
-| Core | After the operation frame, before `finished` | Not a cancellation. The core stops every provider process it started, waits for cleanup, and writes a failed `finished` with `invalid_request` (for an inventory, on both entries). |
+| Core | After the operation frame, before `finished` | Not a cancellation. The core stops every provider process it started, waits for cleanup, and writes a failed `finished` with `invalid_request` (for an inventory, on both entries). This also holds while the core is still cleaning up after a `cancel`. |
 | Core | After `finished` | Ignored. The core is exiting. |
 
 An SDK that follows this page never sends an invalid frame, so the core

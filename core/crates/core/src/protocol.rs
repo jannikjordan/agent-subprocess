@@ -5,6 +5,7 @@
 
 use crate::failure::Failure;
 use crate::providers::{EventKind, Provider};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
@@ -166,17 +167,81 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
     parsed.map_or(Inbound::InvalidInventory, Inbound::Inventory)
 }
 
+/// Reads a JSON object and keeps only the named members.
+///
+/// Other members are skipped without being built, so an unknown field
+/// with deep nesting or an out-of-range number cannot fail the frame.
+struct Members(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Members {
+    type Value = Map<String, Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Members {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut members = Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if self.0.contains(&key.as_str()) {
+                members.insert(key, access.next_value()?);
+            } else {
+                access.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(members)
+    }
+}
+
+/// Parse the members of a frame named by `keys`. `None` for invalid JSON,
+/// a value other than an object, or an invalid known member.
+fn members(text: &str, keys: &'static [&'static str]) -> Option<Map<String, Value>> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let members = Members(keys).deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(members)
+}
+
+const HEADER: &[&str] = &["type", "run_id", "provider"];
+const RUN: &[&str] = &[
+    "type",
+    "run_id",
+    "provider",
+    "cwd",
+    "prompt",
+    "model",
+    "effort",
+    "permissions",
+    "deadline_seconds",
+    "executable",
+];
+const INVENTORY: &[&str] = &["type", "include_usage", "deadline_seconds", "executables"];
+
 /// Parse one SDK frame. `first` selects which frame types are in order.
+///
+/// The frame type and run identity are read first, so a malformed request
+/// member can still be attributed to its run.
 pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
     let Ok(text) = std::str::from_utf8(line) else {
         return Inbound::Invalid;
     };
-    let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(text) else {
+    let Some(header) = members(text, HEADER) else {
         return Inbound::Invalid;
     };
-    match (frame.get("type").and_then(Value::as_str), first) {
-        (Some("run"), true) => parse_run(&frame),
-        (Some("list_providers"), true) => parse_inventory(&frame),
+    match (header.get("type").and_then(Value::as_str), first) {
+        // Without its request members the header alone yields an invalid
+        // run for a valid identity.
+        (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
+        (Some("list_providers"), true) => members(text, INVENTORY)
+            .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
         (Some("cancel"), false) => Inbound::Cancel,
         _ => Inbound::Invalid,
     }
@@ -254,13 +319,17 @@ struct Queue {
 }
 
 impl Queue {
+    /// Frames the queue takes before it parks snapshots: one slot of the
+    /// bound stays free for the parked snapshot.
+    const OPEN: usize = WRITER_QUEUE - 1;
+
     fn full(&self) -> bool {
-        self.frames.len() >= WRITER_QUEUE || self.snapshot.is_some()
+        self.frames.len() >= Self::OPEN || self.snapshot.is_some()
     }
 
     fn next(&mut self) -> Option<Pending> {
         let frame = self.frames.pop_front();
-        if self.frames.len() < WRITER_QUEUE
+        if self.frames.len() < Self::OPEN
             && let Some(snapshot) = self.snapshot.take()
         {
             self.frames.push_back(snapshot);
@@ -489,10 +558,50 @@ mod tests {
         writer.event(EventKind::AnswerDelta, Some("lost".to_owned()));
         writer.event(EventKind::AnswerSnapshot, Some("old".to_owned()));
         writer.event(EventKind::AnswerSnapshot, Some("new".to_owned()));
+        {
+            let (lock, _) = &*writer.shared;
+            let queue = lock.lock().unwrap();
+            assert_eq!(
+                queue.frames.len() + usize::from(queue.snapshot.is_some()),
+                WRITER_QUEUE
+            );
+        }
         let (kinds, truncated) = kinds(&writer);
         assert!(truncated);
-        assert_eq!(kinds.len(), WRITER_QUEUE + 1);
+        assert_eq!(kinds.len(), WRITER_QUEUE);
         assert_eq!(kinds.last(), Some(&"answer_snapshot"));
+    }
+
+    #[test]
+    fn unknown_members_are_skipped_without_parsing_them() {
+        let deep = "[".repeat(100_000) + &"]".repeat(100_000);
+        let run = format!(
+            r#"{{"type":"run","run_id":"r1","provider":"codex","cwd":"/w","prompt":"Hi","permissions":"prompt_only","deadline_seconds":1,"deep":{deep},"huge":1e1000}}"#
+        );
+        assert!(matches!(parse_frame(run.as_bytes(), true), Inbound::Run(_)));
+        let inventory = format!(
+            r#"{{"type":"list_providers","include_usage":false,"deadline_seconds":1,"deep":{deep},"huge":-1e1000}}"#
+        );
+        assert!(matches!(
+            parse_frame(inventory.as_bytes(), true),
+            Inbound::Inventory(_)
+        ));
+        let cancel = format!(r#"{{"type":"cancel","deep":{deep}}}"#);
+        assert!(matches!(
+            parse_frame(cancel.as_bytes(), false),
+            Inbound::Cancel
+        ));
+        // A malformed known member still names its run.
+        let bad = r#"{"type":"run","run_id":"r1","provider":"codex","cwd":"/w","prompt":"Hi","permissions":"prompt_only","deadline_seconds":1e1000}"#;
+        assert!(matches!(
+            parse_frame(bad.as_bytes(), true),
+            Inbound::InvalidRun { .. }
+        ));
+        let broken = r#"{"type":"run","run_id":"r1","provider":"codex","deep":[}"#;
+        assert!(matches!(
+            parse_frame(broken.as_bytes(), true),
+            Inbound::Invalid
+        ));
     }
 
     #[test]
