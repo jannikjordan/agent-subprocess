@@ -90,12 +90,13 @@ belong to the consuming orchestrator.
    and cannot activate inherited hooks or MCP servers. Verify on macOS,
    Windows and Linux. Use Haiku for every live Claude Code test.
 2. **One core, three languages.** Specify the core protocol and a shared
-   conformance suite. Port the runtime to a Rust core that passes it on all
-   three operating systems. Move the Python package onto the core without
+   conformance suite. Port the runtime to a Rust core that passes it, with
+   offline fake-CLI tests on all three operating systems and live provider
+   checks recorded separately. Move the Python package onto the core without
    changing its public API, then add the C# and Node.js SDKs. The
    [architecture plan](docs/architecture.md) records the design and order.
-3. **Assistant and workflow features.** Add explicit resume, native text
-   deltas where supported, final JSON Schema output and opt-in live task
+3. **Assistant and workflow features.** Add explicit resume, live Codex
+   text deltas (Claude Code already streams them), final JSON Schema output and opt-in live task
    reports, once in the core and exposed in every SDK. Prove the same
    packages can drive an app's streamed assistant and a background worker.
    Keep the web transport and rendering in the app.
