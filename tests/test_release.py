@@ -498,9 +498,18 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
 
 
+# Host Git settings such as commit signing or hooks must not reach the fixture.
+ISOLATED_GIT = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
 class RevisionVersionTest(unittest.TestCase):
     def test_reads_both_layouts_from_a_subdirectory(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, ISOLATED_GIT
+        ):
             root = Path(directory)
             (root / "core").mkdir()
 
@@ -517,7 +526,7 @@ class RevisionVersionTest(unittest.TestCase):
                 git("add", "-A")
                 git("commit", "-q", "-m", version)
 
-            git("init", "-q")
+            git("init", "-q", "--template=")
             commit(OLD_METADATA, "0.2.0")
             (root / OLD_METADATA).unlink()
             commit(NEW_METADATA, "0.2.1")
