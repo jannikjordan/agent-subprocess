@@ -248,6 +248,9 @@ impl RunState<'_> {
         let Some((kind, value)) = self.decoder.decode(record)? else {
             return Ok(Reply::Nothing);
         };
+        if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
+            panic!("test hook: panic during a run");
+        }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
             self.answer_bytes += value.len();
             if self.answer_bytes > MAX_ANSWER_BYTES {

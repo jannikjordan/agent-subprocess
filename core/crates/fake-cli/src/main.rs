@@ -255,6 +255,9 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(account.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, account)? {
+        return Ok(code);
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout();
 
@@ -300,6 +303,9 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(account.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, account)? {
+        return Ok(code);
+    }
     let stdin = read_stdin(context)?;
     if !stdin.is_empty() {
         return Err("the account status probe received stdin".to_owned());
@@ -356,6 +362,22 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
     expect_eof(&mut input)?;
     context.record(json!({ "control_eof": true }));
     Ok(usage.map_or(0, |usage| exit_code(usage, 0)))
+}
+
+/// Run the section's `before` steps. `Some(code)` ends the process.
+fn run_before(context: &Context, section: &Map<String, Value>) -> Result<Option<i32>, String> {
+    for step in section
+        .get("before")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let step = step.as_object().ok_or("each step must be an object")?;
+        if let Some(code) = run_step(context, step)? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 fn usage_error(scenario: &Value) -> String {

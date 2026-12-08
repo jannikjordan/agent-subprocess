@@ -1,0 +1,666 @@
+//! Fault tests from docs/architecture.md: core death, SDK host death,
+//! panics, held spawns, stalled stdout, Windows job failures, and the
+//! handshake and frame-error rules from docs/protocol.md.
+
+mod common;
+
+use common::{
+    Core, Gate, Launch, Line, TempDir, confined_env, eventually, fake_override, hooks, lock_held,
+    observations, run_id,
+};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+/// How long the test SDK waits for `finished` after it asked to stop. The
+/// real SDK waits 30 seconds; tests use a shorter watchdog.
+const WATCHDOG: Duration = Duration::from_secs(1);
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn account() -> Value {
+    json!({ "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } })
+}
+
+fn codex(steps: Value) -> Value {
+    json!({ "version": "codex-cli 0.171.0", "account": account(), "run": { "steps": steps } })
+}
+
+fn claude_account() -> Value {
+    json!({ "result": { "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max" } })
+}
+
+/// Steps that answer a Codex run successfully.
+fn answer() -> Vec<Value> {
+    vec![
+        json!({ "emit": { "type": "thread.started", "thread_id": "test-thread" } }),
+        json!({ "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } }),
+        json!({ "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } }),
+    ]
+}
+
+/// A long-running provider that holds `leader.lock` and, optionally, a
+/// grandchild that ignores SIGTERM and holds `grandchild.lock`.
+fn long_run(grandchild: bool) -> Value {
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "hold_lock": "leader.lock" }),
+    ];
+    if grandchild {
+        steps.push(json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "hold_lock": "grandchild.lock" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }));
+        steps.push(json!({ "wait_for_file": "grandchild.started" }));
+    }
+    steps.push(json!({ "emit": { "type": "turn.started" } }));
+    steps.push(json!({ "sleep_ms": 60000 }));
+    codex(Value::Array(steps))
+}
+
+struct Harness {
+    root: TempDir,
+}
+
+impl Harness {
+    fn new(label: &str) -> Self {
+        Self {
+            root: TempDir::new(label),
+        }
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.root.path.join(relative)
+    }
+
+    fn workspace(&self) -> String {
+        let workspace = self.path("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        workspace.to_string_lossy().into_owned()
+    }
+
+    fn launch(&self, hook_env: &[(&str, &str)], gate: Option<Gate>) -> Core {
+        let mut env = confined_env(&self.root.path, None, &[]);
+        env.extend(
+            hook_env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+        );
+        let core = Core::start(Launch { env, gate });
+        core.hello();
+        core
+    }
+
+    fn run_frame(&self, scenario: &Value, prompt: &str, deadline: f64) -> Value {
+        json!({
+            "type": "run",
+            "run_id": run_id(),
+            "provider": "codex",
+            "cwd": self.workspace(),
+            "prompt": prompt,
+            "permissions": "prompt_only",
+            "deadline_seconds": deadline,
+            "executable": fake_override(&self.root.path, "codex", scenario),
+        })
+    }
+
+    /// Start a run and return the core once `activity` arrived.
+    fn running(&self, scenario: &Value, hook_env: &[(&str, &str)]) -> Core {
+        let mut core = self.launch(hook_env, None);
+        core.send(&self.run_frame(scenario, "Follow the synthetic instructions.", 30.0));
+        loop {
+            match core.next_line(PATIENCE) {
+                Some(Line::Frame(frame)) if frame["kind"] == "activity" => return core,
+                Some(Line::Frame(frame)) if frame["type"] == "event" => {}
+                other => panic!("expected activity, got {other:?}"),
+            }
+        }
+    }
+
+    fn observed(&self, provider: &str) -> Vec<Value> {
+        observations(&self.path(&format!("{provider}.observations.jsonl"))).unwrap()
+    }
+
+    fn pid_of(&self, kind: &str) -> Option<i64> {
+        self.observed("codex")
+            .iter()
+            .find(|entry| entry["kind"] == kind && entry.get("argv").is_some())
+            .and_then(|entry| entry["pid"].as_i64())
+    }
+
+    fn held(&self, lock: &str) -> bool {
+        lock_held(&self.path(lock))
+    }
+}
+
+/// Read frames until `finished`, returning it and the events before it.
+fn finished(core: &Core, limit: Duration) -> (Value, Vec<Value>) {
+    let mut events = Vec::new();
+    loop {
+        match core.next_line(limit) {
+            Some(Line::Frame(frame)) if frame["type"] == "finished" => return (frame, events),
+            Some(Line::Frame(frame)) => events.push(frame),
+            other => panic!("expected finished, got {other:?}"),
+        }
+    }
+}
+
+fn assert_exits_cleanly(core: &mut Core) {
+    let status = core.wait_exit(PATIENCE).expect("the core exits");
+    assert!(status.success(), "core exit {status}");
+}
+
+/// Kill a leaked provider group so a residual-risk test leaves nothing behind.
+#[cfg(unix)]
+fn kill_group(pgid: i64) {
+    // SAFETY: killpg only sends a signal.
+    unsafe {
+        libc::killpg(pgid as i32, libc::SIGKILL);
+    }
+}
+
+// ---- Core death -----------------------------------------------------------
+
+/// Assert the documented residual after the core is killed with SIGKILL
+/// while `leader` (the direct CLI process) and maybe `grandchild` run.
+fn assert_core_death_residual(harness: &Harness, leader_kind: &str, grandchild: bool) {
+    let leader = harness.pid_of(leader_kind).expect("leader pid");
+    if cfg!(windows) {
+        // The job closes with the core and Windows ends the whole tree.
+        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+        if grandchild {
+            assert!(eventually(PATIENCE, || !harness.held("grandchild.lock")));
+        }
+        return;
+    }
+    if cfg!(target_os = "linux") {
+        // The parent-death signal kills the direct CLI process.
+        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+    } else {
+        // macOS: the whole group outlives a SIGKILLed core (documented residual).
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            harness.held("leader.lock"),
+            "macOS leader unexpectedly gone"
+        );
+    }
+    if grandchild {
+        // Descendants of the CLI outlive the core on both POSIX systems.
+        assert!(
+            harness.held("grandchild.lock"),
+            "grandchild unexpectedly gone"
+        );
+    }
+    #[cfg(unix)]
+    kill_group(leader);
+    let _ = leader;
+    assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+    if grandchild {
+        assert!(eventually(PATIENCE, || !harness.held("grandchild.lock")));
+    }
+}
+
+#[test]
+fn killing_the_core_during_a_run_follows_the_documented_residual() {
+    let harness = Harness::new("kill-run");
+    let mut core = harness.running(&long_run(true), &[]);
+    core.child.kill().unwrap();
+    let _ = core.child.wait();
+    assert_core_death_residual(&harness, "run", true);
+}
+
+#[test]
+fn killing_the_core_during_a_probe_follows_the_documented_residual() {
+    let harness = Harness::new("kill-probe");
+    let mut scenario = codex(json!([]));
+    scenario["account"]["before"] = json!([
+        { "hold_lock": "leader.lock" },
+        { "touch": "probe.started" },
+        { "sleep_ms": 60000 }
+    ]);
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
+    assert!(eventually(PATIENCE, || harness
+        .path("probe.started")
+        .exists()));
+    core.child.kill().unwrap();
+    let _ = core.child.wait();
+    assert_core_death_residual(&harness, "account", false);
+}
+
+// ---- SDK host death and deadlines -----------------------------------------
+
+#[test]
+fn stdin_eof_stops_the_provider_tree_and_finishes_cancelled() {
+    let harness = Harness::new("stdin-eof");
+    let mut core = harness.running(&long_run(true), &[]);
+    core.close_stdin();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
+    let harness = Harness::new("probe-deadline");
+    let mut scenario = codex(json!([]));
+    scenario["account"]["before"] = json!([
+        { "ignore_sigterm": true },
+        { "hold_lock": "leader.lock" },
+        { "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "hold_lock": "grandchild.lock" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } },
+        { "wait_for_file": "grandchild.started" },
+        { "sleep_ms": 60000 }
+    ]);
+    let mut core = harness.launch(&[], None);
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": 2,
+        "executables": {
+            "codex": fake_override(&harness.root.path, "codex", &scenario),
+            "claude": [harness.path("absent.exe").to_string_lossy()],
+        },
+    }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert_eq!(frame["providers"][0]["error"]["code"], "timeout");
+    assert_eq!(frame["providers"][1]["error"]["code"], "cli_missing");
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Panic ----------------------------------------------------------------
+
+#[test]
+fn a_panic_stops_every_provider_group_before_the_core_ends() {
+    let harness = Harness::new("panic");
+    let mut core = harness.launch(&[(hooks::PANIC_ON_ACTIVITY, "1")], None);
+    core.send(&harness.run_frame(&long_run(true), "Follow the synthetic instructions.", 30.0));
+    let status = core.wait_exit(PATIENCE).expect("the core aborts");
+    assert!(!status.success(), "a panicking core must not exit cleanly");
+    let mut saw_finished = false;
+    while let Some(Line::Frame(frame)) = core.next_line(Duration::from_secs(2)) {
+        saw_finished |= frame["type"] == "finished";
+    }
+    assert!(!saw_finished, "an aborted core wrote finished");
+    // The panic hook signals the groups; the kernel tears them down at once.
+    assert!(eventually(Duration::from_secs(5), || !harness.held("leader.lock")));
+    assert!(eventually(Duration::from_secs(5), || !harness.held("grandchild.lock")));
+}
+
+// ---- Held spawns ----------------------------------------------------------
+
+#[test]
+fn a_spawn_held_past_cancel_is_still_reaped_before_finished() {
+    let harness = Harness::new("held-cancel");
+    let scenario = codex(json!([
+        { "hold_lock": "leader.lock" },
+        { "touch": "run.started" },
+        { "sleep_ms": 60000 }
+    ]));
+    let mut core = harness.launch(&[(hooks::SPAWN_DELAY, "run:2000")], None);
+    core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
+    assert!(eventually(PATIENCE, || harness
+        .path("run.started")
+        .exists()));
+    core.send(&json!({ "type": "cancel" }));
+    // A repeated cancel has no further effect.
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, events) = finished(&core, PATIENCE);
+    assert!(
+        !harness.held("leader.lock"),
+        "the held spawn outlived finished"
+    );
+    assert_eq!(frame["result"]["status"], "cancelled");
+    assert!(events.iter().all(|event| event["kind"] != "started"));
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn a_spawn_held_past_the_watchdog_is_reaped_by_the_core() {
+    let harness = Harness::new("held-watchdog");
+    let scenario = codex(json!([
+        { "hold_lock": "leader.lock" },
+        { "touch": "run.started" },
+        { "sleep_ms": 60000 }
+    ]));
+    let mut core = harness.launch(&[(hooks::SPAWN_DELAY, "run:4000")], None);
+    core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
+    assert!(eventually(PATIENCE, || harness
+        .path("run.started")
+        .exists()));
+    core.send(&json!({ "type": "cancel" }));
+    // The test SDK's watchdog expires before the core can answer.
+    let mut settled = false;
+    while let Some(line) = core.next_line(WATCHDOG) {
+        if matches!(&line, Line::Frame(frame) if frame["type"] == "finished") {
+            settled = true;
+        }
+    }
+    assert!(!settled, "the held spawn should outlast the watchdog");
+    // Watchdog expiry: the SDK reports core_error, closes stdin and stops reading.
+    core.close_stdin();
+    core.abandon_stdout();
+    if cfg!(windows) {
+        // On Windows the SDK kills the core; its job ends the provider tree.
+        core.child.kill().unwrap();
+        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+        return;
+    }
+    // On POSIX the core stays the cleanup owner and exits on its own.
+    let status = core.wait_exit(PATIENCE).expect("the core exits on its own");
+    assert!(status.success(), "core exit {status}");
+    assert!(
+        !harness.held("leader.lock"),
+        "the provider outlived the core"
+    );
+}
+
+// ---- Concurrent probes ----------------------------------------------------
+
+#[test]
+fn a_probe_grandchild_holding_the_pipes_does_not_block_a_concurrent_probe() {
+    let harness = Harness::new("probe-pipes");
+    let mut scenario = codex(json!([]));
+    scenario["account"]["before"] = json!([
+        { "spawn": { "steps": [
+            { "hold_lock": "grandchild.lock" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } },
+        { "wait_for_file": "grandchild.started" }
+    ]);
+    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let mut core = harness.launch(&[], None);
+    let started = Instant::now();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": 30,
+        "executables": {
+            "codex": fake_override(&harness.root.path, "codex", &scenario),
+            "claude": fake_override(&harness.root.path, "claude", &claude),
+        },
+    }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "probes waited for the grandchild"
+    );
+    assert!(
+        !harness.held("grandchild.lock"),
+        "the probe grandchild outlived finished"
+    );
+    for entry in frame["providers"].as_array().unwrap() {
+        assert_eq!(entry["auth_status"], "signed_in", "{entry}");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Stalled stdout -------------------------------------------------------
+
+fn flood(count: u64, then: Vec<Value>) -> Value {
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "emit": { "type": "turn.started" }, "repeat": count }),
+    ];
+    steps.extend(then);
+    codex(Value::Array(steps))
+}
+
+#[test]
+fn a_stalled_reader_during_an_activity_flood_gets_a_truncated_complete_result() {
+    let harness = Harness::new("stall-flood");
+    let mut then = answer();
+    then.push(json!({ "touch": "flood.done" }));
+    let scenario = flood(20_000, then);
+    let gate = Gate::closed();
+    let mut core = harness.launch(&[], Some(gate.clone()));
+    core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
+    assert!(eventually(PATIENCE, || harness.path("flood.done").exists()));
+    // Let the core finish cleanup while its stdout is still stalled.
+    std::thread::sleep(Duration::from_millis(500));
+    gate.open();
+    let (frame, events) = finished(&core, PATIENCE);
+    assert_eq!(frame["truncated"], true);
+    assert_eq!(frame["result"]["status"], "succeeded");
+    assert_eq!(frame["result"]["text"], "Ready.");
+    assert!(events.len() < 20_000, "nothing was dropped");
+    let last = events.last().unwrap();
+    assert_eq!(
+        last["kind"], "answer_snapshot",
+        "the newest snapshot is kept"
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence"], index as u64 + 1, "contiguous sequence");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn cleanup_does_not_wait_for_a_stalled_reader() {
+    let harness = Harness::new("stall-cancel");
+    let scenario = flood(
+        20_000,
+        vec![
+            json!({ "hold_lock": "leader.lock" }),
+            json!({ "touch": "flood.done" }),
+            json!({ "sleep_ms": 60000 }),
+        ],
+    );
+    let gate = Gate::closed();
+    let mut core = harness.launch(&[], Some(gate.clone()));
+    core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
+    assert!(eventually(PATIENCE, || harness.path("flood.done").exists()));
+    core.send(&json!({ "type": "cancel" }));
+    // The provider is stopped while nobody reads the core's stdout.
+    assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+    gate.open();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "cancelled");
+    assert_eq!(frame["truncated"], true);
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Immediate exits ------------------------------------------------------
+
+#[test]
+fn a_provider_that_exits_before_reading_its_prompt_fails_promptly() {
+    let harness = Harness::new("early-exit");
+    let scenario = codex(json!([{ "exit": 1 }]));
+    let mut core = harness.launch(&[], None);
+    let started = Instant::now();
+    // A 1 MiB prompt cannot fit in the pipe, so the write meets a closed pipe.
+    core.send(&harness.run_frame(&scenario, &"x".repeat(1_048_576), 30.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(frame["result"]["status"], "failed");
+    assert_eq!(frame["result"]["error"]["code"], "protocol_error");
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Handshake and frame errors -------------------------------------------
+
+fn assert_no_launch(harness: &Harness) {
+    assert!(
+        harness.observed("codex").is_empty(),
+        "a provider started after a protocol error"
+    );
+}
+
+/// Send raw bytes as the first frame and expect exit status 2 without `finished`.
+fn assert_unattributable(first: &[u8], close: bool) {
+    let harness = Harness::new("unattributable");
+    let mut core = harness.launch(&[], None);
+    let _ = core.send_raw(first);
+    if close {
+        core.close_stdin();
+    }
+    let status = core.wait_exit(PATIENCE).expect("the core exits");
+    assert_eq!(status.code(), Some(2));
+    if let Some(line) = core.next_line(Duration::from_secs(1)) {
+        assert!(
+            matches!(line, Line::Eof),
+            "unexpected output after a frame error: {line:?}"
+        );
+    }
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn the_core_exits_without_finished_when_stdin_closes_before_an_operation() {
+    let harness = Harness::new("early-eof");
+    let mut core = harness.launch(&[], None);
+    core.close_stdin();
+    assert_exits_cleanly(&mut core);
+    assert!(matches!(
+        core.next_line(Duration::from_secs(5)),
+        Some(Line::Eof)
+    ));
+}
+
+#[test]
+fn unattributable_first_frames_exit_with_status_2() {
+    assert_unattributable(b"not json\n", false);
+    assert_unattributable(b"{\"type\":\"cancel\"}\n", false);
+    assert_unattributable(b"{\"type\":\"run\",\"provider\":\"codex\"}\n", false);
+    assert_unattributable(b"{\"type\":\"list", true);
+    let mut oversized = vec![b' '; 8 * 1024 * 1024 + 16];
+    oversized.push(b'\n');
+    assert_unattributable(&oversized, false);
+}
+
+#[test]
+fn an_invalid_run_frame_with_an_id_gets_a_failed_finished_without_launch() {
+    let harness = Harness::new("invalid-run");
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
+    frame["permissions"] = json!(7);
+    let mut core = harness.launch(&[], None);
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["run_id"], frame["run_id"]);
+    assert_eq!(finished["result"]["status"], "failed");
+    assert_eq!(finished["result"]["error"]["code"], "invalid_request");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn an_invalid_inventory_frame_fails_both_entries() {
+    let harness = Harness::new("invalid-inventory");
+    let mut core = harness.launch(&[], None);
+    core.send(&json!({ "type": "list_providers", "include_usage": "yes", "deadline_seconds": 5 }));
+    let (finished, _) = finished(&core, PATIENCE);
+    let providers = finished["providers"].as_array().unwrap();
+    assert_eq!(providers[0]["provider"], "codex");
+    assert_eq!(providers[1]["provider"], "claude");
+    for entry in providers {
+        assert_eq!(entry["error"]["code"], "invalid_request");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn an_invalid_frame_during_a_run_stops_it_with_invalid_request() {
+    let harness = Harness::new("invalid-later");
+    let mut core = harness.running(&long_run(true), &[]);
+    let _ = core.send_raw(b"\xff\xfe not a frame\n");
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "failed");
+    assert_eq!(frame["result"]["error"]["code"], "invalid_request");
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn a_frame_near_the_8_mib_cap_with_unknown_fields_is_accepted() {
+    let harness = Harness::new("large-frame");
+    // Control characters escape to six bytes each: about 6 MiB of JSON.
+    let prompt = "\u{1}".repeat(1_048_576 - 2) + "ok";
+    let mut steps = vec![json!({ "read_stdin": { "expect_prefix": "\u{1}\u{1}" } })];
+    steps.extend(answer());
+    let mut frame = harness.run_frame(&codex(Value::Array(steps)), &prompt, 30.0);
+    frame["future_field"] = json!({ "ignored": true });
+    let line = frame.to_string();
+    assert!(line.len() > 6 * 1024 * 1024 && line.len() < 8 * 1024 * 1024);
+    let mut core = harness.launch(&[], None);
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+    assert_exits_cleanly(&mut core);
+}
+
+// ---- Windows containment ----------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn a_job_creation_failure_fails_closed_before_any_launch() {
+    let harness = Harness::new("job-failure");
+    let mut core = harness.launch(&[(hooks::FAIL_JOB, "1")], None);
+    core.send(&harness.run_frame(&codex(json!([])), "Hi", 10.0));
+    let (frame, events) = finished(&core, PATIENCE);
+    assert!(events.is_empty());
+    assert_eq!(frame["result"]["error"]["code"], "provider_error");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[cfg(windows)]
+#[test]
+fn runs_work_inside_a_parent_job_that_denies_breakaway() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    let harness = Harness::new("nested-job");
+    let mut core = harness.launch(&[], None);
+    // SAFETY: plain Win32 calls on handles this test owns.
+    let job = unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        assert!(!job.is_null());
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert_ne!(
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ),
+            0
+        );
+        // The core has started nothing yet: it waits for its operation frame.
+        assert_ne!(AssignProcessToJobObject(job, core.child.as_raw_handle()), 0);
+        job
+    };
+    let mut steps = vec![json!({ "read_stdin": {} })];
+    steps.extend(answer());
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 30.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+    // SAFETY: the job handle is owned by this test.
+    unsafe {
+        CloseHandle(job);
+    }
+}
+
+#[test]
+fn the_released_lock_helper_sees_held_locks() {
+    // Guards the fault tests above against a lock check that always passes.
+    let harness = Harness::new("lock-helper");
+    let mut core = harness.running(&long_run(false), &[]);
+    assert!(harness.held("leader.lock"));
+    core.send(&json!({ "type": "cancel" }));
+    let _ = finished(&core, PATIENCE);
+    assert!(!harness.held("leader.lock"));
+    assert_exits_cleanly(&mut core);
+}

@@ -235,9 +235,6 @@ pub async fn run_child(
         }
         if let Some(started) = on_started {
             started();
-            if hooks::enabled(hooks::PANIC_AFTER_STARTED) {
-                panic!("test hook: panic after the run started");
-            }
         }
         let interactive = invocation.interactive;
         before_stop(

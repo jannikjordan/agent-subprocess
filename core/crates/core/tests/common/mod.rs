@@ -102,6 +102,7 @@ impl TempDir {
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

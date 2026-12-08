@@ -36,6 +36,10 @@
           "description": "A literal stdout line to return instead of a JSON result.",
           "type": "string"
         },
+        "before": {
+          "description": "Steps to run before the probe reads stdin, such as starting a helper that shares the output pipes.",
+          "$ref": "#/$defs/steps"
+        },
         "exit_code": {
           "description": "Defaults to 0, or to 1 for a Claude result with loggedIn false.",
           "type": "integer"

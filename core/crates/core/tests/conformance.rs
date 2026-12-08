@@ -602,6 +602,20 @@ fn make_executable(path: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) {}
 
+#[cfg(unix)]
+fn symlink(target: &Path, path: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, path).map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn symlink(target: &Path, path: &Path) -> Result<(), String> {
+    Err(format!(
+        "symlinks need a POSIX host: {} -> {}",
+        path.display(),
+        target.display()
+    ))
+}
+
 /// Split a `/`-separated case path into components below `root`.
 fn below(root: &Path, relative: &str) -> PathBuf {
     relative
@@ -626,14 +640,7 @@ fn discover(case: &Value) -> Outcome {
     for link in request["symlinks"].as_array().into_iter().flatten() {
         let path = below(root, link["path"].as_str().unwrap());
         let target = below(root, link["target"].as_str().unwrap());
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-        #[cfg(not(unix))]
-        return Err(format!(
-            "symlinks need a POSIX host: {} -> {}",
-            path.display(),
-            target.display()
-        ));
+        symlink(&target, &path)?;
     }
     let mut env = HashMap::new();
     for (key, value) in request["env"].as_object().into_iter().flatten() {

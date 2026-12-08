@@ -14,8 +14,8 @@ pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.
 pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";
-/// Panic right after the run reports `started`.
-pub const PANIC_AFTER_STARTED: &str = "AGENT_SUBPROCESS_CORE_TEST_PANIC_AFTER_STARTED";
+/// Panic when the run decodes its first activity event.
+pub const PANIC_ON_ACTIVITY: &str = "AGENT_SUBPROCESS_CORE_TEST_PANIC_ON_ACTIVITY";
 /// Fail Windows job creation before any provider starts.
 pub const FAIL_JOB: &str = "AGENT_SUBPROCESS_CORE_TEST_FAIL_JOB";
 

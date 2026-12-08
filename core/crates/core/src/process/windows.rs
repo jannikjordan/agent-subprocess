@@ -163,7 +163,20 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
     if client == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    Ok((server, Owned(client)))
+    let client = Owned(client);
+    // The server registered while it was still listening, so no read is in
+    // flight yet. Connecting with the client present finishes at once and
+    // starts the first read; without it the pipe never reports data or EOF.
+    let connected = {
+        let mut connect = std::pin::pin!(server.connect());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match connect.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => Err(io::Error::other("the pipe did not connect")),
+        }
+    };
+    connected?;
+    Ok((server, client))
 }
 
 /// Quote one argument the way the Microsoft C runtime parses it.
