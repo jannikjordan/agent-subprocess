@@ -21,6 +21,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
+from agent_subprocess import _core
 from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
@@ -129,6 +130,26 @@ class OutboundTest(unittest.TestCase):
                 "executable": ["/opt/claude", ""],
             },
         )
+
+    def test_session_fields_are_sent_only_when_set(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        fresh = json.loads(encode_run("r1", request(session="ephemeral")))
+        self.assertNotIn("session", fresh)
+        self.assertNotIn("resume_session_id", fresh)
+        self.assertEqual(encode_run("r1", request(session="ephemeral")), encode_run("r1", request()))
+        resumed = json.loads(encode_run("r1", request(session="persistent", resume_session_id=uuid)))
+        self.assertEqual((resumed["session"], resumed["resume_session_id"]), ("persistent", uuid))
+        # The core judges the ID; the SDK only needs text it can send.
+        self.assertEqual(json.loads(encode_run("r1", request(resume_session_id="x")))["resume_session_id"], "x")
+        for bad in ({"session": "durable"}, {"session": None}, {"resume_session_id": 5}):
+            with self.subTest(**{key: repr(value) for key, value in bad.items()}):
+                with self.assertRaises(WireError) as raised:
+                    encode_run("r1", request(**bad))
+                self.assertEqual(raised.exception.code, "invalid_request")
+
+    def test_the_session_id_stays_out_of_repr(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        self.assertNotIn(uuid, repr(request(session="persistent", resume_session_id=uuid)))
 
     def test_run_frame_omits_the_executable_without_an_override(self):
         self.assertNotIn("executable", json.loads(encode_run("r1", request())))
@@ -409,6 +430,18 @@ class FeatureTest(unittest.TestCase):
         for features in ([1], "output_schema", ["Output"], ["x", "x"], [""], [["x"]], None):
             with self.subTest(features=features):
                 self.assert_core_error(InboundFrames(), {**HELLO, "features": features})
+
+    def test_a_run_opts_into_exactly_the_session_fields_it_sets(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        cases = (
+            ({}, frozenset()),
+            ({"session": "ephemeral"}, frozenset()),
+            ({"session": "persistent"}, frozenset({"session"})),
+            ({"session": "persistent", "resume_session_id": uuid}, frozenset({"session", "resume_session_id"})),
+        )
+        for fields, expected in cases:
+            with self.subTest(**fields):
+                self.assertEqual(_core.RunOperation("r1", request(**fields)).opt_ins, expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):

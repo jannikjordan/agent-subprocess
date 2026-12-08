@@ -1245,6 +1245,48 @@ fn release_core_ignores_test_hooks() {
     assert!(status.success(), "the core exited with {status}");
 }
 
+/// An explicit null `resume_session_id` is not absence: the core refuses
+/// the frame before it looks for a provider. A wire-only check, because an
+/// SDK request has no way to send null for a field it omits when unset.
+#[test]
+fn explicit_null_resume_id_is_refused_before_discovery() {
+    let root = TempDir::new("null-resume");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "run": { "steps": [] } });
+    core.send(&json!({
+        "type": "run",
+        "run_id": run_id(),
+        "provider": "codex",
+        "cwd": workspace.to_string_lossy(),
+        "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only",
+        "session": "persistent",
+        "resume_session_id": null,
+        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "executable": fake_override(&root.path, "codex", &scenario),
+    }));
+    let mut result = None;
+    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
+        if frame["type"] == "finished" {
+            result = Some(frame["result"].clone());
+            break;
+        }
+    }
+    let result = result.expect("the core sent finished");
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["error"]["code"], "invalid_request", "{result}");
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
+}
+
 /// How the fake records an environment value: text, or hex bytes.
 #[cfg(unix)]
 fn recorded(value: &std::ffi::OsStr) -> Value {

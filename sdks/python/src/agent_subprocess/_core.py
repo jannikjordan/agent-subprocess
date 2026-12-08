@@ -48,6 +48,7 @@ from ._wire import (
     WireError,
     encode_list_providers,
     encode_run,
+    run_opt_ins,
 )
 from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
 
@@ -146,11 +147,8 @@ class RunOperation:
 
     @property
     def opt_ins(self) -> frozenset[str]:
-        """The opt-in request fields the request carries; `hello` must list their features.
-
-        No public request field opts into a feature yet.
-        """
-        return frozenset()
+        """The opt-in request fields the request carries; `hello` must list their features."""
+        return frozenset(run_opt_ins(self.request))
 
     def inbound(self) -> InboundFrames:
         return InboundFrames(self.run_id, self.request.provider, self.opt_ins)

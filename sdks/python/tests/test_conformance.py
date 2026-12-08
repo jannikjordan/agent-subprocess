@@ -60,7 +60,7 @@ SHELL_RAN = "shell-ran"
 DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
 # The opt-in features (docs/protocol.md, Versioning) this SDK supports. A
 # case that requires another one is skipped and named until its bundle adds it.
-SUPPORTED_FEATURES: frozenset[str] = frozenset()
+SUPPORTED_FEATURES: frozenset[str] = frozenset({"session"})
 # Request fields that opt into a feature, passed to RunRequest as given.
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
 # The case paths whose check passed in this process, and those skipped for a
@@ -513,10 +513,10 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
     """The runner's feature rule and opt-in checks fail on known-wrong expectations."""
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
-        case = {"operation": "run", "requires": ["session", "output_schema"]}
+        case = {"operation": "run", "requires": ["reports", "output_schema"]}
         self.assertEqual(missing_features(case), sorted(case["requires"]))
         self.assertTrue(feature_skip(case) and not runs_here(case))
-        with patch(f"{__name__}.SUPPORTED_FEATURES", frozenset({"session", "output_schema"})):
+        with patch(f"{__name__}.SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])
             self.assertTrue(runs_here(case))
         self.assertFalse(feature_skip({"operation": "run"}))

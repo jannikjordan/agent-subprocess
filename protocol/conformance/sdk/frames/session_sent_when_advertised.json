@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A persistent resume request reaches a core whose hello lists session with both fields, and that core's session_not_found is accepted.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "claude", "prompt": {"text": "Follow the synthetic instructions."}, "session": "persistent", "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": ["session"]}}, {"read_stdin": {"lines": 1}}, {"check_frame": true}, {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "claude", "status": "failed", "text": null, "error": {"code": "session_not_found", "message": "Synthetic."}}}}]}},
+  "expect": {"result": {"status": "failed", "error": {"code": "session_not_found"}, "text": null}, "sdk_first_write": "after_hello", "sdk_frame": {"type": "run", "fields": {"session": "persistent", "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"}}}
+}

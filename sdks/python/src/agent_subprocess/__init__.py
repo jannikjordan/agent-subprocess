@@ -16,6 +16,7 @@ from ._models import (
     RunRequest,
     RunResult,
     RunStatus,
+    SessionMode,
     UsageStatus,
 )
 
@@ -35,5 +36,6 @@ __all__ = [
     "RunResult",
     "RunStatus",
     "Session",
+    "SessionMode",
     "UsageStatus",
 ]

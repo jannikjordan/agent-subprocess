@@ -72,7 +72,15 @@
   same restrictions as a fresh run. When the provider reports at startup
   that it has no session with that ID, the run ends `failed` with the new
   `session_not_found` code. Each provider is enabled by a recorded
-  live check. The Python SDK does not send these fields yet.
+  live check.
+- Python `RunRequest` gains `session` (`"ephemeral"` by default or
+  `"persistent"`) and `resume_session_id` (hidden from `repr`), and the
+  package exports `SessionMode`, so an application can continue a
+  conversation: run with `session="persistent"`, keep the result's
+  `native_session_id`, and pass it back with the next prompt. The
+  application decides which stored ID a user may resume (see
+  `docs/session-contract.md`). A core without the `session` feature fails
+  such a request with `core_error` before any provider starts.
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds

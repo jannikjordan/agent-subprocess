@@ -15,6 +15,7 @@
     "RunResult",
     "RunStatus",
     "Session",
+    "SessionMode",
     "UsageStatus"
   ],
   "members": {
@@ -318,12 +319,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one fresh provider session.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -373,6 +374,20 @@
             "default": "120",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "session",
+            "type": "Literal['ephemeral', 'persistent']",
+            "default": "'ephemeral'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resume_session_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -474,6 +489,13 @@
           "doc": "Return the same result whether or not a stream is being consumed."
         }
       }
+    },
+    "SessionMode": {
+      "kind": "literal",
+      "values": [
+        "ephemeral",
+        "persistent"
+      ]
     },
     "UsageStatus": {
       "kind": "literal",

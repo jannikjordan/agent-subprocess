@@ -145,6 +145,19 @@ def _optional_text(value: object, what: str) -> str | None:
     return value
 
 
+def run_opt_ins(request: RunRequest) -> dict[str, Any]:
+    """The opt-in fields of a run frame: only those the request sets, so a
+    request that uses no feature is the same frame as before."""
+    fields: dict[str, Any] = {}
+    if request.session != "ephemeral":
+        if request.session != "persistent":
+            raise _bad_request("Choose an ephemeral or persistent session.")
+        fields["session"] = request.session
+    if request.resume_session_id is not None:
+        fields["resume_session_id"] = _optional_text(request.resume_session_id, "session ID")
+    return fields
+
+
 def _provider(value: object) -> Provider:
     if value not in _PROVIDERS or not isinstance(value, str):
         raise _bad_request("The provider must be codex or claude.")
@@ -192,6 +205,7 @@ def encode_run(run_id: str, request: RunRequest, executable: object = None) -> b
         "effort": _optional_text(request.effort, "effort"),
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
+        **run_opt_ins(request),
     }
     if executable is not None:
         frame["executable"] = _argv(executable)
