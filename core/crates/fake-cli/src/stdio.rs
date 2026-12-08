@@ -39,31 +39,45 @@ pub fn close(streams: &[Stream]) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows clears the process's standard-handle slot before it closes the
-/// handle, so the stale value is never closed again or written to.
+/// Windows clears the requested standard-handle slots first, then closes each
+/// distinct handle only if no remaining slot still refers to it, so a handle
+/// shared by two slots stays open for the other and no slot keeps a stale one.
 #[cfg(windows)]
 pub fn close(streams: &[Stream]) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
+    let slot = |stream: &Stream| match stream {
+        Stream::Stdin => STD_INPUT_HANDLE,
+        Stream::Stdout => STD_OUTPUT_HANDLE,
+        Stream::Stderr => STD_ERROR_HANDLE,
+    };
+    let usable = |handle: HANDLE| !handle.is_null() && handle != INVALID_HANDLE_VALUE;
+    let mut released: Vec<HANDLE> = Vec::new();
     for stream in streams {
-        let slot = match stream {
-            Stream::Stdin => STD_INPUT_HANDLE,
-            Stream::Stdout => STD_OUTPUT_HANDLE,
-            Stream::Stderr => STD_ERROR_HANDLE,
-        };
-        // SAFETY: reading and clearing the slot touch no memory of ours.
-        let handle = unsafe { GetStdHandle(slot) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        // SAFETY: reading and clearing a slot touch no memory of ours.
+        let handle = unsafe { GetStdHandle(slot(stream)) };
+        if !usable(handle) {
             continue;
         }
         // SAFETY: as above.
-        if unsafe { SetStdHandle(slot, std::ptr::null_mut()) } == 0 {
+        if unsafe { SetStdHandle(slot(stream), std::ptr::null_mut()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the handle was open and no slot refers to it any more.
-        unsafe { CloseHandle(handle) };
+        if !released.contains(&handle) {
+            released.push(handle);
+        }
+    }
+    for handle in released {
+        let shared = [Stream::Stdin, Stream::Stdout, Stream::Stderr]
+            .iter()
+            // SAFETY: as above.
+            .any(|stream| unsafe { GetStdHandle(slot(stream)) } == handle);
+        if !shared {
+            // SAFETY: the handle was open and no slot refers to it any more.
+            unsafe { CloseHandle(handle) };
+        }
     }
     Ok(())
 }
@@ -83,16 +97,15 @@ pub fn unbuffered_stdin() -> io::Result<File> {
     }
 }
 
-/// Bytes sitting in the stdin pipe that nobody has read. A pipe whose writer
-/// has gone and that holds nothing reports 0, the same as an empty open one.
+/// Bytes sitting in the stdin pipe that nobody has read. `None` when stdin
+/// is not a pipe (the null device, a file, a terminal): it has no pending
+/// data to report, and scenarios that only produce output need none.
 #[cfg(unix)]
-pub fn stdin_pending() -> io::Result<u64> {
+pub fn stdin_pending() -> Option<u64> {
     let mut pending: libc::c_int = 0;
     // SAFETY: FIONREAD stores one int through the pointer.
-    if unsafe { libc::ioctl(0, libc::FIONREAD, &mut pending) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(u64::try_from(pending).unwrap_or(0))
+    let failed = unsafe { libc::ioctl(0, libc::FIONREAD, &mut pending) } < 0;
+    (!failed).then(|| u64::try_from(pending).unwrap_or(0))
 }
 
 /// Wait up to `millis` until a read of stdin cannot block: data is pending or
@@ -120,10 +133,18 @@ pub fn stdin_readable(millis: u64) -> io::Result<bool> {
     }
 }
 
-/// `PeekNamedPipe` on stdin: the pending byte count, or `None` once the
-/// writer has closed the pipe (the call then fails with `ERROR_BROKEN_PIPE`).
+/// What `PeekNamedPipe` says about stdin.
 #[cfg(windows)]
-fn peek_stdin() -> io::Result<Option<u64>> {
+enum Peek {
+    Pending(u64),
+    /// The writer closed the pipe (`ERROR_BROKEN_PIPE`).
+    Ended,
+    /// Not a pipe, so there is nothing to peek at.
+    NotPipe,
+}
+
+#[cfg(windows)]
+fn peek_stdin() -> Peek {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -140,31 +161,72 @@ fn peek_stdin() -> io::Result<Option<u64>> {
         )
     };
     if peeked != 0 {
-        return Ok(Some(u64::from(pending)));
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-        Ok(None)
+        Peek::Pending(u64::from(pending))
+    } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+        Peek::Ended
     } else {
-        Err(error)
+        Peek::NotPipe
     }
 }
 
 #[cfg(windows)]
-pub fn stdin_pending() -> io::Result<u64> {
-    Ok(peek_stdin()?.unwrap_or(0))
+pub fn stdin_pending() -> Option<u64> {
+    match peek_stdin() {
+        Peek::Pending(pending) => Some(pending),
+        Peek::Ended => Some(0),
+        Peek::NotPipe => None,
+    }
 }
 
-/// Windows has no `poll` for pipes, so this checks every millisecond.
+/// Windows has no `poll` for pipes, so this checks every millisecond. Stdin
+/// that is not a pipe (a file, the null device) never blocks a read.
 #[cfg(windows)]
 pub fn stdin_readable(millis: u64) -> io::Result<bool> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(millis);
     loop {
-        match peek_stdin()? {
-            None | Some(1..) => return Ok(true),
-            Some(0) if Instant::now() >= deadline => return Ok(false),
-            Some(0) => std::thread::sleep(Duration::from_millis(1)),
+        match peek_stdin() {
+            Peek::Ended | Peek::NotPipe | Peek::Pending(1..) => return Ok(true),
+            Peek::Pending(0) if Instant::now() >= deadline => return Ok(false),
+            Peek::Pending(0) => std::thread::sleep(Duration::from_millis(1)),
         }
+    }
+}
+
+/// Two standard slots that share one handle, as `2>&1` makes them.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    fn open(handle: HANDLE) -> bool {
+        let mut flags = 0u32;
+        // SAFETY: the out pointer is valid; a closed handle just fails.
+        unsafe { GetHandleInformation(handle, &mut flags) != 0 }
+    }
+
+    #[test]
+    fn a_handle_shared_by_two_slots_closes_with_the_last_slot() {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let handle = writer.as_raw_handle();
+        // SAFETY: both slots get one open handle that this test owns.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+        close(&[Stream::Stdout]).unwrap();
+        // SAFETY: reading a slot touches no memory of ours.
+        assert!(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_null());
+        assert_eq!(unsafe { GetStdHandle(STD_ERROR_HANDLE) }, handle);
+        assert!(open(handle), "stderr's handle was closed under it");
+        close(&[Stream::Stderr]).unwrap();
+        assert!(unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_null());
+        assert!(!open(handle), "the last slot should have closed the handle");
+        // The handle is gone; dropping the writer must not close it again.
+        std::mem::forget(writer);
     }
 }

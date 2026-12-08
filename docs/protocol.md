@@ -363,8 +363,11 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
 | `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. |
 
-Numbers in a scenario are integers whatever their spelling (`5.0` is 5). A
-value that is present but not a fitting non-negative integer, or an exit
+Numbers in a scenario are integers whatever their spelling (`5.0` is 5),
+and `$repeat` counts follow the same rule. A whole value spelled any other
+way (`5.0000000000000001`, `1e2`) makes the scenario unreadable, and a `.0`
+number at or above 2^53 fails the step, because a float cannot hold it
+exactly. A value that is present but not a fitting non-negative integer, or an exit
 code outside 32 bits, fails the step; it never behaves like an omitted field.
 
 The reader thread starts at the first step that writes stdout or reads stdin
@@ -376,19 +379,28 @@ ended, so shutdown never waits on an open pipe: the fake stops the reader
 after the read in progress is logged. Every inbound chunk is a `read` record
 with its bytes in `hex`.
 
-Two pieces of evidence show that an SDK sent nothing before `hello`:
+No fake can catch every early write. Three records make one visible:
 
-- `checkpoint` is the first record, taken before the reader starts. Its
-  `pending` is the number of bytes already in the stdin pipe, a fact about
-  the pipe rather than about thread timing. Above 0 means the SDK wrote
-  before it saw any output.
+- `checkpoint` is a diagnostic snapshot taken before the reader starts: its
+  `pending` is the number of bytes already in the stdin pipe (`null` when
+  stdin is not a pipe, for example the null device, so output-only scenarios
+  need no pipe). Above 0 means the SDK wrote before it saw any output. It
+  cannot see bytes sent after the snapshot.
+- `first_output` is writer-side evidence: it is recorded after the first
+  stdout-writing step has written and flushed its whole frame, with the
+  `pending` count at that moment. With `"stdin": "on_demand"` and no read
+  step running, it holds every byte the SDK sent so far, so a write between
+  the checkpoint and `hello` shows here. The SDK may already have read the
+  frame and replied by then, so a positive count is a lead to weigh against
+  the `read` records, not proof alone.
 - `seq` numbers the records in the order they were appended to the file; it
   says nothing about when bytes crossed the pipe. Each stdout-writing step
   records a `write` first, so a `read` with a lower `seq` than the first
   `write` is early input too.
 
-Bytes sent in the instant between the checkpoint and the first write are
-not distinguishable from a reply to `hello` and are not covered.
+Not detectable: with a running reader, bytes that arrive after the `write`
+record and before the frame is flushed look like a reply to the frame's
+first bytes.
 
 Other records: `eof`, `closed_stdout`, `spawned` (`child_pid`),
 `flood_done`, `flood_stopped`, `assertion_failed`, and `exit` (with `code`
@@ -396,7 +408,10 @@ and `unread`, the bytes still in the pipe). Everything the reader took is
 logged before `exit`, so `read` bytes plus `unread` account for everything
 sent. A failure to write observations or to read stdin fails the run with
 exit code 99 and a message on stderr. Scenario paths must stay inside the
-scenario directory after symbolic links and junctions are resolved.
+scenario directory after symbolic links and junctions are resolved. That
+check guards against fixture mistakes in the test-owned temporary directory
+the fake runs in; it is not a defence against someone racing the file
+system, and it does not re-check a path between validation and use.
 
 ### Runners
 

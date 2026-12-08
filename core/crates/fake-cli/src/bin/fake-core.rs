@@ -7,21 +7,26 @@
 //! `protocol/schema/fake-core-scenario.schema.json`.
 //!
 //! The fake runs the scenario's steps in order, then exits with code 0.
-//! Everything it learns about stdin goes to the observations file. A runner
-//! proves that the SDK waited for `hello` from two pieces of evidence:
+//! Everything it learns about stdin goes to the observations file. No fake can
+//! detect every early write; these records make a violation visible:
 //!
-//! - `checkpoint`: before the fake first writes or reads, it records how many
-//!   bytes were already in the stdin pipe (`pending`). Nothing has consumed
-//!   them, so this is a fact about the pipe and not about thread timing. Any
-//!   count above 0 means the SDK wrote before it saw output.
-//! - record order: `seq` numbers the records in the order they were appended.
-//!   The reader starts after the checkpoint, and a `write` record precedes
-//!   the output it announces, so a `read` with a lower `seq` than the first
-//!   `write` is early input as well.
+//! - `checkpoint`: before the fake first writes or reads, a snapshot of how
+//!   many bytes were already in the stdin pipe (`pending`; `null` when stdin
+//!   is not a pipe). Nothing has consumed them, so this is a fact about the
+//!   pipe. Above 0 means the SDK wrote before it saw any output.
+//! - `first_output`: written after the first output step has written and
+//!   flushed its whole frame, with the `pending` count at that moment. The
+//!   SDK may have read the frame and replied by then, so a count here is a
+//!   lead to compare with the reads, not proof alone; with `on_demand` and no
+//!   reader running it holds every byte sent so far.
+//! - record order: `seq` numbers the records in the order they were appended
+//!   (not when bytes crossed the pipe). The reader starts after the
+//!   checkpoint and a `write` record precedes the output it announces, so a
+//!   `read` with a lower `seq` than the first `write` is early input too.
 //!
-//! Bytes that arrive in the instant between the checkpoint and the first
-//! write are not covered; an SDK cannot have seen `hello` yet, but the fake
-//! cannot tell those bytes from a prompt reply either.
+//! What stays undetectable: with a running reader, bytes that arrive after
+//! the `write` record and before the output is flushed cannot be told from a
+//! reply to the frame's first bytes.
 
 use fake_cli::scenario::{self, Observer};
 use fake_cli::stdio::{self, Stream};
@@ -30,7 +35,7 @@ use fake_cli::steps::{
 };
 use serde_json::{Map, Value, json};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -42,6 +47,8 @@ const USAGE: &str = "fake-core <scenario.json>";
 /// keeps the output pipes it inherited open until the release file exists or
 /// the time is up, and creates the ready file once it holds them.
 const HOLDER_FLAG: &str = "--fake-core-holder";
+/// What a released holder writes to the stdout it inherited.
+const HOLDER_ACK: &[u8] = b"holder released\n";
 const READ_CHUNK: usize = 8192;
 /// How long the reader waits for input before it looks at its state again.
 /// It bounds how long shutdown waits for a read that is just starting.
@@ -94,7 +101,7 @@ fn main() {
             ASSERTION_EXIT
         }
     };
-    let unread = stdio::stdin_pending().ok();
+    let unread = stdio::stdin_pending();
     if let Err(message) = shared.record("exit", json!({ "code": code, "unread": unread })) {
         eprintln!("fake-core: {message}");
         process::exit(ASSERTION_EXIT);
@@ -115,6 +122,8 @@ fn hold(args: &[String]) -> i32 {
         while !Path::new(release).exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
+        // Proof for the runner that the inherited stdout was still open.
+        let _ = io::stdout().write_all(HOLDER_ACK);
     } else {
         thread::sleep(Duration::from_millis(millis));
     }
@@ -193,8 +202,7 @@ impl Shared {
         if lock(&self.reader).started {
             return Ok(());
         }
-        let pending = stdio::stdin_pending().map_err(|error| format!("inspect stdin: {error}"))?;
-        self.record("checkpoint", json!({ "pending": pending }))?;
+        self.record("checkpoint", json!({ "pending": stdio::stdin_pending() }))?;
         // Set only once the thread exists, so a failed checkpoint leaves
         // nothing for shutdown to wait for.
         lock(&self.reader).started = true;
@@ -331,13 +339,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, String> {
+    let mut output_flushed = false;
     for step in steps {
         let step = step.as_object().ok_or("each step must be an object")?;
-        if let Some(key) = STDIN_STEPS
+        let key = STDIN_STEPS
             .iter()
             .chain(&STDOUT_STEPS)
-            .find(|key| step.contains_key(**key))
-        {
+            .find(|key| step.contains_key(**key));
+        if let Some(key) = key {
             shared.start_reader()?;
             if STDOUT_STEPS.contains(key) {
                 shared.record("write", json!({ "step": key }))?;
@@ -347,7 +356,17 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
             Some(outcome) => outcome,
             None => core_step(shared, base, step),
         };
-        if let Some(code) = outcome? {
+        let outcome = outcome?;
+        if key.is_some_and(|key| STDOUT_STEPS.contains(key)) && !output_flushed {
+            // Written and flushed: the frame is whole. Whatever is in the pipe
+            // now was sent by the SDK before this snapshot; see the module docs.
+            output_flushed = true;
+            shared.record(
+                "first_output",
+                json!({ "step": key, "pending": stdio::stdin_pending() }),
+            )?;
+        }
+        if let Some(code) = outcome {
             return Ok(code);
         }
     }
@@ -366,8 +385,7 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         if let Some(bytes) = bytes {
             // What is still in the pipe shows that nothing beyond the prefix
             // was taken.
-            let pending =
-                stdio::stdin_pending().map_err(|error| format!("inspect stdin: {error}"))?;
+            let pending = stdio::stdin_pending();
             shared.record("prefix_read", json!({ "bytes": bytes, "pending": pending }))?;
         }
     } else if step.contains_key("close_stdout") {

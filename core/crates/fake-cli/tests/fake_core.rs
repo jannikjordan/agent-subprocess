@@ -93,8 +93,14 @@ fn scratch(scenario: &Value, check: bool) -> PathBuf {
         let problems = errors(&validator, scenario);
         assert!(problems.is_empty(), "{scenario}\n{}", problems.join("\n"));
     }
+    scratch_text(&scenario.to_string())
+}
+
+/// A scenario directory with the scenario text exactly as given, for
+/// spellings that `json!` would normalise.
+fn scratch_text(text: &str) -> PathBuf {
     let directory = private_directory();
-    fs::write(directory.join("scenario.json"), scenario.to_string()).unwrap();
+    fs::write(directory.join("scenario.json"), text).unwrap();
     directory
 }
 
@@ -424,7 +430,18 @@ fn a_blocked_writer_stays_blocked_during_the_prefix_pause_and_finishes_after_rel
     assert!(written.load(Ordering::SeqCst) < payload.len());
     assert_eq!(inbound(&core.observations()), payload[..5]);
     core.create("release");
-    writer.join().unwrap();
+    // If the fake never reads on, kill it so the blocked writer fails and
+    // can be joined, then report the hang.
+    let started = Instant::now();
+    while !writer.is_finished() && started.elapsed() < PATIENCE {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let finished = writer.is_finished();
+    if !finished {
+        let _ = core.child.kill();
+    }
+    let _ = writer.join();
+    assert!(finished, "the writer stayed blocked after the release");
     assert_eq!(core.exit_code(), Some(0));
     assert_eq!(inbound(&core.observations()), payload);
 }
@@ -560,8 +577,10 @@ fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
         .as_u64()
         .unwrap();
     assert_ne!(child, u64::from(core.child.id()));
+    // The holder acknowledges over the stdout it inherited, which proves the
+    // pipe was still open after the core was gone; EOF follows the ack.
     core.create("holder.release");
-    assert!(core.stdout().rest().is_empty());
+    assert_eq!(core.stdout().rest(), b"holder released\n");
 }
 
 #[test]
@@ -669,9 +688,10 @@ fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
         json!({ "steps": [{ "emit": hello() }] }).to_string(),
     )
     .unwrap();
+    // An output-only scenario needs no stdin pipe, so the null device must do.
     let mut child = Command::new(&binary)
         .current_dir(&directory)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -683,6 +703,76 @@ fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
         .read_to_string(&mut stdout)
         .unwrap();
     assert_eq!(stdout, format!("{}\n", hello()));
-    child.wait().unwrap();
+    assert!(child.wait().unwrap().success());
+    let observations = fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+    let checkpoint: Value = serde_json::from_str(observations.lines().next().unwrap()).unwrap();
+    assert_eq!(checkpoint["event"], "checkpoint");
+    assert_eq!(checkpoint["pending"], Value::Null);
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_write_between_the_checkpoint_and_hello_shows_in_the_first_output_record() {
+    // `read_stdin` with 0 bytes takes the checkpoint and leaves the reader
+    // parked, so the window between checkpoint and hello is open on demand.
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "read_stdin": { "bytes": 0 } },
+        { "wait_for_file": "go" },
+        { "emit": hello() },
+    ] }));
+    core.wait_for_record("checkpoint");
+    core.send(b"early");
+    core.create("go");
+    assert_eq!(core.stdout().frame(), hello());
+    assert_eq!(core.exit_code(), Some(0));
+    let observed = core.observations();
+    // The checkpoint could not see the bytes; the output record does.
+    assert_eq!(events(&observed, "checkpoint")[0]["pending"], 0);
+    assert_eq!(events(&observed, "first_output")[0]["pending"], 5);
+    assert!(seq(events(&observed, "write")[0]) < seq(events(&observed, "first_output")[0]));
+}
+
+#[test]
+fn a_reply_after_hello_leaves_the_first_output_record_empty() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() },
+        { "wait_for_file": "go" },
+    ] }));
+    assert_eq!(core.stdout().frame(), hello());
+    core.wait_for_record("first_output");
+    core.send(b"reply");
+    core.create("go");
+    assert_eq!(core.exit_code(), Some(0));
+    assert_eq!(
+        events(&core.observations(), "first_output")[0]["pending"],
+        0
+    );
+}
+
+#[test]
+fn spellings_that_would_round_are_refused_from_the_literal_scenario_text() {
+    // json! would write these as the rounded float, so the text is raw.
+    let refused = [
+        (r#"{"steps":[{"exit":5.0000000000000001}]}"#, 2),
+        (r#"{"steps":[{"exit":1e0}]}"#, 2),
+        (
+            r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":5.0000000000000001}}}]}"#,
+            2,
+        ),
+        // Written with a plain .0, but above what a float counts exactly.
+        (r#"{"steps":[{"sleep_ms":9007199254740993.0}]}"#, 99),
+        (
+            r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":9007199254740993.0}}}]}"#,
+            99,
+        ),
+    ];
+    for (text, code) in refused {
+        let mut core = Core::run(scratch_text(text), Stdio::piped());
+        assert_eq!(core.exit_code(), Some(code), "{text}");
+    }
+    let accepted =
+        r#"{"steps":[{"emit":{"t":{"$repeat":"a","count":3.0},"x":12.5}},{"exit":2.0}]}"#;
+    let mut core = Core::run(scratch_text(accepted), Stdio::piped());
+    assert_eq!(core.exit_code(), Some(2));
+    assert_eq!(core.stdout().frame(), json!({ "t": "aaa", "x": 12.5 }));
 }

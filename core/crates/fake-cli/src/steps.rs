@@ -23,7 +23,8 @@ const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REPEAT: u64 = 100_000;
 const DEFAULT_WAIT_MS: u64 = 10_000;
 
-/// Largest integer a JSON number carries exactly as a float.
+/// Floats below this carry every integer exactly; at or above it neighbours
+/// share a value, so such a spelling cannot be trusted.
 const MAX_EXACT_FLOAT: f64 = 9_007_199_254_740_992.0;
 
 /// A scenario number as an integer. JSON Schema calls `5.0` an integer, but
@@ -37,7 +38,7 @@ fn integer(value: &Value) -> Option<i128> {
         return Some(i128::from(signed));
     }
     let float = number.as_f64()?;
-    (float.fract() == 0.0 && float.abs() <= MAX_EXACT_FLOAT).then_some(float as i128)
+    (float.fract() == 0.0 && float.abs() < MAX_EXACT_FLOAT).then_some(float as i128)
 }
 
 /// The non-negative integer in `key`: `None` when the field is absent, an
@@ -161,10 +162,8 @@ fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
     Ok(match value {
         Value::Object(map) => {
             if map.len() == 2
-                && let (Some(text), Some(count)) = (
-                    map.get("$repeat").and_then(Value::as_str),
-                    map.get("count").and_then(Value::as_u64),
-                )
+                && let Some(text) = map.get("$repeat").and_then(Value::as_str)
+                && let Some(count) = count(map, "count")?
             {
                 let count = usize::try_from(count).map_err(|_| "count is too large")?;
                 let size = text.len().saturating_mul(count);
