@@ -135,6 +135,18 @@ impl Harness {
     fn held(&self, lock: &str) -> bool {
         lock_held(&self.path(lock))
     }
+
+    /// True when no process holds `lock`. Windows releases a dead process's
+    /// file locks asynchronously (see `LockFileEx`), so there the check gets
+    /// a short grace after the job already reported no active process.
+    fn released(&self, lock: &str) -> bool {
+        let grace = if cfg!(windows) {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        eventually(grace, || !self.held(lock))
+    }
 }
 
 /// Read frames until `finished`, returning it and the events before it.
@@ -171,15 +183,15 @@ fn assert_core_death_residual(harness: &Harness, leader_kind: &str, grandchild: 
     let leader = harness.pid_of(leader_kind).expect("leader pid");
     if cfg!(windows) {
         // The job closes with the core and Windows ends the whole tree.
-        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+        assert!(eventually(PATIENCE, || harness.released("leader.lock")));
         if grandchild {
-            assert!(eventually(PATIENCE, || !harness.held("grandchild.lock")));
+            assert!(eventually(PATIENCE, || harness.released("grandchild.lock")));
         }
         return;
     }
     if cfg!(target_os = "linux") {
         // The parent-death signal kills the direct CLI process.
-        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+        assert!(eventually(PATIENCE, || harness.released("leader.lock")));
     } else {
         // macOS: the whole group outlives a SIGKILLed core (documented residual).
         std::thread::sleep(Duration::from_millis(500));
@@ -198,9 +210,9 @@ fn assert_core_death_residual(harness: &Harness, leader_kind: &str, grandchild: 
     #[cfg(unix)]
     kill_group(leader);
     let _ = leader;
-    assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+    assert!(eventually(PATIENCE, || harness.released("leader.lock")));
     if grandchild {
-        assert!(eventually(PATIENCE, || !harness.held("grandchild.lock")));
+        assert!(eventually(PATIENCE, || harness.released("grandchild.lock")));
     }
 }
 
@@ -240,7 +252,7 @@ fn stdin_eof_stops_the_provider_tree_and_finishes_cancelled() {
     let mut core = harness.running(&long_run(true), &[]);
     core.close_stdin();
     let (frame, _) = finished(&core, PATIENCE);
-    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled");
     assert_exits_cleanly(&mut core);
 }
@@ -277,7 +289,7 @@ fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
     // locks show they were stopped rather than never started.
     assert!(harness.path("leader.started").exists());
     assert!(harness.path("grandchild.started").exists());
-    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["providers"][0]["error"]["code"], "timeout");
     assert_eq!(frame["providers"][1]["error"]["code"], "cli_missing");
     assert_exits_cleanly(&mut core);
@@ -298,8 +310,9 @@ fn a_panic_stops_every_provider_group_before_the_core_ends() {
     }
     assert!(!saw_finished, "an aborted core wrote finished");
     // The panic hook signals the groups; the kernel tears them down at once.
-    assert!(eventually(Duration::from_secs(5), || !harness.held("leader.lock")));
-    assert!(eventually(Duration::from_secs(5), || !harness.held("grandchild.lock")));
+    assert!(eventually(Duration::from_secs(5), || harness.released("leader.lock")));
+    assert!(eventually(Duration::from_secs(5), || harness
+        .released("grandchild.lock")));
 }
 
 // ---- Held spawns ----------------------------------------------------------
@@ -322,7 +335,7 @@ fn a_spawn_held_past_cancel_is_still_reaped_before_finished() {
     core.send(&json!({ "type": "cancel" }));
     let (frame, events) = finished(&core, PATIENCE);
     assert!(
-        !harness.held("leader.lock"),
+        harness.released("leader.lock"),
         "the held spawn outlived finished"
     );
     assert_eq!(frame["result"]["status"], "cancelled");
@@ -358,14 +371,14 @@ fn a_spawn_held_past_the_watchdog_is_reaped_by_the_core() {
     if cfg!(windows) {
         // On Windows the SDK kills the core; its job ends the provider tree.
         core.child.kill().unwrap();
-        assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+        assert!(eventually(PATIENCE, || harness.released("leader.lock")));
         return;
     }
     // On POSIX the core stays the cleanup owner and exits on its own.
     let status = core.wait_exit(PATIENCE).expect("the core exits on its own");
     assert!(status.success(), "core exit {status}");
     assert!(
-        !harness.held("leader.lock"),
+        harness.released("leader.lock"),
         "the provider outlived the core"
     );
 }
@@ -402,7 +415,7 @@ fn a_probe_grandchild_holding_the_pipes_does_not_block_a_concurrent_probe() {
         "probes waited for the grandchild"
     );
     assert!(
-        !harness.held("grandchild.lock"),
+        harness.released("grandchild.lock"),
         "the probe grandchild outlived finished"
     );
     for entry in frame["providers"].as_array().unwrap() {
@@ -468,7 +481,7 @@ fn cleanup_does_not_wait_for_a_stalled_reader() {
     assert!(eventually(PATIENCE, || harness.path("flood.done").exists()));
     core.send(&json!({ "type": "cancel" }));
     // The provider is stopped while nobody reads the core's stdout.
-    assert!(eventually(PATIENCE, || !harness.held("leader.lock")));
+    assert!(eventually(PATIENCE, || harness.released("leader.lock")));
     gate.open();
     let (frame, _) = finished(&core, PATIENCE);
     assert_eq!(frame["result"]["status"], "cancelled");
@@ -580,7 +593,7 @@ fn an_invalid_frame_during_a_run_stops_it_with_invalid_request() {
     let mut core = harness.running(&long_run(true), &[]);
     let _ = core.send_raw(b"\xff\xfe not a frame\n");
     let (frame, _) = finished(&core, PATIENCE);
-    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "failed");
     assert_eq!(frame["result"]["error"]["code"], "invalid_request");
     assert_exits_cleanly(&mut core);
@@ -614,7 +627,7 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
     let (frame, _) = finished(&core, PATIENCE);
     assert_eq!(frame["result"]["status"], "failed", "{frame}");
     assert_eq!(frame["result"]["error"]["code"], "invalid_request");
-    assert!(!harness.held("leader.lock"));
+    assert!(harness.released("leader.lock"));
     assert_exits_cleanly(&mut core);
 }
 
@@ -638,7 +651,7 @@ fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
         waited >= fault,
         "finished after {waited:?}, before the tree could be confirmed gone"
     );
-    assert!(!harness.held("leader.lock") && !harness.held("grandchild.lock"));
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
     assert_exits_cleanly(&mut core);
 }
@@ -665,7 +678,7 @@ fn cleanup_finds_a_member_whose_parent_exited_after_forking_it() {
     core.send(&json!({ "type": "cancel" }));
     let (frame, _) = finished(&core, PATIENCE);
     assert!(
-        !harness.held("orphan.lock"),
+        harness.released("orphan.lock"),
         "a reparented member outlived finished"
     );
     assert_eq!(frame["result"]["status"], "cancelled");
@@ -681,7 +694,7 @@ fn the_tree_keeps_running_while_its_stop_fails() {
     std::thread::sleep(Duration::from_millis(700));
     assert!(harness.held("leader.lock"));
     let _ = finished(&core, PATIENCE);
-    assert!(!harness.held("leader.lock"));
+    assert!(harness.released("leader.lock"));
     assert_exits_cleanly(&mut core);
 }
 
@@ -915,6 +928,6 @@ fn the_released_lock_helper_sees_held_locks() {
     assert!(harness.held("leader.lock"));
     core.send(&json!({ "type": "cancel" }));
     let _ = finished(&core, PATIENCE);
-    assert!(!harness.held("leader.lock"));
+    assert!(harness.released("leader.lock"));
     assert_exits_cleanly(&mut core);
 }
