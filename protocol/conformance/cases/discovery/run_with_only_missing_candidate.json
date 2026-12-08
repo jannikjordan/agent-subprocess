@@ -1,13 +1,13 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "With no usable candidate and no denied launch, a run reports cli_missing with one terminal event.",
+  "description": "When the only candidate finds nothing to launch, a run reports cli_missing with one terminal event.",
   "operation": "run",
   "setup": {
     "path_executables": {
       "provider": "codex",
       "entries": [
         {
-          "unusable": true
+          "launch_error": "cli_missing"
         }
       ]
     }
