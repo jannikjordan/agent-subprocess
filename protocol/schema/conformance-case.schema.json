@@ -101,6 +101,14 @@
           ]
         },
         "properties": {
+          "setup": {
+            "description": "Inventory cases give every provider an executable override, so discovery fixtures do not apply.",
+            "not": {
+              "required": [
+                "path_executables"
+              ]
+            }
+          },
           "request": {
             "$ref": "#/$defs/inventory_request"
           },

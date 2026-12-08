@@ -14,12 +14,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
-from agent_subprocess import Client, Prompt, RunRequest, _discovery
+from agent_subprocess import Client, Prompt, RunRequest, _client, _discovery
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
@@ -34,7 +34,7 @@ HOST_TAGS = {
     "non_macos": sys.platform != "darwin",
 }
 PROVIDERS = ("codex", "claude")
-# Discovery roots besides PATH. A discovery case points them into its own
+# Discovery roots besides PATH. Process cases point them into their own
 # directory so an installed CLI is never a candidate.
 DISCOVERY_ROOTS = (
     "HOME",
@@ -201,11 +201,44 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             executables[provider] = (str(self.fake), str(path))
         return executables
 
-    def discovery_environment(self, setup):
-        """Lay out PATH directories for discovery and confine its search to the case."""
+    @contextmanager
+    def confined_discovery(self, setup):
+        """Confine executable discovery to the case directory and fail on any escape.
+
+        Environment roots point into the case, the fixed system and application
+        directories are replaced, and a guard drops (and later reports) every
+        candidate outside the case, so a host CLI is never launched.
+        """
+        outside = []
+        search = _client.executable_candidates
+
+        def guarded(provider, env):
+            for candidate in search(provider, env):
+                if candidate.is_relative_to(self.root):
+                    yield candidate
+                else:
+                    outside.append(candidate)
+
+        elsewhere = str(self.root / "elsewhere")
+        environment = {
+            **setup.get("host_env", {}),
+            **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
+            "PATH": self.path_directories(setup) or elsewhere,
+        }
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(_discovery, "_SYSTEM_BIN_DIRS", {}),
+            patch.object(_discovery, "_MAC_APPLICATIONS", self.root / "Applications"),
+            patch.object(_client, "executable_candidates", guarded),
+        ):
+            yield
+        self.assertEqual(outside, [], "discovery considered a candidate outside the case")
+
+    def path_directories(self, setup):
+        """Lay out the PATH directories of `path_executables` and return them as PATH."""
         spec = setup.get("path_executables")
         if spec is None:
-            return {}
+            return ""
         name = spec["provider"] + (".exe" if os.name == "nt" else "")
         directories = []
         for index, entry in enumerate(spec["entries"]):
@@ -220,11 +253,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 sidecar = binary.with_name(binary.name + ".scenario.json")
                 write_scenario(sidecar, entry["scenario"], "observations.jsonl")
             directories.append(str(directory))
-        elsewhere = str(self.root / "elsewhere")
-        return {
-            "PATH": os.pathsep.join(directories),
-            **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
-        }
+        return os.pathsep.join(directories)
 
     def observations(self, relative):
         path = self.root / relative
@@ -317,6 +346,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 if len(events) == leave_after:
                     break
         if leave_after is not None:
+            # Leaving the scope settles the run, so the result counts as received here.
+            on_terminal()
             events.extend([event async for event in stream])
         result = await session.wait()
         self.assertEqual([e.sequence for e in events], list(range(1, len(events) + 1)))
@@ -377,9 +408,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             deadline_seconds=spec.get("deadline_seconds", DEFAULT_RUN_DEADLINE),
         )
         client = Client(executables=self.executables(case))
-        environment = {**setup.get("host_env", {}), **self.discovery_environment(setup)}
         locks = expect.get("released_locks", ())
-        with patch.dict(os.environ, environment):
+        with self.confined_discovery(setup):
             events, result = await self.drive(
                 client, request, case.get("control", {}), lambda: self.assert_released(locks)
             )
@@ -394,10 +424,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     async def check_inventory(self, case):
         request = case["request"]
         expect = case["expect"]
-        providers = await Client(executables=self.executables(case)).list_providers(
-            include_usage=request.get("include_usage", False),
-            deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
-        )
+        with self.confined_discovery(case.get("setup", {})):
+            providers = await Client(executables=self.executables(case)).list_providers(
+                include_usage=request.get("include_usage", False),
+                deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
+            )
         self.assert_observed(case, None)
         views = [provider_view(info, self.fake) for info in providers]
         self.assertEqual([view["provider"] for view in views], list(PROVIDERS))

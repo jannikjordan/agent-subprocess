@@ -47,7 +47,7 @@ the core exchange JSON lines over the core's stdin and stdout:
 | Reader | When | Outcome |
 | --- | --- | --- |
 | SDK | Before a valid `hello` | `core_error`. No provider has started, so the SDK kills the core on every platform. |
-| SDK | After `hello`, before a valid `finished` | The SDK stops reading frames and closes the core's stdin, which requests cancellation and cleanup. It settles as described under [watchdog](#watchdog): `cancelled` if the caller had cancelled, `timed_out` if the deadline had passed, otherwise `failed` with `core_error`. |
+| SDK | After `hello`, before a valid `finished` | The SDK discards that frame and every later byte, but keeps draining stdout until EOF so a blocked core write cannot stop the core from exiting. It closes the core's stdin, which requests cancellation and cleanup, and settles as described under [watchdog](#watchdog): `cancelled` if the caller had cancelled, `timed_out` if the deadline had passed, otherwise `failed` with `core_error`. |
 | SDK | After a valid `finished` | Ignored. The result is already settled. |
 | Core | The operation frame, attributable | A `run` frame with a valid `run_id` and `provider`, or any `list_providers` frame: the core writes a failed `finished` with `invalid_request` and starts no provider. For an inventory both entries carry `invalid_request`. |
 | Core | The operation frame, not attributable | The core writes nothing more and exits with status 2. The SDK sees a core that exits without `finished` and reports `core_error`. |
@@ -206,22 +206,30 @@ and validated, and the core process exiting. It cannot observe when the
 core writes a frame.
 
 - The SDK starts one 30 second watchdog at the first of: the deadline
-  passing, the SDK writing `cancel`, or the SDK closing the core's stdin
-  (for caller cancellation or after a [frame error](#frame-errors)).
+  passing, the SDK writing `cancel`, the SDK closing the core's stdin (for
+  caller cancellation, after a [frame error](#frame-errors) or at stdout
+  EOF), or the core exiting.
+- Process exit alone never settles the operation. A core can write
+  `finished` and exit before the SDK has read the frame, so after the core
+  exits the SDK keeps reading stdout until EOF.
 - The operation settles at the first of these observations:
   1. The SDK reads and validates `finished` before the watchdog expires.
      That frame is the result.
-  2. The core exits, or its stdout ends or carries an invalid frame,
-     without a validated `finished`. The SDK closes the core's stdin if it
-     is still open and waits until the core has exited or the watchdog
-     expires. If the core exits first, the SDK synthesizes the result:
-     `cancelled` when the caller cancelled, `timed_out` when the deadline
-     had passed, otherwise `failed` with `core_error`.
+  2. Stdout reached EOF without a valid `finished` (none arrived, or an
+     invalid frame came first and everything after it was discarded), and
+     the core has exited. The SDK closes the core's stdin when stdout ends
+     and waits for the exit. It then synthesizes the result: `cancelled`
+     when the caller cancelled, `timed_out` when the deadline had passed,
+     otherwise `failed` with `core_error`.
   3. The watchdog expires. This takes precedence over every other outcome:
-     the result is `failed` with `core_error`, and the SDK closes the
-     core's stdin.
-- A settled result is final. A `finished` frame read after the watchdog
-  expired, or after a frame error, is discarded.
+     the result is `failed` with `core_error`, the SDK closes the core's
+     stdin and stops reading its stdout. This also covers a core that
+     exited while a leaked descendant holds stdout open.
+- After an invalid frame the SDK discards the frame and every later byte,
+  `finished` included, but keeps draining stdout until EOF. A core blocked
+  on a full pipe could otherwise never finish cleanup and exit.
+- A settled result is final. A `finished` frame that arrives after the
+  watchdog expired is never read as a result.
 - On POSIX the SDK never kills a live core, so the core stays the owner of
   provider cleanup until it exits on its own. On Windows the SDK kills the
   core at watchdog expiry, and the core's job object ends the provider
@@ -324,13 +332,18 @@ is a failed assertion.
   absolute path, so no case can reach an installed CLI.
 - `setup.path_executables` runs a provider without an override. Each entry
   becomes a directory on `PATH`, in order, holding an unusable file or a
-  copy of the fake with a sidecar scenario. The other discovery roots
-  (home, install and package manager directories) point into the case
-  directory. `expect.observed_path` checks what each entry saw.
+  copy of the fake with a sidecar scenario. `expect.observed_path` checks
+  what each entry saw. Inventory cases override every executable and
+  cannot use this setup.
+- Every process case confines discovery to its directory: `PATH`, home,
+  install and package manager roots point into it, and the fixed system
+  and application directories are replaced. A guard fails the case if
+  discovery yields any candidate outside it, and never launches one.
 - `released_locks` name files a fake process locked. The runner checks
-  them once, when it receives the terminal result, with no grace period.
-  This proves that the leader and its descendants are gone before the
-  result settles.
+  them once, when it receives the terminal result (for a case that leaves
+  the run scope early, when the scope exit settles it), with no grace
+  period. This proves that the leader and its descendants are gone before
+  the result settles.
 - Discovery cases describe files, environment and platform. They run
   through a test hook into discovery rather than the wire protocol. The
   Python runner patches the platform the way `tests/test_discovery.py`

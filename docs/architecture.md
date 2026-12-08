@@ -61,8 +61,9 @@ Rules:
   prompt after JSON escaping. The core sends at most 32 MiB per line, which
   covers a 4 MiB answer snapshot with worst-case escaping. A longer,
   unterminated or otherwise invalid core frame is a `core_error` for the
-  SDK: before `hello` it kills the core, afterwards it closes the core's
-  stdin and settles as described under deadlines and cancellation. An
+  SDK: before `hello` it kills the core, afterwards it discards the rest
+  of stdout while draining it to EOF, closes the core's stdin and settles
+  as described under deadlines and cancellation. An
   invalid SDK frame is an `invalid_request` for the core: an operation frame
   the core can attribute gets a failed `finished` before any provider
   starts, an unattributable one makes the core exit with status 2 (which
@@ -87,9 +88,9 @@ Rules:
   does. A validated `finished` settles the public result at once. The SDK
   reaps the core process separately and never makes the caller wait for
   its exit.
-- The SDK starts a 30 second watchdog when the deadline passes or when it
-  requests cancellation (a `cancel` frame or closing stdin), whichever comes
-  first. If the SDK has not received and validated a `finished` frame when
+- The SDK starts a 30 second watchdog when the deadline passes, when it
+  requests cancellation (a `cancel` frame or closing stdin) or when the
+  core exits, whichever comes first. If the SDK has not received and validated a `finished` frame when
   the watchdog expires, the core is treated as defective. The SDK cannot
   observe when the core writes a frame, only when it reads one, so receipt
   is what counts. Watchdog expiry takes precedence over
@@ -108,10 +109,12 @@ Rules:
   core drops further `activity` and `answer_delta` frames, keeps the latest
   `answer_snapshot` and the reserved slot for `finished`, and sets
   `truncated: true` on `finished`. The final result stays authoritative.
-- If the core exits, or its stdout ends or carries an invalid frame,
-  without a validated `finished`, the SDK closes the core's stdin, waits
-  for the core to exit or the watchdog to expire, and synthesizes the one
-  public terminal result:
+- Process exit alone never settles a result: a `finished` the core wrote
+  before exiting may still be buffered, so the SDK reads stdout to EOF
+  first. If stdout ends without a valid `finished`, or after an invalid
+  frame (whose remaining bytes the SDK drains and discards), the SDK
+  closes the core's stdin, waits for the core to exit or the watchdog to
+  expire, and on exit synthesizes the one public terminal result:
   `cancelled` when the caller cancelled, `timed_out` when the deadline
   forced the stop, otherwise `failed` with `core_error`. Partial text keeps
   that interrupted status, and sequence numbers stay contiguous.
