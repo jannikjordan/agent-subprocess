@@ -46,7 +46,7 @@
 
 use fake_cli::scenario::{self, Observer};
 use fake_cli::schemas;
-use fake_cli::stdio::{self, Stream};
+use fake_cli::stdio::{self, Readiness, Stream};
 use fake_cli::steps::{
     ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_failure,
     stdout_flushed, write_bytes,
@@ -80,6 +80,8 @@ const READ_CHUNK: usize = 8192;
 /// How long the reader waits for input before it looks at its state again.
 /// It bounds how long shutdown waits for a read that is just starting.
 const READ_POLL_MS: u64 = 10;
+/// Why a scenario cannot read an unsupported stdin.
+const UNSUPPORTED_STDIN: &str = "stdin is a console, a socket or another device the fake cannot wait on; read_stdin needs a pipe, a file or the null device";
 const FLOOD_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_FLOOD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_HOLD_MS: u64 = 600_000;
@@ -201,14 +203,25 @@ struct Reader {
     /// The reader is between deciding to read and having logged what it read.
     busy: bool,
     eof: bool,
+    /// The reader stopped without reading because stdin is a handle it
+    /// cannot wait on; see `stdio::Readiness::Unsupported`.
+    unsupported: bool,
     done: bool,
     closing: bool,
     failure: Option<String>,
 }
 
+/// How the reader reaches stdin: its readiness, and the unbuffered
+/// duplicate it reads from. A test replaces them.
+struct StdinAccess {
+    wait: fn(u64) -> io::Result<Readiness>,
+    open: fn() -> io::Result<File>,
+}
+
 /// The observations file, the stdin reader and what ties them together.
 struct Shared {
     observer: Observer,
+    stdin: StdinAccess,
     on_demand: bool,
     /// The next sequence number; its lock also orders the appends.
     next: Mutex<u64>,
@@ -223,6 +236,10 @@ impl Shared {
     fn new(observer: Observer, on_demand: bool, checks_frame: bool) -> Self {
         Self {
             observer,
+            stdin: StdinAccess {
+                wait: stdio::wait_for_stdin,
+                open: stdio::unbuffered_stdin,
+            },
             on_demand,
             next: Mutex::new(0),
             reader: Mutex::new(Reader {
@@ -234,6 +251,7 @@ impl Shared {
                 started: false,
                 busy: false,
                 eof: false,
+                unsupported: false,
                 done: false,
                 closing: false,
                 failure: None,
@@ -288,16 +306,30 @@ impl Shared {
     /// Read stdin in chunks, never more than the allowance, and log each
     /// chunk before the allowance shrinks. A read starts only when stdin has
     /// data or has ended, so it never blocks and shutdown can wait for it.
+    /// On a handle it cannot wait on no read can be known not to block, so
+    /// the reader records `stdin_unsupported` and stops before the first: an
+    /// output-only run goes on, and `read_until` fails. Stdin is duplicated
+    /// only for the first read: a socket may refuse the duplication.
     fn read_loop(&self) -> Result<(), String> {
-        let mut input =
-            stdio::unbuffered_stdin().map_err(|error| format!("open stdin: {error}"))?;
+        let mut input: Option<File> = None;
         let mut buffer = [0u8; READ_CHUNK];
         while let Some(limit) = self.begin_read() {
-            let readable = stdio::stdin_readable(READ_POLL_MS)
+            let readiness = (self.stdin.wait)(READ_POLL_MS)
                 .map_err(|error| format!("wait for stdin: {error}"))?;
+            if readiness == Readiness::Unsupported {
+                self.record("stdin_unsupported", Value::Null)?;
+                lock(&self.reader).unsupported = true;
+                return Ok(());
+            }
             let mut taken = 0;
             let mut newlines = 0;
-            if readable {
+            if readiness == Readiness::Ready {
+                let input = match &mut input {
+                    Some(input) => input,
+                    None => input.insert(
+                        (self.stdin.open)().map_err(|error| format!("open stdin: {error}"))?,
+                    ),
+                };
                 match input.read(&mut buffer[..limit]) {
                     Ok(0) => {
                         self.record("eof", Value::Null)?;
@@ -387,6 +419,9 @@ impl Shared {
             };
             if satisfied {
                 return Ok(());
+            }
+            if reader.unsupported {
+                return Err(UNSUPPORTED_STDIN.to_owned());
             }
             if reader.done {
                 return Err(match allowance {
@@ -642,4 +677,32 @@ fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Res
         .map_err(|error| format!("spawn holder: {error}"))?;
     shared.record("spawned", json!({ "child_pid": child.id() }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stdin the reader must not touch is classified on the original
+    /// handle; the duplicate, which a socket's provider may refuse, is
+    /// never made.
+    #[test]
+    fn unsupported_stdin_is_never_duplicated() {
+        let directory = std::env::temp_dir().join(format!("fake-core-dup-{}", process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut shared = Shared::new(
+            Observer::new(directory.join("observations.jsonl"), "core"),
+            false,
+            false,
+        );
+        shared.stdin = StdinAccess {
+            wait: |_| Ok(Readiness::Unsupported),
+            open: || panic!("stdin was duplicated before it was classified"),
+        };
+        assert_eq!(shared.read_loop(), Ok(()));
+        assert!(lock(&shared.reader).unsupported);
+        let observed = std::fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(observed.contains("stdin_unsupported"), "{observed}");
+    }
 }

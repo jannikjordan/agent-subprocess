@@ -1236,14 +1236,13 @@ fn the_tree_keeps_running_while_its_stop_fails() {
 #[cfg(unix)]
 #[test]
 fn a_file_the_os_will_not_execute_never_runs_through_a_shell() {
-    use std::os::unix::fs::PermissionsExt;
     let harness = Harness::new("enoexec");
     let marker = harness.path("shell-ran");
     // No shebang: execve fails with ENOEXEC. libc's execvp would hand the
     // file to /bin/sh, which would create the marker.
     let launcher = harness.path("codex");
-    std::fs::write(&launcher, format!("echo ran > '{}'\n", marker.display())).unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = format!("echo ran > '{}'\n", marker.display());
+    fake_cli::executable::write(&launcher, script.as_bytes()).unwrap();
     let mut core = harness.launch(&[], None);
     let mut frame = harness.run_frame(&codex(json!([])), "Hi", 10.0);
     frame["executable"] = json!([launcher.to_string_lossy()]);
@@ -1503,7 +1502,7 @@ fn discovery_does_not_skip_a_candidate_whose_job_assignment_fails() {
     let directory = harness.path("bin");
     std::fs::create_dir_all(&directory).unwrap();
     let binary = directory.join("codex.exe");
-    std::fs::copy(common::fake_cli(), &binary).unwrap();
+    fake_cli::executable::copy(common::fake_cli(), &binary).unwrap();
     common::write_scenario(
         &directory.join("codex.exe.scenario.json"),
         &codex(json!([])),

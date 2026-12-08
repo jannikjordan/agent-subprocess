@@ -219,7 +219,9 @@ pub fn stdout_flushed() -> u64 {
 /// The kind of the first error a `Stdout` write or flush failed with, such
 /// as `BrokenPipe` once the reader is gone.
 pub fn stdout_failure() -> Option<io::ErrorKind> {
-    *STDOUT_FAILURE.lock().unwrap_or_else(|error| error.into_inner())
+    *STDOUT_FAILURE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 /// Remember the first failure of the output pipe, then pass it on.

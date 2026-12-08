@@ -430,8 +430,12 @@ The reader thread starts at the first step that writes stdout or reads stdin
 without them never reads). It reads without a buffer, so bytes beyond an
 allowed prefix stay in the pipe, and it reads only when stdin has data or has
 ended, so shutdown never waits on an open pipe: the fake stops the reader
-after the read in progress is logged. Every inbound chunk is a `read` record
-with its bytes in `hex`.
+after the read in progress is logged. On Windows a console, a socket or
+another device besides the null device gives no such signal (a console read
+waits for Enter), so the reader records `stdin_unsupported` and stops before
+its first read: an output-only run goes on, and a `read_stdin` step fails at
+once. A pipe that cannot be peeked fails the run. Every inbound chunk is a
+`read` record with its bytes in `hex`.
 
 No fake can catch every early write. Three records make one visible (a fourth, `write_failed`, is below):
 
@@ -462,7 +466,7 @@ Not detectable: with a running reader, bytes that arrive after the `write`
 record and before the frame is flushed look like a reply to the frame's
 first bytes.
 
-Other records: `eof`, `closed_stdout`, `spawned` (`child_pid`),
+Other records: `eof`, `stdin_unsupported`, `closed_stdout`, `spawned` (`child_pid`),
 `flood_done`, `flood_stopped`, `assertion_failed`, and `exit` (with `code`
 and `unread`, the bytes still in the pipe). Everything the reader took is
 logged before `exit`, so `read` bytes plus `unread` account for everything
