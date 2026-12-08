@@ -140,6 +140,30 @@ account ID or raw status response.
 [Codex rate limits](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
 [Claude usage control](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03169)
 
+## Process containment in the Rust core
+
+The `agent-subprocess-core` binary in `core/crates/core` implements
+protocol version 1 with the same adapters, version pins and discovery as
+the Python package. No SDK uses it yet. It cleans up every provider
+process on the paths it controls: completion, cancellation, deadline,
+protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
+aborts after signalling every live provider group.
+
+On macOS and Linux every invocation, including version and account
+probes, runs in its own process group. On Linux the direct CLI child also
+receives SIGKILL through `PR_SET_PDEATHSIG` when the core dies. If the core
+alone is killed with SIGKILL, for example by the OOM killer, the CLI's
+descendants on Linux and the whole CLI group on macOS can outlive it.
+Version 0.3 has the same exposure when its Python host is killed. The fault
+tests assert this residual so a change in behavior is noticed.
+
+On Windows each invocation starts inside a non-inheritable Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through
+`PROC_THREAD_ATTRIBUTE_JOB_LIST`. No provider process runs outside the job,
+also under a parent job. When the core exits for any reason, Windows ends
+the provider tree. If the job cannot be created or assigned, the operation
+fails with `provider_error` and no provider starts.
+
 ## Windows setup
 
 Use the native `codex.exe` or `claude.exe` from the provider. If the CLI was
