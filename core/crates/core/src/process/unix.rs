@@ -956,8 +956,10 @@ impl Tree {
         if found == 0 && unsafe { info.si_pid() } == self.pid {
             // SAFETY: as above.
             let status = unsafe { info.si_status() };
+            // macOS reports the full exit() argument; waitpid and Linux keep
+            // only its low byte.
             self.code = Some(if info.si_code == libc::CLD_EXITED {
-                status
+                status & 0xff
             } else {
                 -status
             });

@@ -1,5 +1,6 @@
 """Process-group ownership: the leader stays unreaped until cleanup ends."""
 
+import asyncio
 import errno
 import os
 import sys
@@ -10,8 +11,13 @@ from unittest.mock import Mock, patch
 
 from _process_fixture import lock_byte
 from agent_subprocess import _process
+from agent_subprocess._providers import Failure
+
+if os.name != "nt":
+    from agent_subprocess import _posix
 
 DENIED = PermissionError(errno.EPERM, "denied")
+SLEEP = "import time; time.sleep(60)"
 
 
 @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
@@ -31,22 +37,24 @@ class PosixTreeTest(unittest.IsolatedAsyncioTestCase):
         await tree.wait()
         return tree
 
-    def killpg(self, **kwargs):
-        killpg = Mock(**kwargs)
-        patcher = patch.object(_process.os, "killpg", killpg)
+    def patch(self, target, name, mock):
+        patcher = patch.object(target, name, mock)
         patcher.start()
         self.addCleanup(patcher.stop)
-        return killpg
+        return mock
+
+    def killpg(self, **kwargs):
+        return self.patch(_process.os, "killpg", Mock(**kwargs))
 
     async def test_exited_group_is_not_signalled_and_leader_stays_pinned(self):
         # macOS answers EPERM for a zombie-only group; that must not replace
         # the run's own outcome, and the leader must still hold the group ID.
         tree = await self.exited_tree("raise SystemExit(3)")
         killpg = self.killpg(side_effect=DENIED)
-        self.assertFalse(await tree.stop())
-        self.assertFalse(await tree.stop(force=True))
+        self.assertFalse(tree.stop())
+        self.assertTrue(tree.kill_and_confirm())
         killpg.assert_not_called()
-        self.assertEqual(_process._posix.exit_code(tree.pid), 3)  # Still unreaped.
+        self.assertEqual(_posix.exit_code(tree.pid), 3)  # Still unreaped.
         await tree.release()
         self.assertEqual(tree._popen.returncode, 3)
 
@@ -69,48 +77,160 @@ class PosixTreeTest(unittest.IsolatedAsyncioTestCase):
             " time.sleep(0.01)\n"
         )
         self.assertFalse(tree.gone())
-        self.assertTrue(await tree.stop())
+        self.assertTrue(tree.stop())
         self.assertTrue(await tree.settle(5))
         with lock.open("rb") as stream:
             lock_byte(stream)
 
-    async def test_denial_of_a_live_member_is_raised(self):
-        tree = await self.tree("import time; time.sleep(60)")
-        self.killpg(side_effect=DENIED)
-        with patch.object(_process, "_GRACE", 0.05):
-            with self.assertRaises(PermissionError):
-                await tree.stop()
+    async def test_refused_signals_neither_raise_nor_end_cleanup(self):
+        # As in the core, a refused signal is retried until the group is
+        # confirmed gone, and it never becomes the run's outcome.
+        tree = await self.tree(SLEEP)
+        killpg = os.killpg
+        refusals = iter((DENIED, DENIED, DENIED))
 
-    async def test_denial_of_members_that_finish_exiting_is_ignored(self):
+        def refuse_then_kill(pgid, sig):
+            if (refusal := next(refusals, None)) is not None:
+                raise refusal
+            killpg(pgid, sig)
+
+        self.killpg(side_effect=refuse_then_kill)
+        self.assertFalse(tree.stop())
+        await _process._cleanup(tree, None)
+        self.assertEqual(tree._popen.returncode, -9)
+
+    async def test_unknown_members_never_confirm_gone(self):
         tree = await self.exited_tree()
-        killpg = self.killpg(side_effect=DENIED)
-        exiting = iter(({tree.pid, 1_000_000}, {tree.pid, 1_000_000}))
-        listed = Mock(side_effect=lambda pgid: next(exiting, {tree.pid}))
-        with patch.object(_process._posix, "members", listed):
-            self.assertFalse(await tree.stop())
+        self.patch(_posix, "members", Mock(return_value=None))
+        killpg = self.killpg()
+        self.assertFalse(tree.gone())
+        self.assertFalse(tree.kill_and_confirm())
         killpg.assert_called_once()
 
-    async def test_reaped_leader_is_never_signalled(self):
-        tree = await self.exited_tree()
-        await tree.release()
+    async def test_reaped_leader_is_never_signalled_or_waited(self):
+        tree = await self.tree(SLEEP)
+        # A leader whose exit is not seen in time goes to the reaper thread.
+        with patch.object(_posix, "exit_code", Mock(return_value=None)):
+            with patch.object(_process, "_GRACE", 0.05):
+                await tree.release()
+        exit_code = self.patch(_posix, "exit_code", Mock(return_value=None))
         killpg = self.killpg()
-        self.assertFalse(await tree.stop())
+        self.assertIsNone(tree.exit_code())
+        self.assertTrue(tree.gone())
+        self.assertFalse(tree.stop(force=True))
         await tree.release()
         killpg.assert_not_called()
+        exit_code.assert_not_called()
 
     async def test_leader_taken_by_another_reaper_is_never_signalled(self):
         tree = await self.tree("import time; time.sleep(0.05)")
         os.waitpid(tree.pid, 0)
         killpg = self.killpg()
         self.assertEqual(await tree.wait(), 255)
-        self.assertFalse(await tree.stop(force=True))
+        self.assertFalse(tree.stop(force=True))
         await tree.release()
         killpg.assert_not_called()
 
     async def test_release_kills_and_reaps_a_running_leader(self):
-        tree = await self.tree("import time; time.sleep(60)")
+        tree = await self.tree(SLEEP)
         await tree.release()
         self.assertEqual(tree._popen.returncode, -9)
+
+    async def test_exit_status_keeps_its_low_byte(self):
+        # macOS waitid reports the full exit() argument; waitpid keeps 8 bits.
+        tree = await self.exited_tree("import os; os._exit(300)")
+        self.assertEqual(await tree.wait(), 44)
+
+    async def test_invisible_process_table_refuses_to_start(self):
+        popen = self.patch(_process.subprocess, "Popen", Mock())
+        self.patch(_posix, "processes_visible", Mock(return_value=False))
+        with self.assertRaises(Failure) as raised:
+            await _process._PosixTree.open([sys.executable, "-c", "pass"], self.root)
+        self.assertEqual(raised.exception.error.code, "provider_error")
+        popen.assert_not_called()
+
+    async def test_failed_pipe_setup_closes_every_pipe(self):
+        started = []
+        popen = _process.subprocess.Popen
+
+        def record(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        loop = asyncio.get_running_loop()
+        connect = Mock(side_effect=OSError(errno.EBADF, "broken"))
+        with (
+            patch.object(_process.subprocess, "Popen", record),
+            patch.object(loop, "connect_write_pipe", connect),
+        ):
+            with self.assertRaises(OSError):
+                await _process._PosixTree.open([sys.executable, "-c", SLEEP], self.root)
+        (leader,) = started
+        self.assertEqual(leader.returncode, -9)
+        for pipe in (leader.stdin, leader.stdout, leader.stderr):
+            self.assertTrue(pipe.closed)
+
+
+@unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+class VisibilityTest(unittest.TestCase):
+    def test_this_host_can_see_its_own_group(self):
+        self.assertTrue(_posix.processes_visible.__wrapped__())
+
+    def test_a_proc_of_another_namespace_is_not_visible(self):
+        # /proc/self names another PID, as in `unshare -p -f` without a new /proc.
+        with (
+            patch.object(_posix.sys, "platform", "linux"),
+            patch.object(
+                _posix.os, "readlink", Mock(return_value=str(os.getpid() + 1))
+            ),
+        ):
+            self.assertFalse(_posix.processes_visible.__wrapped__())
+
+    def test_nstgid_must_name_only_the_own_pid(self):
+        self.assertTrue(_posix.status_in_own_namespace("Name:\tx\n", 42))
+        self.assertTrue(_posix.status_in_own_namespace("NStgid:\t42\n", 42))
+        self.assertFalse(_posix.status_in_own_namespace("NStgid:\t42\t1\n", 42))
+        self.assertFalse(_posix.status_in_own_namespace("NStgid:\t7\n", 42))
+
+
+@unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+class StatTest(unittest.TestCase):
+    @staticmethod
+    def stat(name, state, group, threads):
+        rest = ["1", str(group)] + ["0"] * 14 + [str(threads), "0"]
+        return f"12 ({name}) {state} ".encode() + " ".join(rest).encode()
+
+    def test_fields_follow_the_last_parenthesis(self):
+        line = self.stat("a) R 1 99 (b", "S", 77, 1)
+        self.assertEqual(_posix.parse_stat(line), (77, False))
+
+    def test_zombie_with_a_live_thread_has_not_exited(self):
+        self.assertEqual(_posix.parse_stat(self.stat("z", "Z", 5, 2)), (5, False))
+        self.assertEqual(_posix.parse_stat(self.stat("z", "Z", 5, 1)), (5, True))
+
+    def test_short_or_garbled_lines_are_unknown(self):
+        self.assertIsNone(_posix.parse_stat(b"12 (x) S 1 2"))
+        self.assertIsNone(_posix.parse_stat(self.stat("x", "S", "g", 1)))
+        self.assertIsNone(_posix.parse_stat(b""))
+
+
+@unittest.skipUnless(sys.platform == "linux", "the /proc scan is Linux only")
+class LinuxMembersTest(unittest.TestCase):
+    def test_unparsable_stat_makes_the_scan_unknown(self):
+        with patch.object(_posix, "parse_stat", Mock(return_value=None)):
+            self.assertIsNone(_posix.members(os.getpgrp()))
+
+    def test_refused_getpgid_makes_the_scan_unknown(self):
+        with (
+            patch.object(_posix, "open", Mock(side_effect=DENIED), create=True),
+            patch.object(_posix.os, "getpgid", Mock(side_effect=DENIED)),
+        ):
+            self.assertIsNone(_posix.members(os.getpgrp()))
+
+    def test_unreadable_stat_falls_back_to_getpgid(self):
+        own = os.getpid()
+        with patch.object(_posix, "open", Mock(side_effect=DENIED), create=True):
+            self.assertIn(own, _posix.members(os.getpgrp()))
 
 
 if __name__ == "__main__":

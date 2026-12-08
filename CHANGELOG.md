@@ -36,7 +36,13 @@
   process group as the Rust core does: it observes the group leader's exit
   without reaping it, reads the remaining members from the process table
   instead of trusting `killpg`, and reaps the leader only after cleanup, so
-  the group ID cannot be reused while it is signalled.
+  the group ID cannot be reused while it is signalled. Cleanup now retries
+  a forced stop until the group is confirmed gone, so a refused signal no
+  longer replaces the run's outcome with `permission_denied`. A host whose
+  process table the package cannot read (on Linux, a `/proc` from another
+  PID namespace) fails with `provider_error` before any CLI starts.
+- Count an exit status above 255 by its low byte on macOS in the Python
+  package and the core, as `waitpid` and Linux report it.
 
 ## 0.3.0
 

@@ -3,21 +3,78 @@
 The process tree keeps its group leader unreaped until cleanup ends, so the
 leader's PID, and with it the group ID, cannot be reused meanwhile. These
 helpers observe the leader's exit with ``waitid(WNOWAIT)`` and list the
-group's members from the process table, as the Rust core does.
+group's members from the process table, as the Rust core does. Only macOS
+and Linux can list members; elsewhere the answer is always unknown.
 """
 
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import sys
 
-_WAIT_FLAGS = os.WEXITED | os.WNOHANG | os.WNOWAIT if os.name != "nt" else 0
+_WAIT_FLAGS = os.WEXITED | os.WNOHANG | os.WNOWAIT
 
 
 def _exit_code(code: int, status: int) -> int:
     # Same convention as subprocess: a negative code names the ending signal.
-    return status if code == os.CLD_EXITED else -status
+    # macOS waitid reports the full exit() argument; waitpid and Linux keep
+    # only its low byte.
+    return status & 0xFF if code == os.CLD_EXITED else -status
+
+
+@functools.cache
+def processes_visible() -> bool:
+    """True once this process has shown it can list the members of its own group.
+
+    A scan of another PID namespace's process table would find no member of
+    any group and so confirm every group as gone.
+    """
+    own = os.getpid()
+    if sys.platform == "linux" and not _own_proc_namespace(own):
+        return False
+    found = members(os.getpgrp())
+    return found is not None and own in found
+
+
+def _own_proc_namespace(own: int) -> bool:
+    """True when ``/proc`` belongs to this process's PID namespace."""
+    try:
+        if os.readlink("/proc/self") != str(own):
+            return False
+        with open("/proc/self/status", encoding="utf-8", errors="replace") as file:
+            status = file.read()
+    except OSError:
+        return False
+    return status_in_own_namespace(status, own)
+
+
+def status_in_own_namespace(status: str, own: int) -> bool:
+    """True unless the ``NStgid`` line of a status file names another namespace.
+
+    Its first entry is the PID in the namespace that mounted this procfs,
+    followed by one entry per nested namespace (proc_pid_status(5), Linux
+    4.1 and later); older kernels have no such line.
+    """
+    for line in status.splitlines():
+        if line.startswith("NStgid:"):
+            return line.split()[1:] == [str(own)]
+    return True
+
+
+def parse_stat(stat: bytes) -> tuple[int, bool] | None:
+    """Return the group and whether the process has fully exited, from a stat line.
+
+    The command name may contain any byte, so the fields are read after its
+    last ``)``. A zombie with a live thread has not fully exited.
+    """
+    fields = stat[stat.rfind(b")") + 1 :].split()
+    try:
+        state, group, threads = fields[0], int(fields[2]), int(fields[17])
+    except (IndexError, ValueError):
+        return None
+    return group, state in (b"Z", b"X", b"x") and threads <= 1
 
 
 if sys.platform == "darwin":
@@ -81,36 +138,36 @@ else:
         """Return the live processes of group ``pgid``, or None if unknown.
 
         Linux delivers a group signal atomically with respect to fork, so an
-        exited zombie cannot add a member and does not count.
+        exited zombie cannot add a member and does not count. Any process
+        table that cannot be read completely is unknown.
         """
+        if sys.platform != "linux":
+            return None
         found = set()
         try:
             names = os.listdir("/proc")
-        except OSError:
+            for name in names:
+                if name.isdigit() and _linux_member(int(name), pgid):
+                    found.add(int(name))
+        except (OSError, ValueError):
             return None
-        for name in names:
-            if not name.isdigit():
-                continue
-            try:
-                with open(f"/proc/{name}/stat", "rb") as file:
-                    stat = file.read()
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # The process left during the scan.
-            except PermissionError:
-                # hidepid or a non-dumpable process: getpgid needs no /proc access.
-                try:
-                    if os.getpgid(int(name)) == pgid:
-                        found.add(int(name))
-                except ProcessLookupError:
-                    pass
-                continue
-            except OSError:
-                return None
-            # The command name may contain any byte, so read after its last ")".
-            fields = stat[stat.rfind(b")") + 1 :].split()
-            if len(fields) < 18 or int(fields[2]) != pgid:
-                continue
-            exited = fields[0] in (b"Z", b"X", b"x") and int(fields[17]) <= 1
-            if not exited:
-                found.add(int(name))
         return found
+
+    def _linux_member(pid: int, pgid: int) -> bool:
+        """True when ``pid`` is a member of ``pgid`` that may still run."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as file:
+                stat = file.read()
+        except (FileNotFoundError, ProcessLookupError):
+            return False  # The process left during the scan.
+        except PermissionError:
+            # hidepid or a non-dumpable process: getpgid needs no /proc access.
+            try:
+                return os.getpgid(pid) == pgid
+            except ProcessLookupError:
+                return False
+        parsed = parse_stat(stat)
+        if parsed is None:
+            raise ValueError("unreadable process status")
+        group, exited = parsed
+        return group == pgid and not exited

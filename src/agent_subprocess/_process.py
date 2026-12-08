@@ -11,8 +11,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, TypeVar
 
-from . import _posix
 from ._providers import Failure, child_environment
+
+if os.name != "nt":
+    from . import _posix
 
 if TYPE_CHECKING:
     from ._windows import WindowsJob
@@ -40,7 +42,48 @@ async def _poll(check: Callable[[], bool], limit: float | None = None) -> bool:
     return True
 
 
-class _PosixTree:
+class _Tree:
+    """A provider process tree that cleanup stops, confirms gone and releases."""
+
+    stdin: asyncio.StreamWriter
+    stdout: asyncio.StreamReader
+    stderr: asyncio.StreamReader
+
+    def start(self, prompt: bytes) -> bytes:
+        """Let the started process run the CLI; return the input to send first."""
+        raise NotImplementedError
+
+    async def wait(self) -> int:
+        """Wait for the exit code of the process the tree started."""
+        raise NotImplementedError
+
+    def gone(self) -> bool:
+        """True when every process of the tree has left the system."""
+        raise NotImplementedError
+
+    def stop(self, *, force: bool = False) -> bool:
+        """Signal the tree. Returns True when a signal was delivered."""
+        raise NotImplementedError
+
+    async def release(self) -> None:
+        """Close the pipes and free the process handle."""
+        raise NotImplementedError
+
+    async def settle(self, limit: float) -> bool:
+        """Wait at most ``limit`` seconds for the tree to be gone."""
+        return await _poll(self.gone, limit)
+
+    def kill_and_confirm(self) -> bool:
+        """Kill the whole tree and check that it is gone."""
+        self.stop(force=True)
+        return self.gone()
+
+
+class _InputProtocol(asyncio.streams.FlowControlMixin, asyncio.Protocol):
+    """Flow control for the stdin pipe, so ``StreamWriter.drain`` can wait."""
+
+
+class _PosixTree(_Tree):
     """Own a provider process group until it has left the system.
 
     The leader is observed with ``waitid(WNOWAIT)`` and reaped only in
@@ -60,6 +103,13 @@ class _PosixTree:
     @classmethod
     async def open(cls, command: list[str], cwd: Path) -> _PosixTree:
         """Start ``command`` as the leader of a new process group."""
+        if not _posix.processes_visible():
+            # Without a view of the process table no group could be
+            # confirmed gone, so cleanup could not be trusted.
+            raise Failure(
+                "provider_error",
+                "The library cannot observe provider processes on this host.",
+            )
         popen = subprocess.Popen(
             command,
             cwd=cwd,
@@ -75,6 +125,10 @@ class _PosixTree:
             await tree._connect()
         except BaseException:
             await tree.release()
+            # Nothing was written yet, so no transport still needs its pipe.
+            for pipe in (popen.stdin, popen.stdout, popen.stderr):
+                if pipe is not None:
+                    pipe.close()
             raise
         return tree
 
@@ -83,8 +137,7 @@ class _PosixTree:
         self.stdout = await self._reader(self._popen.stdout)
         self.stderr = await self._reader(self._popen.stderr)
         transport, protocol = await loop.connect_write_pipe(
-            lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()),
-            self._popen.stdin,
+            _InputProtocol, self._popen.stdin
         )
         self._transports.append(transport)
         self.stdin = asyncio.StreamWriter(transport, protocol, None, loop)
@@ -103,7 +156,7 @@ class _PosixTree:
 
     def exit_code(self) -> int | None:
         """Return the leader's exit code once it has exited, without reaping it."""
-        if self._code is None:
+        if self._code is None and not self._reaped:
             try:
                 self._code = _posix.exit_code(self.pid)
             except ChildProcessError:
@@ -115,39 +168,39 @@ class _PosixTree:
                 self._code = self._popen.returncode = 255
         return self._code
 
+    async def _exited(self, limit: float | None = None) -> bool:
+        return await _poll(lambda: self.exit_code() is not None, limit)
+
     async def wait(self) -> int:
         """Wait for the leader's exit code without reaping it."""
-        await _poll(lambda: self.exit_code() is not None)
+        await self._exited()
         assert self._code is not None
         return self._code
 
     def gone(self) -> bool:
-        """True when the leader has exited and the group lists no other member."""
-        if self.exit_code() is None:
-            return False
+        """True when the leader has exited and the group lists no other member.
+
+        An unknown member list confirms nothing.
+        """
         if self._reaped:
             return True
+        if self.exit_code() is None:
+            return False
         found = _posix.members(self.pid)
         return found is not None and found <= {self.pid}
 
-    async def settle(self, limit: float) -> bool:
-        """Wait at most ``limit`` seconds for the group to be gone."""
-        return await _poll(self.gone, limit)
+    def stop(self, *, force: bool = False) -> bool:
+        """Signal the group. Returns True when the signal was delivered.
 
-    async def stop(self, *, force: bool = False) -> bool:
-        """Signal the group. Returns True when a member may still be running."""
+        A refused signal is not an error: macOS refuses a group whose
+        remaining members are zombies, and cleanup decides by ``gone``.
+        """
         if self.gone():
             return False
         try:
             os.killpg(self.pid, signal.SIGKILL if force else signal.SIGTERM)
-        except ProcessLookupError:
-            return False  # Another reaper took the leader after the check.
-        except PermissionError:
-            # macOS also refuses a group whose remaining members are exiting
-            # zombies. Only a member that outlasts the grace was denied.
-            if await self.settle(_GRACE):
-                return False
-            raise
+        except OSError:
+            return False
         return True
 
     async def release(self) -> None:
@@ -157,9 +210,10 @@ class _PosixTree:
         if self._reaped:
             return
         if self.exit_code() is None:
+            # Only an aborted start leaves a running leader here.
             with suppress(OSError):
                 os.killpg(self.pid, signal.SIGKILL)
-            await _poll(lambda: self.exit_code() is not None, _GRACE)
+            await self._exited(_GRACE)
         self._reaped = True
         if self._code is not None:
             self._popen.wait()
@@ -185,7 +239,7 @@ class _ProcessProtocol(asyncio.subprocess.SubprocessStreamProtocol):
         self.exited.set_result(code)
 
 
-class _WindowsTree:
+class _WindowsTree(_Tree):
     """Own a provider tree in a kill-on-close job object.
 
     A process handle keeps the exit status until it is closed, so asyncio's
@@ -241,12 +295,11 @@ class _WindowsTree:
         """Wait for the bootstrap's exit code."""
         return await asyncio.shield(self._protocol.exited)
 
-    async def settle(self, limit: float) -> bool:
-        """Wait at most ``limit`` seconds for the bootstrap to exit."""
-        done, _ = await asyncio.wait((self._protocol.exited,), timeout=limit)
-        return bool(done)
+    def gone(self) -> bool:
+        """True once the bootstrap exited; the job ends the rest with it."""
+        return self._protocol.exited.done()
 
-    async def stop(self, *, force: bool = False) -> bool:
+    def stop(self, *, force: bool = False) -> bool:
         """End the whole tree at once. Returns False: there is nothing to escalate."""
         if self._job is not None:
             self._job.close()
@@ -257,13 +310,11 @@ class _WindowsTree:
         return False
 
     async def release(self) -> None:
-        """Close the process transport and give it the grace to report the exit."""
+        """Close the process transport."""
         self._protocol.process.close()
-        await self.settle(_GRACE)
 
 
-_AnyTree = _PosixTree | _WindowsTree
-_Tree = _WindowsTree if os.name == "nt" else _PosixTree
+_PlatformTree = _WindowsTree if os.name == "nt" else _PosixTree
 
 
 async def _before_stop(
@@ -326,7 +377,7 @@ async def _read_stderr(stream: asyncio.StreamReader) -> str:
 
 
 async def _interact(
-    tree: _AnyTree,
+    tree: _Tree,
     prompt: bytes,
     on_record: Callable[[bytes], bytes | None],
     interactive: bool,
@@ -361,21 +412,26 @@ async def _interact(
         await asyncio.gather(pipes, exited, *tasks, return_exceptions=True)
 
 
-async def _finish_pipes(tree: _AnyTree, pipes: asyncio.Future) -> bool:
+async def _finish_pipes(tree: _Tree, pipes: asyncio.Future) -> bool:
     for force in (False, True):
-        await tree.stop(force=force)
+        tree.stop(force=force)
         done, _ = await asyncio.wait((pipes,), timeout=_GRACE)
         if done:
             return True
     return False
 
 
-async def _cleanup(tree: _AnyTree, worker: asyncio.Task | None) -> None:
+async def _cleanup(tree: _Tree, worker: asyncio.Task | None) -> None:
+    """Stop the tree, confirm it has left the system, and release it.
+
+    As in the core, every check after the grace follows a forced stop, and
+    only a confirmation ends the loop: no result is reported while a
+    provider process may still run.
+    """
     try:
-        if await tree.stop():
+        if tree.stop():
             await tree.settle(_GRACE)
-            if await tree.stop(force=True):
-                await tree.settle(_GRACE)
+        await _poll(tree.kill_and_confirm)
     finally:
         if worker is not None:
             worker.cancel()
@@ -400,7 +456,7 @@ async def run_child(
     loop = asyncio.get_running_loop()
     if loop.time() >= deadline:
         raise Failure("timeout", "The run exceeded its deadline.")
-    spawn = asyncio.create_task(_Tree.open(command, cwd))
+    spawn = asyncio.create_task(_PlatformTree.open(command, cwd))
     tree = None
     worker = None
     try:

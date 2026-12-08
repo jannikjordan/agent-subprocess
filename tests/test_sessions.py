@@ -652,7 +652,7 @@ time.sleep(60)
     async def test_cancel_while_spawn_is_returning(self):
         marker = self.root / "inference-started"
         binary = self.fake(f"Path({str(marker)!r}).touch(); time.sleep(60)\n")
-        launch = _process._Tree.open
+        launch = _process._PlatformTree.open
         launched = asyncio.Future()
         release = asyncio.Event()
 
@@ -664,7 +664,7 @@ time.sleep(60)
             return tree
 
         client = Client(executables={"codex": binary})
-        with patch.object(_process._Tree, "open", delay_startup):
+        with patch.object(_process._PlatformTree, "open", delay_startup):
             async with client.start(self.request()) as session:
                 try:
                     tree = await asyncio.wait_for(
@@ -678,9 +678,11 @@ time.sleep(60)
                 events = [event async for event in session.events()]
         self.assertEqual(result.status, "cancelled")
         self.assertEqual([event.kind for event in events], ["finished"])
-        self.assertTrue(await tree.settle(0))
         if os.name == "nt":
+            self.assertIsNotNone(tree._protocol.process.get_returncode())
             self.assertFalse(marker.exists())
+        else:
+            self.assertIsNotNone(tree._popen.returncode)  # The leader was reaped.
 
     async def test_cumulative_answer_size_is_bounded(self):
         binary = self.fake(
