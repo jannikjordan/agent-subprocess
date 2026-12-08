@@ -1,6 +1,8 @@
 """The wire codec: encoding limits, bounded reading, order checks, conversion."""
 
 import json
+import time
+import traceback
 import tracemalloc
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +17,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
+from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
     MAX_INBOUND_FRAME_BYTES,
@@ -28,6 +31,14 @@ from agent_subprocess._wire import (
     encode_run,
     parse_frame,
 )
+
+
+# The protocol limits as docs/protocol.md states them, independent of the
+# constants under test. A bytearray over-allocates by one eighth of its size.
+OUTBOUND_CAP = 8 * 1024 * 1024
+CAP = 32 * 1024 * 1024
+CHUNK = 64 * 1024
+SLACK = CAP // 8
 
 
 def dump(frame: dict) -> bytes:
@@ -92,8 +103,13 @@ class OutboundTest(unittest.TestCase):
             request("Grüße \U0001f600", model="haiku", effort="low"),
             ("/opt/claude", ""),
         )
-        self.assertTrue(frame.endswith(b"}\n"))
-        self.assertEqual(frame.count(b"\n"), 1)
+        self.assertEqual(
+            frame,
+            '{"type":"run","run_id":"r1","provider":"claude","cwd":"/work",'
+            '"prompt":"Grüße \U0001f600","model":"haiku","effort":"low",'
+            '"permissions":"prompt_only","deadline_seconds":120,'
+            '"executable":["/opt/claude",""]}\n'.encode(),
+        )
         self.assertEqual(
             json.loads(frame),
             {
@@ -235,21 +251,45 @@ class LineReaderTest(unittest.TestCase):
         self.assertEqual(list(reader.feed(b"more\nlines\n")), [])
         reader.finish()
 
-    def test_reading_a_flood_stays_within_the_cap_plus_one_chunk(self):
-        reader = LineReader()
-        chunk = b"x" * (1 << 20)
+    def peak_while(self, reader: LineReader, size: int, newline: bool):
+        """Feed `size` bytes in chunks and return the peak traced memory."""
+        chunk = b"x" * CHUNK
+        tail = b"\n" if newline else b""
         tracemalloc.start()
         try:
-            with self.assertRaises(WireError):
-                for _ in range(3 * MAX_INBOUND_FRAME_BYTES // len(chunk)):
-                    list(reader.feed(chunk))
-            for _ in range(MAX_INBOUND_FRAME_BYTES // len(chunk)):
-                list(reader.feed(chunk))
-            peak = tracemalloc.get_traced_memory()[1]
+            held = []
+            try:
+                for _ in range(size // CHUNK):
+                    held.extend(reader.feed(chunk))
+                held.extend(reader.feed(tail))
+            except WireError as error:
+                held.append(error)
+            return tracemalloc.get_traced_memory()[1], held
         finally:
             tracemalloc.stop()
-        # The buffer may double while growing, but never reaches the 3x flood.
-        self.assertLess(peak, 2 * MAX_INBOUND_FRAME_BYTES + 2 * len(chunk))
+
+    def test_a_pending_frame_stays_within_the_cap_plus_one_chunk(self):
+        peak, held = self.peak_while(LineReader(), CAP - CHUNK, newline=False)
+        self.assertEqual(held, [])
+        self.assertLess(peak, CAP + SLACK + CHUNK)
+
+    def test_an_oversized_frame_is_refused_before_it_is_buffered(self):
+        peak, held = self.peak_while(LineReader(), 2 * CAP, newline=False)
+        self.assertIsInstance(held[-1], WireError)
+        self.assertLess(peak, CAP + SLACK + CHUNK)
+
+    def test_a_completed_frame_is_handed_over_without_a_second_copy(self):
+        peak, held = self.peak_while(LineReader(), CAP - CHUNK, newline=True)
+        self.assertEqual(len(held[0]), CAP - CHUNK)
+        self.assertLess(peak, CAP + SLACK + CHUNK)
+
+    def test_each_read_scans_only_its_new_bytes(self):
+        reader = LineReader()
+        chunk = b"x" * CHUNK
+        started = time.perf_counter()
+        for _ in range(400):  # 25 MiB; rescanning the prefix would take minutes
+            list(reader.feed(chunk))
+        self.assertLess(time.perf_counter() - started, 5)
 
 
 class ParseFrameTest(unittest.TestCase):
@@ -265,18 +305,15 @@ class ParseFrameTest(unittest.TestCase):
             "type not text": b'{"type":1}',
             "NaN": b'{"type":"event","x":NaN}',
             "Infinity": b'{"type":"event","x":Infinity}',
-            "deep nesting": b'{"type":"x","y":'
-            + b"[" * 100_000
-            + b"]" * 100_000
-            + b"}",
         }.items():
             with self.subTest(name):
                 with self.assertRaises(WireError) as caught:
                     parse_frame(line)
                 self.assertEqual(caught.exception.code, "core_error")
 
-    def test_accepts_an_object_and_ignores_unknown_fields(self):
-        self.assertEqual(parse_frame(dump({**HELLO, "extra": [1]}))["extra"], [1])
+    def test_returns_the_known_members_and_the_bare_type_of_other_frames(self):
+        self.assertEqual(parse_frame(dump({**HELLO, "extra": [1]})), HELLO)
+        self.assertEqual(parse_frame(b'{"type":"run","prompt":"x"}'), {"type": "run"})
 
 
 class HandshakeTest(unittest.TestCase):
@@ -397,7 +434,6 @@ class RunFramesTest(unittest.TestCase):
             "other provider": event(1, provider="codex"),
             "starts at 2": event(2),
             "starts at 0": event(0),
-            "float sequence": event(1.0),
             "bool sequence": event(True),
             "unknown kind": event(1, "finished"),
             "bad run id": event(1, run_id="a b"),
@@ -621,6 +657,414 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaises(WireError) as caught:
             parse_frame(f"{secret} \xff".encode("latin-1"))
         self.assertNotIn(secret, caught.exception.message)
+
+
+class OutboundLimitsTest(unittest.TestCase):
+    def test_the_limits_are_the_documented_ones(self):
+        self.assertEqual(MAX_OUTBOUND_FRAME_BYTES, OUTBOUND_CAP)
+        self.assertEqual(MAX_INBOUND_FRAME_BYTES, CAP)
+
+    def prompt_of(self, frame_bytes: int) -> str:
+        """A prompt that makes the run frame `frame_bytes` long, with 2-byte letters."""
+        room = frame_bytes - len(encode_run("r1", request("")))
+        return "é" * (room // 2) + "a" * (room % 2)
+
+    def test_the_limit_counts_bytes_not_characters(self):
+        for size in (OUTBOUND_CAP, OUTBOUND_CAP - 1):
+            self.assertEqual(len(encode_run("r1", request(self.prompt_of(size)))), size)
+        for size in (OUTBOUND_CAP + 1, OUTBOUND_CAP + 2):
+            with self.assertRaises(WireError) as caught:
+                encode_run("r1", request(self.prompt_of(size)))
+            self.assertEqual(caught.exception.code, "invalid_request")
+        # Fewer characters than the limit, more bytes than the limit.
+        with self.assertRaises(WireError):
+            encode_run("r1", request("é" * (OUTBOUND_CAP * 3 // 4)))
+
+    def test_an_oversized_integer_deadline_is_an_invalid_request(self):
+        for call in (
+            lambda: encode_run("r1", request(deadline_seconds=10**400)),
+            lambda: encode_list_providers(False, 10**400),
+            lambda: encode_run("r1", request(deadline_seconds=-(10**400))),
+        ):
+            with self.assertRaises(WireError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_wire_fields_must_have_their_wire_types(self):
+        cases = {
+            "model number": lambda: encode_run("r1", request(model=123)),
+            "effort list": lambda: encode_run("r1", request(effort=["low"])),
+            "permissions None": lambda: encode_run("r1", request(permissions=None)),
+            "unknown provider": lambda: encode_run("r1", request(provider="gemini")),
+            "provider unhashable": lambda: encode_run("r1", request(provider=[])),
+            "run id": lambda: encode_run("a b", request()),
+            "run id empty": lambda: encode_run("", request()),
+            "run id newline": lambda: encode_run("r1\n", request()),
+            "run id type": lambda: encode_run(7, request()),
+            "usage flag 1": lambda: encode_list_providers(1, 5),
+            "empty argv": lambda: encode_run("r1", request(), []),
+            "empty program": lambda: encode_run("r1", request(), [""]),
+            "argv item type": lambda: encode_run("r1", request(), ["/bin/x", 5]),
+            "inventory unknown provider": lambda: encode_list_providers(
+                False, 5, {"gemini": ["/bin/x"]}
+            ),
+            "inventory empty argv": lambda: encode_list_providers(
+                False, 5, {"codex": ()}
+            ),
+        }
+        for name, call in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(WireError) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_one_normalizer_turns_paths_and_argv_into_wire_lists(self):
+        for executable, expected in (
+            ("/opt/claude", ["/opt/claude"]),
+            (Path("/opt/claude"), [str(Path("/opt/claude"))]),
+            (("/opt/claude", "--flag", ""), ["/opt/claude", "--flag", ""]),
+            ([Path("/opt/node"), "run.js"], [str(Path("/opt/node")), "run.js"]),
+        ):
+            with self.subTest(executable):
+                self.assertEqual(
+                    json.loads(encode_run("r1", request(), executable))["executable"],
+                    expected,
+                )
+                self.assertEqual(
+                    json.loads(encode_list_providers(False, 5, {"codex": executable}))[
+                        "executables"
+                    ],
+                    {"codex": expected},
+                )
+
+    def test_semantics_that_the_core_decides_are_still_encoded(self):
+        frame = encode_run(
+            "r1",
+            request(
+                "", cwd="/does/not/exist", model="not a model", permissions="admin"
+            ),
+        )
+        self.assertEqual(json.loads(frame)["permissions"], "admin")
+        encode_run("r1", request("nul\x00byte", effort="max"))
+        self.assertIn(b"\\u0000", encode_run("r1", request("nul\x00byte")))
+        encode_run("r1", request("x" * (2 * 1024 * 1024)))  # over 1 MiB, under 8 MiB
+
+
+class UnknownMembersTest(unittest.TestCase):
+    """Unknown members are checked as JSON syntax only, like the Rust codec."""
+
+    DEEP = "[" * 100_000 + "]" * 100_000
+
+    def test_valid_extensions_never_fail_a_frame(self):
+        extensions = [
+            "5" + "0" * 5000,
+            "1e1000",
+            "-1e1000",
+            self.DEEP,
+            '{"a":[1,2,{"b":null}],"c":"\\ud800"}',
+            '"\\u00e9\\n"',
+            " [ ] ",
+            " { } ",
+            "true",
+        ]
+        for value in extensions:
+            with self.subTest(value[:30]):
+                frame = f'{{"type":"hello","protocol":1,"core_version":"0.4.0","x":{value}}}'
+                self.assertEqual(
+                    InboundFrames().accept(frame.encode()), Hello(1, "0.4.0")
+                )
+
+    def test_extensions_inside_nested_known_objects_are_skipped_too(self):
+        deep = self.DEEP
+        result = (
+            '{"run_id":"r1","provider":"claude","status":"succeeded","text":"ok",'
+            f'"error":null,"future":{deep},"usage":{{"n":1}}}}'
+        )
+        stream = run_stream()
+        finished = stream.accept(
+            f'{{"type":"finished","result":{result},"x":1e999}}'.encode()
+        )
+        self.assertEqual(finished.result.text, "ok")
+        entry = (
+            '{{"provider":"{}","executable":null,"version":null,"compatible":false,'
+            '"auth_status":"unknown","plan":null,"limits":[{{"kind":"weekly",'
+            '"used_percent":1,"resets_at":null,"window_minutes":2,"z":{}}}],'
+            '"usage_status":"unavailable","error":null,"future":{}}}'
+        )
+        frame = '{"type":"finished","providers":[%s,%s]}' % (
+            entry.format("codex", self.DEEP, self.DEEP),
+            entry.format("claude", "1e1000", "{}"),
+        )
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        self.assertEqual(len(stream.accept(frame.encode()).result), 2)
+
+    def test_malformed_syntax_inside_an_extension_fails_the_frame(self):
+        head = '{"type":"hello","protocol":1,"core_version":"0.4.0","x":'
+        for value in (
+            "[1,]", "[,1]", "[1 2]", "[1,,2]", "[", "]", '{"a":}', '{"a" 1}',
+            '{"a":1,}', '{1:2}', "{,}", "01", "-", "1.", ".5", "1e", "+1", "tru",
+            "NaN", "Infinity", "-Infinity", "'x'", '"a\nb"', '"\\x"', '"\\u12"',
+            '"unterminated', "[1}", "{]", '{"a":1]', "[[1]", "", ",", ":",
+        ):  # fmt: skip
+            with self.subTest(value):
+                with self.assertRaises(WireError) as caught:
+                    InboundFrames().accept((head + value + "}").encode())
+                self.assertEqual(caught.exception.code, "core_error")
+
+    def test_trailing_data_and_unbalanced_frames_fail(self):
+        for frame in (
+            b'{"type":"hello"} x',
+            b'{"type":"hello"}{"type":"hello"}',
+            b'{"type":"hello"',
+            b'{"type":"hello",}',
+            b'{"type":"hello" "a":1}',
+            b'{"type" "hello"}',
+            b'{"type":"hello"}}',
+        ):
+            with self.subTest(frame):
+                with self.assertRaises(WireError):
+                    parse_frame(frame)
+
+    def test_whitespace_around_tokens_is_allowed(self):
+        line = b' \t{ "type" : "hello" , "protocol" : 1 ,"core_version":"0.4.0" }\r '
+        self.assertEqual(InboundFrames().accept(line), Hello(1, "0.4.0"))
+
+
+class ErrorContractTest(unittest.TestCase):
+    """Whatever the core sends, the outcome is a `WireError`, never a raw error."""
+
+    def finished_with_error(self, code, inventory_frame: bool):
+        error = {"code": code, "message": "x"}
+        if inventory_frame:
+            stream = InboundFrames()
+            stream.accept(dump(HELLO))
+            frame = inventory(info("codex", error=error), info("claude"))
+        else:
+            stream = run_stream()
+            frame = {
+                "type": "finished",
+                "result": {**RESULT, "status": "failed", "text": None, "error": error},
+            }
+        return lambda: stream.accept(dump(frame))
+
+    def test_a_malformed_error_code_is_a_core_error(self):
+        for code in ([], {}, [1], {"a": 1}, 5, True, None, "mystery"):
+            for inventory_frame in (False, True):
+                with self.subTest(code=code, inventory=inventory_frame):
+                    with self.assertRaises(WireError) as caught:
+                        self.finished_with_error(code, inventory_frame)()
+                    self.assertEqual(caught.exception.code, "core_error")
+
+    def test_unhashable_values_in_other_enums_are_core_errors_too(self):
+        for frame in (
+            event(1, kind=[]),
+            event(1, provider={}),
+            {"type": "finished", "result": {**RESULT, "status": []}},
+        ):
+            with self.assertRaises(WireError):
+                run_stream().accept(dump(frame))
+        with self.assertRaises(WireError):
+            self.finish_inventory(info("codex", auth_status=[]), info("claude"))
+
+    def finish_inventory(self, *entries):
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        return stream.accept(dump(inventory(*entries)))
+
+    def test_no_exception_chain_carries_frame_content(self):
+        marker = "MARKER-7f3a"
+        window = {"kind": "session", "used_percent": 1, "window_minutes": 5}
+        cases = {
+            "malformed json": lambda: parse_frame(f'{{"type":"{marker}"'.encode()),
+            "bad utf-8": lambda: parse_frame(marker.encode() + b"\xff"),
+            "timestamp": lambda: self.finish_inventory(
+                info("codex", limits=[{**window, "resets_at": marker}]),
+                info("claude"),
+            ),
+            "overflowing timestamp": lambda: self.finish_inventory(
+                info(
+                    "codex",
+                    limits=[{**window, "resets_at": "0001-01-01T00:00:00+01:00"}],
+                ),
+                info("claude", plan=marker),
+            ),
+            "outbound prompt": lambda: encode_run("r1", request(marker + "\ud800")),
+            "outbound cwd": lambda: encode_run("r1", request(cwd=marker + "\udcff")),
+        }
+        for name, call in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(WireError) as caught:
+                    call()
+                error = caught.exception
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                trace = "".join(traceback.format_exception(error))
+                self.assertNotIn(marker, trace)
+
+
+class ConversionTest(unittest.TestCase):
+    def test_lone_surrogates_are_rejected_and_pairs_are_kept(self):
+        for text in ("\ud800", "a\udc00b", "\ud83d"):
+            with self.assertRaises(WireError):
+                run_stream().accept(
+                    json.dumps(event(1, "answer_delta", text=text)).encode()
+                )
+        paired = run_stream().accept(
+            b'{"type":"event","run_id":"r1","provider":"claude","sequence":1,'
+            b'"kind":"answer_delta","text":"\\ud83d\\ude00"}'
+        )
+        self.assertEqual(paired.text, "\U0001f600")
+        paired.text.encode("utf-8")
+
+    def test_surrogates_in_a_result_or_error_are_rejected(self):
+        for result in (
+            {**RESULT, "text": "\ud800"},
+            {**RESULT, "usage": {"\ud800": 1}},
+            {
+                **RESULT,
+                "status": "failed",
+                "text": None,
+                "error": {"code": "core_error", "message": "\ud800"},
+            },
+        ):
+            with self.assertRaises(WireError):
+                run_stream().accept(
+                    json.dumps({"type": "finished", "result": result}).encode()
+                )
+
+    def test_integral_numbers_are_accepted_as_ints(self):
+        stream = run_stream()
+        converted = stream.accept(dump(event(1.0)))
+        self.assertEqual(converted.sequence, 1)
+        self.assertIs(type(converted.sequence), int)
+        finished = stream.accept(
+            b'{"type":"finished","result":{"run_id":"r1","provider":"claude",'
+            b'"status":"succeeded","text":"ok","error":null,"usage":{"a":5.0,"b":1e2}}}'
+        )
+        self.assertEqual(finished.result.usage, {"a": 5, "b": 100})
+        self.assertTrue(all(type(n) is int for n in finished.result.usage.values()))
+
+    def test_non_integral_and_huge_numbers_are_rejected(self):
+        for frame in (event(1.5), event(2**200), event(0.0), event(-1.0)):
+            with self.assertRaises(WireError):
+                run_stream().accept(dump(frame))
+        for raw in (b"1e999", b"-1e999", b"1.5", b"true", b'"1"'):
+            with self.assertRaises(WireError):
+                run_stream().accept(
+                    b'{"type":"event","run_id":"r1","provider":"claude","kind":'
+                    b'"started","sequence":' + raw + b"}"
+                )
+
+    def test_the_protocol_is_the_integer_token_one(self):
+        for protocol in (b"1.0", b"1e0", b"true", b'"1"', b"2", b"0"):
+            with self.assertRaises(WireError):
+                InboundFrames().accept(
+                    b'{"type":"hello","core_version":"0.4.0","protocol":'
+                    + protocol
+                    + b"}"
+                )
+
+    def test_window_fields_are_normalized(self):
+        window = {
+            "kind": "session",
+            "used_percent": 12,
+            "resets_at": None,
+            "window_minutes": 300.0,
+        }
+        finished = InboundFrames()
+        finished.accept(dump(HELLO))
+        converted = finished.accept(
+            dump(inventory(info("codex", limits=[window]), info("claude")))
+        )
+        limit = converted.result[0].limits[0]
+        self.assertIs(type(limit.used_percent), float)
+        self.assertIs(type(limit.window_minutes), int)
+        self.assertEqual(limit, RateLimitWindow("session", 12.0, None, 300))
+
+    def test_reset_times_follow_rfc_3339(self):
+        for text, expected in {
+            "2026-11-07T02:40:00Z": datetime(2026, 11, 7, 2, 40, tzinfo=timezone.utc),
+            "2026-11-07T02:40:00z": datetime(2026, 11, 7, 2, 40, tzinfo=timezone.utc),
+            "2026-11-07t02:40:00.5+00:00": datetime(
+                2026, 11, 7, 2, 40, 0, 500000, tzinfo=timezone.utc
+            ),
+            "2026-11-07T04:40:00.123456789+02:00": datetime(
+                2026, 11, 7, 2, 40, 0, 123456, tzinfo=timezone.utc
+            ),
+            "2026-11-06T21:40:00-05:00": datetime(
+                2026, 11, 7, 2, 40, tzinfo=timezone.utc
+            ),
+        }.items():
+            self.assertEqual(wire._timestamp(text), expected, text)
+        for text in (
+            "2026-11-07_02:40:00Z",
+            "2026-11-07 02:40:00Z",
+            "2026-11-07T02:40:00",
+            "20261107T024000Z",
+            "2026-11-07T02:40Z",
+            "2026-11-07T02:40:00+0200",
+            "2026-11-07T02:40:00Z\n",
+            "2026-13-07T02:40:00Z",
+            "0001-01-01T00:00:00+01:00",
+            "9999-12-31T23:59:59-01:00",
+            "",
+        ):
+            with self.subTest(text):
+                with self.assertRaises(WireError) as caught:
+                    wire._timestamp(text)
+                self.assertEqual(caught.exception.code, "core_error")
+
+    def test_the_status_follows_the_error_code(self):
+        def finish(status, code, text=None):
+            error = None if code is None else {"code": code, "message": "x"}
+            result = {**RESULT, "status": status, "text": text, "error": error}
+            return run_stream().accept(dump({"type": "finished", "result": result}))
+
+        self.assertEqual(finish("timed_out", "timeout").result.status, "timed_out")
+        self.assertEqual(finish("cancelled", "cancelled").result.status, "cancelled")
+        self.assertEqual(finish("failed", "provider_error").result.status, "failed")
+        for status, code in (
+            ("failed", "timeout"),
+            ("failed", "cancelled"),
+            ("timed_out", "cancelled"),
+            ("cancelled", "timeout"),
+            ("timed_out", "provider_error"),
+            ("cancelled", "core_error"),
+            ("succeeded", "timeout"),
+        ):
+            with self.subTest(status=status, code=code):
+                with self.assertRaises(WireError):
+                    finish(status, code)
+
+    def test_only_a_run_reports_truncation(self):
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        frame = inventory(info("codex"), info("claude"))
+        self.assertFalse(stream.accept(dump({**frame, "truncated": True})).truncated)
+        stream = run_stream()
+        done = stream.accept(dump({"type": "finished", "result": RESULT}))
+        self.assertFalse(done.truncated)
+        stream = run_stream()
+        done = stream.accept(
+            dump({"type": "finished", "result": RESULT, "truncated": True})
+        )
+        self.assertTrue(done.truncated)
+
+    def test_hello_must_be_the_first_frame_even_when_it_has_hello_fields(self):
+        for kind in ("event", "finished", "run", "cancel"):
+            with self.subTest(kind):
+                with self.assertRaises(WireError):
+                    InboundFrames("r1", "claude").accept(
+                        dump({**HELLO, "type": kind, "run_id": "r1"})
+                    )
+
+    def test_inbound_frames_after_finished_are_rejected_for_inventories_too(self):
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        stream.accept(dump(inventory(info("codex"), info("claude"))))
+        with self.assertRaises(WireError):
+            stream.accept(dump(inventory(info("codex"), info("claude"))))
 
 
 if __name__ == "__main__":
