@@ -119,8 +119,8 @@ events and cancellation from the first moment. The core echoes the ID in
 every event and in the result. `prompt` is text: the SDK reads prompt files
 (a regular file, at most 1 MiB plus one byte read, strict UTF-8) and the
 core never opens them. `deadline_seconds` is the remaining budget when the
-SDK writes the frame; the core counts it from before it queued `hello`
-(see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
+SDK writes the frame; the core counts it from its receipt of the complete
+request frame (see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
 number above zero with `invalid_request` before it starts the core, because
 JSON cannot carry infinity or NaN.
 
@@ -230,10 +230,12 @@ The SDK turns frames into the public session contract:
   descendant can hold the output streams open after the exit: the core
   reads them until they end, the deadline passes, or the forced stop
   leaves them open.
-- A run with a terminal record decoded in time completes with that result
-  in every case, even when that drain, settling orphans or writing
-  `finished` ends after the deadline. Without one it times out at the
-  deadline, or fails with `protocol_error` for a stream left open. Such a
+- A CLI whose exit the core observes only after the deadline times out.
+  After an exit observed in time, a run with a terminal record decoded in
+  time keeps that result however the drain ends, even when the drain,
+  settling orphans or writing `finished` ends after the deadline. Without
+  one it times out at the deadline, or fails with `protocol_error` for a
+  stream left open. Such a
   `finished` is within the budget by these rules, so the SDK accepts it
   when it reads it after its own deadline, up to watchdog expiry.
 - Required probes (help and account status) fail the same way when their
