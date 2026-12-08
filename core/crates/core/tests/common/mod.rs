@@ -63,40 +63,7 @@ pub fn core_binary() -> PathBuf {
 /// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.
 pub fn fake_cli() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
-    FAKE.get_or_init(|| {
-        if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-            return canonical(Path::new(&path));
-        }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = Command::new(cargo)
-            .args([
-                "build",
-                "--locked",
-                "--quiet",
-                "--package",
-                "fake-cli",
-                "--message-format",
-                "json",
-            ])
-            .current_dir(repository().join("core"))
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("run cargo build for fake-cli");
-        assert!(output.status.success(), "building fake-cli failed");
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let Ok(message) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if message["reason"] == "compiler-artifact"
-                && message["target"]["name"] == "fake-cli"
-                && let Some(executable) = message["executable"].as_str()
-            {
-                return canonical(Path::new(executable));
-            }
-        }
-        panic!("cargo did not report the fake-cli executable");
-    })
+    FAKE.get_or_init(|| canonical(&fake_cli::executable::fake_cli(&repository().join("core"))))
 }
 
 /// Resolve links and drop the Windows verbatim prefix, as the core does.

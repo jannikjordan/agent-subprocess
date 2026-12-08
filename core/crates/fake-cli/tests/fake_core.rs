@@ -690,12 +690,25 @@ fn a_console_stdin_is_never_read() {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     const CHILD: &str = "FAKE_CORE_CONSOLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
             .env(CHILD, "1")
             .creation_flags(CREATE_NO_WINDOW)
-            .status()
+            .spawn()
             .unwrap();
+        // The child bounds each of its own waits by PATIENCE; this bounds
+        // the child as a whole.
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > 3 * PATIENCE {
+                let _ = child.kill();
+                panic!("the console check did not finish");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         assert!(status.success(), "the console check failed");
         return;
     }
@@ -707,9 +720,13 @@ fn a_console_stdin_is_never_read() {
             .unwrap();
         Stdio::from(input)
     };
-    let output_only = json!({ "steps": [{ "emit": hello() }] });
+    // The run may end only after the reader has decided against the
+    // console, so shutdown never races ahead of that decision.
+    let output_only = json!({ "steps": [{ "emit": hello() }, { "wait_for_file": "go" }] });
     let mut core = Core::run(scratch(&output_only, true), console());
     assert_eq!(core.stdout().frame(), hello());
+    core.wait_for_record("stdin_unsupported");
+    core.create("go");
     assert_eq!(core.exit_code(), Some(0));
     let reads = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
     let mut core = Core::run(scratch(&reads, true), console());

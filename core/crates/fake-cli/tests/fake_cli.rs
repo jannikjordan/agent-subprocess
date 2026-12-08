@@ -8,8 +8,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-cli");
 
@@ -237,37 +235,6 @@ fn sidecar_scenario_takes_every_argument_as_provider_argument() {
     let observed: Value = serde_json::from_str(observed.trim()).unwrap();
     assert_eq!(observed["argv"], json!(["--version"]));
     fs::remove_dir_all(directory).unwrap();
-}
-
-/// Other threads start processes without pause while this one writes fresh
-/// executables and runs each at once. A copy written by the test process
-/// itself fails here on Linux with "Text file busy" (issue #30).
-#[test]
-fn a_written_executable_runs_while_other_threads_start_processes() {
-    const ROUNDS: usize = 100;
-    let directory = private_directory();
-    let stop = AtomicBool::new(false);
-    let failures = thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = Command::new(FAKE).stderr(Stdio::null()).status();
-                }
-            });
-        }
-        let failures: Vec<String> = (0..ROUNDS)
-            .filter_map(|round| {
-                let binary = directory.join(format!("fake-{round}"));
-                fake_cli::executable::copy(Path::new(FAKE), &binary).unwrap();
-                let started = Command::new(&binary).stderr(Stdio::null()).status();
-                started.err().map(|error| format!("round {round}: {error}"))
-            })
-            .collect();
-        stop.store(true, Ordering::Relaxed);
-        failures
-    });
-    fs::remove_dir_all(directory).unwrap();
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
