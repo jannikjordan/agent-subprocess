@@ -1,6 +1,7 @@
-"""Prepare and publish the source release for an approved main push."""
+"""Prepare and publish the release for an approved main push."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -84,9 +85,50 @@ def release_metadata() -> dict[str, str] | None:
     return {"tag": f"v{current}", "commit": after, "notes": notes}
 
 
-def prepare(plan: Path, output: Path) -> None:
+def rehearsal_metadata() -> dict[str, str]:
+    """Return metadata for a dry run of the checked-out commit.
+
+    Uses the version's changelog entry, or `Unreleased` before one exists.
+    """
+    version = package_version(git("show", "HEAD:pyproject.toml"))
+    changelog = git("show", "HEAD:CHANGELOG.md")
+    try:
+        notes = release_notes(changelog, version)
+    except ValueError:
+        notes = release_notes(changelog, "Unreleased")
+    return {"tag": f"v{version}", "commit": git("rev-parse", "HEAD"), "notes": notes}
+
+
+def current_metadata(dry_run: bool) -> dict[str, str] | None:
+    """Select release metadata for this run: a main push or a manual dry run."""
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        if not dry_run:
+            raise ValueError("Manual runs are dry runs; a version bump on main publishes.")
+        return rehearsal_metadata()
+    return release_metadata()
+
+
+def verified_assets(directory: Path) -> list[Path]:
+    """Return the release assets after checking them against SHA256SUMS."""
+    sums = directory / "SHA256SUMS"
+    listed = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        digest, name = line.split("  ", 1)
+        if "/" in name or "\\" in name or name in listed:
+            raise ValueError(f"SHA256SUMS lists an invalid name {name!r}.")
+        listed[name] = digest
+    present = {path.name for path in directory.iterdir()} - {"SHA256SUMS"}
+    if not listed or set(listed) != present:
+        raise ValueError("SHA256SUMS must list exactly the release assets.")
+    for name, digest in listed.items():
+        if hashlib.sha256((directory / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{name} does not match SHA256SUMS.")
+    return [directory / name for name in sorted(listed)] + [sums]
+
+
+def prepare(plan: Path, output: Path, *, dry_run: bool = False) -> None:
     """Write the tag and notes for a version bump, without GitHub credentials."""
-    metadata = release_metadata()
+    metadata = current_metadata(dry_run)
     if metadata is not None:
         plan.write_text(json.dumps(metadata), encoding="utf-8")
     with output.open("a", encoding="utf-8") as stream:
@@ -117,14 +159,16 @@ def tag_target(repository: str, tag: str) -> str | None:
     return None
 
 
-def publish(plan: Path, *, dry_run: bool = False) -> None:
-    """Create the exact tag and publish its notes, preserving existing releases."""
-    metadata = release_metadata()
+def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
+    """Create the exact tag and publish its notes and assets, preserving existing releases."""
+    metadata = current_metadata(dry_run)
     if metadata is None or metadata != json.loads(plan.read_text(encoding="utf-8")):
         raise ValueError("The prepared release must match the pushed metadata.")
     tag, commit, notes = metadata["tag"], metadata["commit"], metadata["notes"]
+    files = verified_assets(assets)
     if dry_run:
-        print(f"Would publish {tag} at {commit}.")
+        print(f"Would publish {tag} at {commit} with:")
+        print("\n".join(f"  {path.name}" for path in files))
         return
 
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -147,6 +191,14 @@ def publish(plan: Path, *, dry_run: bool = False) -> None:
             raise ValueError(
                 f"A draft or conflicting release already exists for {tag}."
             )
+        attached = github(
+            "release", "view", tag, "--repo", repository, "--json", "assets",
+            "--jq", ".assets[].name",
+        ).splitlines()
+        missing = [str(path) for path in files if path.name not in attached]
+        if missing:
+            # A rerun completes the uploads of a partial run, never replaces one.
+            github("release", "upload", tag, "--repo", repository, *missing)
         print(f"{tag} is already published.")
         return
 
@@ -175,6 +227,7 @@ def publish(plan: Path, *, dry_run: bool = False) -> None:
             tag,
             "--notes-file",
             "-",
+            *map(str, files),
             stdin=notes,
         )
     )
@@ -195,17 +248,19 @@ def main() -> int:
     prepare_parser = commands.add_parser("prepare", help="select the version and notes")
     prepare_parser.add_argument("--plan", type=Path, required=True)
     prepare_parser.add_argument("--output", type=Path, required=True)
+    prepare_parser.add_argument("--dry-run", action="store_true")
     publish_parser = commands.add_parser(
         "publish", help="publish a previously prepared release"
     )
     publish_parser.add_argument("--plan", type=Path, required=True)
+    publish_parser.add_argument("--assets", type=Path, required=True)
     publish_parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            prepare(args.plan, args.output)
+            prepare(args.plan, args.output, dry_run=args.dry_run)
         else:
-            publish(args.plan, dry_run=args.dry_run)
+            publish(args.plan, args.assets, dry_run=args.dry_run)
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"Release failed. {error}", file=sys.stderr)
         return 1

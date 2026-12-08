@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -31,6 +32,23 @@ class ReleaseTest(unittest.TestCase):
         self.event_path = root / "push.json"
         self.plan = root / "plan.json"
         self.output = root / "output"
+        self.assets = root / "assets"
+        self.assets.mkdir()
+        sums = ""
+        for name in ("agent_subprocess-0.2.1.tar.gz", "agent-subprocess-core-0.2.1-x"):
+            data = name.encode()
+            (self.assets / name).write_bytes(data)
+            sums += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        self.asset_files = tuple(
+            str(self.assets / name)
+            for name in (
+                "agent-subprocess-core-0.2.1-x",
+                "agent_subprocess-0.2.1.tar.gz",
+                "SHA256SUMS",
+            )
+        )
+        self.attached = ""
         self.event = {
             "ref": "refs/heads/main",
             "created": False,
@@ -104,11 +122,21 @@ class ReleaseTest(unittest.TestCase):
                     TAG,
                     "--notes-file",
                     "-",
+                    *self.asset_files,
                 ),
             )
             self.assertEqual(stdin, NOTES)
             self.assertEqual(self.target["sha"], AFTER)
             return "https://example.com/release"
+        if args[:2] == ("release", "view"):
+            self.assertEqual(
+                args[2:],
+                (TAG, "--repo", REPO, "--json", "assets", "--jq", ".assets[].name"),
+            )
+            return self.attached
+        if args[:2] == ("release", "upload"):
+            self.assertEqual(args[2:4], (TAG, "--repo"))
+            return ""
         self.fail(f"Unexpected GitHub command: {args}")
 
     def test_entrypoint_prepares_the_exact_tag_and_notes(self):
@@ -196,7 +224,7 @@ class ReleaseTest(unittest.TestCase):
     def test_publish_creates_the_tag_then_the_source_release(self):
         release.prepare(self.plan, self.output)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         kind = [args[0][:2] for args in self.github.call_args_list]
         self.assertEqual(
             kind,
@@ -213,17 +241,18 @@ class ReleaseTest(unittest.TestCase):
         self.target = {"type": "commit", "sha": AFTER}
         release.prepare(self.plan, self.output)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         self.assertEqual(self.github.call_args.args[:2], ("release", "create"))
         self.assertEqual(self.github.call_count, 4)
 
     def test_published_release_with_matching_annotated_tag_is_a_no_op(self):
         self.target = {"type": "tag", "sha": BEFORE}
         self.existing_release = "published"
+        self.attached = "\n".join(Path(name).name for name in self.asset_files)
         release.prepare(self.plan, self.output)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
-        self.assertEqual(self.github.call_count, 3)
+            release.publish(self.plan, self.assets)
+        self.assertEqual(self.github.call_count, 4)
         self.assertEqual(
             self.github.call_args_list[1],
             call("api", f"repos/{REPO}/git/tags/{BEFORE}"),
@@ -233,23 +262,74 @@ class ReleaseTest(unittest.TestCase):
         release.prepare(self.plan, self.output)
         self.target = {"type": "commit", "sha": BEFORE}
         with self.assertRaisesRegex(ValueError, "different commit"):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         self.assertEqual(self.github.call_count, 1)
         self.github.reset_mock()
         self.target = None
         self.existing_release = "draft"
         with self.assertRaisesRegex(ValueError, "draft"):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         self.assertEqual(self.github.call_count, 2)
 
     def test_publish_rejects_a_changed_plan_and_dry_run_uses_no_credentials(self):
         release.prepare(self.plan, self.output)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, dry_run=True)
+            release.publish(self.plan, self.assets, dry_run=True)
         self.plan.write_text(
             json.dumps({"tag": TAG, "commit": AFTER, "notes": "Other notes"}),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(ValueError, "pushed metadata"):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         self.github.assert_not_called()
+
+    def test_rerun_uploads_only_the_missing_assets(self):
+        self.target = {"type": "commit", "sha": AFTER}
+        self.existing_release = "published"
+        self.attached = "SHA256SUMS"
+        release.prepare(self.plan, self.output)
+        with redirect_stdout(io.StringIO()):
+            release.publish(self.plan, self.assets)
+        self.assertEqual(
+            self.github.call_args,
+            call("release", "upload", TAG, "--repo", REPO, *self.asset_files[:2]),
+        )
+
+    def test_assets_must_match_their_checksums(self):
+        release.prepare(self.plan, self.output)
+        (self.assets / "agent_subprocess-0.2.1.tar.gz").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            release.publish(self.plan, self.assets)
+        (self.assets / "extra.whl").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "exactly the release assets"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_manual_runs_rehearse_the_checkout_without_credentials(self):
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.git_output["show", "HEAD:pyproject.toml"] = '[project]\nversion="0.2.1"'
+        self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG
+        with self.assertRaisesRegex(ValueError, "dry runs"):
+            release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, dry_run=True)
+        self.assertEqual(
+            json.loads(self.plan.read_text(encoding="utf-8")),
+            {"tag": TAG, "commit": AFTER, "notes": NOTES},
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            release.publish(self.plan, self.assets, dry_run=True)
+        self.assertIn("SHA256SUMS", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "dry runs"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_rehearsal_falls_back_to_unreleased_notes(self):
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.git_output["show", "HEAD:pyproject.toml"] = '[project]\nversion="0.2.2"'
+        self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG.replace(
+            "## 0.2.10", "## Unreleased\n\n- Next.\n\n## 0.2.10"
+        )
+        release.prepare(self.plan, self.output, dry_run=True)
+        plan = json.loads(self.plan.read_text(encoding="utf-8"))
+        self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))

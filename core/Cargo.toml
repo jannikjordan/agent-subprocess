@@ -23,3 +23,8 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+# Shipped binaries: smaller and faster, without symbols. Test hooks are
+# compiled out because release builds have no debug assertions.
+lto = true
+codegen-units = 1
+strip = true

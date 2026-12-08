@@ -7,3 +7,5 @@ __pycache__/
 build/
 dist/
 target/
+# Platform wheels add the core here; it never belongs in Git.
+src/agent_subprocess/_core/

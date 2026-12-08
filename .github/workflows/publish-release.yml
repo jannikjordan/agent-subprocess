@@ -1,25 +1,36 @@
-name: Publish source release
+name: Publish release
 
+# A version bump pushed to main builds the release assets and publishes them
+# with the tag and notes. A manual run is a dry run: it builds and checks
+# the same assets for the checked-out commit and publishes nothing.
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: source-release-${{ github.sha }}
+  group: release-${{ github.sha }}
   cancel-in-progress: false
 
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+  # Only manual runs pass --dry-run; the scripts refuse to publish from them.
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '--dry-run' || '' }}
+
 jobs:
-  publish:
-    if: github.event.created == false && github.event.deleted == false && github.event.forced == false
+  plan:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.created == false && github.event.deleted == false && github.event.forced == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
-    env:
-      DO_NOT_TRACK: '1'
-      GH_PROMPT_DISABLED: '1'
+      contents: read
+    outputs:
+      publish: ${{ steps.metadata.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,9 +41,76 @@ jobs:
           python-version: '3.11'
       - name: Select version and release notes
         id: metadata
-        run: python scripts/release.py prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT"
-      - name: Publish source release
-        if: steps.metadata.outputs.publish == 'true'
+        run: python scripts/release.py prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT" $DRY_RUN
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-artifacts.yml
+
+  assets:
+    name: Collect release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: core-*
+          path: ${{ runner.temp }}/cores
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/python
+      - name: Collect the assets and write SHA256SUMS
+        run: >-
+          python scripts/package.py assets --cores "$RUNNER_TEMP/cores"
+          --python "$RUNNER_TEMP/python" --out "$RUNNER_TEMP/assets"
+      - name: Rehearse the release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python scripts/release.py prepare --plan "$RUNNER_TEMP/release.json" --output "$RUNNER_TEMP/output" --dry-run
+          python scripts/release.py publish --plan "$RUNNER_TEMP/release.json" --assets "$RUNNER_TEMP/assets" --dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: assets
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+      - name: Select version and release notes
+        run: python scripts/release.py prepare --plan "$RUNNER_TEMP/release.json" --output "$RUNNER_TEMP/output"
+      - name: Publish the release with its assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/release.py publish --plan "$RUNNER_TEMP/release.json"
+        run: python scripts/release.py publish --plan "$RUNNER_TEMP/release.json" --assets "$RUNNER_TEMP/assets"

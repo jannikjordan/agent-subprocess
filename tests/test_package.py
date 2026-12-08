@@ -1,0 +1,128 @@
+import base64
+import hashlib
+import importlib.util
+import stat
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
+SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
+package = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(package)
+
+INFO = "agent_subprocess-0.3.0.dist-info"
+
+
+def pe(machine: int, extra: bytes = b"") -> bytes:
+    """A minimal PE header for `machine`."""
+    data = bytearray(0x80)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 0x40)
+    data[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<H", data, 0x44, machine)
+    return bytes(data) + extra
+
+
+def elf(machine: int, interpreter: bool) -> bytes:
+    """A minimal 64-bit ELF header with one program header."""
+    data = bytearray(64 + 56)
+    data[:5] = b"\x7fELF\x02"
+    struct.pack_into("<H", data, 18, machine)
+    struct.pack_into("<Q", data, 32, 64)
+    struct.pack_into("<HH", data, 54, 56, 1)
+    struct.pack_into("<I", data, 64, 3 if interpreter else 1)
+    return bytes(data)
+
+
+def macho(cpu: int, minimum: tuple[int, int]) -> bytes:
+    """A minimal 64-bit Mach-O header with LC_BUILD_VERSION."""
+    data = bytearray(32 + 24)
+    data[:4] = b"\xcf\xfa\xed\xfe"
+    struct.pack_into("<II", data, 4, cpu, 0)
+    struct.pack_into("<I", data, 16, 1)
+    struct.pack_into("<IIII", data, 32, 0x32, 24, 1, minimum[0] << 16 | minimum[1] << 8)
+    return bytes(data)
+
+
+class PackageTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def write(self, name: str, data: bytes) -> Path:
+        path = self.root / name
+        path.write_bytes(data)
+        return path
+
+    def test_check_core_accepts_matching_binaries(self):
+        cases = {
+            "x86_64-pc-windows-msvc": pe(0x8664),
+            "aarch64-pc-windows-msvc": pe(0xAA64),
+            "aarch64-unknown-linux-musl": elf(183, interpreter=False),
+            "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
+            "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
+        }
+        for triple, data in cases.items():
+            with self.subTest(triple=triple):
+                package.check_core(triple, self.write("core", data))
+
+    def test_check_core_rejects_wrong_or_unsafe_binaries(self):
+        cases = (
+            ("aarch64-pc-windows-msvc", pe(0x8664), "machine"),
+            ("x86_64-pc-windows-msvc", pe(0x8664, b"AGENT_SUBPROCESS_CORE_TEST_X"), "test hook"),
+            ("x86_64-unknown-linux-musl", elf(62, interpreter=True), "dynamically"),
+            ("aarch64-apple-darwin", macho(0x0100000C, (12, 0)), "macOS 12.0"),
+            ("x86_64-pc-windows-msvc", macho(0x01000007, (10, 12)), "Mach-O"),
+            ("riscv64gc-unknown-linux-gnu", elf(243, interpreter=False), "Unsupported"),
+        )
+        for triple, data, message in cases:
+            with self.subTest(triple=triple, message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    package.check_core(triple, self.write("core", data))
+
+    def test_platform_wheel_carries_an_executable_core_and_valid_record(self):
+        pure = self.root / "agent_subprocess-0.3.0-py3-none-any.whl"
+        with zipfile.ZipFile(pure, "w") as wheel:
+            wheel.writestr("agent_subprocess/__init__.py", "")
+            wheel.writestr(f"{INFO}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n")
+            wheel.writestr(f"{INFO}/RECORD", "")
+        core = self.write("agent-subprocess-core", b"core")
+        out = self.root / "out"
+        out.mkdir()
+        spec = package.TARGETS["x86_64-unknown-linux-musl"]
+        built = package.platform_wheel(pure, spec, core, out)
+        self.assertEqual(
+            built.name,
+            "agent_subprocess-0.3.0-py3-none-manylinux_2_17_x86_64."
+            "manylinux2014_x86_64.musllinux_1_1_x86_64.whl",
+        )
+        with zipfile.ZipFile(built) as wheel:
+            member = wheel.getinfo("agent_subprocess/_core/agent-subprocess-core")
+            self.assertEqual(stat.S_IMODE(member.external_attr >> 16), 0o755)
+            metadata = wheel.read(f"{INFO}/WHEEL").decode()
+            self.assertIn("Root-Is-Purelib: false\n", metadata)
+            self.assertEqual(metadata.count("Tag: py3-none-"), 3)
+            self.assertNotIn("py3-none-any", metadata)
+            records = wheel.read(f"{INFO}/RECORD").decode().splitlines()
+            self.assertEqual(len(records), len(wheel.namelist()))
+            for line in records:
+                path, digest, size = line.split(",")
+                if path == f"{INFO}/RECORD":
+                    continue
+                data = wheel.read(path)
+                expected = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                self.assertEqual(digest, "sha256=" + expected.rstrip(b"=").decode())
+                self.assertEqual(int(size), len(data))
+
+    def test_windows_targets_bundle_an_exe(self):
+        spec = package.TARGETS["aarch64-pc-windows-msvc"]
+        self.assertEqual(spec.executable(package.CORE), "agent-subprocess-core.exe")
+        self.assertEqual(spec.platforms, ("win_arm64",))
+
+
+if __name__ == "__main__":
+    unittest.main()
