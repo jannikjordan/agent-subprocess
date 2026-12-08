@@ -660,6 +660,58 @@ mod tests {
         exit.code
     }
 
+    /// Readers given a deadline that has passed, with output already waiting.
+    mod past_the_deadline {
+        use super::super::{MAX_RECORD, Reply, read_records, read_stderr};
+        use tokio::time::Instant;
+
+        async fn read_stdout(data: Vec<u8>) -> (bool, usize) {
+            let mut records = 0;
+            let mut count = |_: &[u8]| {
+                records += 1;
+                Ok(Reply::Nothing)
+            };
+            let cut = read_records(
+                Some(Box::new(std::io::Cursor::new(data))),
+                &mut count,
+                None,
+                false,
+                Instant::now(),
+            )
+            .await
+            .expect("output after the deadline is not judged");
+            (cut, records)
+        }
+
+        /// An unfinished record over the size limit is not a protocol error.
+        #[tokio::test]
+        async fn an_oversized_record_is_not_read() {
+            assert_eq!(read_stdout(vec![b'x'; MAX_RECORD + 1]).await, (true, 0));
+        }
+
+        /// A complete record is not handed to the decoder.
+        #[tokio::test]
+        async fn a_record_is_not_decoded() {
+            assert_eq!(read_stdout(b"{}\n".to_vec()).await, (true, 0));
+        }
+
+        /// The end of the stream does not complete the output.
+        #[tokio::test]
+        async fn the_end_of_stdout_does_not_complete_it() {
+            assert_eq!(read_stdout(Vec::new()).await, (true, 0));
+        }
+
+        /// Stderr bytes are not sampled, and its end does not complete it.
+        #[tokio::test]
+        async fn stderr_is_not_sampled() {
+            for data in [&b"late"[..], b""] {
+                let mut sample = Vec::new();
+                assert!(read_stderr(Some(Box::new(data)), &mut sample, Instant::now()).await);
+                assert!(sample.is_empty());
+            }
+        }
+    }
+
     /// Windows keeps all 32 bits of the status, so any value belongs to the provider.
     #[cfg(windows)]
     #[tokio::test]

@@ -609,8 +609,7 @@ fn deschedule_across_the_deadline(harness: &Harness, scenario: &Value) -> Value 
 }
 
 /// A result the CLI completed within its budget stands while the drain of
-/// a descendant that holds stdout crosses the deadline, also when the
-/// descendant then sends an unfinished record over the size limit.
+/// a descendant that holds stdout crosses the deadline.
 #[test]
 fn a_completed_result_survives_a_drain_past_the_deadline() {
     let harness = Harness::new("drain-completed");
@@ -619,7 +618,6 @@ fn a_completed_result_survives_a_drain_past_the_deadline() {
         vec![
             json!({ "wait_for_file": "late", "timeout_ms": 30000 }),
             json!({ "touch": "late.sent" }),
-            json!({ "stdout": "x", "repeat": 1_100_000 }),
             json!({ "sleep_ms": 60000 }),
         ],
         true,
