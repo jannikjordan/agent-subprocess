@@ -216,62 +216,126 @@
       "type": "integer",
       "minimum": 1
     },
+    "step_emit": {
+      "description": "Write one compact JSON line. {\"$repeat\": text, \"count\": n} objects inside expand to repeated text.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "emit"
+      ],
+      "properties": {
+        "emit": {},
+        "repeat": {
+          "$ref": "#/$defs/repeat"
+        },
+        "chunk_bytes": {
+          "$ref": "#/$defs/chunk_bytes"
+        }
+      }
+    },
+    "step_stdout": {
+      "description": "Write raw text to stdout, repeated as one write.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stdout"
+      ],
+      "properties": {
+        "stdout": {
+          "type": "string"
+        },
+        "repeat": {
+          "$ref": "#/$defs/repeat"
+        },
+        "chunk_bytes": {
+          "$ref": "#/$defs/chunk_bytes"
+        }
+      }
+    },
+    "step_stderr": {
+      "description": "Write raw text to stderr, repeated as one write.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stderr"
+      ],
+      "properties": {
+        "stderr": {
+          "type": "string"
+        },
+        "repeat": {
+          "$ref": "#/$defs/repeat"
+        },
+        "chunk_bytes": {
+          "$ref": "#/$defs/chunk_bytes"
+        }
+      }
+    },
+    "step_sleep_ms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sleep_ms"
+      ],
+      "properties": {
+        "sleep_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "step_touch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "touch"
+      ],
+      "properties": {
+        "touch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "step_wait_for_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wait_for_file"
+      ],
+      "properties": {
+        "wait_for_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "step_exit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exit"
+      ],
+      "properties": {
+        "exit": {
+          "type": "integer"
+        }
+      }
+    },
     "step": {
       "oneOf": [
         {
-          "description": "Write one compact JSON line. {\"$repeat\": text, \"count\": n} objects inside expand to repeated text.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "emit"
-          ],
-          "properties": {
-            "emit": {},
-            "repeat": {
-              "$ref": "#/$defs/repeat"
-            },
-            "chunk_bytes": {
-              "$ref": "#/$defs/chunk_bytes"
-            }
-          }
+          "$ref": "#/$defs/step_emit"
         },
         {
-          "description": "Write raw text to stdout, repeated as one write.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "stdout"
-          ],
-          "properties": {
-            "stdout": {
-              "type": "string"
-            },
-            "repeat": {
-              "$ref": "#/$defs/repeat"
-            },
-            "chunk_bytes": {
-              "$ref": "#/$defs/chunk_bytes"
-            }
-          }
+          "$ref": "#/$defs/step_stdout"
         },
         {
-          "description": "Write raw text to stderr, repeated as one write.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "stderr"
-          ],
-          "properties": {
-            "stderr": {
-              "type": "string"
-            },
-            "repeat": {
-              "$ref": "#/$defs/repeat"
-            },
-            "chunk_bytes": {
-              "$ref": "#/$defs/chunk_bytes"
-            }
-          }
+          "$ref": "#/$defs/step_stderr"
         },
         {
           "description": "Read stdin to EOF, record it and optionally compare it.",
@@ -296,17 +360,7 @@
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "sleep_ms"
-          ],
-          "properties": {
-            "sleep_ms": {
-              "type": "integer",
-              "minimum": 0
-            }
-          }
+          "$ref": "#/$defs/step_sleep_ms"
         },
         {
           "description": "Ignore SIGTERM on POSIX. No effect on Windows.",
@@ -416,17 +470,7 @@
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "touch"
-          ],
-          "properties": {
-            "touch": {
-              "type": "string",
-              "minLength": 1
-            }
-          }
+          "$ref": "#/$defs/step_touch"
         },
         {
           "description": "Delete this fake, so that its next launch fails. Only for the copy placed for discovery; POSIX only.",
@@ -442,21 +486,7 @@
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "wait_for_file"
-          ],
-          "properties": {
-            "wait_for_file": {
-              "type": "string",
-              "minLength": 1
-            },
-            "timeout_ms": {
-              "type": "integer",
-              "minimum": 0
-            }
-          }
+          "$ref": "#/$defs/step_wait_for_file"
         },
         {
           "description": "Start a grandchild that shares stdout and stderr and runs these steps.",
@@ -481,16 +511,7 @@
           }
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "exit"
-          ],
-          "properties": {
-            "exit": {
-              "type": "integer"
-            }
-          }
+          "$ref": "#/$defs/step_exit"
         }
       ]
     }

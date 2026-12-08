@@ -1,0 +1,487 @@
+//! Scripted stand-in for `agent-subprocess-core`, for testing an SDK's side
+//! of protocol 1 without a real core or provider.
+//!
+//! Usage: `fake-core <scenario.json>`, or a sidecar file named
+//! `<executable>.scenario.json` for a launcher that can pass no arguments
+//! (an SDK starts the core by path alone). The scenario format is
+//! `protocol/schema/fake-core-scenario.schema.json`.
+//!
+//! The fake runs the scenario's steps in order, then exits with code 0.
+//! Everything it learns about stdin goes to the observations file. No fake can
+//! detect every early write; these records make a violation visible:
+//!
+//! - `checkpoint`: before the fake first writes or reads, a snapshot of how
+//!   many bytes were already in the stdin pipe (`pending`; `null` when stdin
+//!   is not a pipe). Nothing has consumed them, so this is a fact about the
+//!   pipe. Above 0 means the SDK wrote before it saw any output.
+//! - `first_output`: written after the first step whose output was flushed
+//!   to the pipe successfully and nonempty (`bytes` says how much; a raw step
+//!   can end mid-frame, so no complete frame is claimed), with the `pending`
+//!   count at that moment. The SDK may have read the output and replied by
+//!   then, so a count here is a lead to compare with the reads, not proof
+//!   alone; with `on_demand` and no reader running it holds every byte sent
+//!   so far. Its step may be one that was not announced as a write, such as
+//!   a `read_stdin`; the record names it.
+//! - record order: `seq` numbers the records in the order they were appended
+//!   (not when bytes crossed the pipe). The reader starts after the
+//!   checkpoint and a `write` record precedes the output it announces, so a
+//!   `read` with a lower `seq` than the first `write` is early input too.
+//!
+//! What stays undetectable: with a running reader, bytes that arrive after
+//! the `write` record and before the output is flushed cannot be told from a
+//! reply to the frame's first bytes. An SDK runner must record its own first
+//! stdin write against receipt of the complete `hello`.
+
+use fake_cli::scenario::{self, Observer};
+use fake_cli::stdio::{self, Stream};
+use fake_cli::steps::{
+    ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_flushed,
+    write_bytes,
+};
+use serde_json::{Map, Value, json};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{self, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "fake-core <scenario.json>";
+/// Started by `spawn`: `--fake-core-holder <milliseconds> [<ready> <release>]`
+/// keeps the output pipes it inherited open until the release file exists or
+/// the time is up, and creates the ready file once it holds them.
+const HOLDER_FLAG: &str = "--fake-core-holder";
+/// What a released holder writes to the stdout it inherited.
+/// Holder argument that asks for the acknowledgment.
+const ACKNOWLEDGE: &str = "acknowledge";
+const HOLDER_ACK: &[u8] = b"holder released\n";
+const READ_CHUNK: usize = 8192;
+/// How long the reader waits for input before it looks at its state again.
+/// It bounds how long shutdown waits for a read that is just starting.
+const READ_POLL_MS: u64 = 10;
+const FLOOD_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_FLOOD_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_HOLD_MS: u64 = 600_000;
+/// Step keys that write to stdout; each is announced by a `write` record.
+const STDOUT_STEPS: [&str; 4] = ["emit", "stdout", "stdout_hex", "flood"];
+/// Step keys that need the stdin reader to exist.
+const STDIN_STEPS: [&str; 1] = ["read_stdin"];
+
+fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if args.first().map(String::as_str) == Some(HOLDER_FLAG) {
+        process::exit(hold(&args[1..]));
+    }
+    let opened = match scenario::open(&args, USAGE) {
+        Ok(opened) => opened,
+        Err(message) => {
+            eprintln!("fake-core: {message}");
+            process::exit(2);
+        }
+    };
+    let on_demand = opened.scenario.get("stdin").and_then(Value::as_str) == Some("on_demand");
+    let shared = Arc::new(Shared::new(
+        Observer::new(opened.observations, "core"),
+        on_demand,
+    ));
+    let steps = opened
+        .scenario
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let outcome = run_steps(&shared, &opened.base, steps);
+    // Completed reads are on record before the terminal record, so the file
+    // is whole when the process is gone.
+    let stopped = shared.shutdown();
+    let outcome = outcome.and_then(|code| stopped.map(|()| code));
+    let code = match outcome {
+        Ok(code) => code,
+        Err(message) => {
+            // Best effort: the failure may be that observations cannot be written.
+            let _ = shared.record("assertion_failed", json!({ "message": message }));
+            eprintln!("fake-core: assertion failed: {message}");
+            ASSERTION_EXIT
+        }
+    };
+    let unread = stdio::stdin_pending();
+    if let Err(message) = shared.record("exit", json!({ "code": code, "unread": unread })) {
+        eprintln!("fake-core: {message}");
+        process::exit(ASSERTION_EXIT);
+    }
+    process::exit(code);
+}
+
+/// Hold the inherited output pipes, as `spawn` describes. The acknowledgment
+/// is written only when asked for and only after the release file was seen,
+/// never when the deadline ran out.
+fn hold(args: &[String]) -> i32 {
+    let Some(millis) = args.first().and_then(|value| value.parse().ok()) else {
+        return 2;
+    };
+    if let [_, ready, release, rest @ ..] = args {
+        if File::create(ready).is_err() {
+            return 2;
+        }
+        let deadline = Instant::now() + Duration::from_millis(millis);
+        while !Path::new(release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if rest.first().map(String::as_str) == Some(ACKNOWLEDGE) && Path::new(release).exists() {
+            let _ = io::stdout().write_all(HOLDER_ACK);
+        }
+    } else {
+        thread::sleep(Duration::from_millis(millis));
+    }
+    0
+}
+
+/// How much stdin the reader may take.
+#[derive(Clone, Copy, PartialEq)]
+enum Allowance {
+    Unlimited,
+    /// This many more bytes; 0 parks the reader.
+    Bytes(u64),
+}
+
+struct Reader {
+    allowance: Allowance,
+    started: bool,
+    /// The reader is between deciding to read and having logged what it read.
+    busy: bool,
+    eof: bool,
+    done: bool,
+    closing: bool,
+    failure: Option<String>,
+}
+
+/// The observations file, the stdin reader and what ties them together.
+struct Shared {
+    observer: Observer,
+    on_demand: bool,
+    /// The next sequence number; its lock also orders the appends.
+    next: Mutex<u64>,
+    reader: Mutex<Reader>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn new(observer: Observer, on_demand: bool) -> Self {
+        Self {
+            observer,
+            on_demand,
+            next: Mutex::new(0),
+            reader: Mutex::new(Reader {
+                allowance: if on_demand {
+                    Allowance::Bytes(0)
+                } else {
+                    Allowance::Unlimited
+                },
+                started: false,
+                busy: false,
+                eof: false,
+                done: false,
+                closing: false,
+                failure: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn record(&self, event: &str, detail: Value) -> Result<(), String> {
+        let mut next = lock(&self.next);
+        let mut entry = match detail {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        entry.insert("seq".to_owned(), json!(*next));
+        entry.insert("event".to_owned(), json!(event));
+        self.observer.record(Value::Object(entry))?;
+        *next += 1;
+        Ok(())
+    }
+
+    /// Record the checkpoint and start the reader, once. Called before the
+    /// fake's first output or read, so the pipe still holds everything the
+    /// SDK sent so far.
+    fn start_reader(self: &Arc<Self>) -> Result<(), String> {
+        if lock(&self.reader).started {
+            return Ok(());
+        }
+        self.record("checkpoint", json!({ "pending": stdio::stdin_pending() }))?;
+        // Set only once the thread exists, so a failed checkpoint leaves
+        // nothing for shutdown to wait for.
+        lock(&self.reader).started = true;
+        let reader = Arc::clone(self);
+        thread::spawn(move || reader.run_reader());
+        Ok(())
+    }
+
+    /// Run the reader and keep how it ended, so the steps can fail on it.
+    fn run_reader(&self) {
+        let result = self.read_loop();
+        let mut reader = lock(&self.reader);
+        reader.done = true;
+        reader.busy = false;
+        if let Err(message) = result {
+            reader.failure.get_or_insert(message);
+        }
+        drop(reader);
+        self.changed.notify_all();
+    }
+
+    /// Read stdin in chunks, never more than the allowance, and log each
+    /// chunk before the allowance shrinks. A read starts only when stdin has
+    /// data or has ended, so it never blocks and shutdown can wait for it.
+    fn read_loop(&self) -> Result<(), String> {
+        let mut input =
+            stdio::unbuffered_stdin().map_err(|error| format!("open stdin: {error}"))?;
+        let mut buffer = [0u8; READ_CHUNK];
+        while let Some(limit) = self.begin_read() {
+            let readable = stdio::stdin_readable(READ_POLL_MS)
+                .map_err(|error| format!("wait for stdin: {error}"))?;
+            let mut taken = 0;
+            if readable {
+                match input.read(&mut buffer[..limit]) {
+                    Ok(0) => {
+                        self.record("eof", Value::Null)?;
+                        lock(&self.reader).eof = true;
+                        return Ok(());
+                    }
+                    Ok(count) => {
+                        let hex: String = buffer[..count]
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect();
+                        self.record("read", json!({ "hex": hex }))?;
+                        taken = count as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(format!("read stdin: {error}")),
+                }
+            }
+            self.end_read(taken);
+        }
+        Ok(())
+    }
+
+    /// Wait for permission to read. `None` when the fake is shutting down.
+    fn begin_read(&self) -> Option<usize> {
+        let mut reader = lock(&self.reader);
+        loop {
+            if reader.closing {
+                return None;
+            }
+            let limit = match reader.allowance {
+                Allowance::Unlimited => READ_CHUNK,
+                Allowance::Bytes(0) => {
+                    reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                Allowance::Bytes(bytes) => {
+                    usize::try_from(bytes).map_or(READ_CHUNK, |bytes| bytes.min(READ_CHUNK))
+                }
+            };
+            reader.busy = true;
+            return Some(limit);
+        }
+    }
+
+    fn end_read(&self, taken: u64) {
+        let mut reader = lock(&self.reader);
+        if let Allowance::Bytes(bytes) = reader.allowance {
+            reader.allowance = Allowance::Bytes(bytes - taken);
+        }
+        reader.busy = false;
+        drop(reader);
+        self.changed.notify_all();
+    }
+
+    /// Let the reader take `bytes` more bytes, or all of stdin, and wait for
+    /// it. Fails when stdin ends first or the reader fails.
+    fn read_until(&self, bytes: Option<u64>) -> Result<(), String> {
+        if bytes.is_some() && !self.on_demand {
+            return Err("a read of a given size needs \"stdin\": \"on_demand\"".to_owned());
+        }
+        let mut reader = lock(&self.reader);
+        reader.allowance = bytes.map_or(Allowance::Unlimited, Allowance::Bytes);
+        self.changed.notify_all();
+        loop {
+            if let Some(message) = &reader.failure {
+                return Err(message.clone());
+            }
+            let satisfied = match bytes {
+                Some(_) => reader.allowance == Allowance::Bytes(0),
+                None => reader.eof,
+            };
+            if satisfied {
+                return Ok(());
+            }
+            if reader.done {
+                return Err(match bytes {
+                    Some(bytes) => format!("stdin ended before {bytes} bytes were read"),
+                    None => "the stdin reader stopped before the end of stdin".to_owned(),
+                });
+            }
+            reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Stop the reader once the read it may be in the middle of is logged.
+    /// Waits at most one poll interval plus that read, never on an open pipe.
+    fn shutdown(&self) -> Result<(), String> {
+        let mut reader = lock(&self.reader);
+        reader.closing = true;
+        self.changed.notify_all();
+        while reader.started && !reader.done {
+            reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
+        }
+        reader.failure.clone().map_or(Ok(()), Err)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, String> {
+    let mut output_flushed = false;
+    for step in steps {
+        let step = step.as_object().ok_or("each step must be an object")?;
+        let key = STDIN_STEPS
+            .iter()
+            .chain(&STDOUT_STEPS)
+            .find(|key| step.contains_key(**key));
+        if let Some(key) = key {
+            shared.start_reader()?;
+            if STDOUT_STEPS.contains(key) {
+                shared.record("write", json!({ "step": key }))?;
+            }
+        }
+        let flushed_before = stdout_flushed();
+        let outcome = match common_step(base, step) {
+            Some(outcome) => outcome,
+            None => core_step(shared, base, step),
+        };
+        let outcome = outcome?;
+        let flushed = stdout_flushed() - flushed_before;
+        if flushed > 0 && !output_flushed {
+            // Some output really reached the pipe. A raw step can end mid-frame,
+            // so this claims no complete frame; see the module docs.
+            output_flushed = true;
+            shared.record(
+                "first_output",
+                json!({ "step": key, "bytes": flushed, "pending": stdio::stdin_pending() }),
+            )?;
+        }
+        if let Some(code) = outcome {
+            return Ok(code);
+        }
+    }
+    Ok(0)
+}
+
+/// Steps only the core has: raw bytes, floods, controlled reads, closing stdout.
+fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepResult {
+    if let Some(hex) = step.get("stdout_hex").and_then(Value::as_str) {
+        write_bytes(&mut stdout(), &decode_hex(hex)?, None);
+    } else if let Some(flood) = step.get("flood").and_then(Value::as_object) {
+        flood_stdout(shared, flood)?;
+    } else if let Some(read) = step.get("read_stdin").and_then(Value::as_object) {
+        let bytes = count(read, "bytes")?;
+        shared.read_until(bytes)?;
+        if let Some(bytes) = bytes {
+            // What is still in the pipe shows that nothing beyond the prefix
+            // was taken.
+            let pending = stdio::stdin_pending();
+            shared.record("prefix_read", json!({ "bytes": bytes, "pending": pending }))?;
+        }
+    } else if step.contains_key("close_stdout") {
+        stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
+        shared.record("closed_stdout", Value::Null)?;
+    } else if let Some(spawn) = step.get("spawn").and_then(Value::as_object) {
+        spawn_holder(shared, base, spawn)?;
+    } else {
+        return Err(format!("unknown step {}", Value::Object(step.clone())));
+    }
+    Ok(None)
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) || text.len() / 2 > MAX_GENERATED_BYTES {
+        return Err("stdout_hex needs an even number of digits within the size limit".to_owned());
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .ok_or_else(|| "stdout_hex holds a character that is not a hex digit".to_owned())
+        })
+        .collect()
+}
+
+/// Write whole copies of one frame until at least `bytes` bytes are out, then
+/// record how far it got. A reader that does not drain stdout blocks it here.
+fn flood_stdout(shared: &Shared, flood: &Map<String, Value>) -> Result<(), String> {
+    let bytes = count(flood, "bytes")?.ok_or("flood needs bytes")?;
+    if bytes == 0 || bytes > MAX_FLOOD_BYTES {
+        return Err(format!(
+            "flood bytes must be 1 to {MAX_FLOOD_BYTES}, got {bytes}"
+        ));
+    }
+    let mut line = flood.get("frame").unwrap_or(&Value::Null).to_string();
+    line.push('\n');
+    let block = line.repeat((FLOOD_BLOCK_BYTES / line.len()).max(1));
+    let mut output = stdout();
+    let mut written = 0u64;
+    while written < bytes {
+        if !write_bytes(&mut output, block.as_bytes(), None) {
+            return shared.record("flood_stopped", json!({ "bytes": written }));
+        }
+        written += block.len() as u64;
+    }
+    shared.record("flood_done", json!({ "bytes": written }))
+}
+
+/// Start a copy of this binary that inherits stdout and stderr and keeps them
+/// open, as a provider process left behind by the core would. Its `ready`
+/// file shows it holds them; its `release` file lets it go.
+fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Result<(), String> {
+    let hold_ms = count(spawn, "hold_ms")?.ok_or("spawn needs hold_ms")?;
+    if hold_ms > MAX_HOLD_MS {
+        return Err(format!(
+            "hold_ms must be at most {MAX_HOLD_MS}, got {hold_ms}"
+        ));
+    }
+    let executable =
+        std::env::current_exe().map_err(|error| format!("locate fake-core: {error}"))?;
+    let mut command = Command::new(executable);
+    command.arg(HOLDER_FLAG).arg(hold_ms.to_string());
+    let named = |key| spawn.get(key).and_then(Value::as_str);
+    match (named("ready"), named("release")) {
+        (Some(ready), Some(release)) => {
+            command.arg(scenario::resolve(base, ready)?);
+            command.arg(scenario::resolve(base, release)?);
+        }
+        (None, None) => {}
+        _ => return Err("spawn needs both ready and release, or neither".to_owned()),
+    }
+    if spawn.get("acknowledge") == Some(&Value::Bool(true)) {
+        if named("release").is_none() {
+            return Err("acknowledge needs a release file".to_owned());
+        }
+        command.arg(ACKNOWLEDGE);
+    }
+    let child = command
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("spawn holder: {error}"))?;
+    shared.record("spawned", json!({ "child_pid": child.id() }))?;
+    Ok(())
+}

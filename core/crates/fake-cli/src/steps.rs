@@ -1,0 +1,247 @@
+//! The steps both binaries run, and the output helpers they share.
+
+use crate::scenario::resolve;
+use serde_json::{Map, Value};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Exit code for a failed scenario assertion. Observations name the cause.
+pub const ASSERTION_EXIT: i32 = 99;
+
+/// `Some(code)` ends the process with that code.
+pub type StepResult = Result<Option<i32>, String>;
+
+// Limits keep a mistaken scenario from exhausting memory. Each stays well
+// above the deliberate overflow fixtures (1.2 MB records, 4 MiB+ answers).
+/// Largest single generated string or raw write.
+pub const MAX_GENERATED_BYTES: usize = 16 * 1024 * 1024;
+/// Total text one `emit` payload may expand to.
+const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REPEAT: u64 = 100_000;
+const DEFAULT_WAIT_MS: u64 = 10_000;
+
+/// Floats below this carry every integer exactly; at or above it neighbours
+/// share a value, so such a spelling cannot be trusted.
+const MAX_EXACT_FLOAT: f64 = 9_007_199_254_740_992.0;
+
+/// A scenario number as an integer. JSON Schema calls `5.0` an integer, but
+/// serde_json keeps it a float, so both spellings are accepted here.
+fn integer(value: &Value) -> Option<i128> {
+    let number = value.as_number()?;
+    if let Some(unsigned) = number.as_u64() {
+        return Some(i128::from(unsigned));
+    }
+    if let Some(signed) = number.as_i64() {
+        return Some(i128::from(signed));
+    }
+    let float = number.as_f64()?;
+    (float.fract() == 0.0 && float.abs() < MAX_EXACT_FLOAT).then_some(float as i128)
+}
+
+/// The non-negative integer in `key`: `None` when the field is absent, an
+/// error when it is present but not such an integer, so a malformed value
+/// never behaves like an omitted one.
+pub fn count(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = map.get(key) else {
+        return Ok(None);
+    };
+    integer(value)
+        .and_then(|number| u64::try_from(number).ok())
+        .map(Some)
+        .ok_or_else(|| format!("{key} must be a non-negative integer, got {value}"))
+}
+
+/// The process exit code in `key`, checked to fit the platform's range.
+pub fn status(map: &Map<String, Value>, key: &str) -> Result<Option<i32>, String> {
+    let Some(value) = map.get(key) else {
+        return Ok(None);
+    };
+    integer(value)
+        .and_then(|number| i32::try_from(number).ok())
+        .map(Some)
+        .ok_or_else(|| format!("{key} must be an exit code that fits 32 bits, got {value}"))
+}
+
+/// Run a step that does not depend on the binary: output, sleeping, files
+/// and exit. `None` when the step is not one of these.
+pub fn common_step(base: &Path, step: &Map<String, Value>) -> Option<StepResult> {
+    run_common(base, step).transpose()
+}
+
+fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i32>>, String> {
+    let done = if let Some(value) = step.get("emit") {
+        emit(step, value)?
+    } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
+        write_text(&mut stdout(), step, text)?
+    } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
+        write_text(&mut io::stderr(), step, text)?
+    } else if let Some(millis) = count(step, "sleep_ms")? {
+        thread::sleep(Duration::from_millis(millis));
+        None
+    } else if let Some(name) = step.get("touch").and_then(Value::as_str) {
+        touch(base, name)?
+    } else if let Some(name) = step.get("wait_for_file").and_then(Value::as_str) {
+        let limit = count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
+        wait_for_file(base, name, Duration::from_millis(limit))?
+    } else if let Some(code) = status(step, "exit")? {
+        Some(code)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(done))
+}
+
+fn repeat_of(step: &Map<String, Value>) -> Result<usize, String> {
+    let repeat = count(step, "repeat")?.unwrap_or(1);
+    usize::try_from(repeat).map_err(|_| "repeat is too large".to_owned())
+}
+
+fn chunk_of(step: &Map<String, Value>) -> Result<Option<usize>, String> {
+    let size = count(step, "chunk_bytes")?;
+    Ok(size.map(|size| usize::try_from(size.max(1)).unwrap_or(usize::MAX)))
+}
+
+/// Write one compact JSON line, `repeat` times.
+fn emit(step: &Map<String, Value>, value: &Value) -> StepResult {
+    let repeat = repeat_of(step)?;
+    if repeat as u64 > MAX_REPEAT {
+        return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} lines"));
+    }
+    let mut budget = MAX_EXPANSION_BYTES;
+    let mut line = expand(value, &mut budget)?.to_string();
+    line.push('\n');
+    let chunk = chunk_of(step)?;
+    let mut output = stdout();
+    for _ in 0..repeat {
+        if !write_bytes(&mut output, line.as_bytes(), chunk) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn write_text(output: &mut impl Write, step: &Map<String, Value>, text: &str) -> StepResult {
+    let text = repeated(text, repeat_of(step)?)?;
+    write_bytes(output, text.as_bytes(), chunk_of(step)?);
+    Ok(None)
+}
+
+fn touch(base: &Path, name: &str) -> StepResult {
+    File::create(resolve(base, name)?).map_err(|error| format!("touch {name}: {error}"))?;
+    Ok(None)
+}
+
+fn wait_for_file(base: &Path, name: &str, limit: Duration) -> StepResult {
+    let path = resolve(base, name)?;
+    let started = Instant::now();
+    while !path.exists() {
+        if started.elapsed() > limit {
+            return Err(format!("{} did not appear", path.display()));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(None)
+}
+
+/// Repeat text after checking the result size, so nothing large is allocated first.
+pub fn repeated(text: &str, count: usize) -> Result<String, String> {
+    match text.len().checked_mul(count) {
+        Some(size) if size <= MAX_GENERATED_BYTES => Ok(text.repeat(count)),
+        _ => Err(format!(
+            "generated text would exceed {MAX_GENERATED_BYTES} bytes"
+        )),
+    }
+}
+
+/// Replace `{"$repeat": text, "count": n}` objects with the repeated text,
+/// charging each expansion against `budget`.
+fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
+    Ok(match value {
+        Value::Object(map) => {
+            if map.len() == 2
+                && let Some(text) = map.get("$repeat").and_then(Value::as_str)
+                && let Some(count) = count(map, "count")?
+            {
+                let count = usize::try_from(count).map_err(|_| "count is too large")?;
+                let size = text.len().saturating_mul(count);
+                if size > *budget {
+                    return Err(format!(
+                        "expansion would exceed {MAX_EXPANSION_BYTES} bytes"
+                    ));
+                }
+                *budget -= size;
+                return repeated(text, count).map(Value::String);
+            }
+            Value::Object(
+                map.iter()
+                    .map(|(key, item)| Ok((key.clone(), expand(item, budget)?)))
+                    .collect::<Result<_, String>>()?,
+            )
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand(item, budget))
+                .collect::<Result<_, _>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+static STDOUT_FLUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// Stdout that counts the bytes it flushed successfully, so a caller can tell
+/// that a step really put output on the pipe.
+pub struct Stdout {
+    inner: io::Stdout,
+    unflushed: u64,
+}
+
+pub fn stdout() -> Stdout {
+    Stdout {
+        inner: io::stdout(),
+        unflushed: 0,
+    }
+}
+
+/// Bytes every `Stdout` has flushed so far.
+pub fn stdout_flushed() -> u64 {
+    STDOUT_FLUSHED.load(Ordering::SeqCst)
+}
+
+impl Write for Stdout {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.unflushed += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()?;
+        STDOUT_FLUSHED.fetch_add(std::mem::take(&mut self.unflushed), Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Write and flush, optionally in chunks. Returns false once the reader is gone.
+pub fn write_bytes(output: &mut impl Write, data: &[u8], chunk: Option<usize>) -> bool {
+    let size = chunk.unwrap_or(data.len().max(1));
+    for part in data.chunks(size) {
+        if output
+            .write_all(part)
+            .and_then(|()| output.flush())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn write_json(output: &mut impl Write, value: &Value) {
+    write_bytes(output, format!("{value}\n").as_bytes(), None);
+}

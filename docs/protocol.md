@@ -319,8 +319,11 @@ another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
 `expect_argv` checks the received arguments. The fake
-appends what it observed (arguments, working directory, parent PID, stdin,
-probe progress and failed assertions) to its observations file. It records
+appends what it observed (arguments, working directory, parent PID and
+parent executable, stdin, probe progress and failed assertions) to its
+observations file. `ppid` and `parent_exe` come from the operating system on
+macOS, Linux and Windows (`null` when it cannot say), so a test can prove
+which process started the fake. It records
 only the environment variables the scenario lists in `record_env`, and a
 case may only assert variables it declared there. A failed assertion fails
 the case. The schema is
@@ -331,7 +334,89 @@ exhausting memory: scenarios up to 4 MiB, stdin records up to 2 MiB,
 control messages up to 1 MiB, one generated string or raw write up to
 16 MiB, 64 MiB of expanded text per emitted record and 100,000 repeated
 records per step. It checks a size before allocating. A step over a limit
-is a failed assertion.
+is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
+`hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
+scenario's directory, also after resolving symbolic links and junctions;
+anything else fails the step.
+
+### Fake core
+
+The second binary in `core/crates/fake-cli`, `fake-core`, stands in for
+`agent-subprocess-core`, so an SDK's side of protocol 1 can be tested
+without a real core or a provider: the handshake, the frame codec, the
+watchdog, settling and cancellation. It is a test tool and is not part of
+any release asset. An SDK starts the core by path alone, so a runner copies
+`fake-core` next to its scenario and names the scenario in the sidecar
+`<executable>.scenario.json`; `fake-core <scenario.json>` works for direct
+use. The schema is
+[`fake-core-scenario.schema.json`](../protocol/schema/fake-core-scenario.schema.json).
+
+The fake runs `steps` in order and then exits with code 0. It shares the
+fake CLI's `emit`, `stdout`, `stderr`, `sleep_ms`, `touch`, `wait_for_file`
+and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
+
+| Step | Effect |
+| --- | --- |
+| `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
+| `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
+| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. Without `bytes`: reads to EOF. |
+| `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
+| `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. With `acknowledge` it writes one line to that stdout after it saw the release file, never after a timeout. |
+
+Control numbers (counts, durations, exit codes, `$repeat` counts) are read
+as integers whatever their spelling (`5.0` is 5). A value that is present
+but not a fitting non-negative integer, an exit code outside 32 bits, or a
+whole number at or above 2^53 (a float cannot hold it exactly) fails the
+step; it never behaves like an omitted field. Numbers inside emitted
+payloads are copied as parsed, so `1e2` stays valid there. The scenario is
+parsed as ordinary JSON, so a literal such as `5.0000000000000001` reads as 5;
+that is acceptable for a test fixture.
+
+The reader thread starts at the first step that writes stdout or reads stdin
+(`"stdin": "continuous"`, the default, takes every byte as it arrives;
+`"on_demand"` takes only what `read_stdin` steps allow, so a scenario
+without them never reads). It reads without a buffer, so bytes beyond an
+allowed prefix stay in the pipe, and it reads only when stdin has data or has
+ended, so shutdown never waits on an open pipe: the fake stops the reader
+after the read in progress is logged. Every inbound chunk is a `read` record
+with its bytes in `hex`.
+
+No fake can catch every early write. Three records make one visible:
+
+- `checkpoint` is a diagnostic snapshot taken before the reader starts: its
+  `pending` is the number of bytes already in the stdin pipe (`null` when
+  stdin is not a pipe, for example the null device, so output-only scenarios
+  need no pipe). Above 0 means the SDK wrote before it saw any output. It
+  cannot see bytes sent after the snapshot.
+- `first_output` is writer-side evidence: it is recorded after the first
+  step whose output was flushed to the pipe successfully and nonempty
+  (`bytes` says how much; a raw step can end mid-frame, so no complete frame
+  is claimed), with the `pending` count at that moment. An empty write, or
+  one whose reader is gone, records nothing. With `"stdin": "on_demand"` and
+  no read step running, it holds every byte the SDK sent so far, so a write
+  between the checkpoint and `hello` shows here. The SDK may already have
+  read the output and replied by then, so a positive count is a lead to
+  weigh against the `read` records, not proof alone. An SDK runner must
+  record its own first stdin write against receipt of the complete `hello`.
+- `seq` numbers the records in the order they were appended to the file; it
+  says nothing about when bytes crossed the pipe. Each stdout-writing step
+  records a `write` first, so a `read` with a lower `seq` than the first
+  `write` is early input too.
+
+Not detectable: with a running reader, bytes that arrive after the `write`
+record and before the frame is flushed look like a reply to the frame's
+first bytes.
+
+Other records: `eof`, `closed_stdout`, `spawned` (`child_pid`),
+`flood_done`, `flood_stopped`, `assertion_failed`, and `exit` (with `code`
+and `unread`, the bytes still in the pipe). Everything the reader took is
+logged before `exit`, so `read` bytes plus `unread` account for everything
+sent. A failure to write observations or to read stdin fails the run with
+exit code 99 and a message on stderr. Scenario paths must stay inside the
+scenario directory after symbolic links and junctions are resolved. That
+check guards against fixture mistakes in the test-owned temporary directory
+the fake runs in; it is not a defence against someone racing the file
+system, and it does not re-check a path between validation and use.
 
 ### Runners
 

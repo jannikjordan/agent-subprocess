@@ -136,7 +136,9 @@ name = "fake-cli"
 version = "0.0.0"
 dependencies = [
  "jsonschema",
+ "libc",
  "serde_json",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
