@@ -220,3 +220,312 @@ fn fake_core_scenarios_are_validated() {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
 }
+
+/// The `sdk` conformance cases as (path below the area without extension, case).
+fn sdk_cases() -> Vec<(String, Value)> {
+    let root = repository().join("protocol/conformance/sdk");
+    files(&root, "json")
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (name, read_json(&path))
+        })
+        .collect()
+}
+
+fn sdk_case(cases: &[(String, Value)], name: &str) -> Value {
+    cases
+        .iter()
+        .find(|case| case.0 == name)
+        .map(|case| case.1.clone())
+        .unwrap_or_else(|| panic!("no sdk case {name}"))
+}
+
+/// `case` with `key` of the object at `parent` (a JSON pointer) set to `value`.
+fn set(mut case: Value, parent: &str, key: &str, value: Value) -> Value {
+    case.pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("no object at {parent}"))
+        .insert(key.to_owned(), value);
+    case
+}
+
+/// `case` without `key` in the object at `parent` (a JSON pointer).
+fn unset(mut case: Value, parent: &str, key: &str) -> Value {
+    case.pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .unwrap_or_else(|| panic!("no object at {parent}"))
+        .remove(key);
+    case
+}
+
+/// A scenario value with every `{"$repeat": text, "count": n}` object
+/// replaced by the repeated text, as the fakes expand it.
+fn expanded(value: &Value) -> Value {
+    match value {
+        Value::Object(map) if map.len() == 2 && map.contains_key("$repeat") => {
+            let text = map["$repeat"].as_str().expect("repeated text");
+            let count = map["count"].as_u64().expect("repeat count");
+            Value::String(text.repeat(count as usize))
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), expanded(item)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(expanded).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn sdk_cases_match_the_schema() {
+    let registry = registry();
+    let validator = validator(&registry, "sdk-case.schema.json");
+    let cases = sdk_cases();
+    assert!(
+        cases.len() >= 40,
+        "expected the full sdk case set, found {}",
+        cases.len()
+    );
+    let mut failures = Vec::new();
+    for (name, case) in &cases {
+        for error in errors(&validator, case) {
+            failures.push(format!("{name}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for scope in ["transport", "public"] {
+        assert!(
+            cases.iter().any(|case| case.1["scope"] == scope),
+            "no {scope} case"
+        );
+    }
+}
+
+#[test]
+fn invalid_sdk_cases_are_rejected() {
+    let registry = registry();
+    let validator = validator(&registry, "sdk-case.schema.json");
+    let cases = sdk_cases();
+    let plain = sdk_case(&cases, "settle/eof_exit_without_finished");
+    let deadline = sdk_case(&cases, "settle/eof_exit_after_deadline");
+    let public = sdk_case(&cases, "public/partial_text_then_eof_exit");
+    let buffered = sdk_case(&cases, "frames/finished_buffered_before_exit");
+    let launch = sdk_case(&cases, "handshake/hello_wrong_type");
+    for valid in [&plain, &deadline, &public, &buffered, &launch] {
+        assert!(validator.is_valid(valid));
+    }
+
+    let result = "/expect/result";
+    let invalid = [
+        // A status and its error code must agree.
+        set(deadline.clone(), result, "error", json!({ "code": "core_error" })),
+        set(public.clone(), result, "status", json!("cancelled")),
+        set(plain.clone(), result, "status", json!("succeeded")),
+        set(plain.clone(), result, "text", json!("not a result")),
+        // Scope and the checks a case may make belong together.
+        unset(plain.clone(), "", "scope"),
+        set(plain.clone(), "", "scope", json!("both")),
+        set(plain.clone(), "/expect", "events", json!({ "kinds": ["finished"] })),
+        unset(public.clone(), "/expect", "events"),
+        // Neither a failure with a cancel or timeout code nor a success without text.
+        set(plain.clone(), result, "error", json!({ "code": "timeout" })),
+        set(plain.clone(), result, "error", json!({ "code": "cancelled" })),
+        set(
+            set(set(plain.clone(), result, "status", json!("succeeded")), result, "error", Value::Null),
+            result,
+            "text",
+            Value::Null,
+        ),
+        set(buffered.clone(), result, "text", json!("both")),
+        // A launch check needs a fake CLI for the provider the case runs.
+        set(plain.clone(), "/expect", "provider_launched", json!(false)),
+        set(launch.clone(), "", "fake", json!({})),
+        // The case runs codex, so a claude fake alone is not enough.
+        set(
+            unset(launch, "/fake", "codex"),
+            "/fake",
+            "claude",
+            json!({ "version": "2.1.330 (Claude Code)" }),
+        ),
+        set(plain.clone(), "/expect", "truncation", json!({ "live_events": 128 })),
+        // The single marker is intrinsic to truncation, not a field.
+        set(public.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 1 })),
+        // A repeated text only describes a success.
+        set(plain.clone(), result, "text_repeat", json!({ "text": "x", "count": 2 })),
+        // The frame the SDK wrote follows the operation.
+        set(plain.clone(), "/expect", "sdk_frame", json!({ "type": "list_providers", "fields": {} })),
+        set(plain, "", "core", json!({ "binary": true })),
+    ];
+    for case in invalid {
+        assert!(!validator.is_valid(&case), "accepted {case}");
+    }
+}
+
+#[test]
+fn the_frame_cap_cases_sit_exactly_on_the_cap() {
+    const CAP: usize = 32 * 1024 * 1024;
+    let cases = sdk_cases();
+    for (name, expected) in [
+        ("handshake/hello_at_frame_cap", CAP),
+        ("handshake/hello_over_frame_cap", CAP + 1),
+    ] {
+        let case = sdk_case(&cases, name);
+        let frame = &case["core"]["scenario"]["steps"][0]["emit"];
+        // The fake writes the compact JSON and a line feed.
+        assert_eq!(expanded(frame).to_string().len() + 1, expected, "{name}");
+    }
+}
+
+#[test]
+fn handshake_failures_prove_no_operation_frame_and_no_launch() {
+    let mut checked = 0;
+    for (name, case) in sdk_cases() {
+        if !name.starts_with("handshake/") || case["expect"]["result"]["status"] == "succeeded" {
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            case["expect"]["provider_launched"],
+            json!(false),
+            "{name} must check that no provider launched"
+        );
+        if case["core"].get("scenario").is_some() {
+            assert_eq!(
+                case["expect"]["core"]["stdin"],
+                json!("untouched"),
+                "{name} must check that fake-core read nothing"
+            );
+            assert_eq!(
+                case["expect"]["sdk_first_write"],
+                json!("none"),
+                "{name} must check that the SDK made no write attempt"
+            );
+            assert_eq!(
+                case["expect"]["core"]["reaped_by_sdk"],
+                json!(true),
+                "{name} must check that the SDK killed the core"
+            );
+        }
+    }
+    assert!(checked >= 10, "found only {checked} handshake failures");
+}
+
+#[test]
+fn handshake_ordering_cases_record_the_first_sdk_write() {
+    let cases = sdk_cases();
+    for (name, first_write) in [
+        ("handshake/reply_right_after_hello", "after_hello"),
+        ("handshake/hello_only_after_an_early_write", "none"),
+    ] {
+        let case = sdk_case(&cases, name);
+        assert_eq!(case["scope"], "transport", "{name}");
+        assert_eq!(case["expect"]["sdk_first_write"], first_write, "{name}");
+    }
+}
+
+#[test]
+fn reaped_cases_hold_the_core_at_a_barrier_the_runner_releases() {
+    let mut checked = 0;
+    for (name, case) in sdk_cases() {
+        if case["expect"]["core"]["reaped_by_sdk"] != json!(true) {
+            continue;
+        }
+        checked += 1;
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        let barrier = steps
+            .iter()
+            .find(|step| step.get("wait_for_file").is_some())
+            .unwrap_or_else(|| panic!("{name} has no wait_for_file barrier"));
+        // The runner's bound for the case is at most 10 s, below this timeout.
+        assert!(
+            barrier["timeout_ms"].as_u64().unwrap_or(0) >= 20_000,
+            "{name}: barrier timeout too short"
+        );
+        let file = &barrier["wait_for_file"];
+        let control = &case["control"];
+        assert!(
+            control["touch_after_result"] == *file || control["touch_on_sdk_write"]["first"] == *file,
+            "{name}: nothing releases {file}"
+        );
+    }
+    assert!(checked >= 10, "found only {checked} reaped cases");
+}
+
+#[test]
+fn cancel_fakes_exit_on_the_cancel_frame_not_on_stdin_eof() {
+    let cases = sdk_cases();
+    for name in ["settle/eof_exit_after_cancel", "public/partial_text_then_eof_exit_after_cancel"] {
+        let case = sdk_case(&cases, name);
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        // The fake itself reads the request line and the cancel line, so it
+        // ends only after the cancel frame reached its stdin.
+        assert!(
+            steps.iter().any(|step| step["read_stdin"]["lines"] == 2),
+            "{name} does not read through the cancel line"
+        );
+        let reads_to_eof = steps
+            .iter()
+            .filter_map(|step| step.get("read_stdin"))
+            .any(|read| read.get("lines").is_none() && read.get("bytes").is_none());
+        assert!(!reads_to_eof, "{name} reads stdin to EOF");
+        assert!(
+            case["control"].get("touch_on_sdk_write").is_none(),
+            "{name} releases on a runner touch"
+        );
+    }
+}
+
+#[test]
+fn the_late_reply_and_partial_request_cases_bound_their_settlement() {
+    let cases = sdk_cases();
+    let late = sdk_case(&cases, "settle/late_finished_after_watchdog");
+    assert_eq!(late["expect"]["settle"]["late_reply"], "refused");
+    assert_eq!(late["expect"]["settle"]["once"], true);
+    // The late emit comes after a release the runner creates once the result settled.
+    let steps = late["core"]["scenario"]["steps"].as_array().unwrap();
+    let wait = steps.iter().position(|step| step.get("wait_for_file").is_some()).unwrap();
+    assert!(steps[wait + 1..].iter().any(|step| step.get("emit").is_some()));
+    let partial = sdk_case(&cases, "settle/partial_request_cancel");
+    // The watchdog must outlast the core's three second read pause.
+    assert!(partial["control"]["watchdog_seconds"].as_f64().unwrap() > 3.0);
+    assert_eq!(partial["expect"]["settle"]["within_watchdog"], true);
+}
+
+/// The bytes a `stdout_hex` step writes.
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex digits"))
+        .collect()
+}
+
+#[test]
+fn invalid_utf8_cases_fail_only_strict_decoding() {
+    let registry = registry();
+    let message = validator(&registry, "message.schema.json");
+    let cases = sdk_cases();
+    for name in ["handshake/hello_invalid_utf8", "frames/invalid_utf8_frame"] {
+        let case = sdk_case(&cases, name);
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        let hex = steps
+            .iter()
+            .find_map(|step| step["stdout_hex"].as_str())
+            .unwrap_or_else(|| panic!("{name} has no stdout_hex step"));
+        let bytes = hex_bytes(hex);
+        assert!(String::from_utf8(bytes.clone()).is_err(), "{name} is valid UTF-8");
+        let lossy = String::from_utf8_lossy(&bytes);
+        let frame: Value = serde_json::from_str(lossy.trim_end())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            message.is_valid(&frame),
+            "{name}: replacement decoding gives an invalid frame, so it would not be caught"
+        );
+    }
+}

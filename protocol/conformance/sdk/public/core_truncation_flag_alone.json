@@ -1,0 +1,23 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A finished frame with truncated: true and no SDK overflow still gives exactly one stream_truncated activity right before finished.",
+  "scope": "public",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}, "truncated": true}}
+      ]
+    }
+  },
+  "expect": {
+    "result": {"status": "succeeded", "error": null, "text": "Ready."},
+    "events": {"kinds": ["started", "activity", "finished"], "tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]},
+    "truncation": {"live_events": 1}
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A core that writes finished and then hangs does not delay the result: the SDK never waits for the exit.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"wait_for_file": "release", "timeout_ms": 20000}
+      ]
+    }
+  },
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "settle": {"at": "finished", "core_alive": true}}
+}

@@ -46,7 +46,7 @@ the core exchange JSON lines over the core's stdin and stdout:
 
 | Reader | When | Outcome |
 | --- | --- | --- |
-| SDK | Before a valid `hello` | `core_error`. No provider has started, so the SDK kills the core on every platform. |
+| SDK | Before a valid `hello` | `core_error`, or `timed_out` when the deadline ended the wait and `cancelled` when the caller cancelled first. No provider has started, so the SDK kills the core on every platform. |
 | SDK | After `hello`, before a valid `finished` | The SDK discards that frame and every later byte, but keeps draining stdout until EOF so a blocked core write cannot stop the core from exiting. It closes the core's stdin, which requests cancellation and cleanup, and settles as described under [watchdog](#watchdog): `cancelled` if the caller had cancelled, `timed_out` if the deadline had passed, otherwise `failed` with `core_error`. |
 | SDK | After a valid `finished` | Ignored. The result is already settled. |
 | Core | The operation frame, attributable | A `run` frame with a valid `run_id` and `provider`, or any `list_providers` frame: the core writes a failed `finished` with `invalid_request` and starts no provider. For an inventory both entries carry `invalid_request`. |
@@ -74,15 +74,18 @@ rows guard against SDK defects and protect the provider processes.
 ## Handshake
 
 The SDK sends nothing until it has read and checked `hello`. The handshake
-counts against the caller's deadline. The SDK fails with `core_error` when:
+counts against the caller's deadline, and the outcome depends on what ends
+it:
 
-- the core does not write `hello` within the remaining budget,
-- the first frame is malformed, oversized or not `hello`,
-- `protocol` is not the major version the SDK implements.
+- The deadline passes before `hello` arrives: `timed_out` with `timeout`.
+- The caller cancels before `hello` arrives: `cancelled` with `cancelled`.
+- Otherwise `core_error`: the first frame is malformed, oversized or not
+  `hello`, `protocol` is not the major version the SDK implements, or the
+  core exits or closes stdout without writing `hello`.
 
 No provider process starts before the operation message, so in each of
-these cases the SDK kills the core on every platform. Conformance cases
-assert that no fake CLI was launched.
+these cases the SDK kills the core on every platform and has made no write
+attempt. Conformance cases assert both, and that no fake CLI was launched.
 
 ## Messages
 
@@ -285,6 +288,9 @@ Every SDK and the core must pass them. Areas:
 | `lifecycle` | Cancellation, deadlines, process cleanup, queue overflow, record and answer caps |
 | `discovery` | CLI search order on a simulated host layout, and a run that falls back past unusable and incompatible CLIs without an override |
 
+A second area, `sdk`, lives next to `cases/` and is described under
+[SDK cases](#sdk-cases).
+
 A case names an `operation`, an optional `setup`, the `request`, an
 optional `control` for how the runner consumes a run, one fake CLI
 scenario per provider in `fake`, and the `expect`ed events, result,
@@ -363,7 +369,7 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | --- | --- |
 | `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
 | `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
-| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. Without `bytes`: reads to EOF. |
+| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. With `lines` (same condition, at least 1): reads one byte at a time until that many line feeds were read, so it ends right after the last one, and fails when stdin ends first. Without either: reads to EOF. |
 | `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
 | `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. With `acknowledge` it writes one line to that stdout after it saw the release file, never after a timeout. |
 
@@ -385,7 +391,7 @@ ended, so shutdown never waits on an open pipe: the fake stops the reader
 after the read in progress is logged. Every inbound chunk is a `read` record
 with its bytes in `hex`.
 
-No fake can catch every early write. Three records make one visible:
+No fake can catch every early write. Three records make one visible (a fourth, `write_failed`, is below):
 
 - `checkpoint` is a diagnostic snapshot taken before the reader starts: its
   `pending` is the number of bytes already in the stdin pipe (`null` when
@@ -402,6 +408,9 @@ No fake can catch every early write. Three records make one visible:
   read the output and replied by then, so a positive count is a lead to
   weigh against the `read` records, not proof alone. An SDK runner must
   record its own first stdin write against receipt of the complete `hello`.
+- `write_failed` records the first stdout step whose pipe refused the
+  output, with the `error_kind` (`BrokenPipe` once the SDK closed its read
+  end), so a late reply nobody reads is visible.
 - `seq` numbers the records in the order they were appended to the file; it
   says nothing about when bytes crossed the pipe. Each stdout-writing step
   records a `write` first, so a `read` with a lower `seq` than the first
@@ -445,15 +454,150 @@ system, and it does not re-check a path between validation and use.
   the result settles.
 - Discovery cases describe files, environment and platform. They run
   through a test hook into discovery rather than the wire protocol. The
-  Python runner patches the platform the way `tests/test_discovery.py`
-  does.
-- The Python runner is `tests/test_conformance.py`. It builds the fake with
-  cargo, or uses the binary named by `AGENT_SUBPROCESS_FAKE_CLI`, and skips
-  the process cases when neither is available.
+  Python runner patches the platform the way
+  `sdks/python/tests/test_discovery.py` does.
+- A release core honors no test hook, so a harness that runs a hook-free
+  core applies one eligibility rule: a wire case (`run` or
+  `list_providers`) is eligible when it has no `setup.path_executables`.
+  A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
+  cargo built it without debug assertions (`cargo test --release`); both
+  entry points skip the same set. Every provider of an eligible case gets
+  an explicit absolute override, the fake or a missing path, and explicit
+  overrides bypass discovery. `PATH` and every environment-based discovery
+  root point to an empty directory of the case, and a case's `host_env` may
+  not set them. The fixed system directories (such as `/usr/local/bin` and
+  `/Applications`) are not environment-based and stay reachable in a
+  release binary, which is why no eligible case relies on discovery. The
+  other wire cases need the debug core and are skipped and listed; the Rust
+  harness asserts that the skipped set equals the rule's set. Discovery
+  cases call discovery in process with a simulated host and start no core,
+  so the Rust harness runs them in every build. A runner that cannot drive
+  that hook skips them and says why.
+- The Python runner is `sdks/python/tests/test_conformance.py`. It builds
+  the fake with cargo, or uses the binary named by
+  `AGENT_SUBPROCESS_FAKE_CLI`, and skips the process cases when neither is
+  available.
 
 `cargo test` in `core/` validates every schema against JSON Schema 2020-12,
-every case file against the case schema and every frame in the `jsonl`
-samples on this page against the message schema.
+every case file against its case schema (`cases/` and `sdk/`) and every
+frame in the `jsonl` samples on this page against the message schema. It
+also asserts that no `sdk` case is read as a wire case.
 
-Handshake, frame cap, writer overflow and watchdog cases need the core and
-arrive with it in phase 2.
+### SDK cases
+
+`protocol/conformance/sdk/<area>/<name>.json` follow
+[`sdk-case.schema.json`](../protocol/schema/sdk-case.schema.json). They test
+an SDK's side of protocol 1 against [fake core](#fake-core), so no real
+core and no provider takes part. They sit outside `cases/`, which the wire
+harnesses and the Python runner read, and none of those loads them. The
+areas are `handshake` (the `hello` frame and the order of writes), `frames`
+(frame errors and ordering after `hello`), `settle` (EOF, exit, watchdog
+and cancellation) and `public` (what the public events show).
+
+A case names the `operation`, its `request` and the `core` the SDK starts:
+a fake-core `scenario`, a path with nothing behind it (`missing`), or a
+file that cannot be executed (`not_executable`). `fake` adds one fake CLI
+scenario per provider as that provider's override, `control` says what the
+runner does besides starting the operation, and `expect` lists what is
+checked. A runner puts the SDK's own run ID where a scenario says
+`{run_id}`, so the scenario can echo it. Scenarios start with `stdin:
+on_demand`, `hello` and `read_stdin` for one byte, which waits until the SDK
+wrote its request, so a frame the core sends is usually a reply to it.
+`handshake/reply_right_after_hello` omits the barrier on purpose, and
+the handshake failure cases never reach it.
+
+`scope` says what a runner needs. A `transport` case needs only the SDK's
+core process layer and is judged by the settled `result` and what fake-core
+saw. A `public` case needs the public queue and models and also judges the
+`events`; the runner checks that their sequence numbers run from 1 without
+gaps. Each runner asserts that it ran every case of its scope.
+
+Checks beyond the result and the events. They are obligations of the
+runner, observed at the SDK's own transport layer, not guessed from what
+fake-core read:
+
+- `core.stdin` is `untouched` when the SDK wrote no byte, so no operation
+  frame, and `request_prefix` when everything the core read, to EOF, is a
+  nonempty strict prefix of the operation frame with no `cancel` frame.
+  `core.stdin_closed` and `core.flood` (a `flood` step finished, so the SDK
+  kept draining) read the fake-core records `eof` and `flood_done`.
+- `sdk_first_write` is the runner's own record of the SDK's write
+  attempts, counted where the SDK calls write: `after_hello` (the first
+  attempt came after the complete `hello` had been received) or `none` (no
+  attempt at all). The fake core's `checkpoint` and `first_output` stay
+  diagnostics.
+- `core.reaped_by_sdk` means the runner observed the SDK terminate a live
+  core and reap it before the runner released the scenario. Every such
+  scenario ends in (or waits at) a `wait_for_file` barrier on a release file
+  the runner creates only after the operation settled (`touch_after_result`,
+  or `touch_on_sdk_write.first` where the case needs an earlier release). The
+  fake's own exit, a failed read, or the barrier timing out does not count as
+  proof. The barrier timeout (20 s) is longer than the runner's own bound for
+  such a case (10 s at most), so a core that outlives the bound fails the
+  case instead of passing by expiry. Every spawned handshake failure checks
+  it.
+- `settle` names how the operation settled: `armed_by` (what armed the
+  watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`), `at` (what
+  settled it: `finished`, `expiry`, or `eof_and_exit`), `core_alive` (the
+  core still ran when the result returned), `stdout_closed` (the SDK had
+  closed its read handle when the watchdog expired) and `once` (it settled
+  exactly once). `within_watchdog` means the result arrived no later than the
+  watchdog period (`watchdog_seconds` or 30 s, plus the runner's scheduling
+  slack) after the event that armed it, measured from the observed stdin
+  abort for a partly written request, so a settlement that depends on a
+  drained stdin cannot hang until the test timeout. The expiry is measured from the moment the
+  SDK actually armed the watchdog, not from the process start or the run
+  request. `late_reply: refused` follows a `wait_for_file` that precedes a
+  late `finished`. On POSIX fake-core's `write_failed` record must show
+  `BrokenPipe` for that emit; on Windows the runner must have seen the SDK
+  terminate the core before the release. Either way the operation does not
+  settle a second time. A runner
+  holds the processes at the barriers a scenario sets and fails a case whose
+  SDK settled at another point.
+- `transport_events` lists the event kinds the transport layer handed to
+  its sink, finished included. A frame after `finished` never shows.
+- `truncation` says how many live events the public stream kept before the
+  one `stream_truncated` that immediately precedes `finished`. Exactly one
+  such marker over the whole stream is part of the check itself.
+- `sdk_frame` makes the runner validate the complete operation frame the SDK
+  wrote against the message schema and check the listed fields of it.
+- `result.text_repeat` compares a succeeded result's text too large to write
+  out.
+- `provider_launched: false` needs a `fake` scenario and means no fake CLI
+  recorded an invocation. Every handshake failure case checks it and
+  `core.stdin: untouched`.
+
+`control.cancel` cancels at the start or once the core created a file,
+`touch_after_result` creates a file once the operation settled so the core
+can act after the result, `touch_on_sdk_write.first` creates a file when
+the runner sees the SDK's first write attempt (the early-write case tests
+that attempt itself), `watchdog_seconds` shortens the 30 second watchdog, and
+`consume` is the one of the other cases. `hold_frame_until_exit` makes the
+runner keep draining the core's stdout and deliver `hello` and live events
+as usual, and hold only the complete terminal `finished` frame at the
+validation boundary until the SDK has observed the process exit; the runner
+then releases it and asserts that order (exit seen, then frame validated),
+so a frame is always buffered before the exit is known. A core that
+must exit on a `cancel` frame reads through the request and cancel line
+feeds with `read_stdin {lines: 2}` and then ends, so it releases only after
+the frame reached its own stdin, whatever the SDK does with stdin
+afterwards.
+
+The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
+without or with an ill-typed `core_version`, for another protocol, not UTF-8,
+not an object, unterminated, with an invalid byte inside an otherwise
+valid field (so replacement decoding would accept it), at exactly 32 MiB including the line feed
+(accepted) and one byte over (rejected), and after another frame; a reply
+sent right after `hello` and a `hello` released only by an early SDK write; a
+missing and a non-executable core; frames with the wrong `run_id` or
+`provider`, a gap in `sequence`, `stream_truncated` activity from the core,
+an event after `finished`, a `finished` of the wrong shape for the
+operation, reversed or missing inventory entries, invalid frames, a
+`finished` frame buffered before the exit, a valid inventory with
+distinct values, and an invalid frame followed by a flood; stdout EOF with a live core, an exit with stdout held by a child,
+`finished` followed by a hung exit, a `finished` after the watchdog, an
+exit without `finished` with no cancel, after a cancel and after the
+deadline (also with partial answer text), a cancel while the request is
+only partly written to a core that does not read, and a core `truncated`
+flag merged with the SDK's queue overflow, and the overflow alone, each
+giving 128 live events and one `stream_truncated`.

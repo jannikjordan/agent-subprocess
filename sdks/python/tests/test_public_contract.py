@@ -27,7 +27,7 @@ from _scenarios import (
     launches,
     observations,
 )
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -309,6 +309,57 @@ class SessionBehaviorTest(_FakeCodexTest):
         self.assertIs(events[-1].result, result)
         self.assertNotIn("run", [entry["kind"] for entry in launches(self.root)])
 
+    async def test_deadline_after_early_pipe_close_leaves_the_loop_handler_silent(self):
+        loop = asyncio.get_running_loop()
+        original = loop.get_exception_handler()
+        contexts = []
+        loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+        try:
+            client = self.client(
+                READ_PROMPT,
+                {"ignore_sigterm": True},
+                {"close_stdio": True},
+                # Written after the pipes closed, so the deadline can only have
+                # fired once the SDK's readers had already seen EOF.
+                {"touch": "pipes-closed"},
+                {"sleep_ms": 60_000},
+            )
+            result = await client.run(self.request(deadline_seconds=3))
+        finally:
+            loop.set_exception_handler(original)
+        self.assertTrue((self.root / "pipes-closed").exists(), "the deadline beat the pipe closure")
+        self.assertEqual((result.status, result.error.code), ("timed_out", "timeout"))
+        self.assertEqual(contexts, [])
+
+
+class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            signed_in = {
+                "codex": codex_scenario(),
+                "claude": {
+                    "version": "2.1.330 (Claude Code)",
+                    "account": {
+                        "result": {
+                            "loggedIn": True,
+                            "authMethod": "claude.ai",
+                            "apiProvider": "firstParty",
+                            "subscriptionType": "max",
+                        }
+                    },
+                },
+            }
+            client = Client(
+                executables={name: install_fake(root, name, scenario) for name, scenario in signed_in.items()}
+            )
+            entries = await client.list_providers()
+        self.assertEqual([entry.provider for entry in entries], ["codex", "claude"])
+        for entry in entries:
+            self.assertIsInstance(entry, ProviderInfo)
+            self.assertEqual((entry.auth_status, entry.error), ("signed_in", None))
+        self.assertEqual([entry.plan for entry in entries], ["prolite", "max"])
+
 
 class PromptFromFileTest(unittest.TestCase):
     def setUp(self):
@@ -327,7 +378,7 @@ class PromptFromFileTest(unittest.TestCase):
         path.write_bytes(b"a" * MIB)
         self.assertEqual(len(Prompt.from_file(path).content), MIB)
         path.write_bytes(b"a" * (MIB + 1))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "1 MiB"):
             Prompt.from_file(path)
 
     def test_rejects_anything_but_a_utf8_regular_file(self):
@@ -336,6 +387,9 @@ class PromptFromFileTest(unittest.TestCase):
         for path in (self.root, self.root / "missing.md", invalid):
             with self.subTest(path=path.name), self.assertRaises(ValueError):
                 Prompt.from_file(path)
+        # The old assertion names the decoding error itself, not any ValueError.
+        with self.assertRaises(UnicodeError):
+            Prompt.from_file(invalid)
 
 
 if __name__ == "__main__":

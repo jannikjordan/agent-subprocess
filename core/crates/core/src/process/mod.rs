@@ -492,3 +492,95 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(POLL).await;
     }
 }
+
+/// Exit codes through the real runner: the number the provider process
+/// exited with reaches the caller as the platform keeps it.
+///
+/// The provider is the project's own fake CLI with an `exit` step, so no
+/// shell, `AutoRun` command or interpreter takes part. These replace the
+/// exit-code assertions of the removed Python process tests
+/// (`test_exit_status_keeps_its_low_byte` and
+/// `test_any_exit_code_belongs_to_the_provider`).
+#[cfg(test)]
+mod tests {
+    use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// The fake CLI binary: `AGENT_SUBPROCESS_FAKE_CLI`, else the executable
+    /// cargo reports after building it.
+    fn fake_cli() -> PathBuf {
+        if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
+            return std::fs::canonicalize(path).expect("the fake CLI named by the environment");
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
+            .args(["build", "--quiet", "--package", "fake-cli", "--message-format", "json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for fake-cli");
+        assert!(output.status.success(), "building fake-cli failed");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|message| {
+                (message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli")
+                    .then(|| message["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .expect("cargo reports the fake-cli executable")
+    }
+
+    /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
+    async fn exit_code_of(status: i32) -> i32 {
+        // Every test shares one spawner thread; a second start only reports that.
+        let _ = start_spawner(tokio::runtime::Handle::current());
+        let directory = std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a scenario directory");
+        let scenario = directory.join("scenario.json");
+        let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);
+        std::fs::write(&scenario, steps).expect("the scenario");
+        let argv: Vec<OsString> = vec![fake_cli().into(), scenario.into()];
+        let invocation = Invocation {
+            argv: &argv,
+            cwd: &directory,
+            input: Vec::new(),
+            interactive: false,
+            blank_records: false,
+            label: "version",
+        };
+        let (_stop_handle, stop) = stop_channel();
+        let (code, _) = run_child(
+            invocation,
+            &mut |_| Ok(Reply::Nothing),
+            &stop,
+            Instant::now() + Duration::from_secs(30),
+            None,
+        )
+        .await
+        .expect("the process ran to its end");
+        std::fs::remove_dir_all(&directory).ok();
+        code
+    }
+
+    /// Windows keeps all 32 bits of the status, so any value belongs to the provider.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_exit_code_keeps_all_32_bits() {
+        let status: i32 = 0x5AF0_0002;
+        assert_eq!(exit_code_of(status).await, status);
+    }
+
+    /// An exit(300) keeps its low byte: macOS `waitid` reports the full
+    /// argument, `waitpid` and Linux keep eight bits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_exit_status_keeps_its_low_byte() {
+        assert_eq!(exit_code_of(300).await, 44);
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A first line that is not valid UTF-8 fails the handshake. Replacement decoding would turn the bad byte into U+FFFD inside an unknown field and accept a valid hello.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"stdout_hex": "7b2274797065223a2268656c6c6f222c2270726f746f636f6c223a312c22636f72655f76657273696f6e223a22302e342e30222c226e6f7465223a22ff227d0a"},
+        {"wait_for_file": "release", "timeout_ms": 20000}
+      ]
+    }
+  },
+  "fake": {"codex": {"version": "codex-cli 0.171.0"}},
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A valid inventory reply reaches the caller with its distinct values in order, and the complete list_providers frame the SDK wrote is valid.",
+  "scope": "transport",
+  "operation": "list_providers",
+  "request": {"include_usage": true},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {
+          "emit": {
+            "type": "finished",
+            "providers": [
+              {
+                "provider": "codex",
+                "executable": "/opt/tools/codex",
+                "version": "codex-cli 0.171.0",
+                "compatible": true,
+                "auth_status": "signed_in",
+                "plan": "plus",
+                "limits": [],
+                "usage_status": "unavailable",
+                "error": null
+              },
+              {
+                "provider": "claude",
+                "executable": null,
+                "version": null,
+                "compatible": false,
+                "auth_status": "unknown",
+                "plan": null,
+                "limits": [],
+                "usage_status": "unavailable",
+                "error": {"code": "cli_missing", "message": "Install the requested official provider CLI."}
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "providers": [
+      {"provider": "codex", "version": "codex-cli 0.171.0", "compatible": true, "auth_status": "signed_in", "plan": "plus", "usage_status": "unavailable", "error": null},
+      {"provider": "claude", "executable": null, "version": null, "compatible": false, "auth_status": "unknown", "plan": null, "error": {"code": "cli_missing"}}
+    ],
+    "sdk_frame": {"type": "list_providers", "fields": {"include_usage": true}}
+  }
+}

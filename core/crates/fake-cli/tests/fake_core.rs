@@ -791,12 +791,61 @@ fn first_output_needs_a_successful_nonempty_flush() {
     assert_eq!(first[0]["bytes"], hello().to_string().len() + 1);
 
     // A reader that is gone: nothing was delivered, so nothing is claimed.
+    // The flood starts only after the reader is gone, so no block can slip
+    // into the pipe buffer first.
     let mut core = Core::start(json!({ "steps": [
+        { "wait_for_file": "release" },
         { "flood": { "frame": { "type": "event" }, "bytes": 1024 * MIB } },
     ] }));
     core.drop_stdout();
+    core.create("release");
     assert_eq!(core.exit_code(), Some(0));
     assert!(events(&core.observations(), "first_output").is_empty());
+}
+
+#[test]
+fn a_late_reply_to_a_closed_pipe_records_its_error_kind() {
+    let mut core = Core::start(json!({ "steps": [
+        { "wait_for_file": "release" },
+        { "emit": hello() },
+    ] }));
+    core.drop_stdout();
+    core.create("release");
+    assert_eq!(core.exit_code(), Some(0));
+    let observed = core.observations();
+    let failed = events(&observed, "write_failed");
+    assert_eq!(failed.len(), 1, "{observed:?}");
+    assert_eq!((failed[0]["step"].as_str(), failed[0]["error_kind"].as_str()), (Some("emit"), Some("BrokenPipe")));
+    assert!(events(&observed, "first_output").is_empty());
+}
+
+#[test]
+fn reading_lines_stops_right_after_the_last_line_feed() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() },
+        { "read_stdin": { "lines": 2 } },
+        { "touch": "done" },
+        { "wait_for_file": "release" },
+    ] }));
+    core.stdout().frame();
+    core.send(b"ab\ncd\nef\n");
+    core.wait_for_file("done");
+    assert_eq!(inbound(&core.observations()), b"ab\ncd\n");
+    core.create("release");
+    assert_eq!(core.exit_code(), Some(0));
+    assert_eq!(events(&core.observations(), "exit")[0]["unread"], 3);
+}
+
+#[test]
+fn a_lines_read_fails_when_stdin_ends_first() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() },
+        { "read_stdin": { "lines": 2 } },
+    ] }));
+    core.stdout().frame();
+    core.send(b"ab\n");
+    core.close_stdin();
+    assert_eq!(core.exit_code(), Some(99));
 }
 
 #[test]

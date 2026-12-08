@@ -5,6 +5,13 @@
 //! docs/protocol.md describes, including the SDK's 128-event queue for cases
 //! that read only after the result. Discovery cases call the core's
 //! discovery function directly with a simulated host.
+//!
+//! Against a hook-free core the harness runs the cases that give every
+//! provider an absolute executable override and skips the ones that need the
+//! debug core's hooks to confine discovery. A core is hook-free when
+//! `AGENT_SUBPROCESS_RELEASE_CORE` names it, or when cargo built it without
+//! debug assertions (`cargo test --release`). The skipped set must equal the
+//! rule's set (`needs_debug_core`), whichever way the core was chosen.
 
 mod common;
 
@@ -12,7 +19,7 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::Platform;
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
     observations, release_core, repository, run_id, write_scenario,
 };
 use serde_json::{Map, Value, json};
@@ -29,6 +36,8 @@ const PROVIDERS: [&str; 2] = ["codex", "claude"];
 const DEFAULT_RUN_DEADLINE: f64 = 10.0;
 const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
+/// Why a wire case is not run against a release core.
+const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
 
@@ -77,9 +86,11 @@ fn host_allows(tag: &str) -> bool {
     }
 }
 
-fn load_cases() -> Vec<(String, Value)> {
+/// The wire and discovery cases. The `sdk` area next to them belongs to the
+/// SDK runners and is never read here.
+fn case_files() -> Vec<(String, PathBuf)> {
     let root = repository().join("protocol/conformance/cases");
-    let mut cases = Vec::new();
+    let mut files = Vec::new();
     for area in fs::read_dir(&root).expect("cases") {
         let area = area.expect("area").path();
         for entry in fs::read_dir(&area).expect("area directory") {
@@ -93,13 +104,42 @@ fn load_cases() -> Vec<(String, Value)> {
                     area.file_name().unwrap().to_string_lossy(),
                     path.file_stem().unwrap().to_string_lossy()
                 );
-                let text = fs::read_to_string(&path).expect("case file");
-                cases.push((name, serde_json::from_str(&text).expect("case JSON")));
+                files.push((name, path));
             }
         }
     }
-    cases.sort_by(|a, b| a.0.cmp(&b.0));
-    cases
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn load_cases() -> Vec<(String, Value)> {
+    case_files()
+        .into_iter()
+        .map(|(name, path)| {
+            let text = fs::read_to_string(&path).expect("case file");
+            (name, serde_json::from_str(&text).expect("case JSON"))
+        })
+        .collect()
+}
+
+/// The case's tags that exclude this host.
+fn excluded_tags(case: &Value) -> Vec<&str> {
+    case["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|tag| !host_allows(tag))
+        .collect()
+}
+
+/// The release rule of docs/protocol.md: a wire case that leaves a provider
+/// to discovery needs the debug core's hooks to keep that search inside the
+/// case. Every other wire case names an absolute executable for each
+/// provider, so a release core never reaches an installed CLI. Discovery
+/// cases call the library in process and run on every build.
+fn needs_debug_core(case: &Value) -> bool {
+    case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -152,6 +192,10 @@ impl Case<'_> {
                         .into_owned(),
                 ],
             };
+            assert!(
+                Path::new(&argv[0]).is_absolute(),
+                "the {provider} override {argv:?} is not absolute"
+            );
             executables.insert(provider.to_owned(), json!(argv));
         }
         executables
@@ -206,6 +250,16 @@ impl Case<'_> {
                     .collect()
             })
             .unwrap_or_default();
+        // The case may add variables, never move the search outside its directory.
+        for (key, _) in &host_env {
+            assert!(
+                !confines_discovery(key, cfg!(windows)),
+                "host_env sets {key}, which confines discovery"
+            );
+        }
+        // Every discovery root and, without PATH entries, PATH itself point
+        // here: an empty directory that belongs to the case.
+        fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
@@ -714,16 +768,13 @@ enum Verdict {
     Fail(String),
 }
 
-fn run_case(case: &Value) -> Verdict {
-    let excluded: Vec<&str> = case["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|tag| !host_allows(tag))
-        .collect();
+fn run_case(case: &Value, release: bool) -> Verdict {
+    let excluded = excluded_tags(case);
     if !excluded.is_empty() {
-        return Verdict::Skip(excluded.join(", "));
+        return Verdict::Skip(format!("not for this host ({})", excluded.join(", ")));
+    }
+    if release && needs_debug_core(case) {
+        return Verdict::Skip(NEEDS_DEBUG_CORE.to_owned());
     }
     let outcome = match case["operation"].as_str() {
         Some("discover") => discover(case),
@@ -756,6 +807,14 @@ fn conformance_cases() {
         .filter(|(name, _)| name.contains(&filter))
         .collect();
     assert!(!cases.is_empty(), "no conformance cases matched");
+    // The hooks exist only in builds with debug assertions.
+    let release = release_core().is_some() || !cfg!(debug_assertions);
+    // The cases the release rule leaves out on this host.
+    let ineligible: Vec<String> = cases
+        .iter()
+        .filter(|(_, case)| needs_debug_core(case) && excluded_tags(case).is_empty())
+        .map(|(name, _)| name.clone())
+        .collect();
     let pending = Mutex::new(cases.into_iter());
     let verdicts = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8));
@@ -766,7 +825,7 @@ fn conformance_cases() {
                     let Some((name, case)) = pending.lock().unwrap().next() else {
                         return;
                     };
-                    let verdict = run_case(&case);
+                    let verdict = run_case(&case, release);
                     verdicts.lock().unwrap().push((name, verdict));
                 }
             });
@@ -780,7 +839,7 @@ fn conformance_cases() {
             Verdict::Pass => passed += 1,
             Verdict::Skip(reason) => {
                 skipped += 1;
-                println!("skip {name}: not for this host ({reason})");
+                println!("skip {name}: {reason}");
             }
             Verdict::Fail(message) => failures.push(format!("{name}: {message}")),
         }
@@ -794,6 +853,59 @@ fn conformance_cases() {
         "failed cases:\n{}",
         failures.join("\n")
     );
+    if release {
+        let left_out: Vec<String> = verdicts
+            .iter()
+            .filter(|(_, verdict)| {
+                matches!(verdict, Verdict::Skip(reason) if reason == NEEDS_DEBUG_CORE)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(
+            left_out, ineligible,
+            "the release core skipped other cases than its rule names"
+        );
+    }
+}
+
+/// Whether an environment variable name is one that confines discovery.
+/// Windows treats names case-insensitively, so `Path` or `LocalAppData` would
+/// replace the confined value there. The fold is the core's own
+/// (`platform::environment` upper-cases with Unicode rules), so `ſ` reads as `S`.
+fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
+    let key = if case_insensitive { key.to_uppercase() } else { key.to_owned() };
+    ["PATH"].iter().chain(DISCOVERY_ROOTS.iter()).any(|reserved| key == *reserved)
+}
+
+#[test]
+fn reserved_environment_names_match_case_insensitively_on_windows() {
+    for name in ["PATH", "Path", "path", "LocalAppData", "userprofile", "Home", "CODEX_INſTALL_DIR"] {
+        assert!(confines_discovery(name, true), "{name} is reserved on Windows");
+    }
+    // On a case-sensitive host only the exact names are the confined ones.
+    assert!(confines_discovery("PATH", false));
+    assert!(confines_discovery("LOCALAPPDATA", false));
+    assert!(!confines_discovery("Path", false));
+    assert!(!confines_discovery("UNRELATED", true));
+}
+
+/// The `sdk` area is for the SDK runners: nothing under it may reach `run_case`.
+#[test]
+fn sdk_cases_are_never_wire_cases() {
+    let sdk = repository().join("protocol/conformance/sdk");
+    assert!(
+        fs::read_dir(&sdk).expect("the sdk area").next().is_some(),
+        "the sdk area is empty, so this check proves nothing"
+    );
+    let routed = case_files();
+    assert!(!routed.is_empty());
+    for (name, path) in routed {
+        assert!(!path.starts_with(&sdk), "{name} is read from the sdk area");
+        assert!(
+            path.starts_with(repository().join("protocol/conformance/cases")),
+            "{name} is read from outside the cases area"
+        );
+    }
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt
@@ -802,7 +914,7 @@ fn conformance_cases() {
 /// Windows job and redirect discovery if the core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
-    if release_core().is_none() {
+    if release_core().is_none() && cfg!(debug_assertions) {
         println!("skip: set {} to test a release core", common::RELEASE_CORE);
         return;
     }

@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Frames before hello fail the handshake, even when a valid hello follows.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"wait_for_file": "release", "timeout_ms": 20000}
+      ]
+    }
+  },
+  "fake": {"codex": {"version": "codex-cli 0.171.0"}},
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
+}

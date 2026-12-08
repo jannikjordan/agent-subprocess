@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A core that exits while a descendant keeps stdout open settles at the watchdog as core_error, and the SDK does not wait for the descendant.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"spawn": {"hold_ms": 20000, "ready": "holder-ready", "release": "holder-release"}},
+        {"wait_for_file": "holder-ready"}
+      ]
+    }
+  },
+  "control": {"watchdog_seconds": 2, "touch_after_result": "holder-release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "settle": {"armed_by": "core_exit", "at": "expiry", "stdout_closed": true}}
+}

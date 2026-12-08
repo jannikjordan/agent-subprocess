@@ -1,0 +1,90 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Windows exit status whose low byte is zero but whose full 32 bits are not still counts as a nonzero exit after a complete answer: it is a provider error.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          },
+          {
+            "exit": 1525678336
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "texts": [
+        "Ready."
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "provider_error"
+      },
+      "text": null
+    }
+  },
+  "tags": [
+    "windows_only"
+  ]
+}
