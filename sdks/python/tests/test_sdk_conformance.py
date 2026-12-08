@@ -44,7 +44,7 @@ CORE_OBSERVATIONS = "core.observations.jsonl"
 KNOWN = {
     "control": {
         "cancel", "touch_after_result", "watchdog_seconds", "touch_on_sdk_write",
-        "hold_frame_until_exit",
+        "touch_on_sdk_abort", "hold_frame_until_exit",
     },
     "expect": {
         "result", "providers", "core", "sdk_first_write", "provider_launched", "settle",
@@ -56,7 +56,7 @@ KNOWN = {
     },
 }  # fmt: skip
 # The trace record each watchdog trigger is checked against.
-TRIGGER = {"deadline": "interrupt", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
+TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 RAN: set[str] = set()
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
@@ -115,30 +115,6 @@ def strict_json(data: bytes) -> dict:
     return json.loads(data.decode("utf-8"), parse_constant=refuse)
 
 
-def process_alive(pid: int) -> bool:
-    """Whether `pid` still runs; a process this test does not own on POSIX."""
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    synchronize = 0x00100000
-    handle = kernel32.OpenProcess(synchronize, False, pid)
-    if not handle:  # no such process any more
-        return False
-    try:
-        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
-    finally:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-
-
 async def wait_until(condition, bound: float) -> bool:
     """Poll `condition` until it holds or `bound` seconds passed."""
     give_up = time.monotonic() + bound
@@ -162,6 +138,7 @@ class RunnerTrace:
         self._root = root
         self._first_write = control.get("touch_on_sdk_write", {}).get("first")
         self._held = control.get("hold_frame_until_exit", {}).get("held")
+        self._aborted = control.get("touch_on_sdk_abort")
         self.exited = asyncio.Event()
 
     def record(self, event: str, **detail: object) -> None:
@@ -182,8 +159,10 @@ class RunnerTrace:
             write(data)
 
         def observed_abort() -> None:
-            self.record("abort")
             abort()
+            self.record("abort")
+            if self._aborted:  # the scenario resumes reading only now
+                (self._root / self._aborted).touch()
 
         pipe.write, pipe.abort = observed_write, observed_abort
 
@@ -206,6 +185,11 @@ class RunnerTrace:
     def writes(self) -> list[bytes]:
         return [detail["data"] for _, _, detail in self.records_of("write", "cancel_write")]
 
+    @staticmethod
+    def instant(record: tuple[int, float, dict]) -> float:
+        """When it happened: the transport's own instant if it gave one."""
+        return record[2].get("at", record[1])
+
 
 class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """A temporary directory, fake-core, and the cleanup every started core needs."""
@@ -217,6 +201,11 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     def install_scenario(self, scenario: dict) -> Path:
         binary = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
         install_sidecar(self.fake_core, binary, scenario, CORE_OBSERVATIONS)
+        spawns = [step["spawn"] for step in scenario["steps"] if "spawn" in step]
+        # A holder outlives the core; only its done file shows it let go.
+        self.assertTrue(all("done" in spawn for spawn in spawns), "every holder needs a done file")
+        self._holders = [spawn["done"] for spawn in spawns]
+        self._binary = binary
         return binary
 
     def observed(self) -> list[dict]:
@@ -243,16 +232,31 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if transport._process is not None:  # a core was started
             transport._kill()
             await asyncio.wait_for(asyncio.shield(transport._exited), CLOSE_BOUND)
+        await asyncio.wait({transport._task}, timeout=CLOSE_BOUND)
+        self.assertTrue(transport._task.done(), "the transport did not finish")
         await self.wait_for_holders()
 
     async def wait_for_holders(self) -> None:
-        if not (self.root / CORE_OBSERVATIONS).exists():
-            return
-        for entry in read_observations(self.root / CORE_OBSERVATIONS):
-            if entry["event"] == "spawned":
-                pid = entry["child_pid"]
-                gone = await wait_until(lambda: not process_alive(pid), CLOSE_BOUND)
-                self.assertTrue(gone, f"the holder {pid} did not exit")
+        """Wait for each spawned holder's done file, then free the fixture's binary."""
+        spawned = [entry for entry in self.fake_records() if entry["event"] == "spawned"]
+        for done in getattr(self, "_holders", [])[: len(spawned)]:
+            freed = await wait_until((self.root / done).exists, CLOSE_BOUND)
+            self.assertTrue(freed, f"a holder never created {done}")
+        if spawned and os.name == "nt":
+            # The holder runs a copy of this binary and is exiting now;
+            # Windows refuses to delete a running image until it is gone.
+            await wait_until(self._unlinked, CLOSE_BOUND)
+
+    def _unlinked(self) -> bool:
+        try:
+            self._binary.unlink(missing_ok=True)
+        except PermissionError:
+            return False
+        return True
+
+    def fake_records(self) -> list[dict]:
+        path = self.root / CORE_OBSERVATIONS
+        return read_observations(path) if path.exists() else []
 
     def run_operation(self, run_id: str, deadline: float = RUN_DEADLINE, executable=None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
@@ -301,8 +305,10 @@ class TransportConformanceTest(_CoreCase):
             (self.root / release).touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
         await self.wait_for_holders()
-        observed = self.observed() if "scenario" in case["core"] else []
-        self.assert_fake_exit(trace, observed)
+        observed = []
+        if "scenario" in case["core"]:
+            observed = self.observed()
+            self.assert_fake_exit(trace, observed)
         self.assertEqual(len(trace.records_of("settle")), 1, "the operation settled exactly once")
         self.assert_outcome(case, finished.result)
         self.assert_core(expect.get("core", {}), trace, observed)
@@ -369,14 +375,18 @@ class TransportConformanceTest(_CoreCase):
         await asyncio.gather(task, return_exceptions=True)
 
     def assert_fake_exit(self, trace: RunnerTrace, observed: list[dict]) -> None:
-        """A fake the SDK did not kill ended its scenario and exited with 0."""
-        if not observed:
-            return
-        exits = [entry["code"] for entry in observed if entry["event"] == "exit"]
-        if trace.first("kill") is None:
-            self.assertEqual(exits, [0], "fake-core did not end its scenario cleanly")
+        """The core's exit status matches fake-core's own exit record.
+
+        The one exception is a termination the runner saw the SDK cause: a
+        kill, then an exit with the killed status, and no fake exit record.
+        """
+        exit, kill = trace.first("exit"), trace.first("kill")
+        self.assertIsNotNone(exit, "the core's exit was never observed")
+        fake_exits = [entry["code"] for entry in observed if entry["event"] == "exit"]
+        if kill is not None and kill[0] < exit[0] and exit[2]["code"] == KILLED:
+            self.assertEqual(fake_exits, [], "a killed fake recorded its own exit")
         else:
-            self.assertIn(exits, ([], [0]))
+            self.assertEqual((exit[2]["code"], fake_exits), (0, [0]), "fake-core did not end cleanly")
 
     def assert_outcome(self, case: dict, result) -> None:
         expect = case["expect"]
@@ -412,8 +422,8 @@ class TransportConformanceTest(_CoreCase):
             self.assertTrue(writes[0].startswith(reads), "the core read the request's prefix")
             abort, seen = trace.first("abort"), trace.first("cancel_file_seen")
             self.assertIsNotNone(abort, "the SDK never aborted stdin")
-            # The fake sleeps 3 s after the prefix before it reads again.
-            self.assertLess(abort[1] - seen[1], 3.0, "the abort came after the fake resumed reading")
+            # The fake resumes reading only once the runner saw the abort.
+            self.assertLess(seen[0], abort[0], "the abort came before the cancel was ready")
         if "stdin_closed" in expect:
             self.assertEqual("eof" in events, expect["stdin_closed"])
         if "flood" in expect:
@@ -455,11 +465,7 @@ class TransportConformanceTest(_CoreCase):
                     seen = trace.first(event)
                     self.assertTrue(seen is not None and seen[0] < index, f"settled before {event}")
             if expect["at"] == "expiry":
-                expired = trace.first("expired")
-                self.assertIsNotNone(expired)
-                waited = expired[1] - armed[0][1]
-                self.assertGreaterEqual(waited, watchdog - EPSILON, "expired early")
-                self.assertLessEqual(waited, watchdog + SLACK, "expired late")
+                self.assert_expiry(trace, armed, watchdog)
         if "core_alive" in expect:
             self.assertEqual(settle["alive"], expect["core_alive"])
         if "stdout_closed" in expect:
@@ -482,15 +488,26 @@ class TransportConformanceTest(_CoreCase):
                 )
 
     def assert_trigger(self, cause: str, armed, trace: RunnerTrace, started: float, operation) -> None:
-        """The arm happened at its trigger, which the runner observed itself."""
-        index, at, detail = armed
+        """The arm is at the instant of its trigger, which was recorded first."""
+        index, _, detail = armed
         self.assertEqual(detail["by"], cause)
         trigger = [record for record in trace.records_of(TRIGGER[cause]) if record[0] < index]
         self.assertTrue(trigger, f"no {TRIGGER[cause]} before the arm")
-        self.assertLessEqual(at - trigger[-1][1], EPSILON, f"armed late after {TRIGGER[cause]}")
+        offset = trace.instant(armed) - trace.instant(trigger[0])
+        self.assertLessEqual(abs(offset), EPSILON, f"armed {offset:.3f} s from {TRIGGER[cause]}")
         if cause == "deadline":
-            self.assertEqual(trigger[-1][2]["code"], "timeout")
-            self.assertGreaterEqual(at - started, operation.budget - EPSILON, "armed before the deadline")
+            self.assertGreaterEqual(trace.instant(armed) - started, operation.budget, "armed before the deadline")
+
+    def assert_expiry(self, trace: RunnerTrace, armed, watchdog: float) -> None:
+        """Arm, then expiry one watchdog period later, then settlement."""
+        expired, settle = trace.first("expired"), trace.first("settle")
+        self.assertIsNotNone(expired)
+        arm, expiry = trace.instant(armed[0]), trace.instant(expired)
+        self.assertAlmostEqual(expiry - arm, watchdog, delta=1e-6)
+        self.assertLess(armed[0][0], expired[0])
+        self.assertLess(expired[0], settle[0])
+        self.assertLessEqual(expiry, settle[1], "settled before the watchdog ran out")
+        self.assertLessEqual(settle[1] - expiry, SLACK, "expired late")
 
     def assert_frame(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
         verdicts = [entry for entry in observed if entry["event"] == "frame_checked"]
@@ -561,32 +578,66 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(Changing.calls, 1)
         self.assertIn(b"/opt/codex-1", trace.writes()[0])
 
-    async def test_expiry_crossed_while_validating_finished_wins(self):
-        # The deadline arms a 1 s watchdog; validation of `finished` then
-        # outlasts it before the timer can run, so the frame must not count.
-        run_id, core = self.scenario(
-            [
-                HELLO,
-                {"read_stdin": {"bytes": 1}},
-                {"sleep_ms": 1500},
-                {"emit": {"type": "finished", "result": READY}},
-                {"wait_for_file": "release", "timeout_ms": 20000},
-            ]
-        )
+    async def crossing(self, steps, *, deadline, watchdog, past, first_line=False):
+        """Run `steps` while validation of one line blocks the loop `past` the deadline.
+
+        The blocked line is the first one, or else `finished`; the deadline
+        and watchdog timers stay queued behind it.
+        """
+        run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
         transport = self.start(
-            core, self.run_operation(run_id, deadline=1), releases=["release"], watchdog_seconds=1, trace=trace
+            core,
+            self.run_operation(run_id, deadline=deadline),
+            releases=["release"],
+            watchdog_seconds=watchdog,
+            trace=trace,
         )
+        blocked = []
 
         async def slow_validation(line):
-            if is_finished(line):
-                self.assertIsNotNone(transport._expiry, "the deadline did not arm the watchdog")
-                time.sleep(max(0.0, transport._expiry - transport._loop.time()) + 0.1)
+            if not blocked and (first_line or is_finished(line)):
+                blocked.append(line)
+                time.sleep(max(0.0, transport._facts.deadline + past - transport._loop.time()))
 
         trace.frame = slow_validation
         finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
-        self.assertEqual(finished.result.error.code, "core_error")
+        self.assertTrue(blocked, "no line was blocked")
+        return finished.result, trace
+
+    async def test_finished_validated_past_deadline_and_watchdog_expires(self):
+        # Both timers are still queued when the frame is accepted.
+        result, trace = await self.crossing(
+            [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
+            deadline=1,
+            watchdog=1,
+            past=1.1,
+        )
+        self.assertEqual(result.error.code, "core_error")
         self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+        armed = trace.first("armed")
+        self.assertEqual((armed[2]["by"], armed[2]["at"]), ("deadline", trace.first("deadline")[2]["at"]))
+
+    async def test_finished_validated_past_the_deadline_alone_succeeds(self):
+        result, trace = await self.crossing(
+            [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
+            deadline=1,
+            watchdog=30,
+            past=0.2,
+        )
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(trace.first("armed")[2]["by"], "deadline")
+
+    async def assert_hello_times_out(self, hello: dict) -> None:
+        result, trace = await self.crossing([hello], deadline=0.5, watchdog=30, past=0.2, first_line=True)
+        self.assertEqual(result.error.code, "timeout")
+        self.assertEqual(trace.writes(), [], "the SDK wrote after the deadline")
+
+    async def test_a_valid_hello_validated_past_the_deadline_times_out(self):
+        await self.assert_hello_times_out(HELLO)
+
+    async def test_a_malformed_hello_validated_past_the_deadline_times_out(self):
+        await self.assert_hello_times_out({"emit": {"type": "hello", "protocol": 2, "core_version": "0.4.0"}})
 
     async def test_a_failing_sink_settles_once_and_closes(self):
         run_id, core = self.scenario(
@@ -655,6 +706,46 @@ class CoreTransportTest(_CoreCase):
                 armed = trace.records_of("armed")
                 self.assertEqual([detail["by"] for _, _, detail in armed], ["stdin_close"])
                 self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+
+
+    async def test_a_lifecycle_cancelled_before_its_first_step_settles(self):
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        transport = self.start(core, self.run_operation(run_id))
+        transport._task.cancel()
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "cancelled")
+        self.assertIsNone(transport._process, "a core was started")
+
+    async def test_a_lifecycle_cancelled_before_hello_kills_and_reaps_the_core(self):
+        # The fake ignores stdin EOF, so only the kill can end it.
+        run_id, core = self.scenario([{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}])
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
+        self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
+        transport._task.cancel()
+        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+        self.assertEqual(finished.result.error.code, "cancelled")
+        kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
+        self.assertTrue(kill[0] < exit[0] < settle[0], (kill, exit, settle))
+        self.assertEqual(exit[2]["code"], KILLED)
+
+    @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
+    async def test_a_cancel_after_the_core_closed_stdin_arms_the_watchdog(self):
+        hello = '{"type":"hello","protocol":1,"core_version":"0.4.0"}'
+        ready = self.root / "stdin-closed"
+        core = self.root / "core"
+        # It reads the request, closes stdin and keeps stdout open.
+        core.write_text(f"#!/bin/sh\nprintf '{hello}\\n'\nread line\nexec 0<&-\n: > '{ready}'\nexec sleep 30\n")
+        core.chmod(0o755)
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(core, self.run_operation("run-1"), watchdog_seconds=1, trace=trace)
+        self.assertTrue(await wait_until(ready.exists, CLOSE_BOUND), "never closed stdin")
+        self.assertTrue(await wait_until(transport._stdin.is_closing, CLOSE_BOUND), "the close went unseen")
+        transport.cancel()
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "core_error")
+        self.assertEqual([detail["by"] for _, _, detail in trace.records_of("armed")], ["stdin_close"])
+        self.assertEqual((trace.writes()[1:], trace.first("settle")[2]["at"]), ([], "expiry"))
 
 
 class CaseCoverageTest(unittest.TestCase):

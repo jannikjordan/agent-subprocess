@@ -173,6 +173,10 @@
                 },
                 "acknowledge": {
                   "type": "boolean"
+                },
+                "done": {
+                  "type": "string",
+                  "minLength": 1
                 }
               },
               "dependentRequired": {
@@ -183,6 +187,9 @@
                   "ready"
                 ],
                 "acknowledge": [
+                  "release"
+                ],
+                "done": [
                   "release"
                 ]
               }

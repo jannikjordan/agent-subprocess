@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-pub const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
+pub use fake_cli::schemas::SCHEMA_BASE;
 
 pub fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -59,24 +59,11 @@ pub fn schemas() -> Vec<(String, Value)> {
 }
 
 pub fn registry() -> Registry<'static> {
-    schemas()
-        .into_iter()
-        .fold(Registry::new(), |builder, (name, schema)| {
-            builder
-                .add(format!("{SCHEMA_BASE}{name}"), schema)
-                .expect("valid schema URI")
-        })
-        .prepare()
-        .expect("schemas resolve")
+    fake_cli::schemas::registry().expect("schemas resolve")
 }
 
 pub fn validator(registry: &Registry<'static>, name: &str) -> Validator {
-    let schema = read_json(&repository().join("protocol/schema").join(name));
-    jsonschema::options()
-        .with_registry(registry)
-        .should_validate_formats(true)
-        .build(&schema)
-        .unwrap_or_else(|error| panic!("{name}: {error}"))
+    fake_cli::schemas::validator(registry, name).unwrap_or_else(|error| panic!("{error}"))
 }
 
 pub fn errors(validator: &Validator, instance: &Value) -> Vec<String> {

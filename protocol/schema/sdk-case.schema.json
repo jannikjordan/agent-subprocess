@@ -146,6 +146,11 @@
           "required": ["first"],
           "properties": {"first": {"type": "string", "minLength": 1}}
         },
+        "touch_on_sdk_abort": {
+          "description": "The runner creates this file (relative to the scenario directory) when it observes the SDK abort the core's stdin, so the scenario resumes reading only after the abort.",
+          "type": "string",
+          "minLength": 1
+        },
         "hold_frame_until_exit": {
           "description": "The runner keeps draining the core's stdout and delivers hello and live events as usual, holds only the complete terminal frame at the validation boundary, creates the held file (relative to the scenario directory) so the core can exit only then, waits until the SDK has observed the process exit, then releases the frame, and asserts that order.",
           "type": "object",

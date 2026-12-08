@@ -3,10 +3,10 @@
 One `CoreTransport` owns one core process from start to reaping. Its parts
 follow docs/protocol.md: the resolver (`resolve_core`), the launch
 (`_spawn`), the single stdin writer (`_write`), the handshake (`_on_hello`),
-the stdout reader (`_read`), the watchdog (`_arm`, `_expire`) and settling
-(`_settle`). Every path, internal failures included, settles the operation
-exactly once; reaping continues in the background and never delays the
-caller.
+the stdout reader (`_read`) and the decision (`decide`), which alone turns
+the recorded facts into an outcome, watchdog included. Every path, internal
+failures included, settles the operation exactly once; reaping continues in
+the background and never delays the caller.
 
 Frames hold prompts and answers, so nothing here logs or raises their
 contents. Core stderr is drained and discarded.
@@ -14,6 +14,7 @@ contents. Core stderr is drained and discarded.
 
 import asyncio
 import logging
+import math
 import os
 import stat
 import subprocess
@@ -177,6 +178,139 @@ def with_deadline(frame: bytes, seconds: float) -> bytes:
     return frame.replace(_TOKEN_TEXT, _DEADLINE_KEY + number, 1)
 
 
+@dataclass(slots=True)
+class Facts:
+    """What happened to one operation, each with the loop time it happened.
+
+    The transport only records facts; `decide` alone turns them into an
+    outcome, so every settle point applies the same rules.
+    """
+
+    deadline: float = math.inf
+    # "pending" until the launch ends, then "running" or "never".
+    process: str = "pending"
+    rejected: RunError | None = None
+    internal: bool = False
+    cancelled_at: float | None = None
+    hello_at: float | None = None
+    # The first handshake failure (bad first frame, EOF before hello, launch).
+    handshake_error: tuple[float, str] | None = None
+    kill_failed_at: float | None = None
+    cancel_written_at: float | None = None
+    stdin_closed_at: float | None = None
+    exited_at: float | None = None
+    eof: bool = False
+    finished: Finished | None = None
+    # Why the core broke the protocol after the handshake.
+    problem: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """The outcome for a set of facts at one instant, and what to do meanwhile."""
+
+    outcome: RunError | Finished | None = None
+    at: str = ""
+    greeted: bool = False
+    # A handshake failed and the started core must be killed.
+    terminate: bool = False
+    # The watchdog ran out: stop serving the core.
+    expire: bool = False
+    # (time, trigger) of the one watchdog arm, once there is one.
+    armed: tuple[float, str] | None = None
+    deadline_passed: bool = False
+    # When the outcome can next change by time alone.
+    wake: float | None = None
+
+
+def decide(facts: Facts, now: float, watchdog: float) -> Decision:
+    """Decide the operation's outcome from `facts` as of `now`.
+
+    Pure. An elapsed deadline counts from the deadline instant, whether or
+    not its timer ran, and a watchdog counts from its first trigger's
+    instant, so a callback still queued behind a slow frame changes nothing.
+    Before the handshake the first of cancel, deadline and handshake failure
+    wins, and it settles once no core runs. After it, the first of the
+    deadline, the cancel write, giving up stdin and the core's exit arms the
+    watchdog; the operation settles at expiry, at a validated `finished`, or
+    once stdout EOF and the exit were both observed.
+    """
+    if facts.rejected is not None:
+        return Decision(facts.rejected, "request")
+    if facts.internal:
+        return Decision(RunError("core_error", _INTERNAL), "internal")
+    passed = now >= facts.deadline
+    deadline = facts.deadline if passed else None
+    pending_deadline = None if passed else facts.deadline
+    hello = math.inf if facts.hello_at is None else facts.hello_at
+    causes = [
+        (at, error)
+        for at, error in (
+            (facts.cancelled_at, _interrupted("cancelled")),
+            (deadline, _interrupted("timeout")),
+            *_handshake_failure(facts),
+        )
+        if at is not None and at <= hello
+    ]
+    if causes:
+        error = min(causes, key=lambda cause: cause[0])[1]
+        if facts.process == "never" or facts.exited_at is not None:
+            return Decision(error, "handshake", deadline_passed=passed)
+        if facts.kill_failed_at is None:
+            return Decision(terminate=True, deadline_passed=passed)
+        # The OS refused the kill: stdin EOF and the watchdog remain.
+        armed = (facts.kill_failed_at, "kill_failed")
+        expiry = armed[0] + watchdog
+        if now >= expiry:
+            return Decision(
+                error, "expiry", terminate=True, expire=True, armed=armed, deadline_passed=passed
+            )
+        return Decision(terminate=True, armed=armed, deadline_passed=passed, wake=expiry)
+    if facts.hello_at is None:
+        return Decision(deadline_passed=passed, wake=pending_deadline)
+    triggers = [
+        (at, cause)
+        for at, cause in (
+            (deadline, "deadline"),
+            (facts.cancel_written_at, "cancel"),
+            (facts.stdin_closed_at, "stdin_close"),
+            (facts.exited_at, "core_exit"),
+        )
+        if at is not None
+    ]
+    armed = min(triggers) if triggers else None
+    expiry = None if armed is None else armed[0] + watchdog
+    state = {"greeted": True, "armed": armed, "deadline_passed": passed}
+    if expiry is not None and now >= expiry:
+        return Decision(RunError("core_error", _EXPIRED), "expiry", expire=True, **state)
+    if facts.finished is not None:
+        return Decision(facts.finished, "finished", **state)
+    if facts.eof and facts.exited_at is not None:
+        interruptions = [
+            (at, code)
+            for at, code in ((facts.cancelled_at, "cancelled"), (deadline, "timeout"))
+            if at is not None
+        ]
+        if interruptions:
+            error = _interrupted(min(interruptions)[1])
+        else:
+            error = RunError("core_error", facts.problem or _EXITED)
+        return Decision(error, "eof_and_exit", **state)
+    wakes = [at for at in (pending_deadline, expiry) if at is not None]
+    return Decision(wake=min(wakes) if wakes else None, **state)
+
+
+def _interrupted(code: str) -> RunError:
+    return RunError(code, _INTERRUPTED[code])
+
+
+def _handshake_failure(facts: Facts) -> list[tuple[float, RunError]]:
+    if facts.handshake_error is None:
+        return []
+    at, message = facts.handshake_error
+    return [(at, RunError("core_error", message))]
+
+
 class _CoreProtocol(asyncio.SubprocessProtocol):
     """Forwards the process callbacks to its transport; stderr is dropped."""
 
@@ -205,10 +339,15 @@ class CoreTransport:
     """One operation over one core process.
 
     Start it inside a running loop. `sink` receives each validated event and
-    the `finished` frame. `result` returns the settled `Finished`; `cancel`
-    asks the core to stop. `watchdog_seconds` and `trace` exist for tests:
-    a trace has `record(event, **detail)` and an awaitable `frame(line)`,
-    called with each complete line before it is validated.
+    the `finished` frame that settles the operation. `result` returns the
+    settled `Finished`; `cancel` asks the core to stop. `watchdog_seconds`
+    and `trace` exist for tests: a trace has `record(event, **detail)` and an
+    awaitable `frame(line)`, called with each complete line before it is
+    validated.
+
+    Every event only records a fact and calls `_evaluate`, which asks
+    `decide` and carries out its decision: kill, give up on the core,
+    settle, or wake again later.
     """
 
     def __init__(
@@ -228,6 +367,7 @@ class CoreTransport:
         self._sink = sink
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
+        self._facts = Facts()
         self._settled: asyncio.Future[Finished] = self._loop.create_future()
         self._stdout = asyncio.StreamReader(limit=_STREAM_LIMIT)
         self._exited: asyncio.Future[None] = self._loop.create_future()
@@ -235,26 +375,18 @@ class CoreTransport:
         self._stdin: asyncio.WriteTransport | None = None
         self._inbound = operation.inbound()
         self._request = b""
-        self._deadline: float | None = None
-        self._timers: list[asyncio.TimerHandle] = []
+        self._timer: asyncio.TimerHandle | None = None
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
-        self._cancel_written = False
         self._killed = False
-        # The first of cancel and deadline: it decides an interrupted result.
-        self._interruption: str | None = None
-        # A handshake outcome, settled once the killed core is reaped.
-        self._handshake_error: RunError | None = None
-        # The absolute time the watchdog expires, once armed.
-        self._expiry: float | None = None
+        self._terminating = False
         self._expired = False
-        self._eof = False
-        # Why the core broke the protocol, for a core_error settled later.
-        self._problem: str | None = None
+        # What the trace was already told, so each is recorded once.
+        self._told: set[str] = set()
         self._task = self._loop.create_task(self._lifecycle())
         _LIVE.add(self._task)
-        self._task.add_done_callback(_LIVE.discard)
+        self._task.add_done_callback(self._on_done)
 
     async def result(self) -> Finished:
         """The settled outcome; awaiting it never cancels the operation."""
@@ -268,20 +400,19 @@ class CoreTransport:
         """Ask the core to stop; the result says `cancelled` unless it settled first."""
         if self._settled.done():
             return
-        self._interrupt("cancelled")
-        if not self._greeted:
-            self._fail_handshake(self._interrupted("cancelled"))
-        elif self._request_pending:
-            # A cancel frame must not interleave with the unsent request.
-            self._give_up_stdin()
-        elif not self._cancel_written and not self._stdin_closed():
-            self._cancel_written = True
-            self._write(CANCEL_FRAME)
-            self._arm("cancel")
-
-    def _record(self, event: str, **detail: object) -> None:
-        if self._trace is not None:
-            self._trace.record(event, **detail)
+        if self._facts.cancelled_at is None:
+            self._facts.cancelled_at = self._loop.time()
+            if self._trace is not None:
+                self._trace.record("interrupt", code="cancelled")
+        if self._greeted:
+            if self._request_pending or self._stdin_closed():
+                # A cancel frame must not interleave with the unsent request,
+                # and a closed stdin takes none: giving it up arms the watchdog.
+                self._give_up_stdin()
+            elif self._facts.cancel_written_at is None:
+                self._facts.cancel_written_at = self._loop.time()
+                self._write(CANCEL_FRAME)
+        self._evaluate()
 
     # Lifecycle -------------------------------------------------------------
 
@@ -291,18 +422,28 @@ class CoreTransport:
             if await self._spawn():
                 await self._read()
                 await self._exited
-        except asyncio.CancelledError:
-            # The loop is shutting down: stdin EOF makes the core end the
-            # providers, as it does for a host that died.
-            self._settle(self._operation.failure(self._interrupted("cancelled")), "abandoned")
-            raise
         except Exception as error:  # a defect here or in the caller's sink
             _LOG.error("The core transport failed: %s.", type(error).__name__)
-            self._settle(self._operation.failure(RunError("core_error", _INTERNAL)), "internal")
+            self._facts.internal = True
+            self._evaluate()
             if self._abandon():
                 await self._exited
         finally:
             self._dispose()
+
+    def _on_done(self, task: asyncio.Task) -> None:
+        """A cancelled lifecycle (loop shutdown) is a cancel with stdout abandoned.
+
+        It may be cancelled before its first step; then no core was started.
+        The exit callback and the timer stay the owners of what remains.
+        """
+        _LIVE.discard(task)
+        if not task.cancelled():
+            return
+        if self._process is None:
+            self._facts.process = "never"
+        self._facts.eof = True
+        self.cancel()
 
     def _abandon(self) -> bool:
         """Stop serving the core: no more reads or writes. True if it still runs."""
@@ -311,13 +452,11 @@ class CoreTransport:
         return self._process is not None and not self._exited.done()
 
     def _dispose(self) -> None:
-        """Release everything; the process transport only once the core is gone.
+        """Release the handles; the process transport only once the core is gone.
 
         Closing it while the core runs would kill the core on POSIX, so a core
         left running here keeps its process handle until `_on_exit`.
         """
-        for timer in self._timers:
-            timer.cancel()
         if self._process is None:
             return
         if self._exited.done():
@@ -332,11 +471,11 @@ class CoreTransport:
         try:
             budget, self._request = prepare(self._operation)
         except WireError as error:
-            self._settle(self._operation.failure(RunError(error.code, error.message)), "request")
+            self._facts.rejected = RunError(error.code, error.message)
+            self._evaluate()
             return False
-        self._deadline = self._started + budget
-        self._timers.append(self._loop.call_at(self._deadline, self._on_deadline))
-        if self._handshake_error is None and _runnable(self._core):
+        self._facts.deadline = self._started + budget
+        if self._facts.cancelled_at is None and _runnable(self._core):
             try:
                 await self._loop.subprocess_exec(
                     lambda: _CoreProtocol(self),
@@ -349,12 +488,14 @@ class CoreTransport:
             except (OSError, NotImplementedError):
                 pass
         if self._process is None:
-            # An earlier cancel or deadline keeps its outcome over a launch error.
-            error = self._handshake_error or RunError("core_error", _cannot_run(self._core))
-            self._settle(self._operation.failure(error), "launch")
+            self._facts.process = "never"
+            self._request = b""
+            if self._facts.handshake_error is None:
+                self._facts.handshake_error = (self._loop.time(), _cannot_run(self._core))
+            self._evaluate()
             return False
-        if self._handshake_error is not None:  # cancelled or out of time while starting
-            self._kill()
+        self._facts.process = "running"
+        self._evaluate()  # a cancel or the deadline while starting terminates it
         return True
 
     def _connected(self, process: asyncio.SubprocessTransport) -> None:
@@ -363,17 +504,16 @@ class CoreTransport:
         self._stdin = process.get_pipe_transport(0)  # type: ignore[assignment]
         # Pause at any unsent byte, so `_on_flushed` means "all written".
         self._stdin.set_write_buffer_limits(high=0)  # type: ignore[union-attr]
-        self._record("spawn", pid=process.get_pid(), stdin=self._stdin)
+        if self._trace is not None:
+            self._trace.record("spawn", pid=process.get_pid(), stdin=self._stdin)
 
     def _on_exit(self) -> None:
         assert self._process is not None
-        self._record("exit", code=self._process.get_returncode())
+        self._facts.exited_at = self._loop.time()
+        if self._trace is not None:
+            self._trace.record("exit", code=self._process.get_returncode())
         self._exited.set_result(None)
-        self._arm("core_exit")
-        if self._handshake_error is not None:
-            self._settle_handshake()
-        else:
-            self._settle_at_eof_and_exit()
+        self._evaluate()
         if self._task.done():  # the lifecycle was abandoned; this is the last owner
             self._dispose()
 
@@ -386,7 +526,8 @@ class CoreTransport:
 
     def _send_request(self, remaining: float) -> None:
         self._request_pending = True
-        self._write(with_deadline(self._request, remaining))
+        request, self._request = self._request, b""
+        self._write(with_deadline(request, remaining))
         self._on_flushed()
 
     def _on_flushed(self) -> None:
@@ -397,37 +538,41 @@ class CoreTransport:
         return self._stdin is None or self._stdin.is_closing()
 
     def _give_up_stdin(self) -> None:
-        """Abort stdin, dropping unsent bytes, and arm the watchdog.
+        """Abort stdin, dropping unsent bytes; the moment arms the watchdog.
 
-        It arms even when the core already closed its end: what counts is
+        It counts even when the core already closed its end: what matters is
         that the SDK will not write again.
         """
         if self._gave_up_stdin or self._stdin is None:
             return
         self._gave_up_stdin = True
         self._request_pending = False
+        self._request = b""
         if not self._stdin.is_closing():
             self._stdin.abort()
-        self._record("stdin_closed")
-        if self._greeted:
-            self._arm("stdin_close")
+        self._facts.stdin_closed_at = self._loop.time()
+        if self._trace is not None:
+            self._trace.record("stdin_closed")
 
     def _close_pipe(self, fd: int, event: str) -> None:
         pipe = self._process.get_pipe_transport(fd) if self._process is not None else None
         if pipe is not None and not pipe.is_closing():
             pipe.close()
-            self._record(event)
+            if self._trace is not None:
+                self._trace.record(event)
 
     # Handshake -------------------------------------------------------------
 
     def _on_hello(self, hello: Hello) -> None:
-        assert self._process is not None and self._deadline is not None
-        remaining = self._deadline - self._loop.time()
-        if remaining <= 0:  # the deadline timer is due but has not run yet
-            self._on_deadline()
+        assert self._process is not None
+        now = self._loop.time()
+        self._facts.hello_at = now
+        decision = self._evaluate()
+        if decision is None or not decision.greeted or self._greeted:
             return
         self._greeted = True
-        self._record("hello")
+        if self._trace is not None:
+            self._trace.record("hello")
         _LOG.debug(
             "Core %s (pid %s) speaks protocol %s as version %s.",
             self._core,
@@ -441,37 +586,27 @@ class CoreTransport:
                 "core_version": hello.core_version,
             },
         )
-        self._send_request(remaining)
+        self._send_request(self._facts.deadline - now)
 
-    def _fail_handshake(self, error: RunError) -> None:
-        """No provider runs before the request, so the core is killed on every OS.
-
-        The first outcome wins, and it settles once a started core is reaped.
-        """
-        if self._handshake_error is not None:
-            return
-        self._handshake_error = error
-        if self._exited.done():
-            self._settle_handshake()
-        else:
-            self._kill()
-
-    def _settle_handshake(self) -> None:
-        assert self._handshake_error is not None
-        self._settle(self._operation.failure(self._handshake_error), "handshake")
+    def _fail_handshake(self, message: str) -> None:
+        if self._facts.handshake_error is None:
+            self._facts.handshake_error = (self._loop.time(), message)
+        self._evaluate()
 
     def _kill(self) -> None:
         """Kill a live core once. If the OS refuses, stdin EOF and the watchdog remain."""
         if self._process is None or self._exited.done() or self._killed:
             return
         self._killed = True
-        self._record("kill")
+        if self._trace is not None:
+            self._trace.record("kill")
         try:
             self._process.kill()
         except OSError:
-            self._record("kill_failed")
+            self._facts.kill_failed_at = self._loop.time()
+            if self._trace is not None:
+                self._trace.record("kill_failed")
             self._give_up_stdin()
-            self._arm("stdin_close")
 
     # Reader ----------------------------------------------------------------
 
@@ -489,105 +624,94 @@ class CoreTransport:
             lines.finish()
         except WireError as error:
             self._frame_error(error)
-        self._eof = True
-        self._record("eof")
-        if self._settled.done():
-            return
+        self._facts.eof = True
+        if self._trace is not None:
+            self._trace.record("eof")
         if not self._greeted:
-            self._fail_handshake(RunError("core_error", _HANDSHAKE_FAILED))
+            self._fail_handshake(_HANDSHAKE_FAILED)
         else:
             self._give_up_stdin()
-            self._settle_at_eof_and_exit()
+            self._evaluate()
 
     async def _frame(self, line: bytearray) -> None:
         if self._trace is not None:
             await self._trace.frame(line)
-        if self._expired or self._handshake_error is not None:
+        if self._expired or self._terminating or self._settled.done():
             return
         frame = self._inbound.accept(line)
-        # Validation can outlast the watchdog before its timer gets to run.
-        if self._check_expiry():
-            return
         if isinstance(frame, Hello):
             self._on_hello(frame)
             return
-        if self._settled.done():
+        if not isinstance(frame, Finished):
+            # Validation may have crossed the deadline or the watchdog.
+            self._evaluate()
+            if not self._settled.done():
+                self._sink(frame)
             return
-        self._sink(frame)
-        if isinstance(frame, Finished):
-            self._settle(frame, "finished")
+        self._facts.finished = frame
+        self._evaluate()
+        if self._settled.done() and self._settled.result() is frame:
+            self._sink(frame)
             self._give_up_stdin()
 
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
-            self._fail_handshake(RunError("core_error", _HANDSHAKE_FAILED))
+            self._fail_handshake(_HANDSHAKE_FAILED)
             return
-        if self._problem is None:
-            self._problem = error.message
+        if self._facts.problem is None:
+            self._facts.problem = error.message
         self._give_up_stdin()
+        self._evaluate()
 
-    # Watchdog and settling -------------------------------------------------
+    # Deciding --------------------------------------------------------------
 
-    def _interrupt(self, code: str) -> None:
-        if self._interruption is None:
-            self._interruption = code
-        self._record("interrupt", code=code)
-
-    @staticmethod
-    def _interrupted(code: str) -> RunError:
-        return RunError(code, _INTERRUPTED[code])
-
-    def _on_deadline(self) -> None:
-        if self._settled.done() or self._interruption == "timeout":
-            return
-        self._interrupt("timeout")
-        if self._greeted:
-            self._arm("deadline")
-        else:
-            self._fail_handshake(self._interrupted("timeout"))
-
-    def _arm(self, cause: str) -> None:
-        """Start the one watchdog at its first trigger."""
-        if self._expiry is not None:
-            return
-        self._expiry = self._loop.time() + self._watchdog_seconds
-        self._record("armed", by=cause)
-        self._timers.append(self._loop.call_at(self._expiry, self._expire))
-
-    def _check_expiry(self) -> bool:
-        """Expire now if the watchdog time has passed, whether or not its timer ran."""
-        if self._expiry is not None and self._loop.time() >= self._expiry:
-            self._expire()
-        return self._expired
-
-    def _expire(self) -> None:
-        """Give up on the core: close both handles, and on Windows kill it.
-
-        On POSIX a live core stays the owner of provider cleanup, and the
-        subprocess transport is not closed, since that would kill it.
-        """
-        if self._expired:
-            return
-        self._expired = True
-        self._record("expired")
-        self._abandon()
-        if os.name == "nt":
+    def _evaluate(self) -> Decision | None:
+        """Ask `decide` about the facts now and carry out its decision."""
+        if self._settled.done():
+            return None
+        decision = decide(self._facts, self._loop.time(), self._watchdog_seconds)
+        if self._trace is not None:
+            self._tell(decision)
+        if decision.expire and not self._expired:
+            self._expired = True
+            self._abandon()
+            if os.name == "nt":
+                self._kill()
+        if decision.terminate and not self._killed:
+            self._terminating = True
             self._kill()
-        self._settle(self._operation.failure(RunError("core_error", _EXPIRED)), "expiry")
+            if self._facts.kill_failed_at is not None:
+                return self._evaluate()
+        if decision.outcome is not None:
+            outcome = decision.outcome
+            if isinstance(outcome, RunError):
+                outcome = self._operation.failure(outcome)
+            self._settle(outcome, decision.at)
+            return decision
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if decision.wake is not None:
+            self._timer = self._loop.call_at(decision.wake, self._evaluate)
+        return decision
 
-    def _settle_at_eof_and_exit(self) -> None:
-        if not (self._eof and self._exited.done()) or self._check_expiry():
-            return
-        if self._deadline is not None and self._loop.time() >= self._deadline:
-            self._on_deadline()  # its timer may be due but not yet run
-        if self._interruption is not None:
-            error = self._interrupted(self._interruption)
-        else:
-            error = RunError("core_error", self._problem or _EXITED)
-        self._settle(self._operation.failure(error), "eof_and_exit")
+    def _tell(self, decision: Decision) -> None:
+        """Record the deadline, the arm and the expiry once each, at their instants."""
+        assert self._trace is not None
+        if decision.deadline_passed and "deadline" not in self._told:
+            self._told.add("deadline")
+            self._trace.record("deadline", at=self._facts.deadline)
+        if decision.armed is not None and "armed" not in self._told:
+            self._told.add("armed")
+            self._trace.record("armed", by=decision.armed[1], at=decision.armed[0])
+        if decision.expire and "expired" not in self._told:
+            self._told.add("expired")
+            self._trace.record("expired", at=decision.armed[0] + self._watchdog_seconds)
 
     def _settle(self, finished: Finished, at: str) -> None:
-        if self._settled.done():
-            return
-        self._record("settle", at=at, alive=not self._exited.done())
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._trace is not None:
+            self._trace.record("settle", at=at, alive=not self._exited.done())
         self._settled.set_result(finished)
