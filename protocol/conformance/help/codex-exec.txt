@@ -12,6 +12,8 @@ Options:
           Mentions --restricted in a description
       --ignore-user-config
           Mentions --restricted in a description
+      --ignore-rules
+          Mentions --restricted in a description
       --strict-config
           Mentions --restricted in a description
       --skip-git-repo-check

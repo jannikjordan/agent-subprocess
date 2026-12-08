@@ -1,13 +1,21 @@
 # Verification
 
 Install the package in an isolated environment using the
-[README](../README.md), then run the library, repository script and example suites:
+[README](../README.md#quick-start). In a checkout, build the debug core and
+set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that
+start a core are skipped. Then run the library, repository script and
+example suites:
 
 ```sh
+cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core"
 python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
-python -m unittest discover -s examples/analysis_job
+python scripts/check_examples.py
 ```
+
+Set `AGENT_SUBPROCESS_REQUIRE_CASES=1`, as CI does, to fail instead of skip
+when a case or the core is missing.
 
 The library suite includes the shared
 [conformance cases](protocol.md#conformance-suite). They need the Rust fake
@@ -48,10 +56,12 @@ or on the exact pull request head when the `run-windows-tests` label is
 applied. The job uses a private GitHub-hosted runner allocation.
 
 Pull requests targeting `dev` or `main` automatically run the core tests,
-the installed-package suite with the conformance cases, and the example
-suite on Linux, Windows and macOS. These jobs use fake executables
-and synthetic account responses. Review the three `Release checks` results
-before approving a release PR. Signed-in provider checks run on an
+the installed-package suite with the conformance cases, the example suite
+and `scripts/package.py check-source` on Linux, Windows and macOS. These
+jobs use fake executables and synthetic account responses. Pull requests
+into `main` also build and smoke test the release artifacts; see
+[release assets](versioning.md#release-assets) for when other runs do.
+Review all `Release checks` results before approving a release PR. Signed-in provider checks run on an
 authorized local host.
 
 Run the core tests from `core/` with `cargo test --locked`. They build the

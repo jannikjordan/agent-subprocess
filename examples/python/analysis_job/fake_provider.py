@@ -95,7 +95,7 @@ def main() -> int:
         print("codex-cli 0.171.0" if provider == "codex" else "2.1.330 (Claude Code)")
         return 0
     if sys.argv[-1] == "--help":
-        help_dir = Path(__file__).resolve().parents[2] / "protocol/conformance/help"
+        help_dir = Path(__file__).resolve().parents[3] / "protocol/conformance/help"
         name = "-".join([provider, *sys.argv[2:-1]])
         print((help_dir / f"{name}.txt").read_text(encoding="utf-8"), end="")
         return 0

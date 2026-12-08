@@ -2,26 +2,55 @@
 
 ## Pin a version
 
-Version `v0.3.0` is the first release with the `agent-subprocess`
-distribution and the `agent_subprocess` import. Pick a published tag from
+Pick a published tag from
 [GitHub Releases](https://github.com/jannikjordan/agent-subprocess/releases).
+From `v0.4.0` on, pin the [release wheel](#install-a-release-wheel) of that
+tag.
+
+`v0.3.0` is the rollback pin. It is pure Python, needs no core and installs
+from its Git tag. It is also the first release with the `agent-subprocess`
+distribution and the `agent_subprocess` import.
 
 ```sh
 python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@v0.3.0"
 ```
 
-For changes awaiting a release, replace the tag with a full commit SHA
-you have reviewed.
-For revisions that contain `sdks/python/pyproject.toml`, append
-`#subdirectory=sdks/python` to the URL.
+## Install from source
+
+Use a checkout of a release tag (`v0.4.0` or later) or of a full commit SHA
+you have reviewed, which also covers changes awaiting a release. Install the
+SDK and build the core from that same checkout with a
+[Rust toolchain](https://rustup.rs/).
+
+```sh
+git clone https://github.com/jannikjordan/agent-subprocess.git
+cd agent-subprocess
+git checkout v0.4.0
+python -m pip install ./sdks/python
+cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+```
+
+Set `AGENT_SUBPROCESS_CORE_PATH` to the absolute path of the built
+`core/target/release/agent-subprocess-core` (`.exe` on Windows). A source,
+Git or sdist install has no core: until you provide one, operations that need
+it return `core_error`. Invalid requests keep their
+[documented errors](session-contract.md).
+
+To declare the SDK as a Git dependency, use a URL like the one below.
+Revisions that contain `sdks/python/pyproject.toml` need
+`#subdirectory=sdks/python` at its end. The core still has to be built from a
+checkout of the same revision.
+
+```sh
+python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@<sha>#subdirectory=sdks/python"
+```
 
 ## Install a release wheel
 
 Releases from `v0.4.0` on attach one Python wheel per platform. Each wheel
 bundles the `agent-subprocess-core` executable for its platform as package
-data at `agent_subprocess/_core/`. Until the Python SDK switches to the
-core, the package runs its pure Python runtime and does not start the
-bundled core. Download the wheel for your platform, check it against the
+data at `agent_subprocess/_core/`, and the Python SDK starts it for every
+operation. Download the wheel for your platform, check it against the
 release's `SHA256SUMS` and install the file:
 
 ```sh
@@ -53,10 +82,10 @@ block a core that carries the quarantine attribute; check with
 `xattr -p com.apple.quarantine <path>`. Windows Smart App Control can block
 unsigned executables.
 
-`v0.3.0` stays the pure Python rollback pin: install it from its Git tag as
-shown above.
+To roll back, install `v0.3.0` as shown in [pin a version](#pin-a-version).
 
-The package version in `sdks/python/pyproject.toml` tracks the Python API. Provider CLI
+The package version in `sdks/python/pyproject.toml` covers the Python API and
+the core, which release together. Provider CLI
 versions are not pinned. The library checks the options it needs against the
 installed CLI, and the [provider guide](providers.md#compatibility-checks)
 records what was tested.
@@ -83,7 +112,10 @@ prompts out of issues.
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
 - Cut a short-lived release branch from tested `dev` and open a PR into
-  `main`. It runs the three platform checks and **Build artifacts**. After
+  `main`. It runs the three platform checks and the full **Build artifacts**
+  matrix, which a pull request into `main` never skips. Branch rules require
+  only the platform checks, so confirm that every **Build artifacts** job
+  passed on the final head before asking for approval. After
   the owner approves and merges it, the **Publish release** workflow builds
   the release assets again from the merged commit, tags it `vX.Y.Z` and
   publishes that version's changelog entry with the assets in GitHub
@@ -138,8 +170,10 @@ also how long the build artifacts are kept; delete a leftover draft first.
 
 **Build artifacts** (`.github/workflows/build-artifacts.yml`) is a reusable
 workflow with no trigger of its own. **Release checks** calls it for every
-pull request into `dev` or `main`, and **Publish release** calls it before
-it publishes:
+pull request into `main`, for manual runs, and for pull requests into `dev`
+that change `scripts/package.py`, `.github/workflows/build-artifacts.yml`,
+`sdks/python/pyproject.toml` or `core/Cargo.*`. **Publish release** calls it
+before it publishes:
 
 1. Build the core, the fake CLI and the conformance harness for each Rust
    target on a native GitHub-hosted runner, with the `release` profile
@@ -150,7 +184,8 @@ it publishes:
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).
    The sdist holds no repository tests (`sdks/python/MANIFEST.in`), and
-   `scripts/package.py check-sdist` installs it into a fresh venv.
+   `scripts/package.py check-sdist` installs it into a fresh venv and checks
+   that it fails with `core_error`.
 3. On a clean runner of each OS and architecture, remove the preinstalled
    Rust toolchain, install the matching wheel from the built files into a
    fresh venv and run `scripts/package.py smoke`: the library and example

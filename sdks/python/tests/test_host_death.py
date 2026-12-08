@@ -107,7 +107,9 @@ class HostDeathTest(unittest.TestCase):
         for name in ("core.pid", *PID_FILES):
             try:
                 pids[name.removesuffix(".pid")] = int((self.root / name).read_text())
-            except (FileNotFoundError, ValueError):  # not written yet, or half written
+            # Not written yet, half written, or (Windows) being replaced by the
+            # host's atomic rename, which denies the read for that moment.
+            except (FileNotFoundError, PermissionError, ValueError):
                 pass
         return pids
 

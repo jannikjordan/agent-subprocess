@@ -557,9 +557,16 @@ class _ExitWatch:
         """True once the child exited; False after `timeout` seconds."""
         if not self._exited:
             if self._poll is not None:
-                self._exited = bool(self._poll.poll(timeout * 1000))
+                events = self._poll.poll(timeout * 1000)
+                failed = any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in events)
             elif self._queue is not None:
-                self._exited = bool(self._queue.control(None, 1, timeout))
+                events = self._queue.control(None, 1, timeout)
+                failed = any(event.flags & select.KQ_EV_ERROR for event in events)
+            else:
+                return False
+            if failed:
+                raise OSError("the exit watch failed")  # not an exit: the owner polls instead
+            self._exited = bool(events)
         return self._exited
 
     def close(self) -> None:
@@ -608,6 +615,7 @@ class _CoreProcess:
         self._unpiped = threading.Event()
         self._released = False
         self._published = threading.Event()
+        self._reported = threading.Event()  # the loop ran the exit report
         self._thread = threading.Thread(target=self._run, name="agent-subprocess-core", daemon=True)
         self._thread.start()
         try:
@@ -680,11 +688,13 @@ class _CoreProcess:
                 self._loop.call_soon_threadsafe(self._exited_on_loop)
             except RuntimeError:
                 pass  # the loop closed; released below
-        # Until the loop confirms every pipe end closed, a loop closed
-        # meanwhile (even with the report queued in it) leaves them here.
-        while not self._unpiped.wait(self.CHECK):
+        # Until the loop confirms every pipe end closed and took the report,
+        # a loop closed meanwhile (even with every pipe closed but the report
+        # still queued) leaves the release to this owner.
+        while not (self._unpiped.is_set() and (not report or self._reported.is_set())):
             if self._release_if_orphaned():
                 return
+            (self._reported if self._unpiped.is_set() else self._unpiped).wait(self.CHECK)
 
     def _await_exit(self) -> None:
         """Return once the core exited, unreaped on POSIX unless polled under the lock."""
@@ -703,8 +713,7 @@ class _CoreProcess:
                         if self._watch.wait(self.CHECK):
                             return
                     except OSError:
-                        self._watch.close()  # a failed watch must not end the reaper
-                        self._watch = None
+                        self._drop_watch()  # a failed watch must not end the reaper
                         continue
                 else:
                     with self._lock:
@@ -714,10 +723,19 @@ class _CoreProcess:
                     delay = min(2 * delay, self.POLL[1])
                 self._release_if_orphaned()
         finally:
-            if self._watch is not None:
-                self._watch.close()
+            self._drop_watch()
+
+    def _drop_watch(self) -> None:
+        """Dispose of the exit watch; a failure to close it never ends the reaper."""
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            try:
+                watch.close()
+            except OSError:
+                pass  # the descriptor is lost either way
 
     def _exited_on_loop(self) -> None:
+        self._reported.set()
         on_exit = self._on_exit() if self._on_exit is not None else None
         if on_exit is not None:
             on_exit()
