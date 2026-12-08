@@ -11,10 +11,10 @@ core the OS refused to kill).
 
 import asyncio
 import contextlib
+import errno
 import gc
 import logging
 import os
-import select
 import signal
 import sys
 import tempfile
@@ -322,6 +322,25 @@ class LoopShutdownTest(unittest.TestCase):
             del transport, task
             gc.collect()
 
+    def test_a_loop_closed_after_the_exit_report_ran_leaves_the_open_pipes_to_their_owner(self):
+        steps = [HELLO, {"read_stdin": {"lines": 1}}, {"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}]
+
+        def report_the_exit_with_reading_paused(transport):
+            # The loop takes the exit report but never sees stdout or stderr end.
+            transport._pipes[1].pause_reading()
+            transport._pipes[2].pause_reading()
+            (self.root / "release").touch()
+            transport._loop.run_until_complete(asyncio.wait_for(asyncio.shield(transport._exited), READY_BOUND))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            transport, process, task = self.start_then_close_the_loop(steps, report_the_exit_with_reading_paused)
+            self.assertIsNotNone(transport._facts.exited_at, "the exit report never ran")
+            self.assert_released_by_the_owner(process, task)
+            self.assert_reaped(process)
+            del transport, task
+            gc.collect()
+
     def assert_reaped(self, process) -> None:
         """The core's owner recorded its exit and let go; on POSIX the PID is gone, not a zombie."""
         give_up = time.monotonic() + READY_BOUND
@@ -371,12 +390,13 @@ class CoreProcessTest(unittest.TestCase):
     caller closed under it.
     """
 
-    # What the host lacks for each wait the owner can fall back to. The SDK
-    # loses kqueue alone: asyncio's own selector still needs it.
+    # How the exit watch fails; the owner must then poll under its lock.
     VARIANTS = {
         "native": lambda: contextlib.nullcontext(),
-        "without waitid": lambda: _removed((os, "waitid")),
-        "waitid polling": lambda: contextlib.ExitStack(),
+        "watch setup fails": lambda: _failing_watch_setup(),
+        "watch fails while waiting": lambda: patch.object(
+            _core._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")
+        ),
     }
 
     def setUp(self):
@@ -398,6 +418,7 @@ class CoreProcessTest(unittest.TestCase):
             process = operation.process = _core._CoreProcess(core, asyncio.get_running_loop(), operation.on_orphaned)
             for fd in (0, 1, 2):
                 process.pipe(fd).close()
+                process.unpiped(fd)
             process.watch(operation.on_exit)
             if kill:
                 process.kill()
@@ -412,12 +433,7 @@ class CoreProcessTest(unittest.TestCase):
 
     def check_every_wait(self, body: str, expected: int, kill: bool = False) -> None:
         for variant, removed in self.VARIANTS.items():
-            with self.subTest(wait=variant), removed() as stack:
-                if variant == "waitid polling":
-                    if not hasattr(os, "waitid"):
-                        self.skipTest("this host has no waitid to poll")
-                    stack.enter_context(_removed((os, "pidfd_open")))
-                    stack.enter_context(patch.object(_core, "select", types.SimpleNamespace(select=select.select)))
+            with self.subTest(wait=variant), removed():
                 operation = self.run_owned(self.script(body), kill)
                 process = operation.process
                 self.assertEqual(operation.exits, [expected], "the exit was not reported once with the core's status")
@@ -431,6 +447,38 @@ class CoreProcessTest(unittest.TestCase):
 
     def test_a_killed_core_is_reaped_once_with_its_signal(self):
         self.check_every_wait("exec sleep 30", -signal.SIGKILL, kill=True)
+
+    def test_a_core_exiting_before_its_owner_is_published_is_reaped_once(self):
+        spawn = _core._spawn_core
+
+        def slow_spawn(core):
+            launched = spawn(core)
+            time.sleep(0.3)  # the core exits before the constructor finishes
+            return launched
+
+        with patch.object(_core, "_spawn_core", slow_spawn):
+            operation = self.run_owned(self.script("exit 4"), kill=False)
+        self.assertEqual(operation.exits, [4])
+        self.assertEqual(operation.orphaned, 0)
+
+    def test_an_abandoned_launch_keeps_its_owner_until_the_loop_closed_the_adopted_pipe(self):
+        def owners() -> list[str]:
+            return [thread.name for thread in threading.enumerate()]
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            process = _core._CoreProcess(self.script("exec sleep 30"), loop, _Operation().on_orphaned)
+            owner = f"agent-subprocess-core-{process.pid}"
+            process.abandon({0})  # the loop adopted stdin and has not closed it yet
+            await asyncio.sleep(0.6)
+            self.assertIsNotNone(process.returncode, "the abandoned core was not killed and reaped")
+            self.assertIn(owner, owners(), "the owner let go before the loop closed stdin")
+            process.pipe(0).close()
+            process.unpiped(0)
+            await asyncio.sleep(0.6)
+            self.assertNotIn(owner, owners(), "the owner never let go")
+
+        asyncio.run(main())
 
     def test_an_owner_that_cannot_start_spawns_no_core(self):
         loop = asyncio.new_event_loop()
@@ -504,6 +552,18 @@ class OverlappedSpawnTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         return Path(temporary.name) / "missing-core.exe"
+
+
+def _failing_watch_setup():
+    """No pidfd, and a kqueue that cannot be had (EMFILE); asyncio keeps its own."""
+
+    def kqueue():
+        raise OSError(errno.EMFILE, "too many open files")
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(_removed((os, "pidfd_open")))
+    stack.enter_context(patch.object(_core, "select", types.SimpleNamespace(kqueue=kqueue)))
+    return stack
 
 
 @contextlib.contextmanager

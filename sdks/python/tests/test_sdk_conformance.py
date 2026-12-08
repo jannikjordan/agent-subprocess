@@ -24,9 +24,11 @@ import asyncio
 import json
 import multiprocessing
 import os
+import queue
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -55,6 +57,8 @@ EPSILON = 0.05
 REAP_BOUND = 10.0
 # How long a core or holder may take to exit once the runner released it.
 CLOSE_BOUND = 20.0
+# How long a public worker process may take to start serving.
+WORKER_START_BOUND = 30.0
 # What a killed core reports: SIGKILL on POSIX, TerminateProcess(1) on Windows.
 KILLED = 1 if os.name == "nt" else -signal.SIGKILL
 CORE_OBSERVATIONS = "core.observations.jsonl"
@@ -656,9 +660,11 @@ class TransportConformanceTest(_CoreCase):
 class PublicWorker:
     """One public case in a worker process the test can always end (`_public_worker`).
 
-    It reports each core at launch, so the test holds the core by identity
-    from then on (`ProcessHandle`), and its result and its loop's shutdown
-    as messages; `end` stops it, and kills it if it does not close in time.
+    A reader thread takes the worker's reports off the test's loop, so a
+    partial message never blocks a bound. It holds each core by identity
+    (`ProcessHandle`) before acknowledging its launch, so the core cannot be
+    reaped, nor its PID reused, before the test holds it. `end` stops the
+    worker, kills it if it does not close in time, and confirms every exit.
     """
 
     def __init__(self, spec: dict):
@@ -672,65 +678,101 @@ class PublicWorker:
         commands.close()
         reports.close()
         self.cores: list[ProcessHandle] = []
+        self.problems: list[str] = []
+        self._sending = threading.Lock()
+        self._inbox: queue.Queue[tuple[str, object]] = queue.Queue()
         self._messages: dict[str, object] = {}
         self._ended: tuple[list[str], str | None] | None = None
+        self._closed = False
+        self._reader = threading.Thread(target=self._read, name="public-case-reports", daemon=True)
+        self._reader.start()
 
-    def _drain(self) -> None:
-        while not self._reports.closed and self._reports.poll():
+    def _send(self, kind: str, value: object = None) -> None:
+        with self._sending:
+            self._commands.send((kind, value))
+
+    def _read(self) -> None:
+        """Receive every report until the worker's end closes the connection."""
+        while True:
             try:
                 kind, value = self._reports.recv()
-            except EOFError:
+            except (EOFError, OSError):
+                self._inbox.put(("gone", None))
                 return
             if kind == "core":
-                self.cores.append(ProcessHandle(value))
-            else:
-                self._messages[kind] = value
+                try:
+                    self.cores.append(ProcessHandle(value))
+                    self._send("held", value)
+                except OSError as error:
+                    self.problems.append(f"the test could not hold core {value}: {error!r}")
+            self._inbox.put((kind, value))
 
     async def receive(self, *kinds: str, bound: float) -> tuple[str, object]:
         """The first of `kinds` the worker reports within `bound`; TimeoutError otherwise."""
         give_up = time.monotonic() + bound
         while True:
-            self._drain()
+            while not self._inbox.empty():
+                kind, value = self._inbox.get_nowait()
+                self._messages[kind] = value
             for kind in kinds:
                 if kind in self._messages:
                     return kind, self._messages[kind]
-            if not self._process.is_alive() and not self._reports.poll():
-                raise AssertionError(f"the public worker died with exit code {self._process.exitcode}")
+            if "gone" in self._messages:
+                raise AssertionError(f"the public worker ended with exit code {self._process.exitcode}")
             if time.monotonic() > give_up:
                 raise TimeoutError(f"the public worker reported none of {kinds} within {bound} s")
             await asyncio.sleep(0.01)
 
+    def alive(self) -> bool:
+        """Whether the worker process still runs; False once `end` confirmed its exit."""
+        return not self._closed and self._process.is_alive()
+
     def core_alive(self) -> bool:
-        self._drain()
         return any(not core.exited() for core in self.cores)
 
     async def end(self, bound: float) -> tuple[list[str], str | None]:
         """Stop the worker, killing it if it does not close within `bound`; once.
 
-        Returns what went wrong (a worker killed for absorbing the stop, a
-        core still running) and the worker's own shutdown error, if any.
+        Returns everything that went wrong (a worker killed for absorbing the
+        stop, a process outliving its teardown, a handle that failed to close)
+        and the worker's own shutdown error, if any.
         """
         if self._ended is not None:
             return self._ended
-        problems: list[str] = []
+        problems = self.problems
+        error = None
         try:
-            self._commands.send("stop")
+            self._send("stop")
         except OSError:
             pass  # the worker is gone already
         try:
             _, error = await self.receive("closed", bound=bound)
-        except (TimeoutError, AssertionError):
-            error = None
-            self._process.kill()
+        except TimeoutError:
             problems.append("the public case's task absorbed every cancellation")
-        self._process.join(bound)
+        except AssertionError as gone:
+            problems.append(str(gone))
+        if not await wait_until(lambda: not self.alive(), bound):
+            self._process.kill()
+            if not await wait_until(lambda: not self.alive(), bound):
+                problems.append("the public worker survived its kill")
         # A killed worker closes the core's stdin, so the core ends on its own.
         if not await wait_until(lambda: not self.core_alive(), bound):
             problems.append("the public case's core outlived its teardown")
-        for core in self.cores:
-            core.close()
-        self._commands.close()
-        self._reports.close()
+        if not await wait_until(lambda: not self._reader.is_alive(), bound):
+            problems.append("the worker's reports never ended")
+        # Only what is confirmed ended is closed; anything else is reported above.
+        closes = [(f"core {core.pid}", core.close) for core in self.cores if core.exited()]
+        if not self.alive():
+            closes.append(("worker", self._process.close))
+            self._closed = True
+        closes.append(("commands", self._commands.close))
+        if not self._reader.is_alive():
+            closes.append(("reports", self._reports.close))
+        for name, close in closes:
+            try:
+                close()
+            except (OSError, ValueError) as failure:
+                problems.append(f"closing the {name} handle failed: {failure!r}")
         self._ended = problems, error
         return self._ended
 
@@ -744,9 +786,10 @@ class _PublicCase(_CoreCase):
         """Run `client.start(request)` in a `PublicWorker` as the control says.
 
         Returns the session (its run ID), the events and the result. `bound`
-        covers the worker's start and the whole context, its exit included,
-        which waits for the session's result. The teardown, registered
-        before the worker starts, ends it without the case's cooperation.
+        starts once the worker serves and covers the whole context, its exit
+        included, which waits for the session's result. The teardown,
+        registered before the worker starts, ends it without the case's
+        cooperation.
         """
         spec = {
             "core": str(self.expect_scenario(scenario)),
@@ -763,6 +806,8 @@ class _PublicCase(_CoreCase):
         }
         self.worker = PublicWorker(spec)
         self.addAsyncCleanup(self.abandon, self.worker)
+        await self.worker.receive("started", bound=WORKER_START_BOUND)
+        self.case_started = time.monotonic()
         kind, value = await self.worker.receive("case", "failed", bound=bound)
         if kind == "failed":
             raise AssertionError(f"the public case failed in its worker:\n{value}")
@@ -824,10 +869,10 @@ class PublicFixtureTest(_PublicCase):
 
     async def fail_within(self, bound: float, fault: str, control: dict) -> None:
         """The faulty case times out within its bound while its core is confirmed alive."""
-        started = time.monotonic()
         with self.assertRaises(TimeoutError):
             await self.run_public(self.request(), self.SCENARIO, control, bound, fault=fault)
-        self.assertLess(time.monotonic() - started, bound + SLACK, "the bound did not cover the context exit")
+        elapsed = time.monotonic() - self.case_started
+        self.assertLess(elapsed, bound + SLACK, "the bound did not cover the context exit")
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(self.worker.core_alive(), "the core ended before the teardown")
 
@@ -835,7 +880,7 @@ class PublicFixtureTest(_PublicCase):
         # The regression: the transport settles, the session never publishes.
         await self.fail_within(3.0, "never_publish", {"consume": "after_result"})
         await self.abandon(self.worker)
-        self.assertFalse(self.worker._process.is_alive(), "the worker is still running")
+        self.assertFalse(self.worker.alive(), "the worker is still running")
         self.assertFalse(self.worker.core_alive(), "the case's core is still running")
 
     async def test_a_case_task_that_absorbs_cancellation_is_killed_with_its_core(self):
@@ -845,8 +890,18 @@ class PublicFixtureTest(_PublicCase):
         self.assertLess(time.monotonic() - started, 1.0 + 2 * SLACK, "the teardown waited on the task")
         self.assertEqual(problems, ["the public case's task absorbed every cancellation"])
         self.assertIsNone(error)
-        self.assertFalse(self.worker._process.is_alive(), "the worker survived its teardown")
+        self.assertFalse(self.worker.alive(), "the worker survived its teardown")
         self.assertFalse(self.worker.core_alive(), "the core outlived its worker")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_worker_that_loses_the_test_exits_with_its_core(self):
+        await self.fail_within(3.0, "absorb_cancel", {})
+        self.worker._commands.close()  # as when the test runner dies
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        self.assertTrue(await wait_until(lambda: not self.worker.core_alive(), CLOSE_BOUND), "the core outlived the test")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual([problem.split(" with exit code")[0] for problem in problems], ["the public worker ended"])
+        self.assertIsNone(error)
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
 
@@ -1203,15 +1258,24 @@ class CoreTransportTest(_CoreCase):
         run_id, core = self.scenario([])  # no hello: the core exits at once
         trace = RunnerTrace(self.root, {})
         loop = asyncio.get_running_loop()
-        connect, connected = loop.connect_read_pipe, []
+        connect, connected, stdout_closed = loop.connect_read_pipe, [], asyncio.Event()
+        on_pipe_closed = _core.CoreTransport._on_pipe_closed
+
+        def observed(transport, fd):
+            on_pipe_closed(transport, fd)
+            if fd == 1:
+                stdout_closed.set()
 
         async def late_stderr(factory, pipe):
             connected.append(pipe)
             if len(connected) == 2:  # stdout reached EOF before stderr attaches
-                await asyncio.sleep(0.5)
+                await asyncio.wait_for(stdout_closed.wait(), CLOSE_BOUND)
             return await connect(factory, pipe)
 
-        with patch.object(loop, "connect_read_pipe", late_stderr):
+        with (
+            patch.object(loop, "connect_read_pipe", late_stderr),
+            patch.object(_core.CoreTransport, "_on_pipe_closed", observed),
+        ):
             transport = self.start(core, self.run_operation(run_id), trace=trace)
             finished = await asyncio.wait_for(transport.result(), CLOSE_BOUND)
             await asyncio.wait_for(transport.closed(), CLOSE_BOUND)

@@ -428,11 +428,12 @@ class _CorePipe(asyncio.Protocol):
 
     The transport learns of the pipe at `connection_made`, before the
     launch attaches the core, so an EOF while a later pipe still connects
-    is never lost.
+    is never lost; the core's owner learns when the loop closed it.
     """
 
-    def __init__(self, owner: "CoreTransport", fd: int):
+    def __init__(self, owner: "CoreTransport", process: "_CoreProcess", fd: int):
         self._owner = owner
+        self._process = process
         self._fd = fd
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
@@ -444,6 +445,7 @@ class _CorePipe(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._owner._on_pipe_closed(self._fd)
+        self._process.unpiped(self._fd)
 
     def resume_writing(self) -> None:
         self._owner._on_flushed()
@@ -500,84 +502,92 @@ class _ExitWatch:
     """Waits for a POSIX child's exit, with a timeout, without reaping it.
 
     A pidfd on Linux, a kqueue exit filter on macOS (whose Python lacks
-    `waitid` before 3.13), else `waitid` polling. A child that already exited
-    cannot be watched (`ESRCH`) and counts as exited.
+    `waitid` before 3.13). A child that already exited cannot be watched
+    (`ESRCH`) and counts as exited. `open` returns None where no watch can
+    be set up, and `wait` raises `OSError` when the watch fails: the owner
+    then polls instead.
     """
 
-    POLL = 0.01
+    @classmethod
+    def open(cls, pid: int) -> "_ExitWatch | None":
+        try:
+            if hasattr(os, "pidfd_open"):
+                try:
+                    return cls(pidfd=os.pidfd_open(pid))
+                except ProcessLookupError:
+                    return cls(exited=True)
+            if hasattr(select, "kqueue"):
+                queue = select.kqueue()
+                watch = select.kevent(
+                    pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                try:
+                    queue.control([watch], 0, 0)
+                except ProcessLookupError:
+                    queue.close()
+                    return cls(exited=True)
+                except BaseException:
+                    queue.close()
+                    raise
+                return cls(queue=queue)
+        except OSError:
+            pass  # no pidfds or no descriptor to spare
+        return None
 
-    def __init__(self, pid: int):
-        self._pid = pid
-        self._exited = False
-        self._pidfd = self._queue = None
-        if hasattr(os, "pidfd_open"):
-            try:
-                self._pidfd = os.pidfd_open(pid)
-                return
-            except ProcessLookupError:
-                self._exited = True
-                return
-            except OSError:
-                pass  # a kernel without pidfds
-        if hasattr(select, "kqueue"):
-            self._queue = select.kqueue()
-            watch = select.kevent(
-                pid,
-                filter=select.KQ_FILTER_PROC,
-                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-                fflags=select.KQ_NOTE_EXIT,
-            )
-            try:
-                self._queue.control([watch], 0, 0)
-            except ProcessLookupError:
-                self._exited = True
+    def __init__(self, pidfd: int | None = None, queue=None, exited: bool = False):
+        self._exited = exited
+        self._pidfd = pidfd
+        self._queue = queue
+        self._poll = None
+        if pidfd is not None:
+            # `poll`, as `select` rejects descriptors past FD_SETSIZE.
+            self._poll = select.poll()
+            self._poll.register(pidfd, select.POLLIN)
 
     def wait(self, timeout: float) -> bool:
         """True once the child exited; False after `timeout` seconds."""
-        if self._exited:
-            return True
-        if self._pidfd is not None:
-            self._exited = bool(select.select([self._pidfd], [], [], timeout)[0])
-        elif self._queue is not None:
-            self._exited = bool(self._queue.control(None, 1, timeout))
-        else:
-            give_up = time.monotonic() + timeout
-            while not self._exited and time.monotonic() < give_up:
-                try:
-                    self._exited = os.waitid(os.P_PID, self._pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
-                except ChildProcessError:
-                    self._exited = True
-                if not self._exited:
-                    time.sleep(self.POLL)
+        if not self._exited:
+            if self._poll is not None:
+                self._exited = bool(self._poll.poll(timeout * 1000))
+            elif self._queue is not None:
+                self._exited = bool(self._queue.control(None, 1, timeout))
         return self._exited
 
     def close(self) -> None:
         if self._pidfd is not None:
             os.close(self._pidfd)
+            self._pidfd = self._poll = None
         if self._queue is not None:
             self._queue.close()
+            self._queue = None
 
 
 class _CoreProcess:
-    """The one owner of a started core, from its launch until it is reaped.
+    """The one owner of a started core, until it is reaped and its pipes are closed.
 
     Its thread starts before the core does, so no core is ever left without
-    an owner. It waits for the exit without reaping (`_ExitWatch`, or the
-    process handle on Windows), then reaps under the lock `kill` holds, so a
-    kill never reaches a reused PID, and drops the `Popen`, whose Windows
-    process handle closes with it. Reaping never depends on the caller's
-    event loop or on asyncio's child watcher.
+    an owner, and acts only once the constructor published the core. It
+    waits for the exit without reaping (`_ExitWatch`, or the process handle
+    on Windows), then reaps under the lock `kill` holds, so a kill never
+    reaches a reused PID, and drops the `Popen`, whose Windows process handle
+    closes with it. Without a working watch it polls `Popen.poll` under that
+    lock. Reaping never depends on the caller's event loop.
 
     `watch` asks for the exit to be reported on the loop; the callback is
     held weakly, so a core that runs on keeps no operation state alive. The
-    loop side owns cleanup once it took the report (`_taken`). Should the
-    caller close the loop before that, with the core still running or with
-    the report still queued, this owner closes the pipe ends and calls
-    `on_orphaned`, so nothing stays open for a loop that is gone.
+    owner stays responsible for the pipe ends until the loop confirms each
+    one closed (`unpiped`). Should the caller close the loop before that,
+    this owner closes them and calls `on_orphaned`, so nothing stays open
+    for a loop that is gone. asyncio has no hook for a loop's closing, so the
+    owner checks for it every `CHECK` seconds.
     """
 
-    # How often the owner checks whether the loop closed under it.
     CHECK = 0.25
+    # Without a watch, the poll interval doubles from the first to the second.
+    POLL = (0.005, 0.05)
 
     def __init__(self, core: Path, loop: asyncio.AbstractEventLoop, on_orphaned: Callable[[], None]):
         self._loop = loop
@@ -585,18 +595,26 @@ class _CoreProcess:
         self._lock = threading.Lock()
         self._on_exit: weakref.WeakMethod | None = None
         self._popen: subprocess.Popen | None = None
+        self._pipes: tuple = ()
+        self._watch: _ExitWatch | None = None
         self._returncode: int | None = None
-        self._launched = threading.Event()
-        self._taken = threading.Event()
+        self._open = {0, 1, 2}  # pipe ends the loop has not confirmed closed
+        self._unpiped = threading.Event()
         self._released = False
+        self._published = threading.Event()
         self._thread = threading.Thread(target=self._run, name="agent-subprocess-core", daemon=True)
         self._thread.start()
         try:
-            self._popen, self._pipes = _spawn_core(core)
+            popen, self._pipes = _spawn_core(core)
+            self._popen, self.pid = popen, popen.pid
+            self._thread.name = f"agent-subprocess-core-{self.pid}"
+            # The one ordering against PID reuse: the watch opens before any
+            # `kill` can see (and, inside `Popen`, reap) the child, so its PID
+            # is still the core's own.
+            if os.name != "nt":
+                self._watch = _ExitWatch.open(self.pid)
         finally:
-            self._launched.set()  # without a core the thread just ends
-        self.pid = self._popen.pid
-        self._thread.name = f"agent-subprocess-core-{self.pid}"
+            self._published.set()  # without a core the thread just ends
 
     @property
     def returncode(self) -> int | None:
@@ -621,38 +639,32 @@ class _CoreProcess:
         if reaped:
             self._loop.call_soon(self._exited_on_loop)
 
+    def unpiped(self, fd: int) -> None:
+        """The SDK's end of pipe `fd` is closed; the last one ends this owner's duty."""
+        with self._lock:
+            self._open.discard(fd)
+            if not self._open:
+                self._unpiped.set()
+
     def abandon(self, adopted: set[int]) -> None:
         """Kill a core whose launch failed; close the pipe ends no transport adopted.
 
-        The loop side keeps the adopted ones and needs no exit report.
+        The loop closes the adopted ones and confirms each (`unpiped`).
         """
-        self._taken.set()
         for fd in (0, 1, 2):
             if fd not in adopted:
                 self.pipe(fd).close()
+                self.unpiped(fd)
         try:
             self.kill()
         except OSError:
             pass  # it ends at stdin EOF; this owner still reaps it
 
     def _run(self) -> None:
-        self._launched.wait()
+        self._published.wait()
         if self._popen is None:
             return
-        if os.name == "nt":
-            while True:
-                try:
-                    self._popen.wait(self.CHECK)
-                    break
-                except subprocess.TimeoutExpired:
-                    self._release_if_orphaned()
-        else:
-            watch = _ExitWatch(self._popen.pid)
-            try:
-                while not watch.wait(self.CHECK):
-                    self._release_if_orphaned()
-            finally:
-                watch.close()
+        self._await_exit()
         with self._lock:
             self._returncode = self._popen.wait()
             self._popen = None
@@ -662,14 +674,44 @@ class _CoreProcess:
                 self._loop.call_soon_threadsafe(self._exited_on_loop)
             except RuntimeError:
                 pass  # the loop closed; released below
-        # Until the loop takes the report, a loop closed meanwhile (even
-        # with the report queued in it) leaves the cleanup to this owner.
-        while not self._taken.wait(self.CHECK):
+        # Until the loop confirms every pipe end closed, a loop closed
+        # meanwhile (even with the report queued in it) leaves them here.
+        while not self._unpiped.wait(self.CHECK):
             if self._release_if_orphaned():
                 return
 
+    def _await_exit(self) -> None:
+        """Return once the core exited, unreaped on POSIX unless polled under the lock."""
+        assert self._popen is not None
+        delay = self.POLL[0]
+        try:
+            while True:
+                if os.name == "nt":
+                    try:
+                        self._popen.wait(self.CHECK)
+                        return
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif self._watch is not None:
+                    try:
+                        if self._watch.wait(self.CHECK):
+                            return
+                    except OSError:
+                        self._watch.close()  # a failed watch must not end the reaper
+                        self._watch = None
+                        continue
+                else:
+                    with self._lock:
+                        if self._popen.poll() is not None:
+                            return
+                    time.sleep(delay)
+                    delay = min(2 * delay, self.POLL[1])
+                self._release_if_orphaned()
+        finally:
+            if self._watch is not None:
+                self._watch.close()
+
     def _exited_on_loop(self) -> None:
-        self._taken.set()
         on_exit = self._on_exit() if self._on_exit is not None else None
         if on_exit is not None:
             on_exit()
@@ -981,7 +1023,7 @@ class CoreTransport:
                 (1, self._loop.connect_read_pipe),
                 (2, self._loop.connect_read_pipe),
             ):
-                await connect(lambda fd=fd: _CorePipe(self, fd), process.pipe(fd))
+                await connect(lambda fd=fd: _CorePipe(self, process, fd), process.pipe(fd))
         except BaseException:
             for fd in (0, 1, 2):
                 self._close_pipe(fd)

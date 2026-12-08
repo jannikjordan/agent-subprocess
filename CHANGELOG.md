@@ -11,8 +11,9 @@
   watchdog. `AGENT_SUBPROCESS_CORE_PATH` names a built core instead of
   the bundled one; an empty or relative value raises `ValueError`. A
   relative or empty `cwd` resolves against the host's working directory.
-  The core process has one owner from launch to reaping, an SDK thread
-  that reaps it whether or not the event loop still runs. After a
+  The core process has one owner from launch until it is reaped and its
+  pipes are closed, an SDK thread that reaps it whether or not the event
+  loop still runs and closes the pipes of a loop the caller closed. After a
   watchdog expiry on POSIX, cleanup stays with the core and is not
   awaited, and no operation state stays alive. On Windows the SDK kills
   the core at expiry and waits for the exit; a core the OS refuses to

@@ -58,9 +58,11 @@ workspace and the requested permission profile independently of prompt text.
   it keeps serving the core until it exits or the watchdog expires, so
   shutdown waits at most that long, and a session nobody awaited still
   publishes its terminal `finished` and result, which a later loop can
-  read. The core process has one owner from launch to reaping, a thread
-  of the SDK's own that reaps it on every platform whether or not the
-  event loop still runs, so asyncio's child watcher is never involved. A
+  read. The core process has one owner from launch until it is reaped and
+  its pipes are closed, a thread of the SDK's own that reaps it on every
+  platform whether or not the event loop still runs, so asyncio's child
+  watcher is never involved. If the caller closes the loop before the SDK
+  closed the core's pipes, that owner closes them. A
   POSIX core still running at expiry keeps running to finish its provider
   cleanup: the SDK closes its pipes and drops the operation's state, and
   the owner reaps the core later, even after the loop closed, without

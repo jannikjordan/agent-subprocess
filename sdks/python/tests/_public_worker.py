@@ -4,13 +4,15 @@ The test can always end this process, so a case task that absorbs
 cancellation fails the test instead of hanging it. The two sides talk over
 two one-way connections:
 
-- worker to test: ("core", pid) as each core is launched, so the test holds
-  it by identity from the start; then ("case", (run_id, events, result)) or
-  ("failed", traceback) once the case returned; then ("closed", None or
-  traceback) once the worker's loop shut down;
-- test to worker: one "stop", which kills every core the worker launched
-  (through the core's own process owner), cancels the case and shuts the
-  loop down.
+- worker to test: ("started", None) once it serves; ("core", pid) as each
+  core is launched, before anything can reap it; then ("case", (run_id,
+  events, result)) or ("failed", traceback) once the case returned; then
+  ("closed", None or traceback) once the worker's loop shut down;
+- test to worker: ("held", pid) once the test holds that core by identity,
+  which lets the launch go on; then one ("stop", None), which kills every
+  core the worker launched, cancels the case and shuts the loop down.
+
+Losing the test (EOF) kills the launched cores and exits the worker at once.
 
 `spec` is a dict: `core` and `fake_core` (paths), `root`, `request`
 (provider, prompt, deadline_seconds), `scenario` (with `{run_id}`
@@ -20,6 +22,7 @@ placeholders), `control` (cancel, consume) and `fault` (None,
 
 import asyncio
 import os
+import queue
 import threading
 import traceback
 from pathlib import Path
@@ -30,6 +33,8 @@ from agent_subprocess import Client, Prompt, RunRequest, Session, _core
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
 CANCEL_FILE_BOUND = 10.0
+# How long a launch waits for the test to hold its core.
+HOLD_BOUND = 10.0
 
 
 def serve(commands, reports, spec: dict) -> None:
@@ -45,26 +50,51 @@ def serve(commands, reports, spec: dict) -> None:
 async def _serve(commands, reports, spec: dict) -> None:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
-
-    def listen() -> None:
-        try:
-            commands.recv()
-        except EOFError:
-            pass  # the test went away: stop as well
-        loop.call_soon_threadsafe(stop.set)
-
-    threading.Thread(target=listen, name="public-case-commands", daemon=True).start()
+    held: queue.Queue[int] = queue.Queue()
     launched: list[_core._CoreProcess] = []
 
-    class Reported(_core._CoreProcess):
+    def kill_launched() -> None:
+        for process in launched:
+            try:
+                process.kill()
+            except OSError:
+                pass  # the test confirms the core's exit by identity
+
+    def listen() -> None:
+        while True:
+            try:
+                kind, value = commands.recv()
+            except (EOFError, OSError):
+                kill_launched()  # the test is gone: nobody can end this worker
+                os._exit(70)
+            if kind == "held":
+                held.put(value)
+            else:
+                loop.call_soon_threadsafe(stop.set)
+
+    spawn = _core._spawn_core
+
+    def held_spawn(core):
+        # Not reaped before the constructor returns, so the PID is the core's.
+        launch = spawn(core)
+        reports.send(("core", launch[0].pid))
+        try:
+            held.get(timeout=HOLD_BOUND)
+        except queue.Empty:
+            pass  # the test reports the core it could not hold
+        return launch
+
+    class Launched(_core._CoreProcess):
         def __init__(self, *args):
             super().__init__(*args)
             launched.append(self)
-            reports.send(("core", self.pid))
 
-    _core._CoreProcess = Reported
+    _core._spawn_core = held_spawn
+    _core._CoreProcess = Launched
     if spec["fault"] == "never_publish":
         Session._publish = lambda session, finished: None
+    threading.Thread(target=listen, name="public-case-commands", daemon=True).start()
+    reports.send(("started", None))
     task = asyncio.ensure_future(_case(spec))
     stopping = asyncio.ensure_future(stop.wait())
     await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)
@@ -74,11 +104,7 @@ async def _serve(commands, reports, spec: dict) -> None:
         except BaseException:
             reports.send(("failed", traceback.format_exc()))
     await stopping
-    for process in launched:
-        try:
-            process.kill()
-        except OSError:
-            pass  # the test confirms the core's exit by identity
+    kill_launched()
     # A context exit awaits again after the first cancel, so cancel until
     # the task ends; one that absorbs every cancel is killed by the test.
     while not task.done():
