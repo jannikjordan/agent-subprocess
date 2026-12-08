@@ -38,7 +38,7 @@ emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Read
       'usage': {'output_tokens': 2, 'internal': 42}})
 """
 
-CLI_VERSIONS = {"codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)"}
+CLI_VERSIONS = {"codex": "codex-cli 0.174.0", "claude": "2.1.339 (Claude Code)"}
 WORKSPACE_POLICY = "agent_subprocess._providers._WORKSPACE_READ_SUPPORTED"
 PROCESS_FIXTURE = Path(__file__).with_name("_process_fixture.py").resolve()
 CODEX_ACCOUNT = {

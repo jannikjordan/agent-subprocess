@@ -596,18 +596,18 @@ mod tests {
 
     #[test]
     fn version_output_follows_the_pins() {
-        assert!(version_output_matches(Provider::Codex, "codex-cli 0.171.0"));
+        assert!(version_output_matches(Provider::Codex, "codex-cli 0.174.0"));
         assert!(version_output_matches(
             Provider::Codex,
             "codex-cli 0.170.0-alpha.1"
         ));
-        assert!(!version_output_matches(Provider::Codex, "codex-cli 0.171"));
+        assert!(!version_output_matches(Provider::Codex, "codex-cli 0.174"));
         assert!(version_output_matches(
             Provider::Claude,
-            "2.1.330 (Claude Code)"
+            "2.1.339 (Claude Code)"
         ));
-        assert!(!version_output_matches(Provider::Claude, "2.1.330"));
-        assert!(!version_output_matches(Provider::Claude, "2.1.330 (Other)"));
+        assert!(!version_output_matches(Provider::Claude, "2.1.339"));
+        assert!(!version_output_matches(Provider::Claude, "2.1.339 (Other)"));
     }
 
     #[test]

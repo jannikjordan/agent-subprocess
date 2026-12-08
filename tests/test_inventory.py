@@ -6,8 +6,8 @@ from pathlib import Path
 
 from agent_subprocess import Client, ProviderInfo, RateLimitWindow
 
-CODEX_VERSION = "codex-cli 0.171.0"
-CLAUDE_VERSION = "2.1.330 (Claude Code)"
+CODEX_VERSION = "codex-cli 0.174.0"
+CLAUDE_VERSION = "2.1.339 (Claude Code)"
 CODEX_PAID = {
     "account": {
         "type": "chatgpt",

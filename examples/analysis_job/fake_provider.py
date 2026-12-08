@@ -91,7 +91,7 @@ def main() -> int:
     if provider not in {"codex", "claude"}:
         return 2
     if "--version" in sys.argv:
-        print("codex-cli 0.171.0" if provider == "codex" else "2.1.330 (Claude Code)")
+        print("codex-cli 0.174.0" if provider == "codex" else "2.1.339 (Claude Code)")
         return 0
     if account_status(provider):
         return 0

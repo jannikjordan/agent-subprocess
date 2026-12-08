@@ -18,6 +18,13 @@
   subscription checks and process cleanup. No SDK uses it yet. Its tests
   run the conformance cases and fault tests on Linux, macOS and Windows.
   The fake CLI can run `before` steps in account probes.
+- Add a conformance case for Claude Code `keep_alive` stream-json lines.
+
+### Changed
+
+- Require Codex CLI `0.174.0` and Claude Code `2.1.339` in the Python
+  package and the core. Both were verified live on macOS with the same
+  results from both implementations; the adapters need no flag changes.
 
 ### Fixed
 

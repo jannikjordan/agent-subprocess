@@ -117,7 +117,7 @@ supported on this host. Each failure is a `finished` result, never a
 protocol error.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0","cli_versions":{"codex":"codex-cli 0.171.0","claude":"2.1.330 (Claude Code)"}}
+{"type":"hello","protocol":1,"core_version":"0.4.0","cli_versions":{"codex":"codex-cli 0.174.0","claude":"2.1.339 (Claude Code)"}}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -141,7 +141,7 @@ An inventory has no events. `finished.providers` always holds two entries,
 
 ```jsonl
 {"type":"list_providers","include_usage":true,"deadline_seconds":15,"executables":{"codex":["/opt/tools/codex"]}}
-{"type":"finished","providers":[{"provider":"codex","executable":"/opt/tools/codex","version":"codex-cli 0.171.0","compatible":true,"auth_status":"signed_in","plan":"plus","limits":[{"kind":"session","used_percent":0.0,"resets_at":"2026-11-07T02:40:00+00:00","window_minutes":300}],"usage_status":"available","error":null},{"provider":"claude","executable":null,"version":null,"compatible":false,"auth_status":"unknown","plan":null,"limits":[],"usage_status":"unavailable","error":{"code":"cli_missing","message":"Install the requested official provider CLI."}}]}
+{"type":"finished","providers":[{"provider":"codex","executable":"/opt/tools/codex","version":"codex-cli 0.174.0","compatible":true,"auth_status":"signed_in","plan":"plus","limits":[{"kind":"session","used_percent":0.0,"resets_at":"2026-11-07T02:40:00+00:00","window_minutes":300}],"usage_status":"available","error":null},{"provider":"claude","executable":null,"version":null,"compatible":false,"auth_status":"unknown","plan":null,"limits":[],"usage_status":"unavailable","error":{"code":"cli_missing","message":"Install the requested official provider CLI."}}]}
 ```
 
 ### Executable overrides

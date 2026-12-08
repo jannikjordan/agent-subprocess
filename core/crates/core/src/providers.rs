@@ -34,8 +34,8 @@ impl Provider {
     /// The exact `--version` output the core accepts.
     pub fn cli_version(self) -> &'static str {
         match self {
-            Self::Codex => "codex-cli 0.171.0",
-            Self::Claude => "2.1.330 (Claude Code)",
+            Self::Codex => "codex-cli 0.174.0",
+            Self::Claude => "2.1.339 (Claude Code)",
         }
     }
 }

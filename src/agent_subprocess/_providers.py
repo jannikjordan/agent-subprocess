@@ -28,8 +28,8 @@ _WINDOWS_ENV_KEYS = {
 }
 _WORKSPACE_READ_SUPPORTED = sys.platform == "darwin"
 CLI_VERSIONS = {
-    "codex": b"codex-cli 0.171.0",
-    "claude": b"2.1.330 (Claude Code)",
+    "codex": b"codex-cli 0.174.0",
+    "claude": b"2.1.339 (Claude Code)",
 }
 _CLAUDE_READ_TOOLS = ("Read", "Glob", "Grep")
 

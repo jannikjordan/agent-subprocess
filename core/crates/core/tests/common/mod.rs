@@ -405,8 +405,8 @@ impl Core {
         match self.next_line(Duration::from_secs(10)) {
             Some(Line::Frame(frame)) if frame["type"] == "hello" => {
                 assert_eq!(frame["protocol"], 1);
-                assert_eq!(frame["cli_versions"]["codex"], "codex-cli 0.171.0");
-                assert_eq!(frame["cli_versions"]["claude"], "2.1.330 (Claude Code)");
+                assert_eq!(frame["cli_versions"]["codex"], "codex-cli 0.174.0");
+                assert_eq!(frame["cli_versions"]["claude"], "2.1.339 (Claude Code)");
                 frame
             }
             other => panic!("expected hello, got {other:?}"),

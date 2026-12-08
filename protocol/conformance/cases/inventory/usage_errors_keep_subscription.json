@@ -8,7 +8,7 @@
   },
   "fake": {
     "codex": {
-      "version": "codex-cli 0.171.0",
+      "version": "codex-cli 0.174.0",
       "account": {
         "result": {
           "account": {
@@ -24,7 +24,7 @@
       }
     },
     "claude": {
-      "version": "2.1.330 (Claude Code)",
+      "version": "2.1.339 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,
@@ -44,7 +44,7 @@
       {
         "provider": "codex",
         "executable": "fake",
-        "version": "codex-cli 0.171.0",
+        "version": "codex-cli 0.174.0",
         "compatible": true,
         "auth_status": "signed_in",
         "plan": "prolite",
@@ -55,7 +55,7 @@
       {
         "provider": "claude",
         "executable": "fake",
-        "version": "2.1.330 (Claude Code)",
+        "version": "2.1.339 (Claude Code)",
         "compatible": true,
         "auth_status": "signed_in",
         "plan": "max",

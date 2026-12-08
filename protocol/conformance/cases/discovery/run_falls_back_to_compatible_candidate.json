@@ -32,7 +32,7 @@
         },
         {
           "scenario": {
-            "version": "codex-cli 0.171.0",
+            "version": "codex-cli 0.174.0",
             "account": {
               "result": {
                 "account": {

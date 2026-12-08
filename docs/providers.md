@@ -1,13 +1,14 @@
 # Provider compatibility
 
 The adapters use the official binaries installed on the worker. The table
-records live smoke tests through the Python API on macOS 27.2 on 2026-11-23.
-Both CLIs used their existing signed-in accounts and synthetic inputs.
+records live smoke tests through the Python API and the Rust core on
+macOS 27.2 on 2026-12-08. Both CLIs used their existing signed-in accounts
+and synthetic inputs.
 
 | Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
-| Codex | `0.171.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
-| Claude Code | `2.1.330` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
+| Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
+| Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
 
 Both permission profiles require the exact CLI versions in the table.
 The wrapper checks the version before sending the prompt so a CLI update
@@ -16,6 +17,14 @@ on macOS. The `prompt_only` process runner also targets Windows and Linux.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
 task file. Local inference was exercised on macOS. Separate fixture runs
 check the OS-specific startup, pipes and process cleanup.
+
+For each provider and for both the Python API and the core, the live check
+covered the provider inventory with usage, a `prompt_only` answer, a
+`workspace_read` run that returned a workspace marker and left no written
+file, cancellation after the first activity and a short deadline. Both
+implementations returned the same status, error code, answer text and
+`actual_model` in every case. A workspace with project `.codex`
+configuration was refused with `permission_denied` before launch.
 
 ## Codex
 
@@ -31,6 +40,11 @@ check the OS-specific startup, pipes and process cleanup.
   read the approved workspace and Codex's `:minimal` runtime system paths.
   The native sandbox probe allowed the workspace read and denied writes, a
   read outside the workspace, a symlink escape and a loopback connection.
+  On 0.174.0 a live run that executed a shell write in the workspace left
+  no file behind.
+- Since 0.172.0, `exec` follows the configured approval policy and declines
+  interactive approval requests. The adapter sets `approval_policy='never'`
+  explicitly, so the behavior does not depend on that default.
 - `exec --json` emits structured work events and completed messages. To
   support live answer deltas or richer turn controls, evaluate Codex App
   Server over stdio as a separate transport behind the same adapter contract.
@@ -52,6 +66,8 @@ check the OS-specific startup, pipes and process cleanup.
   fixture read returned only the approved workspace marker and a fixture
   project hook did not run. The live CLI reported `claude-haiku-5-5` for the
   `haiku` alias.
+- From 2.1.333, stream-json output can contain `keep_alive` lines. Both
+  decoders ignore them like other event types they do not use.
 - Leave login with the official binary. For hosted use, check the intended
   authentication and deployment model against Anthropic's terms.
 
@@ -278,7 +294,7 @@ for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
 can run the library in a dedicated worker process.
 
-[Codex release binaries](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+[Codex release binaries](https://github.com/openai/codex/releases/tag/rust-v0.174.0)
 [Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)
 [Python subprocess support](https://docs.python.org/3/library/asyncio-subprocess.html)
 

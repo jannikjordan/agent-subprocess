@@ -103,10 +103,10 @@ fn lines(output: &Output) -> Vec<Value> {
 
 #[test]
 fn version_probe_prints_the_configured_line() {
-    let scenario = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
+    let scenario = Scenario::new(json!({ "version": "codex-cli 0.174.0" }));
     let output = scenario.invoke(&["--version"], "");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"codex-cli 0.171.0\n");
+    assert_eq!(output.stdout, b"codex-cli 0.174.0\n");
     let observed = scenario.observations();
     assert_eq!(observed[0]["kind"], "version");
     assert_eq!(observed[0]["argv"], json!(["--version"]));
@@ -233,7 +233,7 @@ fn claude_probes_answer_auth_status_and_usage() {
 #[test]
 fn only_declared_environment_is_recorded() {
     let scenario = Scenario::new(json!({
-        "version": "codex-cli 0.171.0",
+        "version": "codex-cli 0.174.0",
         "record_env": ["FAKE_FIXTURE_VAR", "FAKE_UNSET_VAR"],
     }));
     scenario.invoke(&["--version"], "");
@@ -241,7 +241,7 @@ fn only_declared_environment_is_recorded() {
         scenario.observations()[0]["env"],
         json!({ "FAKE_FIXTURE_VAR": "fixture", "FAKE_UNSET_VAR": null })
     );
-    let unrecorded = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
+    let unrecorded = Scenario::new(json!({ "version": "codex-cli 0.174.0" }));
     unrecorded.invoke(&["--version"], "");
     assert_eq!(unrecorded.observations()[0]["env"], json!({}));
 }
@@ -253,10 +253,10 @@ fn sidecar_scenario_takes_every_argument_as_provider_argument() {
     fs::copy(FAKE, &binary).unwrap();
     let mut sidecar = binary.file_name().unwrap().to_os_string();
     sidecar.push(".scenario.json");
-    let scenario = json!({ "version": "2.1.330 (Claude Code)" });
+    let scenario = json!({ "version": "2.1.339 (Claude Code)" });
     fs::write(binary.with_file_name(sidecar), scenario.to_string()).unwrap();
     let output = invoke(&binary, &["--version"], &directory, "");
-    assert_eq!(output.stdout, b"2.1.330 (Claude Code)\n");
+    assert_eq!(output.stdout, b"2.1.339 (Claude Code)\n");
     let observed = fs::read_to_string(directory.join("observations.jsonl")).unwrap();
     let observed: Value = serde_json::from_str(observed.trim()).unwrap();
     assert_eq!(observed["argv"], json!(["--version"]));

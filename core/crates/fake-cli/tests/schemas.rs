@@ -169,7 +169,7 @@ fn invalid_frames_are_rejected() {
     });
     let invalid = [
         json!({ "type": "hello", "protocol": 2, "core_version": "0.4.0",
-                "cli_versions": { "codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)" } }),
+                "cli_versions": { "codex": "codex-cli 0.174.0", "claude": "2.1.339 (Claude Code)" } }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "finished" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 0, "kind": "started" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "answer_delta" }),

@@ -11,7 +11,7 @@
   },
   "fake": {
     "claude": {
-      "version": "2.1.330 (Claude Code)",
+      "version": "2.1.339 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,

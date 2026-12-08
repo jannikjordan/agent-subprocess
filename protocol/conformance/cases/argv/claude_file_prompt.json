@@ -17,7 +17,7 @@
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
         "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
       ],
-      "version": "2.1.330 (Claude Code)",
+      "version": "2.1.339 (Claude Code)",
       "account": {
         "result": {
           "loggedIn": true,

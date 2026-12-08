@@ -21,7 +21,7 @@ fn account() -> Value {
 }
 
 fn codex(steps: Value) -> Value {
-    json!({ "version": "codex-cli 0.171.0", "account": account(), "run": { "steps": steps } })
+    json!({ "version": "codex-cli 0.174.0", "account": account(), "run": { "steps": steps } })
 }
 
 fn claude_account() -> Value {
@@ -507,7 +507,7 @@ fn a_probe_grandchild_holding_the_pipes_does_not_block_a_concurrent_probe() {
         ] } },
         { "wait_for_file": "grandchild.started" }
     ]);
-    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let claude = json!({ "version": "2.1.339 (Claude Code)", "account": claude_account() });
     let mut core = harness.launch(&[], None);
     let started = Instant::now();
     core.send(&json!({
@@ -772,7 +772,7 @@ fn an_invalid_frame_while_orphans_settle_fails_the_run() {
 fn an_invalid_frame_while_orphans_settle_fails_the_inventory() {
     let harness = Harness::new("invalid-settle-inventory");
     let (hold, marker) = settle_hold(&harness);
-    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let claude = json!({ "version": "2.1.339 (Claude Code)", "account": claude_account() });
     let mut core = harness.launch(&[(hooks::SETTLE_HOLD, &hold)], None);
     core.send(&json!({
         "type": "list_providers",
@@ -855,7 +855,7 @@ fn an_inventory_kills_a_probe_helper_when_the_last_probe_never_ran() {
         ] } },
         { "wait_for_file": "helper.started" }
     ]);
-    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let claude = json!({ "version": "2.1.339 (Claude Code)", "account": claude_account() });
     let mut core = harness.launch(&[(hooks::GATE_DELAY, "version:60000:claude")], None);
     let started = Instant::now();
     core.send(&json!({
