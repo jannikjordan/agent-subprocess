@@ -1,0 +1,440 @@
+//! A minimal SDK for tests: starts the built core, checks `hello`, sends one
+//! operation and reads frames, validating each against the protocol schema.
+
+#![allow(dead_code)]
+
+use jsonschema::{Registry, Validator};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub use agent_subprocess_core::hooks;
+
+const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
+/// Largest core frame, newline included.
+const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
+/// Discovery roots besides PATH. Every process test points them into its own
+/// directory so an installed CLI is never a candidate.
+pub const DISCOVERY_ROOTS: [&str; 9] = [
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMFILES",
+    "PROGRAMW6432",
+    "NPM_CONFIG_PREFIX",
+    "HOMEBREW_PREFIX",
+    "CODEX_INSTALL_DIR",
+];
+
+pub fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+pub fn core_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_agent-subprocess-core"))
+}
+
+/// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.
+pub fn fake_cli() -> &'static Path {
+    static FAKE: OnceLock<PathBuf> = OnceLock::new();
+    FAKE.get_or_init(|| {
+        if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
+            return canonical(Path::new(&path));
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
+            .args([
+                "build",
+                "--quiet",
+                "--package",
+                "fake-cli",
+                "--message-format",
+                "json",
+            ])
+            .current_dir(repository().join("core"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for fake-cli");
+        assert!(output.status.success(), "building fake-cli failed");
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let Ok(message) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == "fake-cli"
+                && let Some(executable) = message["executable"].as_str()
+            {
+                return canonical(Path::new(executable));
+            }
+        }
+        panic!("cargo did not report the fake-cli executable");
+    })
+}
+
+/// Resolve links and drop the Windows verbatim prefix, as the core does.
+pub fn canonical(path: &Path) -> PathBuf {
+    agent_subprocess_core::platform::resolve(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// A fresh private directory, removed on drop.
+pub struct TempDir {
+    pub path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "core-test-{label}-{}-{serial}-{nanos:x}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).expect("create test directory");
+        Self {
+            path: canonical(&path),
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // A leaked fake may still hold a file; retry briefly on Windows.
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.path).is_ok() || !self.path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// The validator for any single protocol frame.
+pub fn message_validator() -> &'static Validator {
+    static VALIDATOR: OnceLock<Validator> = OnceLock::new();
+    VALIDATOR.get_or_init(|| {
+        let directory = repository().join("protocol/schema");
+        let mut registry = Registry::new();
+        for entry in fs::read_dir(&directory).expect("schema directory") {
+            let path = entry.expect("entry").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            registry = registry
+                .add(format!("{SCHEMA_BASE}{name}"), read_json(&path))
+                .expect("schema URI");
+        }
+        let registry = registry.prepare().expect("schemas resolve");
+        jsonschema::options()
+            .with_registry(&registry)
+            .should_validate_formats(true)
+            .build(&read_json(&directory.join("message.schema.json")))
+            .expect("message schema")
+    })
+}
+
+/// One line the core wrote, or the end of its stdout.
+#[derive(Debug)]
+pub enum Line {
+    Frame(Value),
+    /// An oversized, unterminated, non-JSON or schema-invalid frame.
+    Invalid(String),
+    Eof,
+}
+
+/// Lets a test stall the core's stdout reader.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    pub fn closed() -> Self {
+        Self(Arc::new((Mutex::new(true), Condvar::new())))
+    }
+
+    pub fn open(&self) {
+        *self.0.0.lock().unwrap() = false;
+        self.0.1.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut closed = self.0.0.lock().unwrap();
+        while *closed {
+            closed = self.0.1.wait(closed).unwrap();
+        }
+    }
+}
+
+/// A running core with its stdin, a frame channel and captured stderr.
+pub struct Core {
+    pub child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<Line>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+/// How to start a core.
+#[derive(Default)]
+pub struct Launch {
+    pub env: Vec<(String, String)>,
+    /// Hold stdout reads after `hello` until the gate opens.
+    pub gate: Option<Gate>,
+}
+
+impl Core {
+    pub fn start(launch: Launch) -> Self {
+        let mut command = Command::new(core_binary());
+        command
+            .envs(launch.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("start the core");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(size) = stderr_pipe.read(&mut chunk) {
+                if size == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&chunk[..size]);
+            }
+        });
+        let (sender, lines) = channel();
+        let gate = launch.gate;
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut first = true;
+            loop {
+                if !first && let Some(gate) = &gate {
+                    gate.pass();
+                }
+                first = false;
+                let mut line = Vec::new();
+                let read = (&mut reader)
+                    .take(MAX_CORE_FRAME as u64)
+                    .read_until(b'\n', &mut line);
+                let item = match read {
+                    Ok(0) | Err(_) => Line::Eof,
+                    Ok(_) if line.last() != Some(&b'\n') => {
+                        Line::Invalid("oversized or unterminated frame".to_owned())
+                    }
+                    Ok(_) => match serde_json::from_slice::<Value>(&line) {
+                        Ok(value) => {
+                            let problems: Vec<String> = message_validator()
+                                .iter_errors(&value)
+                                .map(|error| format!("{error} at {}", error.instance_path()))
+                                .collect();
+                            if problems.is_empty() {
+                                Line::Frame(value)
+                            } else {
+                                Line::Invalid(format!("{value}: {}", problems.join("; ")))
+                            }
+                        }
+                        Err(error) => Line::Invalid(format!("not JSON: {error}")),
+                    },
+                };
+                let end = matches!(item, Line::Eof);
+                if sender.send(item).is_err() || end {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            stderr,
+        }
+    }
+
+    /// The next line, or `None` when `limit` passes first.
+    pub fn next_line(&self, limit: Duration) -> Option<Line> {
+        match self.lines.recv_timeout(limit) {
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Line::Eof),
+        }
+    }
+
+    /// Read and check `hello`.
+    pub fn hello(&self) -> Value {
+        match self.next_line(Duration::from_secs(10)) {
+            Some(Line::Frame(frame)) if frame["type"] == "hello" => {
+                assert_eq!(frame["protocol"], 1);
+                assert_eq!(frame["cli_versions"]["codex"], "codex-cli 0.171.0");
+                assert_eq!(frame["cli_versions"]["claude"], "2.1.330 (Claude Code)");
+                frame
+            }
+            other => panic!("expected hello, got {other:?}"),
+        }
+    }
+
+    pub fn send_raw(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin.write_all(data)?;
+        stdin.flush()
+    }
+
+    pub fn send(&mut self, frame: &Value) {
+        let mut line = frame.to_string().into_bytes();
+        line.push(b'\n');
+        // The core may already have exited after a frame error.
+        let _ = self.send_raw(&line);
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+
+    /// Wait for the core to exit, at most `limit`.
+    pub fn wait_exit(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let end = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll the core") {
+                return Some(status);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop reading stdout: drop the receiving side so the reader thread
+    /// ends and the read handle closes.
+    pub fn abandon_stdout(&mut self) {
+        let (_, empty) = channel();
+        self.lines = empty;
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The environment that confines a core's discovery to `root`.
+pub fn confined_env(
+    root: &Path,
+    path: Option<String>,
+    host_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let elsewhere = root.join("elsewhere").to_string_lossy().into_owned();
+    let mut env: Vec<(String, String)> = DISCOVERY_ROOTS
+        .iter()
+        .map(|key| ((*key).to_owned(), elsewhere.clone()))
+        .collect();
+    env.push(("PATH".to_owned(), path.unwrap_or_else(|| elsewhere.clone())));
+    env.extend(host_env.iter().cloned());
+    env.push((hooks::SYSTEM_BIN_DIRS.to_owned(), String::new()));
+    env.push((
+        hooks::APPLICATIONS.to_owned(),
+        root.join("Applications").to_string_lossy().into_owned(),
+    ));
+    env.push((
+        hooks::CONFINE.to_owned(),
+        root.to_string_lossy().into_owned(),
+    ));
+    env
+}
+
+/// Write a fake CLI scenario whose observations land at `observe`, relative to it.
+pub fn write_scenario(path: &Path, scenario: &Value, observe: &str) {
+    let mut scenario = scenario.clone();
+    scenario["observe"] = json!(observe);
+    fs::write(path, scenario.to_string()).expect("write scenario");
+}
+
+/// The executable override that runs the fake with `scenario`.
+pub fn fake_override(root: &Path, provider: &str, scenario: &Value) -> Vec<String> {
+    let path = root.join(format!("{provider}.scenario.json"));
+    write_scenario(&path, scenario, &format!("{provider}.observations.jsonl"));
+    vec![
+        fake_cli().to_string_lossy().into_owned(),
+        path.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Read a fake's observation file; a failed fake assertion is an error.
+pub fn observations(path: &Path) -> Result<Vec<Value>, String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(|error| format!("{line}: {error}")))
+        .collect::<Result<_, _>>()?;
+    for entry in &entries {
+        if let Some(failure) = entry.get("assertion_failed") {
+            return Err(format!(
+                "fake {} {}: {failure}",
+                path.display(),
+                entry["kind"]
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// True when some process still holds the lock file at `path`.
+pub fn lock_held(path: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Wait until `condition` holds, at most `limit`.
+pub fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A random-enough run ID for tests.
+pub fn run_id() -> String {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "run-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+pub type Env = HashMap<String, String>;

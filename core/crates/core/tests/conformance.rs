@@ -1,0 +1,763 @@
+//! Run every conformance case in protocol/conformance against the built core.
+//!
+//! The harness acts as a minimal SDK: it starts the core, checks `hello`,
+//! sends the case's operation and turns frames into public events the way
+//! docs/protocol.md describes, including the SDK's 128-event queue for cases
+//! that read only after the result. Discovery cases call the core's
+//! discovery function directly with a simulated host.
+
+mod common;
+
+use agent_subprocess_core::discovery::{self, Host};
+use agent_subprocess_core::platform::Platform;
+use agent_subprocess_core::providers::Provider;
+use common::{
+    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, lock_held, observations,
+    repository, run_id, write_scenario,
+};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const PROVIDERS: [&str; 2] = ["codex", "claude"];
+const DEFAULT_RUN_DEADLINE: f64 = 10.0;
+const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
+const SDK_QUEUE: usize = 128;
+/// Time a case may take beyond its own deadline before the harness gives up.
+const SLACK: Duration = Duration::from_secs(30);
+
+type Outcome = Result<(), String>;
+
+macro_rules! ensure {
+    ($condition:expr, $($message:tt)+) => {
+        if !$condition {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+fn ensure_eq(actual: &Value, expected: &Value, context: &str) -> Outcome {
+    ensure!(
+        values_equal(actual, expected),
+        "{context}: got {actual}, expected {expected}"
+    );
+    Ok(())
+}
+
+/// JSON equality that treats 0 and 0.0 as the same number.
+fn values_equal(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| values_equal(x, y)))
+        }
+        _ => actual == expected,
+    }
+}
+
+fn host_allows(tag: &str) -> bool {
+    match tag {
+        "posix_only" => cfg!(unix),
+        "windows_only" => cfg!(windows),
+        "macos_only" => cfg!(target_os = "macos"),
+        "linux_only" => cfg!(target_os = "linux"),
+        "non_macos" => !cfg!(target_os = "macos"),
+        other => panic!("unknown tag {other}"),
+    }
+}
+
+fn load_cases() -> Vec<(String, Value)> {
+    let root = repository().join("protocol/conformance/cases");
+    let mut cases = Vec::new();
+    for area in fs::read_dir(&root).expect("cases") {
+        let area = area.expect("area").path();
+        for entry in fs::read_dir(&area).expect("area directory") {
+            let path = entry.expect("case").path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                let name = format!(
+                    "{}/{}",
+                    area.file_name().unwrap().to_string_lossy(),
+                    path.file_stem().unwrap().to_string_lossy()
+                );
+                let text = fs::read_to_string(&path).expect("case file");
+                cases.push((name, serde_json::from_str(&text).expect("case JSON")));
+            }
+        }
+    }
+    cases.sort_by(|a, b| a.0.cmp(&b.0));
+    cases
+}
+
+/// The public view of one event, as the SDK would expose it.
+#[derive(Clone, Debug)]
+struct Event {
+    kind: String,
+    text: Value,
+    activity: Value,
+}
+
+impl Event {
+    fn view(&self, sequence: usize) -> Value {
+        json!({ "sequence": sequence, "kind": self.kind, "text": self.text, "activity": self.activity })
+    }
+}
+
+struct Case<'a> {
+    case: &'a Value,
+    root: TempDir,
+}
+
+impl Case<'_> {
+    fn setup(&self) -> &Value {
+        &self.case["setup"]
+    }
+
+    fn expect(&self) -> &Value {
+        &self.case["expect"]
+    }
+
+    /// The provider left to discovery, if any.
+    fn discovered(&self) -> Option<&str> {
+        self.setup()["path_executables"]["provider"].as_str()
+    }
+
+    /// Overrides for every provider not left to discovery.
+    fn executables(&self) -> Map<String, Value> {
+        let mut executables = Map::new();
+        for provider in PROVIDERS {
+            if Some(provider) == self.discovered() {
+                continue;
+            }
+            let argv = match self.case["fake"].get(provider) {
+                Some(scenario) => fake_override(&self.root.path, provider, scenario),
+                None => vec![
+                    self.root
+                        .path
+                        .join("absent.exe")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+            };
+            executables.insert(provider.to_owned(), json!(argv));
+        }
+        executables
+    }
+
+    /// Lay out the PATH directories of `path_executables` and return PATH.
+    fn path_directories(&self) -> Option<String> {
+        let spec = self.setup().get("path_executables")?;
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let name = format!("{}{suffix}", spec["provider"].as_str().unwrap());
+        let mut directories = Vec::new();
+        for (index, entry) in spec["entries"].as_array().unwrap().iter().enumerate() {
+            let directory = self.root.path.join(format!("path-{index}"));
+            fs::create_dir(&directory).unwrap();
+            let binary = directory.join(&name);
+            if entry.get("unusable").is_some() {
+                fs::write(&binary, b"not an executable\n").unwrap();
+                make_executable(&binary);
+            } else {
+                fs::copy(fake_cli(), &binary).unwrap();
+                let sidecar = directory.join(format!("{name}.scenario.json"));
+                write_scenario(&sidecar, &entry["scenario"], "observations.jsonl");
+            }
+            directories.push(directory);
+        }
+        Some(
+            std::env::join_paths(directories)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn core_env(&self) -> Vec<(String, String)> {
+        let host_env: Vec<(String, String)> = self.setup()["host_env"]
+            .as_object()
+            .map(|env| {
+                env.iter()
+                    .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        confined_env(&self.root.path, self.path_directories(), &host_env)
+    }
+
+    fn start_core(&self) -> Core {
+        let core = Core::start(Launch {
+            env: self.core_env(),
+            gate: None,
+        });
+        core.hello();
+        core
+    }
+
+    /// Check the core's exit and that discovery stayed inside the case.
+    fn finish_core(&self, core: &mut Core) -> Outcome {
+        let status = core
+            .wait_exit(Duration::from_secs(10))
+            .ok_or("the core did not exit after finished")?;
+        ensure!(status.success(), "the core exited with {status}");
+        let stderr = core.stderr_text();
+        ensure!(
+            !stderr.contains(common::hooks::ESCAPE_MARKER),
+            "discovery considered a candidate outside the case"
+        );
+        Ok(())
+    }
+
+    fn released(&self) -> Outcome {
+        for lock in self.expect()["released_locks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let path = self.root.path.join(lock.as_str().unwrap());
+            ensure!(path.exists(), "{} was never created", path.display());
+            ensure!(
+                !lock_held(&path),
+                "a provider process still held {} at the terminal result",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn prompt(&self) -> Result<String, String> {
+        let spec = &self.case["request"]["prompt"];
+        if let Some(text) = spec.get("file").and_then(Value::as_str) {
+            // The SDK reads prompt files; the core never opens them.
+            let path = self.root.path.join("task.md");
+            fs::write(&path, text.as_bytes()).unwrap();
+            let data = fs::read(&path).unwrap();
+            return String::from_utf8(data).map_err(|_| "prompt file is not UTF-8".to_owned());
+        }
+        Ok(spec["text"].as_str().unwrap().to_owned())
+    }
+
+    fn run(&self) -> Outcome {
+        let workspace = self.root.path.join("workspace.with spaces");
+        if self.setup()["workspace"].as_str().unwrap_or("present") == "present" {
+            fs::create_dir(&workspace).unwrap();
+        }
+        if self.setup()["codex_config_in_parent"] == true {
+            fs::create_dir(self.root.path.join(".codex")).unwrap();
+        }
+        let request = &self.case["request"];
+        let provider = request["provider"].as_str().unwrap();
+        let run_id = run_id();
+        let mut frame = json!({
+            "type": "run",
+            "run_id": run_id,
+            "provider": provider,
+            "cwd": workspace.to_string_lossy(),
+            "prompt": self.prompt()?,
+            "model": request.get("model"),
+            "effort": request.get("effort"),
+            "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
+        });
+        let mut executables = self.executables();
+        if let Some(executable) = executables.remove(provider) {
+            frame["executable"] = executable;
+        }
+        let deadline = frame["deadline_seconds"].as_f64().unwrap_or(0.0).max(0.0);
+        let mut core = self.start_core();
+        core.send(&frame);
+        let control = &self.case["control"];
+        let after_result = control["consume"] == "after_result";
+        let cancel_after = control["cancel_after_events"]
+            .as_u64()
+            .or(control["leave_after_events"].as_u64());
+        let limit = Duration::from_secs_f64(deadline) + SLACK;
+        let mut events: Vec<Event> = Vec::new();
+        let mut sdk_overflow = false;
+        let mut core_sequence = 0;
+        let result = loop {
+            let frame = match core.next_line(limit) {
+                Some(Line::Frame(frame)) => frame,
+                Some(other) => return Err(format!("core stdout ended early: {other:?}")),
+                None => return Err("no finished frame within the case budget".to_owned()),
+            };
+            match frame["type"].as_str() {
+                Some("event") => {
+                    core_sequence += 1;
+                    ensure!(
+                        frame["sequence"] == core_sequence,
+                        "core sequence {} after {}",
+                        frame["sequence"],
+                        core_sequence - 1
+                    );
+                    ensure!(frame["run_id"] == run_id.as_str(), "event run id");
+                    ensure!(frame["provider"] == provider, "event provider");
+                    if after_result && events.len() >= SDK_QUEUE {
+                        sdk_overflow = true;
+                        continue;
+                    }
+                    events.push(Event {
+                        kind: frame["kind"].as_str().unwrap().to_owned(),
+                        text: frame["text"].clone(),
+                        activity: frame["activity"].clone(),
+                    });
+                    if Some(events.len() as u64) == cancel_after {
+                        core.send(&json!({ "type": "cancel" }));
+                    }
+                }
+                Some("finished") => {
+                    // Released locks are checked once, when the result arrives.
+                    self.released()?;
+                    if sdk_overflow || frame["truncated"] == true {
+                        events.push(Event {
+                            kind: "activity".to_owned(),
+                            text: Value::Null,
+                            activity: json!("stream_truncated"),
+                        });
+                    }
+                    events.push(Event {
+                        kind: "finished".to_owned(),
+                        text: Value::Null,
+                        activity: Value::Null,
+                    });
+                    break frame;
+                }
+                other => return Err(format!("unexpected frame type {other:?}")),
+            }
+        };
+        let result = &result["result"];
+        ensure!(result["provider"] == provider, "result provider");
+        ensure!(result["run_id"] == run_id.as_str(), "result run id");
+        if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
+            return Err(format!("frame after finished: {extra}"));
+        }
+        self.finish_core(&mut core)?;
+        self.observed(&workspace)?;
+        let views: Vec<Value> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| event.view(index + 1))
+            .collect();
+        self.check_events(&views)?;
+        self.check_result(result)?;
+        self.check_redacted(&json!([views, result]), &core.stderr_text())
+    }
+
+    fn check_events(&self, views: &[Value]) -> Outcome {
+        let expected = &self.expect()["events"];
+        let kinds: Vec<&str> = views
+            .iter()
+            .map(|view| view["kind"].as_str().unwrap())
+            .collect();
+        if let Some(expected_kinds) = expected.get("kinds") {
+            ensure_eq(&json!(kinds), expected_kinds, "event kinds")?;
+        }
+        let head = expected["head"].as_array().cloned().unwrap_or_default();
+        let tail = expected["tail"].as_array().cloned().unwrap_or_default();
+        ensure!(
+            views.len() >= head.len() && views.len() >= tail.len(),
+            "too few events: {kinds:?}"
+        );
+        let tail_views = &views[views.len() - tail.len()..];
+        for (matches, selected) in [(&head, &views[..head.len()]), (&tail, tail_views)] {
+            for (expected, view) in matches.iter().zip(selected) {
+                for (key, value) in expected.as_object().unwrap() {
+                    ensure_eq(&view[key], value, &format!("event {key} in {kinds:?}"))?;
+                }
+            }
+        }
+        if let Some(texts) = expected.get("texts") {
+            let actual: Vec<&Value> = views
+                .iter()
+                .map(|view| &view["text"])
+                .filter(|text| !text.is_null())
+                .collect();
+            ensure_eq(&json!(actual), texts, "event texts")?;
+        }
+        for kind in expected["contains_kinds"].as_array().into_iter().flatten() {
+            ensure!(
+                kinds.contains(&kind.as_str().unwrap()),
+                "missing {kind} in {kinds:?}"
+            );
+        }
+        let min = expected["min_count"].as_u64().unwrap_or(1) as usize;
+        let max = expected["max_count"]
+            .as_u64()
+            .map_or(usize::MAX, |max| max as usize);
+        ensure!(
+            (min..=max).contains(&views.len()),
+            "{} events, expected {min} to {max}",
+            views.len()
+        );
+        Ok(())
+    }
+
+    fn check_result(&self, result: &Value) -> Outcome {
+        let expected = &self.expect()["result"];
+        ensure_eq(
+            &result["status"],
+            &expected["status"],
+            &format!("status ({})", result["error"]),
+        )?;
+        if let Some(error) = expected.get("error") {
+            check_error(&result["error"], error, "result")?;
+        }
+        for key in ["text", "native_session_id", "actual_model", "usage"] {
+            if let Some(value) = expected.get(key) {
+                ensure_eq(&result[key], value, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_redacted(&self, public: &Value, stderr: &str) -> Outcome {
+        let text = public.to_string();
+        for secret in self.expect()["redacted"].as_array().into_iter().flatten() {
+            let secret = secret.as_str().unwrap();
+            ensure!(!text.contains(secret), "{secret} reached a public value");
+            ensure!(!stderr.contains(secret), "{secret} reached core stderr");
+        }
+        Ok(())
+    }
+
+    fn observed(&self, workspace: &Path) -> Outcome {
+        let expect = self.expect();
+        let mut sources = Vec::new();
+        for provider in PROVIDERS {
+            sources.push((
+                format!("{provider}.observations.jsonl"),
+                self.case["fake"]
+                    .get(provider)
+                    .cloned()
+                    .unwrap_or(json!({})),
+                expect["observed"].get(provider).cloned(),
+            ));
+        }
+        let entries = self.setup()["path_executables"]["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for (index, entry) in entries.iter().enumerate() {
+            sources.push((
+                format!("path-{index}/observations.jsonl"),
+                entry.get("scenario").cloned().unwrap_or(json!({})),
+                expect["observed_path"].get(index).cloned(),
+            ));
+        }
+        for (relative, scenario, spec) in sources {
+            let entries = observations(&self.root.path.join(&relative))?;
+            if let Some(spec) = spec {
+                check_source(&relative, &entries, &scenario, &spec, workspace)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn inventory(&self) -> Outcome {
+        let request = &self.case["request"];
+        let frame = json!({
+            "type": "list_providers",
+            "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_INVENTORY_DEADLINE)),
+            "executables": self.executables(),
+        });
+        let mut core = self.start_core();
+        core.send(&frame);
+        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + SLACK;
+        let finished = match core.next_line(limit) {
+            Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
+            other => return Err(format!("expected finished, got {other:?}")),
+        };
+        self.finish_core(&mut core)?;
+        self.observed(&self.root.path)?;
+        let fake = fake_cli().to_string_lossy().into_owned();
+        let mut views = Vec::new();
+        for (entry, expected) in finished["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(self.expect()["providers"].as_array().unwrap())
+        {
+            let mut view = entry.clone();
+            if view["executable"] == json!(fake) {
+                view["executable"] = json!("fake");
+            }
+            for (key, value) in expected.as_object().unwrap() {
+                if key == "error" {
+                    check_error(&view["error"], value, view["provider"].as_str().unwrap())?;
+                } else {
+                    ensure_eq(&view[key], value, &format!("{} {key}", view["provider"]))?;
+                }
+            }
+            views.push(view);
+        }
+        let providers: Vec<&Value> = views.iter().map(|view| &view["provider"]).collect();
+        ensure_eq(&json!(providers), &json!(PROVIDERS), "provider order")?;
+        self.check_redacted(&json!(views), &core.stderr_text())
+    }
+}
+
+fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
+    if expected.is_null() {
+        ensure!(
+            actual.is_null(),
+            "{context}: expected no error, got {actual}"
+        );
+        return Ok(());
+    }
+    ensure_eq(
+        &actual["code"],
+        &expected["code"],
+        &format!("{context} error code ({actual})"),
+    )?;
+    if let Some(fragment) = expected["message_contains"].as_str() {
+        ensure!(
+            actual["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(fragment),
+            "{context}: message {} lacks {fragment}",
+            actual["message"]
+        );
+    }
+    Ok(())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn check_source(
+    name: &str,
+    entries: &[Value],
+    scenario: &Value,
+    spec: &Value,
+    workspace: &Path,
+) -> Outcome {
+    let launches: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.get("argv").is_some())
+        .collect();
+    if let Some(invocations) = spec.get("invocations") {
+        let kinds: Vec<&Value> = launches.iter().map(|entry| &entry["kind"]).collect();
+        ensure_eq(&json!(kinds), invocations, &format!("{name} invocations"))?;
+    }
+    for (key, value) in spec["env"].as_object().into_iter().flatten() {
+        let declared = scenario["record_env"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == key));
+        ensure!(declared, "declare {key} in record_env");
+        for entry in &launches {
+            ensure_eq(&entry["env"][key], value, &format!("{name} {key}"))?;
+        }
+    }
+    let runs: Vec<&&Value> = launches
+        .iter()
+        .filter(|entry| entry["kind"] == "run")
+        .collect();
+    if spec.get("run_cwd").is_some() {
+        ensure!(runs.len() == 1, "{name}: expected one run");
+        let cwd = PathBuf::from(runs[0]["cwd"].as_str().unwrap_or_default());
+        ensure!(
+            same_file(&cwd, workspace),
+            "{name}: run cwd {}",
+            cwd.display()
+        );
+    }
+    if let Some(stdin) = spec.get("run_stdin") {
+        let seen: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry["kind"] == "run" && entry.get("stdin").is_some())
+            .map(|entry| &entry["stdin"])
+            .collect();
+        ensure_eq(&json!(seen), &json!([stdin]), &format!("{name} stdin"))?;
+    }
+    for flag in ["usage_requested", "control_eof"] {
+        if let Some(expected) = spec.get(flag) {
+            let seen = entries.iter().any(|entry| entry[flag] == true);
+            ensure_eq(&json!(seen), expected, &format!("{name} {flag}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
+
+/// Split a `/`-separated case path into components below `root`.
+fn below(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+fn discover(case: &Value) -> Outcome {
+    let root = TempDir::new("discovery");
+    let root = &root.path;
+    let request = &case["request"];
+    let expand = |value: &str| value.replace("{root}", &root.to_string_lossy());
+    for directory in request["directories"].as_array().into_iter().flatten() {
+        fs::create_dir_all(below(root, directory.as_str().unwrap())).unwrap();
+    }
+    for name in request["files"].as_array().into_iter().flatten() {
+        let path = below(root, name.as_str().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"fixture").unwrap();
+        make_executable(&path);
+    }
+    for link in request["symlinks"].as_array().into_iter().flatten() {
+        let path = below(root, link["path"].as_str().unwrap());
+        let target = below(root, link["target"].as_str().unwrap());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(not(unix))]
+        return Err(format!(
+            "symlinks need a POSIX host: {} -> {}",
+            path.display(),
+            target.display()
+        ));
+    }
+    let mut env = HashMap::new();
+    for (key, value) in request["env"].as_object().into_iter().flatten() {
+        let value = match value {
+            Value::Array(items) => {
+                std::env::join_paths(items.iter().map(|item| expand(item.as_str().unwrap())))
+                    .map_err(|error| error.to_string())?
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            other => expand(other.as_str().unwrap()),
+        };
+        env.insert(key.clone(), value);
+    }
+    let host = Host {
+        platform: Platform::parse(request["platform"].as_str().unwrap()).unwrap(),
+        machine: request["machine"].as_str().unwrap_or("x64").to_owned(),
+        system_bin_dirs: request["system_bin_dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|dir| PathBuf::from(expand(dir.as_str().unwrap())))
+            .collect(),
+        mac_applications: root.join("Applications"),
+    };
+    let provider = Provider::parse(request["provider"].as_str().unwrap()).unwrap();
+    let found = discovery::candidates(provider, &env, &host);
+    let expected: Vec<PathBuf> = case["expect"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| below(root, name.as_str().unwrap()))
+        .collect();
+    ensure!(
+        found == expected,
+        "candidates {found:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+enum Verdict {
+    Pass,
+    Skip(String),
+    Fail(String),
+}
+
+fn run_case(case: &Value) -> Verdict {
+    let excluded: Vec<&str> = case["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|tag| !host_allows(tag))
+        .collect();
+    if !excluded.is_empty() {
+        return Verdict::Skip(excluded.join(", "));
+    }
+    let outcome = match case["operation"].as_str() {
+        Some("discover") => discover(case),
+        Some(operation) => {
+            let case = Case {
+                case,
+                root: TempDir::new("case"),
+            };
+            if operation == "run" {
+                case.run()
+            } else {
+                case.inventory()
+            }
+        }
+        None => Err("case without operation".to_owned()),
+    };
+    match outcome {
+        Ok(()) => Verdict::Pass,
+        Err(message) => Verdict::Fail(message),
+    }
+}
+
+#[test]
+fn conformance_cases() {
+    // Build the fake once before the workers start.
+    fake_cli();
+    let filter = std::env::var("CONFORMANCE_FILTER").unwrap_or_default();
+    let cases: Vec<(String, Value)> = load_cases()
+        .into_iter()
+        .filter(|(name, _)| name.contains(&filter))
+        .collect();
+    assert!(!cases.is_empty(), "no conformance cases matched");
+    let pending = Mutex::new(cases.into_iter());
+    let verdicts = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let Some((name, case)) = pending.lock().unwrap().next() else {
+                        return;
+                    };
+                    let verdict = run_case(&case);
+                    verdicts.lock().unwrap().push((name, verdict));
+                }
+            });
+        }
+    });
+    let mut verdicts = verdicts.into_inner().unwrap();
+    verdicts.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut passed, mut skipped, mut failures) = (0, 0, Vec::new());
+    for (name, verdict) in &verdicts {
+        match verdict {
+            Verdict::Pass => passed += 1,
+            Verdict::Skip(reason) => {
+                skipped += 1;
+                println!("skip {name}: not for this host ({reason})");
+            }
+            Verdict::Fail(message) => failures.push(format!("{name}: {message}")),
+        }
+    }
+    println!(
+        "conformance: {passed} passed, {skipped} skipped, {} failed",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "failed cases:\n{}",
+        failures.join("\n")
+    );
+}
