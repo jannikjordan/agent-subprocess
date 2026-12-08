@@ -52,9 +52,9 @@ const USAGE: &str = "fake-core <scenario.json>";
 /// keeps the output pipes it inherited open until the release file exists or
 /// the time is up, and creates the ready file once it holds them.
 const HOLDER_FLAG: &str = "--fake-core-holder";
-/// What a released holder writes to the stdout it inherited.
 /// Holder argument that asks for the acknowledgment.
 const ACKNOWLEDGE: &str = "acknowledge";
+/// What a released holder writes to the stdout it inherited.
 const HOLDER_ACK: &[u8] = b"holder released\n";
 const READ_CHUNK: usize = 8192;
 /// How long the reader waits for input before it looks at its state again.
