@@ -1,3 +1,4 @@
+import _winapi
 import ctypes
 import msvcrt
 import os
@@ -7,10 +8,12 @@ from ctypes import wintypes
 _EXTENDED_LIMIT_INFORMATION = 9
 _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_TERMINATE = 0x0001
+_PROCESS_DUP_HANDLE = 0x0040
 _PROCESS_SET_QUOTA = 0x0100
 
-# Consume only the start byte. The provider inherits the remaining stdin, but not
-# the status pipe: its exit code is its own, so a failed launch is reported there.
+# Consume only the start message: a start byte and the handle of the status pipe.
+# The provider inherits the remaining stdin, but not that pipe: its exit code is
+# its own, so a failed launch is reported there.
 _BOOTSTRAP = """
 import errno
 import msvcrt
@@ -19,14 +22,18 @@ import subprocess
 import sys
 
 msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-if os.read(sys.stdin.fileno(), 1) != b'\\x01':
+start = b''
+while len(start) < 9:
+    chunk = os.read(sys.stdin.fileno(), 9 - len(start))
+    if not chunk:
+        sys.exit(1)
+    start += chunk
+if start[:1] != b'\\x01':
     sys.exit(1)
-handle = int(sys.argv[1])
-os.set_handle_inheritable(handle, False)
-status = msvcrt.open_osfhandle(handle, 0)
+status = msvcrt.open_osfhandle(int.from_bytes(start[1:], 'little'), 0)
 try:
     result = subprocess.run(
-        sys.argv[2:], executable=sys.argv[2], stdin=sys.stdin, stdout=sys.stdout,
+        sys.argv[1:], executable=sys.argv[1], stdin=sys.stdin, stdout=sys.stdout,
         stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW,
     )
 except OSError as error:
@@ -124,40 +131,59 @@ class WindowsJob:
 
 
 class LaunchStatus:
-    """A pipe on which only the bootstrap reports whether the CLI launched."""
+    """A pipe on which only the bootstrap reports whether the CLI launched.
+
+    Neither end is inheritable: the write end is duplicated into the waiting
+    bootstrap, so no other launch of the host can hold the pipe open.
+    """
 
     def __init__(self) -> None:
         self._read, self._write = os.pipe()
-        self.handle = msvcrt.get_osfhandle(self._write)
-        os.set_handle_inheritable(self.handle, True)
 
-    def close_writer(self) -> None:
-        """Drop the parent's write end once the bootstrap has inherited it."""
-        if self._write is not None:
-            os.close(self._write)
-            self._write = None
+    def hand_over(self, bootstrap_pid: int) -> bytes:
+        """Move the write end into the bootstrap and return the start message."""
+        process = _winapi.OpenProcess(_PROCESS_DUP_HANDLE, False, bootstrap_pid)
+        try:
+            handle = _winapi.DuplicateHandle(
+                _winapi.GetCurrentProcess(),
+                msvcrt.get_osfhandle(self._write),
+                process,
+                0,
+                False,
+                _winapi.DUPLICATE_SAME_ACCESS,
+            )
+        finally:
+            _winapi.CloseHandle(process)
+        self._close_writer()
+        return b"\x01" + handle.to_bytes(8, "little")
+
+    def ready(self) -> bool:
+        """True when ``check`` will not block: a report arrived or none can."""
+        try:
+            available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(self._read))
+        except BrokenPipeError:
+            return True
+        return available > 0
 
     def check(self) -> None:
-        """Raise the OSError of a failed launch. Call after the bootstrap exited."""
+        """Raise the OSError of a failed launch. Call once ``ready``."""
         errno = int(os.read(self._read, 16) or 0)
         if errno:
             raise OSError(errno, "The CLI could not be launched.")
 
+    def _close_writer(self) -> None:
+        if self._write is not None:
+            os.close(self._write)
+            self._write = None
+
     def close(self) -> None:
-        self.close_writer()
+        self._close_writer()
         os.close(self._read)
 
 
-def bootstrap_args(
-    interpreter: str, command: list[str], status: LaunchStatus
-) -> tuple[list[str], dict]:
+def bootstrap_args(interpreter: str, command: list[str]) -> tuple[list[str], int]:
     """Build a console-free isolated Python launcher for the job."""
     return (
-        [interpreter, "-I", "-S", "-c", _BOOTSTRAP, str(status.handle), *command],
-        {
-            "creationflags": subprocess.CREATE_NO_WINDOW,
-            "startupinfo": subprocess.STARTUPINFO(
-                lpAttributeList={"handle_list": [status.handle]}
-            ),
-        },
+        [interpreter, "-I", "-S", "-c", _BOOTSTRAP, *command],
+        subprocess.CREATE_NO_WINDOW,
     )

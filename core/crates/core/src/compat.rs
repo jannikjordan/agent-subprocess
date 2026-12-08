@@ -90,6 +90,14 @@ fn version_output_matches(provider: Provider, line: &str) -> bool {
     }
 }
 
+/// Metadata never fails an operation; only a requested stop is passed on.
+fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
+    match probe {
+        Err(error) if stopped => Err(error),
+        probe => Ok(probe.unwrap_or_default()),
+    }
+}
+
 /// A candidate CLI. Each help text is read at most once per instance.
 pub struct Installation<'a> {
     pub argv: Vec<OsString>,
@@ -155,16 +163,12 @@ impl<'a> Installation<'a> {
         }))
     }
 
-    /// The version metadata, or None when the CLI does not give it in time.
+    /// The version metadata, or None when the probe does not deliver it.
     pub async fn read_version(&self) -> Result<Option<String>> {
         let args = ["--version".to_owned()];
         let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
-        let output = match self.capture(&args, MAX_VERSION_BYTES, deadline).await {
-            Ok(output) => output.unwrap_or_default(),
-            Err(Error::Os(_)) => return Ok(None),
-            Err(Error::Fail(failure)) if failure.code == "timeout" => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let probe = self.capture(&args, MAX_VERSION_BYTES, deadline).await;
+        let output = metadata(probe, self.stop.is_set())?.unwrap_or_default();
         Ok(std::str::from_utf8(output.trim_ascii())
             .ok()
             .filter(|line| version_output_matches(self.provider, line))
@@ -251,6 +255,15 @@ mod tests {
             ["--allowed-tools", "--allowedTools", "--print", "-p"]
         );
         assert!(declared(Provider::Claude, "Optionen:\n  --print\n").is_empty());
+    }
+
+    #[test]
+    fn a_failed_metadata_probe_is_only_reported_when_stopped() {
+        let failed = || -> Result<Option<()>> {
+            Err(Failure::new("provider_error", "Containment failed.").into())
+        };
+        assert!(matches!(metadata(failed(), false), Ok(None)));
+        assert!(metadata(failed(), true).is_err());
     }
 
     #[test]

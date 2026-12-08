@@ -127,11 +127,17 @@ def result_view(result) -> dict:
     }
 
 
-def provider_view(info, fake: Path) -> dict:
+def provider_view(info, fake: Path, root: Path) -> dict:
     error = info.error
     executable = None
     if info.executable is not None:
-        executable = "fake" if Path(info.executable) == fake else str(info.executable)
+        path = Path(info.executable)
+        if path == fake:
+            executable = "fake"
+        elif path.parent.parent == root and path.parent.name.startswith("path-"):
+            executable = path.parent.name
+        else:
+            executable = str(path)
     return {
         "provider": info.provider,
         "executable": executable,
@@ -444,7 +450,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
             )
         self.assert_observed(case, None)
-        views = [provider_view(info, self.fake) for info in providers]
+        views = [provider_view(info, self.fake, self.root) for info in providers]
         self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
         for view, expected in zip(views, expect["providers"]):
             for key, value in expected.items():

@@ -429,6 +429,19 @@
           }
         },
         {
+          "description": "Delete this fake, so that its next launch fails. Only for the copy placed for discovery; POSIX only.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "remove_executable"
+          ],
+          "properties": {
+            "remove_executable": {
+              "const": true
+            }
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": false,
           "required": [

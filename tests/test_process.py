@@ -259,5 +259,20 @@ class LaunchErrorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 0x5AF00002)
 
 
+@unittest.skipUnless(os.name == "nt", "the bootstrap is Windows only")
+class LaunchStatusTest(unittest.IsolatedAsyncioTestCase):
+    async def test_an_open_writer_leaves_the_wait_cancellable(self):
+        from agent_subprocess._windows import LaunchStatus
+
+        status = LaunchStatus()
+        self.addCleanup(status.close)
+        # Nobody reports while the write end stays open.
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(_process._poll(status.ready), 0.1)
+        status._close_writer()
+        self.assertTrue(status.ready())
+        status.check()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -510,6 +510,13 @@ impl Case<'_> {
             let mut view = entry.clone();
             if view["executable"] == json!(fake) {
                 view["executable"] = json!("fake");
+            } else if let Some(entry) = view["executable"]
+                .as_str()
+                .and_then(|path| Path::new(path).parent())
+                .filter(|entry| entry.parent() == Some(&self.root.path))
+                .and_then(Path::file_name)
+            {
+                view["executable"] = json!(entry.to_string_lossy());
             }
             for (key, value) in expected.as_object().unwrap() {
                 if key == "error" {

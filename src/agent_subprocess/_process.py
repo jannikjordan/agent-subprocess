@@ -57,8 +57,11 @@ class _Tree:
         """Wait for the exit code of the process the tree started."""
         raise NotImplementedError
 
-    def check_launch(self) -> None:
-        """Raise the OSError of a launch that ``open`` could not report itself."""
+    async def check_launch(self) -> None:
+        """Raise the OSError of a launch that ``open`` could not report itself.
+
+        Call after ``wait``.
+        """
 
     def gone(self) -> bool:
         """True when every process of the tree has left the system."""
@@ -275,37 +278,39 @@ class _WindowsTree(_Tree):
             )
         from ._windows import LaunchStatus, bootstrap_args
 
+        command, creationflags = bootstrap_args(interpreter, command)
         status = LaunchStatus()
         try:
-            command, options = bootstrap_args(interpreter, command, status)
             _, protocol = await loop.subprocess_exec(
                 _ProcessProtocol,
                 *command,
                 cwd=cwd,
                 env=child_environment(),
-                **options,
+                creationflags=creationflags,
             )
         except BaseException:
             status.close()
             raise
-        status.close_writer()
         return cls(protocol, status)
 
-    def check_launch(self) -> None:
+    async def check_launch(self) -> None:
         """Raise the launch error the bootstrap reported, if any."""
+        await _poll(self._status.ready)
         self._status.check()
 
     def start(self, prompt: bytes) -> bytes:
         """Assign the bootstrap to the job and return the input that launches the CLI."""
         from ._windows import WindowsJob
 
+        pid = self._protocol.process.get_pid()
         try:
-            self._job = WindowsJob(self._protocol.process.get_pid())
+            self._job = WindowsJob(pid)
+            message = self._status.hand_over(pid)
         except OSError:
             raise Failure(
                 "provider_error", "Windows could not contain the provider process."
             ) from None
-        return b"\x01" + prompt
+        return message + prompt
 
     async def wait(self) -> int:
         """Wait for the bootstrap's exit code."""
@@ -429,7 +434,9 @@ async def _interact(
                     "protocol_error", "The CLI left an output stream open after exit."
                 )
         await pipes
-        return await tree.wait(), tasks[2].result()
+        returncode = await tree.wait()
+        await tree.check_launch()
+        return returncode, tasks[2].result()
     finally:
         for task in (*tasks, exited):
             task.cancel()
@@ -496,9 +503,7 @@ async def run_child(
         worker = asyncio.create_task(
             _interact(tree, prompt, on_record, interactive, blank_records)
         )
-        returncode, stderr = await _before_stop(worker, stop, deadline)
-        tree.check_launch()
-        return returncode, stderr
+        return await _before_stop(worker, stop, deadline)
     finally:
         if tree is None:
             # A timeout can race the OS creating the process. Keep a handle so it can be reaped.

@@ -252,24 +252,3 @@ fn invalid_cases_are_rejected() {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
 }
-
-#[test]
-fn inventory_cases_reject_discovery_fixtures() {
-    // The inventory runner overrides every executable, so a PATH fixture there
-    // would be silently ignored instead of isolated.
-    let registry = registry();
-    let validator = validator(&registry, "conformance-case.schema.json");
-    let mut case = read_json(
-        &repository().join("protocol/conformance/cases/inventory/incompatible_and_missing.json"),
-    );
-    assert!(validator.is_valid(&case));
-    case["setup"] = json!({ "host_env": { "SYNTHETIC_FLAG": "1" } });
-    assert!(validator.is_valid(&case), "other setup stays allowed");
-    case["setup"] = json!({
-        "path_executables": {
-            "provider": "codex",
-            "entries": [{ "unusable": true }],
-        },
-    });
-    assert!(!validator.is_valid(&case), "accepted {case}");
-}

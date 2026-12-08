@@ -101,14 +101,6 @@
           ]
         },
         "properties": {
-          "setup": {
-            "description": "Inventory cases give every provider an executable override, so discovery fixtures do not apply.",
-            "not": {
-              "required": [
-                "path_executables"
-              ]
-            }
-          },
           "request": {
             "$ref": "#/$defs/inventory_request"
           },
@@ -158,6 +150,13 @@
     }
   ],
   "$defs": {
+    "observed_path": {
+      "description": "What each path_executables entry recorded, by position.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/observed_provider"
+      }
+    },
     "provider": {
       "enum": [
         "codex",
@@ -535,11 +534,7 @@
           "$ref": "#/$defs/strings"
         },
         "observed_path": {
-          "description": "What each path_executables entry recorded, by position.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/observed_provider"
-          }
+          "$ref": "#/$defs/observed_path"
         }
       }
     },
@@ -566,10 +561,14 @@
           "$ref": "#/$defs/provider"
         },
         "executable": {
-          "description": "fake means the resolved fake-cli path.",
+          "description": "fake means the resolved fake-cli path, path-N the copy in that path_executables entry.",
           "oneOf": [
             {
               "const": "fake"
+            },
+            {
+              "type": "string",
+              "pattern": "^path-[0-9]+$"
             },
             {
               "type": "null"
@@ -646,6 +645,9 @@
         },
         "observed": {
           "$ref": "#/$defs/observed"
+        },
+        "observed_path": {
+          "$ref": "#/$defs/observed_path"
         }
       }
     },

@@ -581,6 +581,14 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
             .map_err(|error| format!("write_pid {path}: {error}"))?;
     } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
         File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
+    } else if step.contains_key("remove_executable") {
+        // Only a copy laid out for discovery, never the shared fake binary.
+        if sidecar().is_none() {
+            return Err("remove_executable needs a sidecar copy".to_owned());
+        }
+        std::env::current_exe()
+            .and_then(fs::remove_file)
+            .map_err(|error| format!("remove_executable: {error}"))?;
     } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
         let limit = step
             .get("timeout_ms")

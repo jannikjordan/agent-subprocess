@@ -91,7 +91,10 @@ class Installation:
         return None
 
     async def read_version(self) -> str | None:
-        """Return the version metadata, or None when the CLI does not give it in time."""
+        """Return the version metadata, or None when the probe does not deliver it.
+
+        Only a cancellation is raised: metadata never fails an operation.
+        """
         _, _, deadline = self._probe
         limit = asyncio.get_running_loop().time() + _VERSION_SECONDS
         try:
@@ -99,7 +102,7 @@ class Installation:
                 ("--version",), _MAX_VERSION_BYTES, min(deadline, limit)
             )
         except Failure as failure:
-            if failure.error.code != "timeout":
+            if failure.error.code == "cancelled":
                 raise
             return None
         except OSError:

@@ -1,7 +1,10 @@
+import asyncio
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from agent_subprocess._compat import declared_options
-from agent_subprocess._providers import Launch
+from agent_subprocess._compat import Installation, declared_options
+from agent_subprocess._providers import Failure, Launch
 
 CODEX_HELP = (
     "Run Codex\n\nUsage: codex exec\n\nCommands:\n  --not-a-command\n\n"
@@ -36,6 +39,22 @@ class CompatibilityTest(unittest.TestCase):
         self.assertEqual(
             launch.required, [((), {"--safe"}), (("run",), {"-c", "--tools"})]
         )
+
+
+class VersionMetadataTest(unittest.IsolatedAsyncioTestCase):
+    async def read_version(self, code):
+        loop = asyncio.get_running_loop()
+        installation = Installation(
+            "codex", ("codex",), Path.cwd(), loop.create_future(), loop.time() + 30
+        )
+        failure = Failure(code, "synthetic")
+        with patch("agent_subprocess._compat.run_child", side_effect=failure):
+            return await installation.read_version()
+
+    async def test_only_a_cancellation_fails_the_probe(self):
+        self.assertIsNone(await self.read_version("provider_error"))
+        with self.assertRaises(Failure):
+            await self.read_version("cancelled")
 
 
 if __name__ == "__main__":
