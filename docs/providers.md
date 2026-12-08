@@ -53,6 +53,16 @@ check the OS-specific startup, pipes and process cleanup.
   `model_reasoning_effort` config override. Use the caller's selected
   directory as the child working directory. `--skip-git-repo-check` is
   available for authorized workspaces outside Git.
+- Every `exec` launch passes `--ignore-rules`, so user and project
+  execpolicy `.rules` files cannot allow a command outside the sandbox. A
+  CLI without the option fails the help check.
+- Every Codex launch, including the account probe that reads the user's
+  Codex home, pins the credential-routing endpoints with `--config`:
+  `chatgpt_base_url` to Codex's default `https://chatgpt.com/backend-api/`
+  and an empty `openai_base_url`, which Codex reads as unset. User and
+  profile configuration cannot redirect credentials; managed requirements
+  still apply. The realtime endpoint keys are not pinned: an empty value
+  would replace the endpoint, and no launch starts a realtime session.
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.

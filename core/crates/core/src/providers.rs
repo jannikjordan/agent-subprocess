@@ -109,9 +109,23 @@ const WINDOWS_ENV_KEYS: [&str; 10] = [
 ];
 const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-const CODEX_CONFIG: [&str; 26] = [
+/// Settings every Codex launch pins, above user and profile configuration.
+///
+/// The endpoint keys are the credential-routing keys Codex itself refuses
+/// from project config (`PROJECT_LOCAL_CONFIG_DENYLIST` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/loader/mod.rs).
+/// `chatgpt_base_url` gets Codex's default, `DEFAULT_CHATGPT_BASE_URL` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/model-provider/src/chatgpt_base_url.rs;
+/// pinned, it only loses the FedRAMP fallback for API-key accounts, which
+/// the subscription check refuses anyway. An empty `openai_base_url` is
+/// read as unset, so the built-in `openai` provider keeps its default
+/// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
+/// Managed requirements still take precedence.
+const CODEX_CONFIG: [&str; 28] = [
     "approval_policy='never'",
     "model_provider='openai'",
+    "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+    "openai_base_url=''",
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
     "analytics.enabled=false",
@@ -327,6 +341,7 @@ pub fn codex_run_launch(
         "--json",
         "--ephemeral",
         "--ignore-user-config",
+        "--ignore-rules",
         "--strict-config",
         "--skip-git-repo-check",
         "--color",
