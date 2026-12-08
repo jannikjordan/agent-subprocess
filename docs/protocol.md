@@ -223,8 +223,13 @@ core writes a frame.
      otherwise `failed` with `core_error`.
   3. The watchdog expires. This takes precedence over every other outcome:
      the result is `failed` with `core_error`, the SDK closes the core's
-     stdin and stops reading its stdout. This also covers a core that
-     exited while a leaked descendant holds stdout open.
+     stdin, stops reading its stdout and closes its stdout read handle.
+     With the read end closed, a core still writing gets `EPIPE` (or
+     `SIGPIPE`) instead of blocking on a full pipe, so it can finish
+     cleanup and exit. This also covers a core that exited while a leaked
+     descendant holds stdout open.
+- Whenever the SDK stops draining stdout, at EOF or at watchdog expiry, it
+  closes its read handle. It never keeps an undrained handle open.
 - After an invalid frame the SDK discards the frame and every later byte,
   `finished` included, but keeps draining stdout until EOF. A core blocked
   on a full pipe could otherwise never finish cleanup and exit.

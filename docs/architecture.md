@@ -95,7 +95,9 @@ Rules:
   observe when the core writes a frame, only when it reads one, so receipt
   is what counts. Watchdog expiry takes precedence over
   every other outcome: the SDK reports one `failed` result with
-  `core_error` and closes the core's stdin. On POSIX the SDK never kills a
+  `core_error`, closes the core's stdin, and stops draining and closes its
+  stdout read handle so a core still writing cannot block on a full pipe.
+  On POSIX the SDK never kills a
   live core, so the core stays the cleanup owner until it exits on its own.
   The synthetic result is final, and any later terminal frame is
   discarded. Tests cover `finished` before a hung exit and a late

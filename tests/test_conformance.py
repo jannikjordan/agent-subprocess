@@ -328,26 +328,34 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return Prompt.text(spec["text"])
 
     async def drive(self, client, request, control, on_terminal):
-        """Consume the run as `control` says; call `on_terminal` when the result arrives."""
+        """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
         events = []
+        received = False
+
+        def terminal():
+            nonlocal received
+            if not received:
+                received = True
+                on_terminal()
+
         async with client.start(request) as session:
             if control.get("consume") == "after_result":
                 await session.wait()
-                on_terminal()
+                terminal()
             stream = session.events()
             async for event in stream:
                 events.append(event)
-                if event.kind == "finished" and control.get("consume") != "after_result":
-                    on_terminal()
+                if event.kind == "finished":
+                    terminal()
                 if len(events) == cancel_after:
                     await session.cancel()
                 if len(events) == leave_after:
                     break
         if leave_after is not None:
             # Leaving the scope settles the run, so the result counts as received here.
-            on_terminal()
+            terminal()
             events.extend([event async for event in stream])
         result = await session.wait()
         self.assertEqual([e.sequence for e in events], list(range(1, len(events) + 1)))
