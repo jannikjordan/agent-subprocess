@@ -15,6 +15,7 @@ import errno
 import gc
 import logging
 import os
+import select
 import signal
 import sys
 import tempfile
@@ -397,6 +398,7 @@ class CoreProcessTest(unittest.TestCase):
         "watch fails while waiting": lambda: patch.object(
             _core._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")
         ),
+        "watch fails while waiting and closing": lambda: _failing_watch(),
     }
 
     def setUp(self):
@@ -479,6 +481,32 @@ class CoreProcessTest(unittest.TestCase):
             self.assertNotIn(owner, owners(), "the owner never let go")
 
         asyncio.run(main())
+
+    def test_a_poll_error_on_the_pidfd_is_no_exit(self):
+        for flag in (select.POLLNVAL, select.POLLERR):
+            with self.subTest(flag=flag):
+                watch = _core._ExitWatch()
+                watch._poll = types.SimpleNamespace(poll=lambda timeout, flag=flag: [(7, flag)])
+                with self.assertRaises(OSError):
+                    watch.wait(0.01)
+                self.assertFalse(watch._exited)
+
+    def test_a_loop_closed_after_every_pipe_closed_still_releases_the_operation(self):
+        loop = asyncio.new_event_loop()
+        operation = _Operation()
+        process = operation.process = _core._CoreProcess(self.script("exec sleep 30"), loop, operation.on_orphaned)
+        for fd in (0, 1, 2):
+            process.pipe(fd).close()
+            process.unpiped(fd)
+        process.watch(operation.on_exit)
+        loop.close()  # every pipe end confirmed closed; the exit report can never run
+        process.kill()
+        owner = f"agent-subprocess-core-{process.pid}"
+        give_up = time.monotonic() + READY_BOUND
+        while operation.orphaned == 0 or any(thread.name == owner for thread in threading.enumerate()):
+            self.assertLess(time.monotonic(), give_up, "the owner returned without releasing the operation")
+            time.sleep(0.01)
+        self.assertEqual((operation.exits, operation.orphaned, process.returncode), ([], 1, -signal.SIGKILL))
 
     def test_an_owner_that_cannot_start_spawns_no_core(self):
         loop = asyncio.new_event_loop()
@@ -563,6 +591,14 @@ def _failing_watch_setup():
     stack = contextlib.ExitStack()
     stack.enter_context(_removed((os, "pidfd_open")))
     stack.enter_context(patch.object(_core, "select", types.SimpleNamespace(kqueue=kqueue)))
+    return stack
+
+
+def _failing_watch():
+    """A watch that fails while waiting and again while being closed."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.object(_core._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")))
+    stack.enter_context(patch.object(_core._ExitWatch, "close", side_effect=OSError(errno.EBADF, "already closed")))
     return stack
 
 
