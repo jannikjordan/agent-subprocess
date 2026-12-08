@@ -18,14 +18,13 @@
 mod common;
 
 use agent_subprocess_core::discovery::{self, Host};
-use agent_subprocess_core::platform::Platform;
+use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
     Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -729,18 +728,16 @@ fn discover(case: &Value) -> Outcome {
         let target = below(root, link["target"].as_str().unwrap());
         symlink(&target, &path)?;
     }
-    let mut env = HashMap::new();
+    let mut env = Environment::new();
     for (key, value) in request["env"].as_object().into_iter().flatten() {
         let value = match value {
             Value::Array(items) => {
                 std::env::join_paths(items.iter().map(|item| expand(item.as_str().unwrap())))
                     .map_err(|error| error.to_string())?
-                    .to_string_lossy()
-                    .into_owned()
             }
-            other => expand(other.as_str().unwrap()),
+            other => expand(other.as_str().unwrap()).into(),
         };
-        env.insert(key.clone(), value);
+        env.insert(key.into(), value);
     }
     let host = Host {
         platform: Platform::parse(request["platform"].as_str().unwrap()).unwrap(),

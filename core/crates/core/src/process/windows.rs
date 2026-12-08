@@ -270,12 +270,16 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
     line
 }
 
-fn environment_block(env: &[(String, String)]) -> Vec<u16> {
-    let mut pairs: Vec<&(String, String)> = env.iter().collect();
-    pairs.sort_by_key(|(key, _)| key.to_uppercase());
+fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
+    let mut pairs: Vec<&(OsString, OsString)> = env.iter().collect();
+    pairs.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
     for (key, value) in pairs {
-        block.extend(OsStr::new(&format!("{key}={value}")).encode_wide());
+        block.extend(
+            key.encode_wide()
+                .chain([u16::from(b'=')])
+                .chain(value.encode_wide()),
+        );
         block.push(0);
     }
     if block.is_empty() {

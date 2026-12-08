@@ -140,7 +140,7 @@ pub fn command<T: Into<OsString>>(
 pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(OsString, OsString)>,
     pub label: &'static str,
 }
 

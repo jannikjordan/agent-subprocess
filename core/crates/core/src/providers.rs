@@ -2,8 +2,9 @@
 //! environment, native event decoding and error classification.
 
 use crate::failure::Failure;
-use crate::platform::{self, Platform};
+use crate::platform::{self, Environment, Platform};
 use serde_json::{Map, Value};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -161,45 +162,46 @@ pub fn is_token(value: &str) -> bool {
 ///
 /// Built once from the core's own environment. Discovery reads the full
 /// trusted environment separately.
-pub fn child_environment() -> Vec<(String, String)> {
-    static ENVIRONMENT: OnceLock<Vec<(String, String)>> = OnceLock::new();
+pub fn child_environment() -> Vec<(OsString, OsString)> {
+    static ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
     ENVIRONMENT
         .get_or_init(|| build_child_environment(&platform::environment()))
         .clone()
 }
 
-fn build_child_environment(source: &[(String, String)]) -> Vec<(String, String)> {
+fn build_child_environment(source: &Environment) -> Vec<(OsString, OsString)> {
     let windows = cfg!(windows);
-    let allowed =
-        |key: &str| ENV_KEYS.contains(&key) || (windows && WINDOWS_ENV_KEYS.contains(&key));
-    let mut env: Vec<(String, String)> = source
+    let allowed = |key: &OsStr| {
+        let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
+        (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)))
+            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+            && key != "PATH"
+    };
+    let mut env: Vec<(OsString, OsString)> = source
         .iter()
         .filter(|(key, _)| allowed(key))
-        .filter(|(key, _)| !NONESSENTIAL_ENV.iter().any(|(name, _)| name == key))
-        .cloned()
+        .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     env.extend(
         NONESSENTIAL_ENV
             .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+            .map(|(key, value)| ((*key).into(), (*value).into())),
     );
-    let separator = if windows { ';' } else { ':' };
-    let path = source
-        .iter()
-        .find(|(key, _)| key == "PATH")
-        .map(|(_, value)| value.as_str())
-        .unwrap_or_default()
-        .split(separator)
-        .filter(|entry| !entry.is_empty() && Path::new(entry).is_absolute())
-        .collect::<Vec<_>>()
-        .join(&separator.to_string());
-    let path = if path.is_empty() && !windows {
-        "/bin:/usr/bin".to_owned()
-    } else {
-        path
-    };
-    env.retain(|(key, _)| key != "PATH");
-    env.push(("PATH".to_owned(), path));
+    let entries = source
+        .get(OsStr::new("PATH"))
+        .into_iter()
+        .flat_map(|path| platform::split_list(path).filter(|entry| Path::new(entry).is_absolute()));
+    let mut path = OsString::new();
+    for entry in entries {
+        if !path.is_empty() {
+            path.push(platform::LIST_SEPARATOR);
+        }
+        path.push(entry);
+    }
+    if path.is_empty() && !windows {
+        path.push("/bin:/usr/bin");
+    }
+    env.push(("PATH".into(), path));
     env
 }
 
@@ -816,12 +818,13 @@ mod tests {
             ("PATH", "relative:/usr/bin::/bin"),
             ("DO_NOT_TRACK", "0"),
         ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        .map(|(key, value)| (key.into(), value.into()))
+        .into();
         let env = build_child_environment(&source);
         let get = |name: &str| {
             env.iter()
                 .find(|(key, _)| key == name)
-                .map(|(_, v)| v.as_str())
+                .map(|(_, v)| v.to_str().unwrap())
         };
         assert_eq!(get("SECRET"), None);
         assert_eq!(get("DO_NOT_TRACK"), Some("1"));
@@ -829,6 +832,23 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
         }
+        assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_environment_keeps_values_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
+        let mut path = odd.to_os_string();
+        path.push(":relative:/usr/bin");
+        let source: Environment = [("PATH".into(), path), ("LANG".into(), odd.into())].into();
+        let env = build_child_environment(&source);
+        let get = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, v)| v);
+        let mut expected = odd.to_os_string();
+        expected.push(":/usr/bin");
+        assert_eq!(get("PATH"), Some(&expected));
+        assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
     }
 
     #[test]
