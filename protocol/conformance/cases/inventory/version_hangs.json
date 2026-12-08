@@ -1,0 +1,89 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A version probe that never answers leaves a null version and keeps the compatibility and account results.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": false,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": {
+        "hang": true
+      },
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite",
+            "email": "private-user@example.com"
+          },
+          "requiresOpenaiAuth": true
+        }
+      }
+    },
+    "claude": {
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      },
+      "version": {
+        "hang": true
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "prolite",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "max",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      }
+    ],
+    "redacted": [
+      "private-user"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "version"
+        ],
+        "usage_requested": false,
+        "control_eof": true
+      },
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "version"
+        ]
+      }
+    }
+  }
+}

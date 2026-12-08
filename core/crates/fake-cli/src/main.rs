@@ -254,6 +254,10 @@ fn parent_pid() -> Value {
 }
 
 fn version(scenario: &Value) -> Outcome {
+    if scenario.pointer("/version/hang").is_some() {
+        // Longer than any metadata deadline; cleanup ends the process.
+        thread::sleep(Duration::from_secs(60));
+    }
     match scenario.get("version").and_then(Value::as_str) {
         Some(text) => {
             write_bytes(&mut io::stdout(), format!("{text}\n").as_bytes(), None);

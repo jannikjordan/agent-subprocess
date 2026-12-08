@@ -48,7 +48,6 @@
     "observed": {
       "claude": {
         "invocations": [
-          "version",
           "help"
         ]
       }

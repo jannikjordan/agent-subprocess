@@ -1,4 +1,6 @@
 import ctypes
+import msvcrt
+import os
 import subprocess
 from ctypes import wintypes
 
@@ -6,11 +8,11 @@ _EXTENDED_LIMIT_INFORMATION = 9
 _KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
-# The bootstrap reports a failed launch as this plus errno, far from CLI exit codes.
-_SPAWN_FAILED = 0x5AF00000
 
-# Consume only the start byte. The provider inherits the remaining stdin.
-_BOOTSTRAP = f"""
+# Consume only the start byte. The provider inherits the remaining stdin, but not
+# the status pipe: its exit code is its own, so a failed launch is reported there.
+_BOOTSTRAP = """
+import errno
 import msvcrt
 import os
 import subprocess
@@ -19,13 +21,18 @@ import sys
 msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
 if os.read(sys.stdin.fileno(), 1) != b'\\x01':
     sys.exit(1)
+handle = int(sys.argv[1])
+os.set_handle_inheritable(handle, False)
+status = msvcrt.open_osfhandle(handle, 0)
 try:
     result = subprocess.run(
-        sys.argv[1:], executable=sys.argv[1], stdin=sys.stdin, stdout=sys.stdout,
+        sys.argv[2:], executable=sys.argv[2], stdin=sys.stdin, stdout=sys.stdout,
         stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW,
     )
 except OSError as error:
-    sys.exit({_SPAWN_FAILED} + (error.errno or 0))
+    os.write(status, str(error.errno or errno.EIO).encode())
+    sys.exit(1)
+os.write(status, b'0')
 sys.exit(result.returncode)
 """
 
@@ -116,16 +123,41 @@ class WindowsJob:
             self._job = None
 
 
-def raise_spawn_error(returncode: int) -> None:
-    """Raise the OSError the bootstrap met while launching the CLI, if any."""
-    errno = returncode - _SPAWN_FAILED
-    if 0 <= errno < 4096:
-        raise OSError(errno, "The CLI could not be launched.")
+class LaunchStatus:
+    """A pipe on which only the bootstrap reports whether the CLI launched."""
+
+    def __init__(self) -> None:
+        self._read, self._write = os.pipe()
+        self.handle = msvcrt.get_osfhandle(self._write)
+        os.set_handle_inheritable(self.handle, True)
+
+    def close_writer(self) -> None:
+        """Drop the parent's write end once the bootstrap has inherited it."""
+        if self._write is not None:
+            os.close(self._write)
+            self._write = None
+
+    def check(self) -> None:
+        """Raise the OSError of a failed launch. Call after the bootstrap exited."""
+        errno = int(os.read(self._read, 16) or 0)
+        if errno:
+            raise OSError(errno, "The CLI could not be launched.")
+
+    def close(self) -> None:
+        self.close_writer()
+        os.close(self._read)
 
 
-def bootstrap_args(interpreter: str, command: list[str]) -> tuple[list[str], int]:
+def bootstrap_args(
+    interpreter: str, command: list[str], status: LaunchStatus
+) -> tuple[list[str], dict]:
     """Build a console-free isolated Python launcher for the job."""
     return (
-        [interpreter, "-I", "-S", "-c", _BOOTSTRAP, *command],
-        subprocess.CREATE_NO_WINDOW,
+        [interpreter, "-I", "-S", "-c", _BOOTSTRAP, str(status.handle), *command],
+        {
+            "creationflags": subprocess.CREATE_NO_WINDOW,
+            "startupinfo": subprocess.STARTUPINFO(
+                lpAttributeList={"handle_list": [status.handle]}
+            ),
+        },
     )

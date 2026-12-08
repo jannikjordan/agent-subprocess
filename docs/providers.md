@@ -14,9 +14,10 @@ used their existing signed-in accounts and synthetic inputs.
 
 Before the account check and the prompt, each operation probes the binary:
 
-- Only help decides. `--version` is read for the provider inventory:
-  `ProviderInfo.version` is null when the banner is absent or not
-  `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Only help decides, and a run does not read the version. The provider
+  inventory reads `--version` after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when that probe gets no answer in time or the
+  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
 - Every option the operation is about to pass must be declared in the `Options:`
   block of the matching `--help` output. An option that is only mentioned in a
   description does not count. Help is read from stdout, up to 256 KiB.

@@ -103,7 +103,6 @@
       },
       {
         "invocations": [
-          "version",
           "help",
           "help",
           "account",

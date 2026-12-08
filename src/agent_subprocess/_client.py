@@ -78,16 +78,19 @@ async def _find_installation(
         await installation.check(launches)
         return installation
 
-    first_incompatible = None
-    first_denial = None
+    first_incompatible = denial = launch_error = None
     for binary in executable_candidates(provider, os.environ):
         installation = Installation(provider, (str(binary),), cwd, stop, deadline)
         try:
             await installation.check(launches)
+        # A later candidate may still work; a vanished one explains nothing.
+        except FileNotFoundError:
+            continue
+        except PermissionError as error:
+            denial = denial or error
+            continue
         except OSError as error:
-            # A later candidate may still work; a vanished one explains nothing.
-            if first_denial is None and not isinstance(error, FileNotFoundError):
-                first_denial = error
+            launch_error = launch_error or error
             continue
         if installation.compatible:
             return installation
@@ -95,8 +98,8 @@ async def _find_installation(
             first_incompatible = installation
     if first_incompatible is not None:
         return first_incompatible
-    if first_denial is not None:
-        raise first_denial
+    if error := denial or launch_error:
+        raise error
     raise Failure("cli_missing", "Install the requested official provider CLI.")
 
 
@@ -139,38 +142,60 @@ async def _provider_info(
             info = replace(
                 info,
                 executable=Path(installation.argv[0]),
-                version=installation.version,
                 compatible=installation.compatible,
             )
-            if installation.problem:
-                raise Failure("unsupported_setting", installation.problem)
-            usage = include_usage and not await installation.missing(
-                usage_launches(provider)
-            )
-            account = await check_subscription(
-                provider,
-                installation.argv,
-                cwd,
-                stop,
-                deadline,
-                include_usage=usage,
-            )
-        return replace(
-            info,
-            auth_status="signed_in",
-            plan=account.plan,
-            limits=account.limits,
-            usage_status="available" if account.limits else info.usage_status,
-        )
-    except Failure as failure:
-        status: AuthStatus = "unknown"
-        if failure.error.code == "auth_required":
-            status = "signed_out"
-        if failure.error.code == "subscription_required":
-            status = "subscription_required"
-        return replace(info, auth_status=status, error=failure.error)
-    except OSError as error:
+            try:
+                info = await _account_info(
+                    info, installation, include_usage, cwd, stop, deadline
+                )
+            except (Failure, OSError) as error:
+                info = _failed(info, error)
+            # Read last, so that it cannot use up the time of the checks.
+            return replace(info, version=await installation.read_version())
+    except (Failure, OSError) as error:
+        return _failed(info, error)
+
+
+async def _account_info(
+    info: ProviderInfo,
+    installation: Installation,
+    include_usage: bool,
+    cwd: Path,
+    stop: asyncio.Future[None],
+    deadline: float,
+) -> ProviderInfo:
+    """Add the subscription results of a compatible installation."""
+    if installation.problem:
+        raise Failure("unsupported_setting", installation.problem)
+    usage = include_usage and not await installation.missing(
+        usage_launches(info.provider)
+    )
+    account = await check_subscription(
+        info.provider,
+        installation.argv,
+        cwd,
+        stop,
+        deadline,
+        include_usage=usage,
+    )
+    return replace(
+        info,
+        auth_status="signed_in",
+        plan=account.plan,
+        limits=account.limits,
+        usage_status="available" if account.limits else info.usage_status,
+    )
+
+
+def _failed(info: ProviderInfo, error: Failure | OSError) -> ProviderInfo:
+    if isinstance(error, OSError):
         return replace(info, error=_os_error(error))
+    status: AuthStatus = "unknown"
+    if error.error.code == "auth_required":
+        status = "signed_out"
+    if error.error.code == "subscription_required":
+        status = "subscription_required"
+    return replace(info, auth_status=status, error=error.error)
 
 
 class Session:

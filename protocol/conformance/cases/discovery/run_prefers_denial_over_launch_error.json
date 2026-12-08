@@ -1,0 +1,40 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "With no usable candidate, a denied launch is reported over an earlier unrunnable file.",
+  "operation": "run",
+  "setup": {
+    "path_executables": {
+      "provider": "codex",
+      "entries": [
+        {
+          "unusable": true
+        },
+        {
+          "launch_error": "permission_denied"
+        }
+      ]
+    }
+  },
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "permission_denied"
+      }
+    }
+  },
+  "tags": [
+    "posix_only"
+  ]
+}

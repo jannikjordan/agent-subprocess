@@ -64,20 +64,20 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version",
           "help",
           "help",
-          "account"
+          "account",
+          "version"
         ],
         "usage_requested": false,
         "control_eof": true
       },
       "claude": {
         "invocations": [
-          "version",
           "help",
           "help",
-          "account"
+          "account",
+          "version"
         ]
       }
     }

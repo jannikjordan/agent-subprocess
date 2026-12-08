@@ -10,10 +10,13 @@ use crate::providers::{Launch, Provider};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
 use tokio::time::Instant;
 
 const MAX_VERSION_BYTES: usize = 1024;
 const MAX_HELP_BYTES: usize = 262_144;
+/// The version is metadata, so a stalled probe may not hold up the inventory.
+const VERSION_TIME: Duration = Duration::from_secs(5);
 
 /// The part of a help line that declares options, or None for other lines.
 /// Deeper lines are descriptions.
@@ -90,7 +93,6 @@ fn version_output_matches(provider: Provider, line: &str) -> bool {
 /// A candidate CLI. Each help text is read at most once per instance.
 pub struct Installation<'a> {
     pub argv: Vec<OsString>,
-    pub version: Option<String>,
     /// Why the candidate is unsupported, None when it is compatible.
     pub problem: Option<String>,
     provider: Provider,
@@ -110,7 +112,6 @@ impl<'a> Installation<'a> {
     ) -> Self {
         Self {
             argv,
-            version: None,
             // Incompatible until checked.
             problem: Some("The CLI was not checked.".to_owned()),
             provider,
@@ -125,9 +126,8 @@ impl<'a> Installation<'a> {
         self.problem.is_none()
     }
 
-    /// Verify the options of every launch and collect the version.
+    /// Verify the options of every launch.
     pub async fn check(&mut self, launches: &[&Launch]) -> Result<()> {
-        self.version = self.read_version().await?;
         self.problem = self.missing(launches).await?;
         Ok(())
     }
@@ -155,10 +155,16 @@ impl<'a> Installation<'a> {
         }))
     }
 
-    async fn read_version(&self) -> Result<Option<String>> {
+    /// The version metadata, or None when the CLI does not give it in time.
+    pub async fn read_version(&self) -> Result<Option<String>> {
         let args = ["--version".to_owned()];
-        let output = self.capture(&args, MAX_VERSION_BYTES).await?;
-        let output = output.unwrap_or_default();
+        let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
+        let output = match self.capture(&args, MAX_VERSION_BYTES, deadline).await {
+            Ok(output) => output.unwrap_or_default(),
+            Err(Error::Os(_)) => return Ok(None),
+            Err(Error::Fail(failure)) if failure.code == "timeout" => return Ok(None),
+            Err(error) => return Err(error),
+        };
         Ok(std::str::from_utf8(output.trim_ascii())
             .ok()
             .filter(|line| version_output_matches(self.provider, line))
@@ -168,14 +174,19 @@ impl<'a> Installation<'a> {
     async fn read_help(&self, scope: &[String]) -> Result<Option<BTreeSet<String>>> {
         let mut args = scope.to_vec();
         args.push("--help".to_owned());
-        let output = self.capture(&args, MAX_HELP_BYTES).await?;
+        let output = self.capture(&args, MAX_HELP_BYTES, self.deadline).await?;
         let text = String::from_utf8(output.unwrap_or_default()).unwrap_or_default();
         let declared = declared_options(self.provider, &text);
         Ok((!declared.is_empty()).then_some(declared))
     }
 
     /// The stdout of a successful probe within the limit, else None.
-    async fn capture(&self, args: &[String], limit: usize) -> Result<Option<Vec<u8>>> {
+    async fn capture(
+        &self,
+        args: &[String],
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>> {
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {
@@ -200,7 +211,7 @@ impl<'a> Installation<'a> {
                 "help"
             },
         };
-        match run_child(invocation, &mut collect, self.stop, self.deadline, None).await {
+        match run_child(invocation, &mut collect, self.stop, deadline, None).await {
             Ok((0, _)) => Ok(Some(output)),
             Ok(_) => Ok(None),
             // Oversized or unreadable output rejects the candidate only.

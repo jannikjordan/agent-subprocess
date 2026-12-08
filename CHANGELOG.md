@@ -11,7 +11,10 @@
 - Run `codex exec` with `--strict-config`.
 - Pass Codex settings with `--config` instead of `-c`.
 - Report `permission_denied`, not `cli_missing`, when discovery finds only a
-  CLI the host refuses to launch, also behind the Windows bootstrap.
+  CLI the host refuses to launch, also behind the Windows bootstrap, and
+  prefer that denial over other launch errors.
+- Read `--version` only for the provider inventory, after the other checks and
+  for at most 5 seconds. Runs no longer probe it.
 - Deny the temporary directories in the Codex `workspace_read` profile, except
   for a workspace inside them.
 - Remove `cli_versions` from the protocol's `hello` message. This is a change

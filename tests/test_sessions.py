@@ -261,7 +261,7 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
                     )
                 self.assertEqual([e.kind for e in events], ["finished"])
                 self.assertEqual(result.error.code, "unsupported_setting")
-                marker.unlink(missing_ok=True)
+                self.assertFalse(marker.exists())
 
     async def test_unsupported_workspace_platform(self):
         with patch(WORKSPACE_POLICY, False):
@@ -411,8 +411,6 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
                     if binary == unsupported
                     else (HELP_DIR / f"{name}.txt").read_bytes()
                 )
-            elif command[-1] == "--version":
-                on_record(CLI_VERSIONS["codex"].encode())
             else:
                 on_started()
                 on_record(
@@ -435,15 +433,15 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
         ):
             result = await Client().run(self.request())
         self.assertEqual(result.text, "Ready.")
-        # Version and help of each candidate, then the run.
-        self.assertEqual(attempted, [unusable, *[unsupported] * 2, *[verified] * 4])
+        # Help of each candidate, then the run.
+        self.assertEqual(attempted, [unusable, unsupported, *[verified] * 3])
         self.assertEqual(check.call_args.args[1], (str(verified),))
 
     async def test_discovery_keeps_the_denial_of_a_candidate(self):
         denied, gone = self.root / "denied", self.root / "gone"
 
         async def probe(command, *args, **kwargs):
-            if Path(command[0]) == denied and command[-1] != "--version":
+            if Path(command[0]) == denied:
                 raise PermissionError("synthetic denial")
             if Path(command[0]) == gone:
                 raise FileNotFoundError("synthetic removal")

@@ -17,7 +17,7 @@ if os.name != "nt":
     from . import _posix
 
 if TYPE_CHECKING:
-    from ._windows import WindowsJob
+    from ._windows import LaunchStatus, WindowsJob
 
 _T = TypeVar("_T")
 _MAX_RECORD = 1_048_576
@@ -56,6 +56,9 @@ class _Tree:
     async def wait(self) -> int:
         """Wait for the exit code of the process the tree started."""
         raise NotImplementedError
+
+    def check_launch(self) -> None:
+        """Raise the OSError of a launch that ``open`` could not report itself."""
 
     def gone(self) -> bool:
         """True when every process of the tree has left the system."""
@@ -248,8 +251,9 @@ class _WindowsTree(_Tree):
     process transport cannot lose it, and closing the job ends every member.
     """
 
-    def __init__(self, protocol: _ProcessProtocol) -> None:
+    def __init__(self, protocol: _ProcessProtocol, status: LaunchStatus) -> None:
         self._protocol = protocol
+        self._status = status
         self.stdin = protocol.stdin
         self.stdout = protocol.stdout
         self.stderr = protocol.stderr
@@ -269,17 +273,27 @@ class _WindowsTree(_Tree):
             raise Failure(
                 "unsupported_setting", "Windows requires an absolute Python executable."
             )
-        from ._windows import bootstrap_args
+        from ._windows import LaunchStatus, bootstrap_args
 
-        command, creationflags = bootstrap_args(interpreter, command)
-        _, protocol = await loop.subprocess_exec(
-            _ProcessProtocol,
-            *command,
-            cwd=cwd,
-            env=child_environment(),
-            creationflags=creationflags,
-        )
-        return cls(protocol)
+        status = LaunchStatus()
+        try:
+            command, options = bootstrap_args(interpreter, command, status)
+            _, protocol = await loop.subprocess_exec(
+                _ProcessProtocol,
+                *command,
+                cwd=cwd,
+                env=child_environment(),
+                **options,
+            )
+        except BaseException:
+            status.close()
+            raise
+        status.close_writer()
+        return cls(protocol, status)
+
+    def check_launch(self) -> None:
+        """Raise the launch error the bootstrap reported, if any."""
+        self._status.check()
 
     def start(self, prompt: bytes) -> bytes:
         """Assign the bootstrap to the job and return the input that launches the CLI."""
@@ -312,8 +326,9 @@ class _WindowsTree(_Tree):
         return False
 
     async def release(self) -> None:
-        """Close the process transport."""
+        """Close the process transport and the status pipe."""
         self._protocol.process.close()
+        self._status.close()
 
 
 _PlatformTree = _WindowsTree if os.name == "nt" else _PosixTree
@@ -482,10 +497,7 @@ async def run_child(
             _interact(tree, prompt, on_record, interactive, blank_records)
         )
         returncode, stderr = await _before_stop(worker, stop, deadline)
-        if os.name == "nt":
-            from ._windows import raise_spawn_error
-
-            raise_spawn_error(returncode)
+        tree.check_launch()
         return returncode, stderr
     finally:
         if tree is None:

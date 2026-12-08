@@ -42,7 +42,6 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version",
           "help",
           "help",
           "account"

@@ -14,6 +14,9 @@ from ._process import run_child
 from ._providers import Failure, Launch
 
 _MAX_HELP_BYTES = 262_144
+_MAX_VERSION_BYTES = 1024
+# The version is metadata, so a stalled probe may not hold up the inventory.
+_VERSION_SECONDS = 5.0
 _SEMVER = rb"[0-9]{1,9}(?:\.[0-9]{1,9}){2}(?:[-+][A-Za-z0-9][A-Za-z0-9.+-]{0,40})?"
 _VERSION_OUTPUT = {
     "codex": re.compile(rb"codex-cli " + _SEMVER),
@@ -61,7 +64,6 @@ class Installation:
     ) -> None:
         self.provider = provider
         self.argv = argv
-        self.version: str | None = None
         # Incompatible until checked.
         self.problem: str | None = "The CLI was not checked."
         self._probe = (cwd, stop, deadline)
@@ -72,8 +74,7 @@ class Installation:
         return self.problem is None
 
     async def check(self, launches: Sequence[Launch]) -> None:
-        """Verify the options of every launch and collect the version."""
-        self.version = await self._read_version()
+        """Verify the options of every launch."""
         self.problem = await self.missing(launches)
 
     async def missing(self, launches: Sequence[Launch]) -> str | None:
@@ -89,8 +90,20 @@ class Installation:
             return f"The CLI lacks required options: {', '.join(sorted(absent))}."
         return None
 
-    async def _read_version(self) -> str | None:
-        output = await self._capture(("--version",), 1024)
+    async def read_version(self) -> str | None:
+        """Return the version metadata, or None when the CLI does not give it in time."""
+        _, _, deadline = self._probe
+        limit = asyncio.get_running_loop().time() + _VERSION_SECONDS
+        try:
+            output = await self._capture(
+                ("--version",), _MAX_VERSION_BYTES, min(deadline, limit)
+            )
+        except Failure as failure:
+            if failure.error.code != "timeout":
+                raise
+            return None
+        except OSError:
+            return None
         line = (output or b"").strip()
         if _VERSION_OUTPUT[self.provider].fullmatch(line):
             return line.decode("ascii")
@@ -98,7 +111,9 @@ class Installation:
 
     async def _read_help(self, scope: tuple[str, ...]) -> set[str] | None:
         if scope not in self._help:
-            output = await self._capture((*scope, "--help"), _MAX_HELP_BYTES)
+            output = await self._capture(
+                (*scope, "--help"), _MAX_HELP_BYTES, self._probe[2]
+            )
             try:
                 text = (output or b"").decode("utf-8")
             except UnicodeDecodeError:
@@ -106,7 +121,9 @@ class Installation:
             self._help[scope] = declared_options(self.provider, text) or None
         return self._help[scope]
 
-    async def _capture(self, args: tuple[str, ...], limit: int) -> bytes | None:
+    async def _capture(
+        self, args: tuple[str, ...], limit: int, deadline: float
+    ) -> bytes | None:
         """Return the stdout of a successful probe within the limit, else None."""
         output = bytearray()
 
@@ -115,7 +132,7 @@ class Installation:
                 raise Failure("unsupported_setting", "The CLI sent too much output.")
             output.extend(record)
 
-        cwd, stop, deadline = self._probe
+        cwd, stop, _ = self._probe
         try:
             code, _ = await run_child(
                 [*self.argv, *args],

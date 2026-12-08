@@ -39,7 +39,7 @@
           ],
           "contains_substring": [
             "':workspace_roots'={'.'='read'}",
-            "':slash_tmp'='deny', ':tmpdir'='deny'"
+            "':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'"
           ],
           "suffix": [
             "-"
@@ -102,7 +102,6 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version",
           "help",
           "help",
           "account",

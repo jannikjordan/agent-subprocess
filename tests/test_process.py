@@ -233,5 +233,31 @@ class LinuxMembersTest(unittest.TestCase):
             self.assertIn(own, _posix.members(os.getpgrp()))
 
 
+class LaunchErrorTest(unittest.IsolatedAsyncioTestCase):
+    async def run_child(self, command):
+        loop = asyncio.get_running_loop()
+        with tempfile.TemporaryDirectory() as directory:
+            return await _process.run_child(
+                command,
+                Path(directory),
+                b"",
+                lambda record: None,
+                loop.create_future(),
+                loop.time() + 30,
+            )
+
+    async def test_missing_executable_is_not_found(self):
+        absent = str(Path(sys.executable).with_name("absent.exe"))
+        with self.assertRaises(FileNotFoundError):
+            await self.run_child([absent])
+
+    @unittest.skipUnless(os.name == "nt", "POSIX keeps one byte of an exit status")
+    async def test_any_exit_code_belongs_to_the_provider(self):
+        code, _ = await self.run_child(
+            [sys.executable, "-c", "raise SystemExit(0x5AF00002)"]
+        )
+        self.assertEqual(code, 0x5AF00002)
+
+
 if __name__ == "__main__":
     unittest.main()

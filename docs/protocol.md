@@ -305,7 +305,7 @@ each invocation:
 
 | Kind | Arguments | Behavior |
 | --- | --- | --- |
-| `version` | `--version` | Prints `version`. |
+| `version` | `--version` | Prints `version`, or never answers for `{"hang": true}`. |
 | `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
 | `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |

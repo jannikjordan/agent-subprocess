@@ -106,15 +106,22 @@ async fn find_installation<'a>(
         return Ok(installation);
     }
     let mut first_incompatible = None;
-    let mut first_denial = None;
+    let mut denial = None;
+    let mut launch_error = None;
     for binary in discovery::host_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
         match installation.check(launches).await {
             Ok(()) => {}
             // A later candidate may still work; a vanished one explains nothing.
             Err(Error::Os(error)) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    first_denial.get_or_insert(error);
+                match error.kind() {
+                    std::io::ErrorKind::NotFound => {}
+                    std::io::ErrorKind::PermissionDenied => {
+                        denial.get_or_insert(error);
+                    }
+                    _ => {
+                        launch_error.get_or_insert(error);
+                    }
                 }
                 continue;
             }
@@ -125,12 +132,12 @@ async fn find_installation<'a>(
         }
         first_incompatible.get_or_insert(installation);
     }
-    without_compatible(first_incompatible, first_denial)
+    without_compatible(first_incompatible, denial.or(launch_error))
 }
 
 /// What discovery reports when no candidate is compatible.
-fn without_compatible<T>(incompatible: Option<T>, denial: Option<std::io::Error>) -> Result<T> {
-    match (incompatible, denial) {
+fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>) -> Result<T> {
+    match (incompatible, error) {
         (Some(installation), _) => Ok(installation),
         (None, Some(error)) => Err(error.into()),
         (None, None) => Err(Failure::new(
@@ -414,9 +421,31 @@ async fn probe_provider(
         .argv
         .first()
         .map(|path| path.to_string_lossy().into_owned());
-    info.version.clone_from(&installation.version);
     info.compatible = installation.compatible();
-    if let Some(problem) = installation.problem.take() {
+    let outcome = account_info(
+        info,
+        &mut installation,
+        &check.0,
+        include_usage,
+        stop,
+        deadline,
+    )
+    .await;
+    // Read last, so that it cannot use up the time of the checks.
+    info.version = installation.read_version().await?;
+    outcome
+}
+
+/// Add the subscription results of a compatible installation.
+async fn account_info(
+    info: &mut ProviderInfo,
+    installation: &mut Installation<'_>,
+    cwd: &Path,
+    include_usage: bool,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    if let Some(problem) = installation.problem.clone() {
         return Err(Failure::new("unsupported_setting", problem).into());
     }
     let usage = include_usage
@@ -427,7 +456,7 @@ async fn probe_provider(
     let account = check_subscription(
         info.provider,
         &installation.argv,
-        &check.0,
+        cwd,
         stop,
         deadline,
         usage,

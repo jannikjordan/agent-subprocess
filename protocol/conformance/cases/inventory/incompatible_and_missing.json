@@ -58,9 +58,9 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version",
           "help",
-          "help"
+          "help",
+          "version"
         ]
       }
     }

@@ -21,8 +21,24 @@
       }
     },
     "version": {
-      "description": "Printed as one line for --version. Absent means the probe exits with code 3 and no output.",
-      "type": "string"
+      "description": "Printed as one line for --version; {\"hang\": true} never answers. Absent means the probe exits with code 3 and no output.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hang"
+          ],
+          "properties": {
+            "hang": {
+              "const": true
+            }
+          }
+        }
+      ]
     },
     "help": {
       "description": "Changes the answer to --help probes. Absent prints the probed subcommand's synthetic help from protocol/conformance/help.",
