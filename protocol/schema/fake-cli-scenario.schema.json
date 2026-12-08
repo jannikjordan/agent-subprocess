@@ -308,6 +308,20 @@
           }
         },
         {
+          "description": "Write this process's PID to the given file.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "write_pid"
+          ],
+          "properties": {
+            "write_pid": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
           "type": "object",
           "additionalProperties": false,
           "required": [

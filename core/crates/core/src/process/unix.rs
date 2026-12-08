@@ -9,7 +9,15 @@
 //! the panic hook and opens an exec gate. Only then does the child mark every
 //! inherited descriptor above stderr close-on-exec and exec the CLI. If the
 //! core dies before it opens the gate, the gate pipe reaches EOF and the
-//! child exits without running the CLI.
+//! child exits without running the CLI. The core waits for both reports
+//! asynchronously, so cancellation and the deadline interrupt start-up; a
+//! child that never passed the gate is killed and reaped directly.
+//!
+//! The descriptors to mark are listed before the fork: `/proc/self/fd` on
+//! Linux, `proc_pidinfo` on macOS. Linux also applies
+//! `close_range(CLOSE_RANGE_CLOEXEC)` in the child, which covers the whole
+//! table at exec time. Without a complete list (and, on Linux, without
+//! `close_range`) the spawn fails closed with `provider_error`.
 //!
 //! The group leader is the CLI process. The core observes its exit with
 //! `waitid(WNOWAIT)` and reaps it only after the group is confirmed empty
@@ -20,8 +28,10 @@
 //! Confirmation always follows a SIGKILL to the whole group:
 //! - Linux: the kernel delivers a group signal and completes a fork
 //!   atomically, so a member killed by it cannot add a member afterwards.
-//!   The group is empty when a scan of `/proc` shows only zombies besides
-//!   the leader. A process that left the system during the scan is gone.
+//!   The group is empty when a scan of `/proc` shows only zombies without a
+//!   live thread besides the leader. A process that left the system during
+//!   the scan is gone. Command names are read as bytes, so no process name
+//!   can break a scan.
 //! - macOS: a dying member may still finish a fork, so a scan has to list
 //!   the leader and nothing else, zombies included. A process forked after
 //!   the listing needs a parent that was listed.
@@ -40,6 +50,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe::Receiver;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Live provider groups, read lock-free by the panic hook. A slot is 0 when
@@ -100,8 +112,15 @@ pub fn install_panic_cleanup() {
 pub struct Tree {
     /// The leader's PID, which is also the group ID.
     pid: i32,
-    /// The registry slot, once the group is registered.
+    /// The registry slot: reserved until the group is registered.
     slot: Option<usize>,
+    /// The child's start-up reports, until the exec report arrived.
+    status: Option<Receiver>,
+    /// The core's end of the exec gate, until it opens.
+    gate: Option<OwnedFd>,
+    /// True once the gate may have opened: the group exists and the CLI
+    /// may run, so only a confirmed group cleanup ends the tree.
+    gated: bool,
     /// The leader's exit code, observed without reaping it.
     code: Option<i32>,
     reaped: bool,
@@ -144,19 +163,86 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(ends)
 }
 
-/// The highest descriptor number the fallback close loop covers.
-fn descriptor_limit() -> i32 {
-    // SAFETY: a zeroed rlimit is a valid output buffer.
-    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: getrlimit writes into `limit`.
-    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
-    if known && limit.rlim_cur != libc::RLIM_INFINITY {
-        i32::try_from(limit.rlim_cur)
-            .unwrap_or(i32::MAX)
-            .min(1 << 20)
-    } else {
-        1 << 20
+/// True when a process vanished while it was being read.
+#[cfg(target_os = "linux")]
+fn vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Every open descriptor above stderr, listed before the fork so the child
+/// only has to mark them.
+#[cfg(target_os = "linux")]
+fn open_descriptors() -> io::Result<Vec<i32>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let name = entry?.file_name();
+        let descriptor = name
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .ok_or_else(|| io::Error::other("unreadable descriptor table"))?;
+        if descriptor > 2 {
+            found.push(descriptor);
+        }
     }
+    Ok(found)
+}
+
+/// Every open descriptor above stderr, listed before the fork so the child
+/// only has to mark them.
+#[cfg(target_os = "macos")]
+fn open_descriptors() -> io::Result<Vec<i32>> {
+    let entry = size_of::<libc::proc_fdinfo>();
+    let mut capacity = 256;
+    loop {
+        // SAFETY: proc_fdinfo is plain data; zeroes are a valid value.
+        let mut buffer: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; capacity];
+        let bytes = i32::try_from(capacity * entry)
+            .map_err(|_| io::Error::other("too many open descriptors"))?;
+        // SAFETY: the buffer holds `bytes` bytes.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        // The core always has descriptors open, so 0 is an error too.
+        if filled <= 0 {
+            return Err(io::Error::other("the descriptor table could not be listed"));
+        }
+        let count = filled as usize / entry;
+        if count < capacity {
+            return Ok(buffer[..count]
+                .iter()
+                .map(|info| info.proc_fd)
+                .filter(|&descriptor| descriptor > 2)
+                .collect());
+        }
+        // The answer may be cut short; ask again with more room.
+        capacity *= 2;
+    }
+}
+
+/// True when the kernel supports `close_range(CLOSE_RANGE_CLOEXEC)`.
+#[cfg(target_os = "linux")]
+fn close_range_marks() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    // SAFETY: an empty range above every possible descriptor changes nothing.
+    *SUPPORTED.get_or_init(|| unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            libc::c_uint::MAX,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) == 0
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn close_range_marks() -> bool {
+    false
 }
 
 /// Everything the forked child needs, prepared before the fork so the
@@ -172,9 +258,11 @@ struct Exec {
     gate: i32,
     /// The core's end of the gate, which the child closes so it sees EOF.
     gate_writer: i32,
-    descriptor_limit: i32,
-    #[cfg(target_os = "macos")]
-    descriptors: Vec<libc::proc_fdinfo>,
+    /// The descriptors above stderr that were open before the fork.
+    descriptors: Vec<i32>,
+    /// Also mark the whole table with `close_range` (Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    close_range: bool,
     #[cfg(target_os = "linux")]
     core: libc::pid_t,
 }
@@ -210,42 +298,22 @@ unsafe fn fail_child(status: i32) -> ! {
 ///
 /// # Safety
 /// Async-signal-safe; for the forked child.
-unsafe fn close_inherited(exec: &mut Exec) {
-    // SAFETY: fcntl and the listing calls only touch the descriptor table
-    // and the preallocated buffer.
+unsafe fn close_inherited(exec: &Exec) {
+    // SAFETY: close_range and fcntl only touch the descriptor table. A
+    // listed descriptor that was closed since only fails with EBADF.
     unsafe {
         #[cfg(target_os = "linux")]
-        if libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        ) == 0
+        if exec.close_range
+            && libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
         {
-            return;
+            fail_child(exec.status);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let entry = size_of::<libc::proc_fdinfo>();
-            let capacity = (exec.descriptors.len() * entry) as i32;
-            let filled = libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDLISTFDS,
-                0,
-                exec.descriptors.as_mut_ptr().cast(),
-                capacity,
-            );
-            // A full buffer may be cut short; fall back to the loop.
-            if filled > 0 && filled < capacity {
-                for info in &exec.descriptors[..filled as usize / entry] {
-                    if info.proc_fd > 2 {
-                        libc::fcntl(info.proc_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    }
-                }
-                return;
-            }
-        }
-        for descriptor in 3..exec.descriptor_limit {
+        for &descriptor in &exec.descriptors {
             libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
@@ -256,7 +324,7 @@ unsafe fn close_inherited(exec: &mut Exec) {
 /// # Safety
 /// Only for the forked child of a multithreaded process: every call here is
 /// async-signal-safe and nothing allocates.
-unsafe fn exec_child(exec: &mut Exec) -> ! {
+unsafe fn exec_child(exec: &Exec) -> ! {
     // SAFETY: async-signal-safe calls on prepared, NUL-terminated data.
     unsafe {
         libc::close(exec.gate_writer);
@@ -325,38 +393,17 @@ enum Status {
     Failed(i32),
 }
 
-/// Fill `buffer` from `descriptor`; returns the bytes read before EOF.
-fn read_full(descriptor: &OwnedFd, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        // SAFETY: the buffer has room for the remaining bytes.
-        let read = unsafe {
-            libc::read(
-                descriptor.as_raw_fd(),
-                buffer[filled..].as_mut_ptr().cast(),
-                buffer.len() - filled,
-            )
-        };
-        match read {
-            0 => break,
-            size if size > 0 => filled += size as usize,
-            _ if last_error().kind() == io::ErrorKind::Interrupted => {}
-            _ => return Err(last_error()),
-        }
-    }
-    Ok(filled)
-}
-
-fn read_status(status: &OwnedFd) -> Status {
+/// Read the next start-up report without blocking the runtime.
+async fn read_status(status: &mut Receiver) -> Status {
     let mut tag = [0u8; 1];
-    match read_full(status, &mut tag) {
+    match status.read(&mut tag).await {
         Ok(0) => Status::Closed,
         Ok(_) if tag[0] == READY => Status::Ready,
         Ok(_) => {
             let mut code = [0u8; 4];
-            match read_full(status, &mut code) {
-                Ok(4) => Status::Failed(i32::from_ne_bytes(code)),
-                _ => Status::Failed(libc::EIO),
+            match status.read_exact(&mut code).await {
+                Ok(_) => Status::Failed(i32::from_ne_bytes(code)),
+                Err(_) => Status::Failed(libc::EIO),
             }
         }
         Err(error) => Status::Failed(error.raw_os_error().unwrap_or(libc::EIO)),
@@ -427,9 +474,22 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     let (status_read, status_write) = pipe()?;
     let (gate_read, gate_write) = pipe()?;
     let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
-    let stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_read)?;
-    let stderr = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_read)?;
-    let mut exec = Exec {
+    let stdout = Receiver::from_owned_fd(stdout_read)?;
+    let stderr = Receiver::from_owned_fd(stderr_read)?;
+    let status = Receiver::from_owned_fd(status_read)?;
+    let close_range = close_range_marks();
+    let descriptors = match open_descriptors() {
+        Ok(descriptors) => descriptors,
+        Err(_) if close_range => Vec::new(),
+        Err(_) => {
+            return Err(Failure::new(
+                "provider_error",
+                "The core cannot list its open descriptors on this host.",
+            )
+            .into());
+        }
+    };
+    let exec = Exec {
         program: nul_free(program)?,
         argv: argv
             .iter()
@@ -450,9 +510,8 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
         status: status_write.as_raw_fd(),
         gate: gate_read.as_raw_fd(),
         gate_writer: gate_write.as_raw_fd(),
-        descriptor_limit: descriptor_limit(),
-        #[cfg(target_os = "macos")]
-        descriptors: open_descriptor_buffer(),
+        descriptors,
+        close_range,
         #[cfg(target_os = "linux")]
         // SAFETY: getpid has no preconditions.
         core: unsafe { libc::getpid() },
@@ -465,7 +524,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     }
     if pid == 0 {
         // SAFETY: this is the forked child.
-        unsafe { exec_child(&mut exec) }
+        unsafe { exec_child(&exec) }
     }
     drop((
         stdin_read,
@@ -474,80 +533,24 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
         status_write,
         gate_read,
     ));
-    let mut tree = Tree {
-        pid,
-        slot: None,
-        code: None,
-        reaped: false,
-        exits,
-        label: spec.label,
-    };
-    match read_status(&status_read) {
-        Status::Ready => {}
-        // The child never reached the gate and runs nothing.
-        Status::Failed(errno) => {
-            tree.discard();
-            return Err(io::Error::from_raw_os_error(errno).into());
-        }
-        Status::Closed => {
-            tree.discard();
-            return Err(io::Error::other("the provider process ended during start-up").into());
-        }
-    }
-    // Only the child sets its group, so the group exists now. Register it,
-    // then open the gate unless the panic hook already claimed the registry.
-    GROUPS[slot].store(pid, Ordering::SeqCst);
+    // The tree owns the reserved slot from here on.
     std::mem::forget(reservation);
-    tree.slot = Some(slot);
-    if let Some(delay) = hooks::gate_delay(spec.label) {
-        std::thread::sleep(delay);
-    }
-    if PANICKING.load(Ordering::SeqCst) {
-        tree.discard();
-        return Err(io::Error::other("the core is stopping").into());
-    }
-    // SAFETY: writes one byte from a live buffer.
-    let opened = unsafe { libc::write(gate_write.as_raw_fd(), [1u8].as_ptr().cast(), 1) } == 1;
-    drop(gate_write);
-    if !opened {
-        tree.discard();
-        return Err(last_error().into());
-    }
-    match read_status(&status_read) {
-        Status::Closed => {}
-        Status::Failed(errno) => {
-            tree.discard();
-            return Err(io::Error::from_raw_os_error(errno).into());
-        }
-        Status::Ready => {
-            tree.discard();
-            return Err(io::Error::other("unexpected provider start-up report").into());
-        }
-    }
     Ok(Child {
         stdin: Some(Box::new(stdin) as ChildInput),
         stdout: Some(Box::new(stdout) as ChildOutput),
         stderr: Some(Box::new(stderr) as ChildOutput),
-        tree,
+        tree: Tree {
+            pid,
+            slot: Some(slot),
+            status: Some(status),
+            gate: Some(gate_write),
+            gated: false,
+            code: None,
+            reaped: false,
+            exits,
+            label: spec.label,
+        },
     })
-}
-
-/// A buffer for the child's descriptor listing, with room to spare.
-#[cfg(target_os = "macos")]
-fn open_descriptor_buffer() -> Vec<libc::proc_fdinfo> {
-    // SAFETY: a null buffer asks for the current size.
-    let needed = unsafe {
-        libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let entries = usize::try_from(needed).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
-    // SAFETY: proc_fdinfo is plain data; zeroes are a valid value.
-    vec![unsafe { std::mem::zeroed() }; entries * 2 + 256]
 }
 
 fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
@@ -557,6 +560,40 @@ fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
     } else {
         Err(last_error())
     }
+}
+
+/// The state and process group in a `/proc/<pid>/stat` line.
+///
+/// The command name may hold any bytes, `)` and invalid UTF-8 included, so
+/// the fields are read after the last `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
+    let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+    let mut fields = stat[name_end + 1..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
+    let group = std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()?;
+    Some((state, group))
+}
+
+/// True when the zombie process at `process` has no thread left besides its
+/// exited leader. A zombie leader can still have live threads, for example
+/// one stuck in kernel I/O.
+#[cfg(target_os = "linux")]
+fn threads_done(process: &std::path::Path, pid: i32) -> io::Result<bool> {
+    let tasks = match std::fs::read_dir(process.join("task")) {
+        Ok(tasks) => tasks,
+        Err(error) if vanished(&error) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let leader = pid.to_string();
+    for task in tasks {
+        if task?.file_name().to_str() != Some(leader.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The members of group `pgid`, each with whether it may still run.
@@ -575,29 +612,18 @@ fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
         else {
             continue;
         };
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+        let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                continue;
-            }
+            Err(error) if vanished(&error) => continue,
             Err(error) => return Err(error),
         };
-        // Fields after the command name: state, ppid, pgrp.
-        let (_, rest) = stat
-            .rsplit_once(')')
-            .ok_or_else(|| io::Error::other("unreadable process status"))?;
-        let mut fields = rest.split_whitespace();
-        let state = fields.next().unwrap_or("");
-        let group = fields
-            .nth(1)
-            .and_then(|group| group.parse::<i32>().ok())
-            .ok_or_else(|| io::Error::other("unreadable process status"))?;
-        if group == pgid {
-            found.push((pid, !matches!(state, "Z" | "X" | "x")));
+        let (state, group) =
+            parse_stat(&stat).ok_or_else(|| io::Error::other("unreadable process status"))?;
+        if group != pgid {
+            continue;
         }
+        let exited = matches!(state, b'Z' | b'X' | b'x') && threads_done(&entry.path(), pid)?;
+        found.push((pid, !exited));
     }
     Ok(found)
 }
@@ -691,6 +717,10 @@ impl Tree {
         if hooks::cleanup_fault(self.label) || self.exited().is_none() {
             return false;
         }
+        if !self.gated {
+            // The child never ran the CLI, so it has no other member.
+            return true;
+        }
         let leader = self.pid;
         members(leader).is_ok_and(|found| {
             found.iter().any(|&(pid, _)| pid == leader)
@@ -705,8 +735,75 @@ impl Tree {
         if self.reaped || hooks::cleanup_fault(self.label) {
             return false;
         }
+        if !self.gated {
+            return self.kill_ungated();
+        }
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
         signal_group(self.pid, signal).is_ok()
+    }
+
+    /// End a child that never passed the exec gate. It runs nothing else and
+    /// may not have its own group yet, so it is killed by PID; closing the
+    /// gate also makes it exit.
+    fn kill_ungated(&mut self) -> bool {
+        self.gate = None;
+        // SAFETY: kill only sends a signal to our own unreaped child.
+        unsafe { libc::kill(self.pid, libc::SIGKILL) == 0 }
+    }
+
+    /// Finish start-up: wait for the child's group, register it, open the
+    /// exec gate and wait for the exec report.
+    ///
+    /// Cancel safe. A start-up that fails or is abandoned leaves a tree that
+    /// the cleanup ends: by PID before the gate opened, as a confirmed group
+    /// after.
+    pub async fn start(&mut self) -> crate::failure::Result<()> {
+        let Some(status) = self.status.as_mut() else {
+            return Ok(());
+        };
+        if !self.gated {
+            match read_status(status).await {
+                Status::Ready => {}
+                Status::Failed(errno) => return Err(io::Error::from_raw_os_error(errno).into()),
+                Status::Closed => {
+                    return Err(
+                        io::Error::other("the provider process ended during start-up").into(),
+                    );
+                }
+            }
+            // Only the child sets its group, so the group exists now.
+            // Register it, then open the gate unless the panic hook already
+            // claimed the registry.
+            if let Some(slot) = self.slot {
+                GROUPS[slot].store(self.pid, Ordering::SeqCst);
+            }
+            if let Some(delay) = hooks::gate_delay(self.label) {
+                tokio::time::sleep(delay).await;
+            }
+            if PANICKING.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the core is stopping").into());
+            }
+            self.gated = true;
+            let Some(gate) = self.gate.take() else {
+                return Err(io::Error::other("the exec gate is closed").into());
+            };
+            // SAFETY: writes one byte from a live buffer to an empty pipe.
+            let opened = unsafe { libc::write(gate.as_raw_fd(), [1u8].as_ptr().cast(), 1) } == 1;
+            if !opened {
+                return Err(last_error().into());
+            }
+        }
+        let Some(status) = self.status.as_mut() else {
+            return Ok(());
+        };
+        match read_status(status).await {
+            Status::Closed => {
+                self.status = None;
+                Ok(())
+            }
+            Status::Failed(errno) => Err(io::Error::from_raw_os_error(errno).into()),
+            Status::Ready => Err(io::Error::other("unexpected provider start-up report").into()),
+        }
     }
 
     /// Wait for the group to look empty, at most `limit`. Only shortens the
@@ -725,7 +822,10 @@ impl Tree {
     /// the slot first; the leader then stays unreaped.
     fn leave_registry(&mut self) -> bool {
         match self.slot.take() {
-            Some(slot) => GROUPS[slot].swap(0, Ordering::SeqCst) == self.pid,
+            Some(slot) => {
+                let held = GROUPS[slot].swap(0, Ordering::SeqCst);
+                held == self.pid || held == RESERVED
+            }
             None => true,
         }
     }
@@ -741,7 +841,11 @@ impl Tree {
         }
         let exited = self.exited().is_some();
         if !exited {
-            let _ = signal_group(self.pid, libc::SIGKILL);
+            if self.gated {
+                let _ = signal_group(self.pid, libc::SIGKILL);
+            } else {
+                self.kill_ungated();
+            }
         }
         self.reaped = true;
         if !self.leave_registry() {
@@ -756,20 +860,27 @@ impl Tree {
                 .spawn(move || reap_blocking(pid));
         }
     }
-
-    /// End a child that never ran the CLI: it has no other group member and
-    /// exits on its own once it fails or sees the gate close.
-    fn discard(&mut self) {
-        let _ = signal_group(self.pid, libc::SIGKILL);
-        self.reaped = true;
-        if self.leave_registry() {
-            reap_blocking(self.pid);
-        }
-    }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stat;
+
+    #[test]
+    fn stat_fields_follow_the_last_parenthesis_of_any_name() {
+        assert_eq!(parse_stat(b"42 (cli) S 1 42 42 0"), Some((b'S', 42)));
+        assert_eq!(
+            parse_stat(b"42 (a) Z 1 7) R 1 99 99 0 -1"),
+            Some((b'R', 99))
+        );
+        assert_eq!(parse_stat(b"42 (\xff\xfe bad) Z 1 5 5 0"), Some((b'Z', 5)));
+        assert_eq!(parse_stat(b"42 (cli"), None);
+        assert_eq!(parse_stat(b"42 (cli) S 1 x 0"), None);
     }
 }

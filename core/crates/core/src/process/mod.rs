@@ -248,6 +248,9 @@ pub async fn run_child(
         }
     };
     let outcome = async {
+        // Start-up can hang in the child, so it yields to a stop request
+        // and the deadline like the rest of the invocation.
+        before_stop(child.tree.start(), stop, deadline).await??;
         if stop.is_set() {
             return Err(Failure::cancelled().into());
         }

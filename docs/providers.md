@@ -165,7 +165,19 @@ runs in its own process group:
   unrelated SDK handles. It then starts the CLI with `execve`, which never
   searches PATH and never hands a file the OS refuses to execute to
   `/bin/sh`. If the core dies before it lets the child continue, the child
-  exits without running the CLI.
+  exits without running the CLI. The core waits for the child's reports
+  without blocking, so cancellation and the deadline also interrupt a
+  start-up that hangs; a child that never passed the gate is killed and
+  reaped directly.
+- **Descriptors:** the core lists its open descriptors before the fork
+  (`/proc/self/fd` on Linux, `proc_pidinfo` on macOS) and the child marks
+  exactly those. Linux also applies `close_range(CLOSE_RANGE_CLOEXEC)` in
+  the child, which covers the whole table at exec time. Without a complete
+  list, and on Linux without `close_range`, the run fails with
+  `provider_error`. On macOS a descriptor that another core thread opens
+  without close-on-exec between the listing and the fork would still be
+  inherited. The core's own code opens every descriptor close-on-exec, so
+  only descriptors the SDK passed in at start-up need the listing.
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
   `proc_listpids` on macOS). Without that it fails with `provider_error`.
@@ -173,8 +185,11 @@ runs in its own process group:
   confirmed empty, so its group ID cannot be reused while the core or its
   panic hook may still signal it. On Linux a group SIGKILL and a fork
   complete atomically, so after the SIGKILL the group is empty when only
-  zombies remain. On macOS a dying member can still finish a fork, so the
-  listing must show the leader and nothing else.
+  zombies remain whose threads have all ended: a zombie leader can still
+  have a live thread, for example one stuck in kernel I/O. Process status
+  is read as bytes, so an unusual name of any process cannot break the
+  scan. On macOS a dying member can still finish a fork, so the listing
+  must show the leader and nothing else.
 
 On Linux the direct CLI child also receives SIGKILL through
 `PR_SET_PDEATHSIG` when the core dies. If the core alone is killed with
@@ -188,7 +203,20 @@ On Windows each invocation starts inside a non-inheritable Job Object with
 `PROC_THREAD_ATTRIBUTE_JOB_LIST`. No provider process runs outside the job,
 also under a parent job. When the core exits for any reason, Windows ends
 the provider tree. If the job cannot be created or assigned, the operation
-fails with `provider_error` and no provider starts.
+fails with `provider_error` and no provider starts. When `CreateProcessW`
+fails for a reason other than the executable or its image, the core starts
+its own executable suspended in the same job to tell the two apart; if that
+probe is inconclusive the launch also fails with `provider_error`.
+
+The job's active process count can reach zero before a process has
+terminated, so cleanup does not rely on it alone. The core keeps the CLI's
+process handle and, before each termination of the job, opens a handle to
+every process the job lists. It confirms the tree is gone only when every
+handle has signaled, the job reports no active process and no process
+joined the job during the check. A process that joins and leaves the job
+between two checks, before Windows signals its handle, is not observed.
+The checks run every 10 ms during cleanup, so this needs a member that is
+created and killed within that window.
 
 ## Windows setup
 

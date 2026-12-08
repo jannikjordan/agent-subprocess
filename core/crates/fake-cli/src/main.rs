@@ -500,6 +500,9 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
             "descriptor": descriptor,
             "open": descriptor_open(descriptor),
         }));
+    } else if let Some(path) = step.get("write_pid").and_then(Value::as_str) {
+        fs::write(context.path(path), process::id().to_string())
+            .map_err(|error| format!("write_pid {path}: {error}"))?;
     } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
         File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
     } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {

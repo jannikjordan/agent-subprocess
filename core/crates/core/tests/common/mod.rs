@@ -321,7 +321,7 @@ pub struct Launch {
 pub const INHERITED_DESCRIPTOR: i32 = 200;
 
 /// Give the process `command` starts `file` as [`INHERITED_DESCRIPTOR`],
-/// without close-on-exec.
+/// without close-on-exec and with a soft descriptor limit of 64.
 #[cfg(unix)]
 pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     use std::os::fd::AsRawFd;
@@ -331,6 +331,16 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(source, INHERITED_DESCRIPTOR) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A soft descriptor limit below the inherited descriptor: a
+            // close loop bounded by the limit would miss it.
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = 64;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

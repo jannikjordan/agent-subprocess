@@ -6,6 +6,12 @@
 //! job. When the core exits for any reason, the last job handle closes and
 //! Windows ends the provider tree. Job creation failure fails closed with
 //! `provider_error` before any process starts.
+//!
+//! A process handle signals only once its process has terminated, while the
+//! job's active count can drop earlier. Cleanup therefore keeps the leader's
+//! handle, opens a handle to every member the job lists before it terminates
+//! the job, and confirms only when every handle has signaled, the job has no
+//! active process and no process joined during the check.
 
 use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
 use crate::failure::{Error, Failure, Result};
@@ -18,12 +24,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
-use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_BAD_FORMAT,
     ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_EXE_MARKED_INVALID, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_EXE_SIGNATURE, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_INVALID_EXE_SIGNATURE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -31,16 +36,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject,
 };
@@ -70,9 +77,19 @@ impl Drop for Owned {
     }
 }
 
+impl Owned {
+    /// True once the process behind this handle has terminated.
+    fn signaled(&self) -> bool {
+        // SAFETY: the handle is open; a zero timeout only polls it.
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
 pub struct Tree {
     job: Option<Owned>,
-    exited: oneshot::Receiver<i32>,
+    /// Every process seen in the job, by PID, with a handle that signals
+    /// once it has terminated. The leader comes first.
+    members: Vec<(u32, Owned)>,
     code: Option<i32>,
     /// The invocation label, for test hooks.
     label: &'static str,
@@ -339,7 +356,9 @@ fn query_only(job: &Owned) -> Result<Owned> {
 /// True when `job` takes a new process through `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
 ///
 /// Starts the core's own executable suspended inside the job and ends it at
-/// once; it never runs.
+/// once; it never runs. An inconclusive probe (it cannot start, be
+/// terminated or be seen to exit in time) answers false, so the launch
+/// fails closed. A probe that is still alive ends when the job closes.
 fn job_accepts_processes(job: HANDLE) -> bool {
     let Ok(probe) = std::env::current_exe() else {
         return false;
@@ -376,14 +395,11 @@ fn job_accepts_processes(job: HANDLE) -> bool {
     }
     let process = Owned(information.hProcess);
     drop(Owned(information.hThread));
-    // SAFETY: the process handle is open. If the probe cannot be ended or
-    // does not end in time, closing the job still ends it.
+    // SAFETY: the process handle stays open until the probe's exit is seen.
     unsafe {
-        if TerminateProcess(process.0, 1) != 0 {
-            WaitForSingleObject(process.0, PROBE_EXIT_MILLIS);
-        }
+        TerminateProcess(process.0, 1) != 0
+            && WaitForSingleObject(process.0, PROBE_EXIT_MILLIS) == WAIT_OBJECT_0
     }
-    true
 }
 
 /// How long the job probe may take to end after it was terminated.
@@ -394,8 +410,9 @@ const PROBE_EXIT_MILLIS: u32 = 5_000;
 /// Errors that name the executable or its image stay OS errors, so
 /// discovery can skip that candidate. So does access denied when the core
 /// cannot open the executable either. For any other error the job decides:
-/// if it still takes a process, the executable is the cause; otherwise the
-/// job assignment failed, which fails closed as `provider_error`.
+/// if it demonstrably still takes a process, the executable is the cause;
+/// otherwise the job assignment failed or cannot be ruled out, which fails
+/// closed as `provider_error`.
 fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
     const IMAGE: [u32; 7] = [
         ERROR_FILE_NOT_FOUND,
@@ -421,6 +438,44 @@ fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
         error.into()
     } else {
         contain_error()
+    }
+}
+
+/// The process IDs the job lists now.
+fn process_ids(job: HANDLE) -> Option<Vec<u32>> {
+    let header =
+        std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+    let mut capacity = 64;
+    loop {
+        let mut buffer = vec![0usize; header + capacity];
+        // SAFETY: the buffer is aligned for the list and its size is passed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer.as_slice()) as u32,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: the buffer starts with the list header.
+        let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let assigned = list.NumberOfAssignedProcesses as usize;
+        let listed = (list.NumberOfProcessIdsInList as usize).min(capacity);
+        if ok == 0 {
+            if io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                return None;
+            }
+        } else if assigned <= listed {
+            return Some(
+                buffer[header..header + listed]
+                    .iter()
+                    .map(|&pid| pid as u32)
+                    .collect(),
+            );
+        }
+        // The list was cut short; ask again with more room.
+        capacity = assigned.max(capacity * 2);
     }
 }
 
@@ -480,28 +535,14 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
     // The child holds its own copies; closing ours lets EOF arrive.
     drop((stdin_child, stdout_child, stderr_child));
     drop(Owned(information.hThread));
-    let process = Owned(information.hProcess);
-    let (report, exited) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("provider-exit".to_owned())
-        .spawn(move || {
-            let process = process;
-            let mut code = 1u32;
-            // SAFETY: the handle stays open until this thread drops it.
-            unsafe {
-                if WaitForSingleObject(process.0, INFINITE) == WAIT_OBJECT_0 {
-                    GetExitCodeProcess(process.0, &mut code);
-                }
-            }
-            let _ = report.send(code as i32);
-        })?;
+    let leader = Owned(information.hProcess);
     Ok(Child {
         stdin: Some(Box::new(stdin_server) as ChildInput),
         stdout: Some(Box::new(stdout_server) as ChildOutput),
         stderr: Some(Box::new(stderr_server) as ChildOutput),
         tree: Tree {
             job: Some(job),
-            exited,
+            members: vec![(information.dwProcessId, leader)],
             code: None,
             label: spec.label,
         },
@@ -509,20 +550,39 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
 }
 
 impl Tree {
-    /// Wait for the leader's exit code. Cancel safe.
-    pub async fn wait(&mut self) -> i32 {
-        if let Some(code) = self.code {
-            return code;
-        }
-        let code = (&mut self.exited).await.unwrap_or(1);
-        self.code = Some(code);
-        code
+    /// `CreateProcessW` already finished start-up.
+    pub async fn start(&mut self) -> Result<()> {
+        Ok(())
     }
 
-    fn active_processes(&self) -> Option<u32> {
-        if hooks::cleanup_fault(self.label) {
-            return None;
+    /// The leader's exit code once it has terminated.
+    fn exited(&mut self) -> Option<i32> {
+        if self.code.is_none()
+            && let Some((_, leader)) = self.members.first()
+            && leader.signaled()
+        {
+            let mut code = 1u32;
+            // SAFETY: the handle is open and the process has terminated.
+            unsafe {
+                GetExitCodeProcess(leader.0, &mut code);
+            }
+            self.code = Some(code as i32);
         }
+        self.code
+    }
+
+    /// Wait for the leader's exit code. Cancel safe.
+    pub async fn wait(&mut self) -> i32 {
+        loop {
+            if let Some(code) = self.exited() {
+                return code;
+            }
+            tokio::time::sleep(super::POLL).await;
+        }
+    }
+
+    /// The job's total and active process counts.
+    fn accounting(&self) -> Option<(u32, u32)> {
         let job = self.job.as_ref()?;
         // SAFETY: a zeroed accounting structure is a valid output buffer.
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -536,7 +596,69 @@ impl Tree {
                 ptr::null_mut(),
             )
         };
-        (ok != 0).then_some(info.ActiveProcesses)
+        (ok != 0).then_some((info.TotalProcesses, info.ActiveProcesses))
+    }
+
+    /// Open a handle to every process the job lists that has no live handle
+    /// here yet. False when the job or a member could not be read.
+    fn track(&mut self) -> bool {
+        let Some(job) = self.job.as_ref() else {
+            return false;
+        };
+        let Some(listed) = process_ids(job.0) else {
+            return false;
+        };
+        for pid in listed {
+            if self
+                .members
+                .iter()
+                .any(|(known, handle)| *known == pid && !handle.signaled())
+            {
+                continue;
+            }
+            // SAFETY: opens a new handle that `Owned` closes.
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                // The process is gone and so is its ID.
+                if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+                {
+                    continue;
+                }
+                return false;
+            }
+            let handle = Owned(handle);
+            let mut inside = 0;
+            // SAFETY: both handles are open.
+            if unsafe { IsProcessInJob(handle.0, job.0, &mut inside) } == 0 {
+                return false;
+            }
+            // Outside the job, the ID was reused by an unrelated process.
+            if inside != 0 && !handle.signaled() {
+                self.members.push((pid, handle));
+            }
+        }
+        true
+    }
+
+    /// True when every process seen in the job has terminated, the job has
+    /// no active process and none joined during the check.
+    fn gone(&mut self) -> bool {
+        if hooks::cleanup_fault(self.label) {
+            return false;
+        }
+        let Some((total, _)) = self.accounting() else {
+            return false;
+        };
+        if !self.track() || !self.members.iter().all(|(_, handle)| handle.signaled()) {
+            return false;
+        }
+        self.accounting() == Some((total, 0))
     }
 
     /// Terminate every process in the job. Windows has no polite stop, so
@@ -550,16 +672,18 @@ impl Tree {
         unsafe { TerminateJobObject(job.0, 1) != 0 }
     }
 
-    /// Wait until the job reports no active process, at most `limit`. A
-    /// failed query is not a confirmation.
+    /// Wait until the tree is gone, at most `limit`. A failed query is not
+    /// a confirmation.
     pub async fn wait_settled(&mut self, limit: Duration) -> bool {
-        poll_until(limit, || self.active_processes() == Some(0)).await
+        poll_until(limit, || self.gone()).await
     }
 
-    /// Terminate the job and check that it has no active process.
+    /// Track the job's members, terminate the job and check that every
+    /// tracked process has terminated.
     pub async fn kill_and_confirm(&mut self) -> bool {
+        self.track();
         self.stop(true).await;
-        self.active_processes() == Some(0)
+        self.gone()
     }
 
     /// Close the job, which also ends anything still inside it.

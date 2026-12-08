@@ -43,11 +43,13 @@ fn long_run(grandchild: bool) -> Value {
     let mut steps = vec![
         json!({ "read_stdin": {} }),
         json!({ "hold_lock": "leader.lock" }),
+        json!({ "write_pid": "leader.pid" }),
     ];
     if grandchild {
         steps.push(json!({ "spawn": { "steps": [
             { "ignore_sigterm": true },
             { "hold_lock": "grandchild.lock" },
+            { "write_pid": "grandchild.pid" },
             { "touch": "grandchild.started" },
             { "sleep_ms": 60000 }
         ] } }));
@@ -136,6 +138,11 @@ impl Harness {
         lock_held(&self.path(lock))
     }
 
+    /// Watch the processes that wrote the leader and grandchild PID files.
+    fn watch_tree(&self) -> Watch {
+        Watch::new(&[self.path("leader.pid"), self.path("grandchild.pid")])
+    }
+
     /// True when no process holds `lock`. Windows releases a dead process's
     /// file locks asynchronously (see `LockFileEx`), so there the check gets
     /// a short grace after the job already reported no active process.
@@ -146,6 +153,75 @@ impl Harness {
             Duration::ZERO
         };
         eventually(grace, || !self.held(lock))
+    }
+}
+
+/// Handles to provider processes, opened while they run.
+///
+/// On Windows a process handle signals only once the process has
+/// terminated, which is the check at `finished`; the job's process count
+/// can drop earlier and file locks are released later. POSIX tests check the
+/// locks, which the kernel releases when the process ends, so there the
+/// watch holds nothing.
+struct Watch {
+    #[cfg(windows)]
+    handles: Vec<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+impl Watch {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn new(pid_files: &[std::path::PathBuf]) -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let handles = pid_files
+                .iter()
+                .map(|path| {
+                    let pid: u32 = std::fs::read_to_string(path)
+                        .expect("pid file")
+                        .parse()
+                        .expect("pid");
+                    // SAFETY: opens a handle that Drop closes.
+                    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    assert!(!handle.is_null(), "the provider process already ended");
+                    handle
+                })
+                .collect();
+            Self { handles }
+        }
+        #[cfg(not(windows))]
+        Self {}
+    }
+
+    /// True when every watched process has terminated.
+    fn terminated(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: the handles are open; a zero timeout only polls.
+            self.handles
+                .iter()
+                .all(|&handle| unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0)
+        }
+        #[cfg(not(windows))]
+        true
+    }
+}
+
+// SAFETY: kernel handles may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for Watch {}
+
+#[cfg(windows)]
+impl Drop for Watch {
+    fn drop(&mut self) {
+        for &handle in &self.handles {
+            // SAFETY: each handle is open and closed once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+            }
+        }
     }
 }
 
@@ -250,8 +326,10 @@ fn killing_the_core_during_a_probe_follows_the_documented_residual() {
 fn stdin_eof_stops_the_provider_tree_and_finishes_cancelled() {
     let harness = Harness::new("stdin-eof");
     let mut core = harness.running(&long_run(true), &[]);
+    let watch = harness.watch_tree();
     core.close_stdin();
     let (frame, _) = finished(&core, PATIENCE);
+    assert!(watch.terminated(), "a provider process outlived finished");
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled");
     assert_exits_cleanly(&mut core);
@@ -264,10 +342,12 @@ fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
     scenario["account"]["before"] = json!([
         { "ignore_sigterm": true },
         { "hold_lock": "leader.lock" },
+        { "write_pid": "leader.pid" },
         { "touch": "leader.started" },
         { "spawn": { "steps": [
             { "ignore_sigterm": true },
             { "hold_lock": "grandchild.lock" },
+            { "write_pid": "grandchild.pid" },
             { "touch": "grandchild.started" },
             { "sleep_ms": 60000 }
         ] } },
@@ -275,20 +355,30 @@ fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
         { "sleep_ms": 60000 }
     ]);
     let mut core = harness.launch(&[], None);
-    core.send(&json!({
-        "type": "list_providers",
-        "include_usage": false,
-        "deadline_seconds": 2,
+    let watch = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            assert!(eventually(PATIENCE, || harness
+                .path("grandchild.started")
+                .exists()));
+            harness.watch_tree()
+        });
+        core.send(&json!({
+            "type": "list_providers",
+            "include_usage": false,
+            "deadline_seconds": 2,
         "executables": {
             "codex": fake_override(&harness.root.path, "codex", &scenario),
             "claude": [harness.path("absent.exe").to_string_lossy()],
-        },
-    }));
+            },
+        }));
+        watcher.join().unwrap()
+    });
     let (frame, _) = finished(&core, PATIENCE);
     // Both processes took their locks before the deadline, so released
     // locks show they were stopped rather than never started.
     assert!(harness.path("leader.started").exists());
     assert!(harness.path("grandchild.started").exists());
+    assert!(watch.terminated(), "a provider process outlived finished");
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["providers"][0]["error"]["code"], "timeout");
     assert_eq!(frame["providers"][1]["error"]["code"], "cli_missing");
@@ -317,6 +407,28 @@ fn a_panic_stops_every_provider_group_before_the_core_ends() {
 
 // ---- Held spawns ----------------------------------------------------------
 
+/// Wait until the run spawn is held. On Windows `CreateProcessW` already
+/// started the CLI. On POSIX the forked child waits at its exec gate, so the
+/// CLI must never run.
+fn await_held_spawn(harness: &Harness) {
+    if cfg!(windows) {
+        assert!(eventually(PATIENCE, || harness
+            .path("run.started")
+            .exists()));
+    } else {
+        assert!(eventually(PATIENCE, || harness
+            .observed("codex")
+            .iter()
+            .any(|entry| entry["kind"] == "account")));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// True when the held run's CLI ran, which only Windows allows.
+fn held_run_ran_as_expected(harness: &Harness) -> bool {
+    harness.path("run.started").exists() == cfg!(windows)
+}
+
 #[test]
 fn a_spawn_held_past_cancel_is_still_reaped_before_finished() {
     let harness = Harness::new("held-cancel");
@@ -327,9 +439,7 @@ fn a_spawn_held_past_cancel_is_still_reaped_before_finished() {
     ]));
     let mut core = harness.launch(&[(hooks::SPAWN_DELAY, "run:2000")], None);
     core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
-    assert!(eventually(PATIENCE, || harness
-        .path("run.started")
-        .exists()));
+    await_held_spawn(&harness);
     core.send(&json!({ "type": "cancel" }));
     // A repeated cancel has no further effect.
     core.send(&json!({ "type": "cancel" }));
@@ -340,6 +450,7 @@ fn a_spawn_held_past_cancel_is_still_reaped_before_finished() {
     );
     assert_eq!(frame["result"]["status"], "cancelled");
     assert!(events.iter().all(|event| event["kind"] != "started"));
+    assert!(held_run_ran_as_expected(&harness));
     assert_exits_cleanly(&mut core);
 }
 
@@ -353,9 +464,7 @@ fn a_spawn_held_past_the_watchdog_is_reaped_by_the_core() {
     ]));
     let mut core = harness.launch(&[(hooks::SPAWN_DELAY, "run:4000")], None);
     core.send(&harness.run_frame(&scenario, "Follow the synthetic instructions.", 30.0));
-    assert!(eventually(PATIENCE, || harness
-        .path("run.started")
-        .exists()));
+    await_held_spawn(&harness);
     core.send(&json!({ "type": "cancel" }));
     // The test SDK's watchdog expires before the core can answer.
     let mut settled = false;
@@ -381,6 +490,7 @@ fn a_spawn_held_past_the_watchdog_is_reaped_by_the_core() {
         harness.released("leader.lock"),
         "the provider outlived the core"
     );
+    assert!(held_run_ran_as_expected(&harness));
 }
 
 // ---- Concurrent probes ----------------------------------------------------
@@ -591,8 +701,10 @@ fn an_invalid_inventory_frame_fails_both_entries() {
 fn an_invalid_frame_during_a_run_stops_it_with_invalid_request() {
     let harness = Harness::new("invalid-later");
     let mut core = harness.running(&long_run(true), &[]);
+    let watch = harness.watch_tree();
     let _ = core.send_raw(b"\xff\xfe not a frame\n");
     let (frame, _) = finished(&core, PATIENCE);
+    assert!(watch.terminated(), "a provider process outlived finished");
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "failed");
     assert_eq!(frame["result"]["error"]["code"], "invalid_request");
@@ -643,6 +755,7 @@ fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
         &long_run(true),
         &[(hooks::CLEANUP_FAULT, &format!("run:{}", fault.as_millis()))],
     );
+    let watch = harness.watch_tree();
     let cancelled = Instant::now();
     core.send(&json!({ "type": "cancel" }));
     let (frame, _) = finished(&core, PATIENCE);
@@ -651,6 +764,7 @@ fn finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries() {
         waited >= fault,
         "finished after {waited:?}, before the tree could be confirmed gone"
     );
+    assert!(watch.terminated(), "a provider process outlived finished");
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
     assert_exits_cleanly(&mut core);
@@ -801,6 +915,27 @@ fn a_core_that_dies_before_the_exec_gate_opens_never_runs_the_cli() {
             .iter()
             .all(|entry| entry["kind"] != "run"),
         "the CLI started after the core died"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_interrupts_a_start_up_held_at_the_exec_gate() {
+    let harness = Harness::new("gate-cancel");
+    let scenario = codex(json!([{ "touch": "run.started" }]));
+    // Longer than PATIENCE: only an interrupted start-up finishes in time.
+    let mut core = harness.launch(&[(hooks::GATE_DELAY, "run:60000")], None);
+    core.send(&harness.run_frame(&scenario, "Hi", 30.0));
+    await_held_spawn(&harness);
+    let cancelled = Instant::now();
+    core.send(&json!({ "type": "cancel" }));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(cancelled.elapsed() < Duration::from_secs(5));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+    assert!(
+        !harness.path("run.started").exists(),
+        "the CLI ran after start-up was cancelled"
     );
 }
 
