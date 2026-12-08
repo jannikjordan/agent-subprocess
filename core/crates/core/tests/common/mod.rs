@@ -71,6 +71,7 @@ pub fn fake_cli() -> &'static Path {
         let output = Command::new(cargo)
             .args([
                 "build",
+                "--locked",
                 "--quiet",
                 "--package",
                 "fake-cli",

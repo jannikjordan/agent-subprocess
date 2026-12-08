@@ -518,7 +518,15 @@ mod tests {
         }
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let output = Command::new(cargo)
-            .args(["build", "--quiet", "--package", "fake-cli", "--message-format", "json"])
+            .args([
+                "build",
+                "--locked",
+                "--quiet",
+                "--package",
+                "fake-cli",
+                "--message-format",
+                "json",
+            ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit())
             .output()
@@ -528,7 +536,8 @@ mod tests {
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find_map(|message| {
-                (message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli")
+                (message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "fake-cli")
                     .then(|| message["executable"].as_str().map(PathBuf::from))
                     .flatten()
             })
@@ -540,7 +549,8 @@ mod tests {
     async fn exit_code_of(status: i32) -> i32 {
         // Every test shares one spawner thread; a second start only reports that.
         let _ = start_spawner(tokio::runtime::Handle::current());
-        let directory = std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a scenario directory");
         let scenario = directory.join("scenario.json");
         let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);

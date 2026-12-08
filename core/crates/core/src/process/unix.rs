@@ -607,13 +607,30 @@ fn only_leader_left(found: &[(i32, bool)], leader: i32) -> bool {
 /// On Linux `/proc` must also be the core's own PID namespace: a scan of
 /// another namespace's table would confirm nothing.
 fn processes_visible() -> bool {
+    #[cfg(test)]
+    if let Some(visible) = VISIBILITY_OVERRIDE.get() {
+        return visible;
+    }
     static VISIBLE: OnceLock<bool> = OnceLock::new();
     *VISIBLE.get_or_init(|| {
         // SAFETY: getpgrp and getpid have no preconditions.
         let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
-        own_proc_namespace(own)
-            && members(group).is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
+        own_proc_namespace(own) && lists_itself(members(group), own)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The answer `processes_visible` gives on the current test thread
+    /// instead of its process-wide probe, which a test cannot turn false.
+    static VISIBILITY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// True when a scan of the core's own group succeeded and found the core.
+/// A scan that failed, for example on a stat line it could not parse or a
+/// refused group lookup, proves nothing.
+fn lists_itself(scan: io::Result<Vec<(i32, bool)>>, own: i32) -> bool {
+    scan.is_ok_and(|found| found.iter().any(|(pid, _)| *pid == own))
 }
 
 /// True when `/proc` belongs to the core's own PID namespace.
@@ -1184,6 +1201,42 @@ mod tests {
     #[test]
     fn this_host_can_see_its_own_group() {
         assert!(super::processes_visible());
+    }
+
+    /// Only a scan that succeeds and lists the core proves visibility; a
+    /// failed scan, such as one that met an unparsable stat line or a
+    /// refused group lookup, proves nothing.
+    #[test]
+    fn only_a_scan_that_lists_the_core_proves_visibility() {
+        assert!(super::lists_itself(Ok(vec![(6, true), (7, true)]), 7));
+        assert!(!super::lists_itself(Ok(vec![(6, true)]), 7));
+        let failed = std::io::Error::other("unreadable process status");
+        assert!(!super::lists_itself(Err(failed), 7));
+    }
+
+    /// Without a visible process table, spawn refuses before it looks at the
+    /// request: an empty argv would otherwise fail as invalid input.
+    #[test]
+    fn spawn_refuses_when_processes_are_not_visible() {
+        super::VISIBILITY_OVERRIDE.set(Some(false));
+        let spec = super::Spec {
+            argv: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            label: "run",
+        };
+        let refused = super::spawn(&spec);
+        super::VISIBILITY_OVERRIDE.set(None);
+        let Err(error) = refused else {
+            panic!("spawn started a process it cannot observe");
+        };
+        assert_eq!(
+            error.into_failure(),
+            super::Failure::new(
+                "provider_error",
+                "The core cannot observe provider processes on this host."
+            )
+        );
     }
 
     #[test]
