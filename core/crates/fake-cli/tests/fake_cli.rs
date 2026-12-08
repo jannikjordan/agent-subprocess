@@ -187,6 +187,22 @@ fn equals_expands_the_working_directory_raw_and_as_json() {
 }
 
 #[test]
+fn equals_expands_placeholders_once() {
+    let spec = json!({ "run": { "expect_argv": { "equals": ["{cwd_json}", "{cwd}"] } } });
+    let scenario = Scenario::new(spec);
+    // A directory name that is itself a placeholder must stay literal.
+    let directory = scenario.directory.join("{cwd}");
+    fs::create_dir_all(&directory).unwrap();
+    let directory = fs::canonicalize(&directory).unwrap();
+    let raw = directory.to_string_lossy().into_owned();
+    let quoted = Value::String(raw.clone()).to_string();
+    let path = scenario.path.to_string_lossy().into_owned();
+    let args = [path.as_str(), quoted.as_str(), raw.as_str()];
+    let output = invoke(Path::new(FAKE), &args, &directory, "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn failed_argv_assertion_is_recorded() {
     let scenario = Scenario::new(json!({ "run": { "expect_argv": { "contains": ["--json"] } } }));
     let output = scenario.invoke(&["exec"], "");

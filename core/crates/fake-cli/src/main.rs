@@ -615,9 +615,10 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
         let cwd = cwd.to_string_lossy();
         // As a JSON string, quotes included, the way the core writes TOML keys.
         let cwd_json = Value::String(cwd.to_string()).to_string();
+        let placeholders = [("{cwd_json}", cwd_json.as_str()), ("{cwd}", &cwd)];
         let expected: Vec<String> = strings("equals")
             .into_iter()
-            .map(|item| item.replace("{cwd_json}", &cwd_json).replace("{cwd}", &cwd))
+            .map(|item| expand(item, &placeholders))
             .collect();
         if args != expected {
             return Err(format!("argv {args:?} differs from the expected list"));
@@ -666,6 +667,27 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Replace each placeholder in one pass over `template`, so text a
+/// replacement inserts is never scanned again.
+fn expand(template: &str, placeholders: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        match placeholders.iter().find(|(name, _)| rest.starts_with(name)) {
+            Some((name, value)) => {
+                output.push_str(value);
+                rest = &rest[name.len()..];
+            }
+            None => {
+                let next = rest.chars().next().unwrap_or_default();
+                output.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    output
 }
 
 fn hold_lock(path: &Path) -> Result<(), String> {
