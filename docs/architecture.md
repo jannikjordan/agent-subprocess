@@ -42,6 +42,7 @@ stderr, which the SDK drains and discards unless a debug option is set.
 | SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
 | SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
+| core to SDK, POSIX only | `process` | `pgid` of a provider process group, sent before that process may run |
 | core to SDK | `event` | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
 | core to SDK, last line | `finished` | For a run: the full `RunResult` (`run_id`, `provider`, `status`, `text`, `error` with `code` and `message`, `native_session_id`, `actual_model`, `usage`). For an inventory: `providers`, two entries in the order `codex`, `claude`, each with its own `error`, `limits` and `usage_status`. |
 
@@ -78,6 +79,16 @@ Rules:
 - The core reads stdin and writes stdout on separate tasks. Cancellation,
   deadlines and cleanup never wait on a stdout write, so a stalled reader
   cannot stop cleanup.
+- The core's writer queue holds at most 256 frames. When it is full, the
+  core drops further `activity` and `answer_delta` frames, keeps the latest
+  `answer_snapshot` and the reserved slot for `finished`, and sends one
+  `activity` with `stream_truncated` once space returns. The final result
+  stays authoritative.
+- If cleanup finishes but `finished` cannot arrive (pipe stalled, core
+  dead, frame error), the SDK synthesizes the one public terminal result:
+  `cancelled` when the caller cancelled, `timed_out` when the deadline
+  forced the stop, otherwise `failed` with `core_error`. Partial text keeps
+  that interrupted status, and sequence numbers stay contiguous.
 - Both operations end with exactly one `finished` after cleanup completes,
   including on timeout, cancellation and startup failure.
 
@@ -86,30 +97,46 @@ Rules:
 Cleanup authority sits outside the core's failure domain, so a crashed core
 leaves no provider process behind.
 
-**POSIX.** The core makes itself a process-group leader as its first action,
-before it reads a request. It starts every provider process, including
-version and account probes, inside its own process group and never starts
-a new session for them. The SDK therefore owns cleanup: when the core exits
-without `finished`, misses the grace period, or the operation is cancelled
-or disposed, the SDK signals the whole group (SIGTERM, then SIGKILL). On
+**POSIX.** Each provider invocation, including version and account
+probes, runs in its own process group, as it does today. The core cleans
+up each group on the normal paths, so concurrent inventory probes do not
+affect each other. The SDK is the cleanup owner that survives a core crash:
+
+1. The core makes itself a process-group leader as its first action.
+2. The forked child calls `setpgid(0, 0)`, then blocks on a release pipe
+   before `exec`.
+3. The core writes a `process` frame with the new group ID to the SDK and
+   only then releases the child. If the core dies first, the child reads
+   EOF on the release pipe and exits without running the CLI.
+4. The SDK records every announced group. When the core exits without
+   `finished`, misses the grace period, or the operation is cancelled or
+   disposed, the SDK signals every announced group and the core's group
+   (SIGTERM, then SIGKILL).
+
+On cancellation the SDK first sends `cancel` and waits the grace period for
+`finished`, so forced termination of the core is only the fallback. On
 Linux the core also sets `PR_SET_PDEATHSIG` on each provider child as
 defense in depth. If the SDK host itself dies, the core sees stdin EOF and
-kills its group. A CLI that starts its own session escapes this model, as
-it does today; the provider guide records that limit.
+kills every provider group. A CLI that starts its own session escapes this
+model, as it does today; the provider guide records that limit.
 
 **Windows.** The core creates a non-inheritable Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns it at process creation
 through `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so no window exists in which a
 provider process runs outside the job. If job creation or assignment fails,
-the run fails closed with `unsupported_setting` and no provider starts. When
+the run fails closed with `provider_error`, as today, and no provider
+starts. Nested jobs are supported on current Windows, including under a
+parent job that denies breakaway. When
 the core exits for any reason, the last job handle closes and Windows ends
 the provider tree. This replaces the Python bootstrap launcher in
 `_windows.py`.
 
 Fault tests on macOS, Linux and Windows: kill the core during a probe and
 during a run, kill the SDK host, hit the deadline with a fake CLI that
-ignores SIGTERM and spawns a grandchild, and on Windows run inside a parent
-job that denies breakaway.
+ignores SIGTERM and spawns a grandchild, run a probe whose grandchild holds
+the pipes open during a concurrent probe, stall the SDK pipe during an
+activity flood, inject a job assignment failure on Windows, and run inside
+a parent job that denies breakaway.
 
 ## Trust boundary
 
@@ -121,8 +148,8 @@ each with conformance cases:
   deployment configuration for development builds.
 - Arguments go to the core as a list, never through a shell. Prompt text
   travels in the `run` message, never on a command line.
-- `Prompt.from_file` stays in the SDK: a regular file, bounded read of at
-  most 1 MiB, strict UTF-8, using the application's own access. The core
+- `Prompt.from_file` stays in the SDK: a regular file, a read of at most
+  1 MiB plus one byte that rejects any overflow, strict UTF-8, using the application's own access. The core
   never opens prompt files.
 - Discovery reads a trusted environment (PATH, HOME, platform install
   roots) that is kept separate from the sanitized environment given to
@@ -134,16 +161,16 @@ each with conformance cases:
   capability checks on init carry over unchanged.
 - Prompts, provider output and tool output are data. Raw provider records
   and stderr stay out of protocol errors and default logs.
-- Unsigned binaries can be blocked by macOS Gatekeeper on quarantined files
-  and by Windows Smart App Control. Code signing needs Apple and Microsoft
-  accounts and is an owner decision. Until then, releases document the
-  limitation.
+- The project never signs its binaries. macOS Gatekeeper can block a
+  quarantined download and Windows Smart App Control can block unsigned
+  executables. The install guide documents both and how to check for them.
 
 ## Failure cases
 
 | Case | Handling |
 | --- | --- |
 | Core binary missing, not executable or wrong platform | Failed result with `core_error` and an actionable message. No provider process starts. |
+| Core failure during `list_providers` | The usual two entries, `codex` then `claude`, each with `error.code` `core_error`. |
 | `hello` missing within the budget, malformed or incompatible | `core_error`. The SDK kills the core's group or the core process. |
 | Core exits without `finished` | `core_error` with the exit status, after the SDK cleans up the group. Partial text keeps its interrupted status. |
 | Oversized or unterminated frame | `core_error`, then cleanup. |
@@ -160,7 +187,7 @@ into the changelog.
 | --- | --- | --- |
 | Python | One wheel per platform tag. | Package data at `agent_subprocess/_core/agent-subprocess-core[.exe]`, resolved relative to the module. No console script. |
 | Node | A TypeScript package plus one tarball per platform. | Inside the platform package. Before registry publishing, each GitHub Release carries one installable tarball per platform that includes the core. A missing core is a `core_error` that names the expected package. |
-| .NET | One NuGet package. | `runtimes/{rid}/native/`, resolved from the app's output directory. The SDK checks the Unix executable bit and sets it if needed. |
+| .NET | One NuGet package. | Packed under `runtimes/{rid}/native/`. The resolver checks `runtimes/{rid}/native/` below the app base directory, then the base directory itself, which covers framework-dependent and RID-specific publish. A build target in the package sets the Unix executable bit at build and publish time, so startup works from read-only output. Tests cover both layouts. |
 
 Targets: macOS arm64 and x64, Linux x64 and arm64 (static musl), Windows
 x64 and arm64. Each advertised target gets a smoke test that installs the
@@ -169,8 +196,8 @@ packaged artifact on a clean machine without Rust and runs a fake CLI.
 Core, protocol and every SDK shipped at that point release together under
 one version number. Each SDK pins the exact core version it bundles.
 
-Artifacts go to GitHub Releases. Publishing to PyPI, npm or NuGet needs
-accounts and is an owner decision.
+Artifacts go to GitHub Releases only. The project does not publish to
+PyPI, npm or NuGet.
 
 ## Repository layout
 
@@ -218,12 +245,16 @@ Each phase is one or more PRs into `dev` with independent review.
 3. **Release pipeline.** Build the six core targets and Python wheels with
    the core as package data. Attach them to a pre-release on GitHub
    Releases and run the clean-install smoke tests. The Python package keeps
-   its pure runtime in this phase.
+   its pure runtime in this phase, so the smoke tests also run the bundled
+   core directly against the conformance cases.
 4. **Python cutover.** The Python SDK runs on the core with the same public
    API. The first release on the core is a new minor version, `0.4.0`.
    Release notes name the supported targets, the install command for the
    release wheels, and `v0.3.0` as the rollback pin. Installing from a Git
-   tag then needs a Rust toolchain.
+   tag then needs a Rust toolchain. Before publication, the installed
+   `0.4.0` candidate proves through the public SDK that it delegates to the
+   bundled core: `hello` is observed and the fake CLI records the core as
+   its parent.
 5. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
    `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
    `ListProvidersAsync`. Added to the release pipeline and smoke tests.
@@ -231,7 +262,7 @@ Each phase is one or more PRs into `dev` with independent review.
    `AbortSignal`, `client.listProviders`. Added to the release pipeline and
    smoke tests.
 
-## Open owner decisions
+## Owner decisions
 
-- Code signing accounts for macOS and Windows.
-- Publishing to PyPI, npm and NuGet, or GitHub Releases only.
+- Releases go to GitHub Releases only.
+- Binaries are never signed.
