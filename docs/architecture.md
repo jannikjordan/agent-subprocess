@@ -284,10 +284,11 @@ Each phase is one or more PRs into `dev` with independent review.
 2. **Rust core at parity.** `agent-subprocess-core` and `fake-cli` pass all
    conformance cases and the fault tests on macOS, Windows and Linux.
 3. **Release pipeline.** Build the six core targets and Python wheels with
-   the core as package data. Attach them to a pre-release on GitHub
-   Releases and run the clean-install smoke tests. The Python package keeps
-   its pure runtime in this phase, so the smoke tests also run the bundled
-   core directly against the conformance cases.
+   the core as package data and run the clean-install smoke tests. Dry runs
+   of the release workflow prove this phase; the first published release
+   assets come with `0.4.0`. The Python package keeps its pure runtime in
+   this phase, so the smoke tests also run the bundled core directly against
+   the conformance cases.
 4. **Python cutover.** The Python SDK runs on the core with the same public
    API. The first release on the core is a new minor version, `0.4.0`.
    Release notes name the supported targets, the install command for the

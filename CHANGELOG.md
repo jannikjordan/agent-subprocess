@@ -18,6 +18,15 @@
   subscription checks and process cleanup. No SDK uses it yet. Its tests
   run the conformance cases and fault tests on Linux, macOS and Windows.
   The fake CLI can run `before` steps in account probes.
+- Build release assets for six targets: macOS arm64 and x64, Linux x64 and
+  arm64 (static musl) and Windows x64 and arm64. Each Python wheel bundles
+  the core at `agent_subprocess/_core/`; the runtime stays pure Python and
+  does not use it yet. Smoke tests install each wheel on a clean runner of
+  its platform and run the conformance cases against the bundled core.
+  Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
+  become public only after every uploaded file matches by SHA-256. The
+  sdist leaves out the repository tests. A
+  manual run of the release workflow is a dry run.
 
 ### Fixed
 
