@@ -39,7 +39,14 @@ and reviews.
    Verify relevant failure cases alongside the success path. Report any
    unrun live checks and keep credentials and transcripts out of Git.
    Use only Haiku for live Claude Code tests. Select it explicitly.
-3. Get independent diff review before integration. Record the verdict and
+3. Get independent diff review before integration. Use at most three
+   review rounds per plan or diff. The first round is a full sweep that
+   reports every finding at once. Later rounds verify the fixes and report
+   only problems the fixes introduced. The author fixes all findings of a
+   round together and self-reviews the whole diff before handing it back.
+   Findings still open after round three become issues or owner decisions
+   and do not block integration unless they are security or data-loss
+   risks, which go to the owner. Record the verdict and
    reviewed revision on the PR, or in the task handoff for local work. Fix
    blocking findings and have the Reviewer verify the final revision. Run
    required checks on the final, up-to-date candidate. The author supplies
