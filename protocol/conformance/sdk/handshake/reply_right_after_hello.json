@@ -14,5 +14,9 @@
       ]
     }
   },
-  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "sdk_first_write": "after_hello"}
+  "expect": {
+    "result": {"status": "succeeded", "error": null, "text": "Ready."},
+    "sdk_first_write": "after_hello",
+    "sdk_frame": {"type": "run", "fields": {"provider": "codex", "prompt": "Follow the synthetic instructions."}}
+  }
 }

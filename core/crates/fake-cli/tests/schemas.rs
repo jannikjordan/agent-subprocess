@@ -316,9 +316,12 @@ fn invalid_sdk_cases_are_rejected() {
     let plain = sdk_case(&cases, "settle/eof_exit_without_finished");
     let deadline = sdk_case(&cases, "settle/eof_exit_after_deadline");
     let public = sdk_case(&cases, "public/partial_text_then_eof_exit");
-    for valid in [&plain, &deadline, &public] {
+    let buffered = sdk_case(&cases, "frames/finished_buffered_before_exit");
+    let launch = sdk_case(&cases, "handshake/hello_wrong_type");
+    for valid in [&plain, &deadline, &public, &buffered, &launch] {
         assert!(validator.is_valid(valid));
     }
+
     let result = "/expect/result";
     let invalid = [
         // A status and its error code must agree.
@@ -331,8 +334,28 @@ fn invalid_sdk_cases_are_rejected() {
         set(plain.clone(), "", "scope", json!("both")),
         set(plain.clone(), "/expect", "events", json!({ "kinds": ["finished"] })),
         unset(public.clone(), "/expect", "events"),
-        // A launch check needs a fake CLI to look at.
+        // Neither a failure with a cancel or timeout code nor a success without text.
+        set(plain.clone(), result, "error", json!({ "code": "timeout" })),
+        set(plain.clone(), result, "error", json!({ "code": "cancelled" })),
+        set(
+            set(set(plain.clone(), result, "status", json!("succeeded")), result, "error", Value::Null),
+            result,
+            "text",
+            Value::Null,
+        ),
+        set(buffered.clone(), result, "text", json!("both")),
+        // A launch check needs a fake CLI for the provider the case runs.
         set(plain.clone(), "/expect", "provider_launched", json!(false)),
+        set(launch.clone(), "", "fake", json!({})),
+        // The case runs codex, so a claude fake alone is not enough.
+        set(
+            unset(launch, "/fake", "codex"),
+            "/fake",
+            "claude",
+            json!({ "version": "2.1.330 (Claude Code)" }),
+        ),
+        set(plain.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 1 })),
+        set(public.clone(), "/expect", "truncation", json!({ "live_events": 128, "markers": 2 })),
         set(plain, "", "core", json!({ "binary": true })),
     ];
     for case in invalid {
@@ -372,7 +395,17 @@ fn handshake_failures_prove_no_operation_frame_and_no_launch() {
             assert_eq!(
                 case["expect"]["core"]["stdin"],
                 json!("untouched"),
-                "{name} must check that the SDK wrote nothing"
+                "{name} must check that fake-core read nothing"
+            );
+            assert_eq!(
+                case["expect"]["sdk_first_write"],
+                json!("none"),
+                "{name} must check that the SDK made no write attempt"
+            );
+            assert_eq!(
+                case["expect"]["core"]["reaped_by_sdk"],
+                json!(true),
+                "{name} must check that the SDK killed the core"
             );
         }
     }
@@ -389,5 +422,37 @@ fn handshake_ordering_cases_record_the_first_sdk_write() {
         let case = sdk_case(&cases, name);
         assert_eq!(case["scope"], "transport", "{name}");
         assert_eq!(case["expect"]["sdk_first_write"], first_write, "{name}");
+    }
+}
+
+/// The bytes a `stdout_hex` step writes.
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex digits"))
+        .collect()
+}
+
+#[test]
+fn invalid_utf8_cases_fail_only_strict_decoding() {
+    let registry = registry();
+    let message = validator(&registry, "message.schema.json");
+    let cases = sdk_cases();
+    for name in ["handshake/hello_invalid_utf8", "frames/invalid_utf8_frame"] {
+        let case = sdk_case(&cases, name);
+        let steps = case["core"]["scenario"]["steps"].as_array().unwrap();
+        let hex = steps
+            .iter()
+            .find_map(|step| step["stdout_hex"].as_str())
+            .unwrap_or_else(|| panic!("{name} has no stdout_hex step"));
+        let bytes = hex_bytes(hex);
+        assert!(String::from_utf8(bytes.clone()).is_err(), "{name} is valid UTF-8");
+        let lossy = String::from_utf8_lossy(&bytes);
+        let frame: Value = serde_json::from_str(lossy.trim_end())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            message.is_valid(&frame),
+            "{name}: replacement decoding gives an invalid frame, so it would not be caught"
+        );
     }
 }

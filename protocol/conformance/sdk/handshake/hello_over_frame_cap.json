@@ -7,9 +7,13 @@
   "core": {
     "scenario": {
       "stdin": "on_demand",
-      "steps": [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0", "padding_a": {"$repeat": "a", "count": 16777175}, "padding_b": {"$repeat": "a", "count": 16777175}}}]
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0", "padding_a": {"$repeat": "a", "count": 16777175}, "padding_b": {"$repeat": "a", "count": 16777175}}},
+        {"wait_for_file": "release", "timeout_ms": 20000}
+      ]
     }
   },
   "fake": {"codex": {"version": "codex-cli 0.171.0"}},
-  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin": "untouched"}, "provider_launched": false}
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
 }

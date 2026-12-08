@@ -16,5 +16,5 @@
       ]
     }
   },
-  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}}
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "transport_events": ["started", "finished"], "settle": {"at": "finished", "once": true}}
 }

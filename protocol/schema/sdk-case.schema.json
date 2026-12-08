@@ -46,15 +46,39 @@
     },
     {
       "if": {"properties": {"scope": {"const": "transport"}}},
-      "then": {"properties": {"expect": {"not": {"required": ["events"]}}}}
+      "then": {
+        "properties": {"expect": {"not": {"anyOf": [{"required": ["events"]}, {"required": ["truncation"]}]}}}
+      }
     },
     {
       "if": {"properties": {"operation": {"const": "run"}, "scope": {"const": "public"}}},
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
     {
-      "if": {"properties": {"expect": {"required": ["provider_launched"]}}},
-      "then": {"required": ["fake"]}
+      "if": {
+        "properties": {
+          "operation": {"const": "run"},
+          "request": {"properties": {"provider": {"const": "codex"}}},
+          "expect": {"required": ["provider_launched"]}
+        }
+      },
+      "then": {"required": ["fake"], "properties": {"fake": {"required": ["codex"]}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {"const": "run"},
+          "request": {"properties": {"provider": {"const": "claude"}}},
+          "expect": {"required": ["provider_launched"]}
+        }
+      },
+      "then": {"required": ["fake"], "properties": {"fake": {"required": ["claude"]}}}
+    },
+    {
+      "if": {
+        "properties": {"operation": {"const": "list_providers"}, "expect": {"required": ["provider_launched"]}}
+      },
+      "then": {"required": ["fake"], "properties": {"fake": {"required": ["codex", "claude"]}}}
     }
   ],
   "$defs": {
@@ -114,7 +138,11 @@
           "exclusiveMinimum": 0,
           "maximum": 30
         },
-        "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"}
+        "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
+        "hold_frame_until_exit": {
+          "description": "The runner withholds the core's stdout from validation until it has observed the process exit, so a frame is always buffered before the exit is known.",
+          "const": true
+        }
       }
     },
     "run_request": {
@@ -164,11 +192,15 @@
           "enum": ["untouched", "request_prefix"]
         },
         "stdin_closed": {"description": "The core saw its stdin reach EOF.", "type": "boolean"},
-        "flood": {"description": "A flood step finished, so the SDK kept draining stdout.", "const": "done"}
+        "flood": {"description": "A flood step finished, so the SDK kept draining stdout.", "const": "done"},
+        "reaped_by_sdk": {
+          "description": "The SDK killed and reaped the core while the scenario still held it: the scenario ends in a wait_for_file on a file the runner creates only after the operation settled (control.touch_after_result), and the runner saw the process gone before that.",
+          "type": "boolean"
+        }
       }
     },
     "sdk_first_write": {
-      "description": "The runner's own record of the SDK's first stdin write: none (no write at all) or after_hello (the complete hello frame had been received).",
+      "description": "The runner's own record of the SDK's write attempts, counted where the SDK calls write, not from what fake-core read: none (no attempt at all) or after_hello (the first attempt came after the complete hello frame had been received).",
       "enum": ["none", "after_hello"]
     },
     "provider_launched": {"description": "false: no fake CLI recorded an invocation.", "const": false},
@@ -179,12 +211,19 @@
       "properties": {
         "status": {"$ref": "common.schema.json#/$defs/run_status"},
         "error": {"$ref": "#/$defs/error"},
-        "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"}
+        "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"},
+        "text_repeat": {
+          "description": "The expected text as a repeated string, for an answer too large to write out. Excludes text.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text", "count"],
+          "properties": {"text": {"type": "string", "minLength": 1}, "count": {"type": "integer", "minimum": 1}}
+        }
       },
       "allOf": [
         {
           "if": {"properties": {"status": {"const": "succeeded"}}},
-          "then": {"properties": {"error": {"type": "null"}}},
+          "then": {"properties": {"error": {"type": "null"}, "text": {"type": "string"}}},
           "else": {
             "required": ["error"],
             "properties": {"error": {"type": "object"}, "text": {"type": "null"}}
@@ -197,8 +236,15 @@
         {
           "if": {"properties": {"status": {"const": "timed_out"}}},
           "then": {"properties": {"error": {"properties": {"code": {"const": "timeout"}}}}}
+        },
+        {
+          "if": {"properties": {"status": {"const": "failed"}}},
+          "then": {
+            "properties": {"error": {"properties": {"code": {"not": {"enum": ["cancelled", "timeout"]}}}}}
+          }
         }
-      ]
+      ],
+      "not": {"required": ["text", "text_repeat"]}
     },
     "run_expect": {
       "type": "object",
@@ -209,16 +255,11 @@
         "events": {"$ref": "conformance-case.schema.json#/$defs/run_expect/properties/events"},
         "core": {"$ref": "#/$defs/core_expect"},
         "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
-        "provider_launched": {"$ref": "#/$defs/provider_launched"}
-      }
-    },
-    "inventory_entry": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["provider", "error"],
-      "properties": {
-        "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
-        "error": {"$ref": "#/$defs/error"}
+        "provider_launched": {"$ref": "#/$defs/provider_launched"},
+        "settle": {"$ref": "#/$defs/settle"},
+        "sdk_frame": {"$ref": "#/$defs/sdk_frame"},
+        "transport_events": {"$ref": "#/$defs/transport_events"},
+        "truncation": {"$ref": "#/$defs/truncation"}
       }
     },
     "inventory_expect": {
@@ -232,14 +273,65 @@
           "minItems": 2,
           "maxItems": 2,
           "prefixItems": [
-            {"$ref": "#/$defs/inventory_entry", "properties": {"provider": {"const": "codex"}}},
-            {"$ref": "#/$defs/inventory_entry", "properties": {"provider": {"const": "claude"}}}
+            {
+              "$ref": "conformance-case.schema.json#/$defs/provider_match",
+              "properties": {"provider": {"const": "codex"}}
+            },
+            {
+              "$ref": "conformance-case.schema.json#/$defs/provider_match",
+              "properties": {"provider": {"const": "claude"}}
+            }
           ]
         },
         "core": {"$ref": "#/$defs/core_expect"},
         "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
-        "provider_launched": {"$ref": "#/$defs/provider_launched"}
+        "provider_launched": {"$ref": "#/$defs/provider_launched"},
+        "settle": {"$ref": "#/$defs/settle"},
+        "sdk_frame": {"$ref": "#/$defs/sdk_frame"}
       }
+    },
+    "settle": {
+      "description": "How the operation settled, observed by the runner at the SDK's transport layer.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "armed_by": {
+          "description": "What armed the watchdog: the deadline passing, a cancel, the SDK closing stdin (abort of a write, frame error or stdout EOF) or the core exiting.",
+          "enum": ["deadline", "cancel", "stdin_close", "core_exit"]
+        },
+        "at": {
+          "description": "What settled it: a valid finished frame, the watchdog expiring, or stdout EOF together with the core's exit.",
+          "enum": ["finished", "expiry", "eof_and_exit"]
+        },
+        "core_alive": {
+          "description": "Whether the core process still ran when the result was returned.",
+          "type": "boolean"
+        },
+        "stdout_closed": {
+          "description": "Whether the SDK had closed its stdout read handle when the watchdog expired.",
+          "type": "boolean"
+        },
+        "once": {"description": "The operation settled exactly once.", "const": true}
+      }
+    },
+    "transport_events": {
+      "description": "The event kinds the transport layer handed to its sink, in order, finished included. A frame after finished never shows here.",
+      "type": "array",
+      "items": {"$ref": "conformance-case.schema.json#/$defs/event_match/properties/kind"}
+    },
+    "truncation": {
+      "description": "Public queue overflow: how many live events were retained before the single stream_truncated activity that immediately precedes finished. markers counts stream_truncated over the whole stream.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["live_events", "markers"],
+      "properties": {"live_events": {"type": "integer", "minimum": 1}, "markers": {"const": 1}}
+    },
+    "sdk_frame": {
+      "description": "The runner validates the complete operation frame the SDK wrote against the message schema and checks these fields of it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "fields"],
+      "properties": {"type": {"enum": ["run", "list_providers"]}, "fields": {"type": "object"}}
     }
   }
 }

@@ -1,20 +1,21 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A line that is not valid UTF-8 after hello is a frame error.",
+  "description": "A finished frame that is not valid UTF-8 is a frame error. Replacement decoding would turn the bad byte into U+FFFD inside an unknown field and return the valid inventory.",
   "scope": "transport",
-  "operation": "run",
-  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "operation": "list_providers",
+  "request": {},
   "core": {
     "scenario": {
       "stdin": "on_demand",
       "steps": [
         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
         {"read_stdin": {"bytes": 1}},
-        {"stdout_hex": "7b2274797065223a226576656e74ff227d0a"},
-        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {
+          "stdout_hex": "7b2274797065223a2266696e6973686564222c2270726f766964657273223a5b7b2270726f7669646572223a22636f646578222c2265786563757461626c65223a222f6f70742f746f6f6c732f636f646578222c2276657273696f6e223a22636f6465782d636c6920302e3137312e30222c22636f6d70617469626c65223a747275652c22617574685f737461747573223a227369676e65645f696e222c22706c616e223a22706c7573222c226c696d697473223a5b5d2c2275736167655f737461747573223a22756e617661696c61626c65222c226572726f72223a6e756c6c7d2c7b2270726f7669646572223a22636c61756465222c2265786563757461626c65223a6e756c6c2c2276657273696f6e223a6e756c6c2c22636f6d70617469626c65223a66616c73652c22617574685f737461747573223a22756e6b6e6f776e222c22706c616e223a6e756c6c2c226c696d697473223a5b5d2c2275736167655f737461747573223a22756e617661696c61626c65222c226572726f72223a7b22636f6465223a22636c695f6d697373696e67222c226d657373616765223a22496e7374616c6c2074686520726571756573746564206f6666696369616c2070726f766964657220434c492e227d7d5d2c226e6f7465223a22ff227d0a"
+        },
         {"read_stdin": {}}
       ]
     }
   },
-  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin_closed": true}}
+  "expect": {"providers": [{"provider": "codex", "error": {"code": "core_error"}}, {"provider": "claude", "error": {"code": "core_error"}}], "core": {"stdin_closed": true}}
 }

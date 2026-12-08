@@ -17,5 +17,5 @@
     }
   },
   "control": {"cancel": {"after_file": "ready"}},
-  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}}
+  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "settle": {"armed_by": "cancel", "at": "eof_and_exit"}}
 }

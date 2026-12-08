@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A finished frame with truncated: true and an SDK queue that overflowed before the caller read give one stream_truncated activity right before finished.",
+  "description": "A finished frame with truncated: true and an SDK queue that overflowed before the caller read keep exactly 128 live events and give one stream_truncated activity right before finished.",
   "scope": "public",
   "operation": "run",
   "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
@@ -157,6 +157,7 @@
   "control": {"consume": "after_result"},
   "expect": {
     "result": {"status": "succeeded", "error": null, "text": "Ready."},
-    "events": {"min_count": 129, "max_count": 130, "tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]}
+    "events": {"tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]},
+    "truncation": {"live_events": 128, "markers": 1}
   }
 }

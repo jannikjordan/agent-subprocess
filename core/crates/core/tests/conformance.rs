@@ -6,10 +6,12 @@
 //! that read only after the result. Discovery cases call the core's
 //! discovery function directly with a simulated host.
 //!
-//! Against a release core (`AGENT_SUBPROCESS_RELEASE_CORE`) the harness runs
-//! the cases that give every provider an absolute executable override and
-//! skips the ones that need the debug core's hooks to confine discovery. The
-//! skipped set must equal the rule's set (`needs_debug_core`).
+//! Against a hook-free core the harness runs the cases that give every
+//! provider an absolute executable override and skips the ones that need the
+//! debug core's hooks to confine discovery. A core is hook-free when
+//! `AGENT_SUBPROCESS_RELEASE_CORE` names it, or when cargo built it without
+//! debug assertions (`cargo test --release`). The skipped set must equal the
+//! rule's set (`needs_debug_core`), whichever way the core was chosen.
 
 mod common;
 
@@ -17,7 +19,7 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::Platform;
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
     observations, release_core, repository, run_id, write_scenario,
 };
 use serde_json::{Map, Value, json};
@@ -248,6 +250,13 @@ impl Case<'_> {
                     .collect()
             })
             .unwrap_or_default();
+        // The case may add variables, never move the search outside its directory.
+        for (key, _) in &host_env {
+            assert!(
+                key != "PATH" && !DISCOVERY_ROOTS.contains(&key.as_str()),
+                "host_env sets {key}, which confines discovery"
+            );
+        }
         // Every discovery root and, without PATH entries, PATH itself point
         // here: an empty directory that belongs to the case.
         fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
@@ -798,7 +807,8 @@ fn conformance_cases() {
         .filter(|(name, _)| name.contains(&filter))
         .collect();
     assert!(!cases.is_empty(), "no conformance cases matched");
-    let release = release_core().is_some();
+    // The hooks exist only in builds with debug assertions.
+    let release = release_core().is_some() || !cfg!(debug_assertions);
     // The cases the release rule leaves out on this host.
     let ineligible: Vec<String> = cases
         .iter()
@@ -883,7 +893,7 @@ fn sdk_cases_are_never_wire_cases() {
 /// Windows job and redirect discovery if the core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
-    if release_core().is_none() {
+    if release_core().is_none() && cfg!(debug_assertions) {
         println!("skip: set {} to test a release core", common::RELEASE_CORE);
         return;
     }

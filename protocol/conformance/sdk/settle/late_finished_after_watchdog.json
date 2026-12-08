@@ -17,5 +17,5 @@
     }
   },
   "control": {"watchdog_seconds": 2, "touch_after_result": "release"},
-  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}}
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "settle": {"armed_by": "deadline", "at": "expiry", "stdout_closed": true}}
 }

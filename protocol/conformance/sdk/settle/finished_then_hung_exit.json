@@ -17,5 +17,5 @@
     }
   },
   "control": {"touch_after_result": "release"},
-  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}}
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "settle": {"at": "finished", "core_alive": true}}
 }

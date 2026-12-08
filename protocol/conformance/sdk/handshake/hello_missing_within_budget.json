@@ -1,10 +1,11 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "A core that writes nothing is not waited for past the deadline: the handshake counts against it and fails with core_error.",
+  "description": "A core that writes nothing until the deadline ends the handshake: the operation times out and the SDK kills the core.",
   "scope": "transport",
   "operation": "run",
   "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
-  "core": {"scenario": {"stdin": "on_demand", "steps": [{"sleep_ms": 10000}]}},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [{"wait_for_file": "release", "timeout_ms": 20000}]}},
   "fake": {"codex": {"version": "codex-cli 0.171.0"}},
-  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin": "untouched"}, "provider_launched": false}
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
 }

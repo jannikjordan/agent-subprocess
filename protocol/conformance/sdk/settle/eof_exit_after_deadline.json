@@ -15,5 +15,5 @@
       ]
     }
   },
-  "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}}
+  "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}, "settle": {"armed_by": "deadline", "at": "eof_and_exit"}}
 }

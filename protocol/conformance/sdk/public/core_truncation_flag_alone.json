@@ -17,6 +17,7 @@
   },
   "expect": {
     "result": {"status": "succeeded", "error": null, "text": "Ready."},
-    "events": {"kinds": ["started", "activity", "finished"], "tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]}
+    "events": {"kinds": ["started", "activity", "finished"], "tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]},
+    "truncation": {"live_events": 1, "markers": 1}
   }
 }

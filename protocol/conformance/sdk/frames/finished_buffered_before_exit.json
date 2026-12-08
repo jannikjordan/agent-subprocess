@@ -15,5 +15,6 @@
       ]
     }
   },
-  "expect": {"result": {"status": "succeeded", "error": null}}
+  "control": {"hold_frame_until_exit": true},
+  "expect": {"result": {"status": "succeeded", "error": null, "text_repeat": {"text": "x", "count": 2097152}}, "settle": {"at": "finished"}}
 }

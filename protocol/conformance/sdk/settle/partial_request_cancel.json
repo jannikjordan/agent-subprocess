@@ -11,5 +11,9 @@
     }
   },
   "control": {"cancel": {"after_file": "prefix-read"}},
-  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "core": {"stdin": "request_prefix", "stdin_closed": true}}
+  "expect": {
+    "result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null},
+    "core": {"stdin": "request_prefix", "stdin_closed": true},
+    "settle": {"armed_by": "stdin_close", "at": "eof_and_exit"}
+  }
 }

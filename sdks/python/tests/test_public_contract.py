@@ -27,7 +27,7 @@ from _scenarios import (
     launches,
     observations,
 )
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -308,6 +308,35 @@ class SessionBehaviorTest(_FakeCodexTest):
         self.assertEqual([event.kind for event in events], ["finished"])
         self.assertIs(events[-1].result, result)
         self.assertNotIn("run", [entry["kind"] for entry in launches(self.root)])
+
+    async def test_deadline_after_early_pipe_close_leaves_the_loop_handler_silent(self):
+        loop = asyncio.get_running_loop()
+        original = loop.get_exception_handler()
+        contexts = []
+        loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+        try:
+            client = self.client(
+                READ_PROMPT, {"ignore_sigterm": True}, {"close_stdio": True}, {"sleep_ms": 60_000}
+            )
+            result = await client.run(self.request(deadline_seconds=3))
+        finally:
+            loop.set_exception_handler(original)
+        self.assertEqual((result.status, result.error.code), ("timed_out", "timeout"))
+        self.assertEqual(contexts, [])
+
+
+class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            absent = Path(directory).resolve()
+            client = Client(
+                executables={name: absent / f"{name}-absent.exe" for name in ("codex", "claude")}
+            )
+            entries = await client.list_providers()
+        self.assertEqual([entry.provider for entry in entries], ["codex", "claude"])
+        for entry in entries:
+            self.assertIsInstance(entry, ProviderInfo)
+            self.assertEqual(entry.error.code, "cli_missing")
 
 
 class PromptFromFileTest(unittest.TestCase):
