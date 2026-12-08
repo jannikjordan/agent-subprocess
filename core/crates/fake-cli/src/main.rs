@@ -29,10 +29,14 @@ use std::thread;
 use std::time::Duration;
 
 /// Synthetic help by the exact subcommand whose help is probed.
-const HELP: [(&[&str], &str); 4] = [
+const HELP: [(&[&str], &str); 5] = [
     (
         &["exec"],
         include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+    ),
+    (
+        &["exec", "resume"],
+        include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"),
     ),
     (
         &["app-server"],
@@ -634,6 +638,19 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     for item in strings("absent_substring") {
         if args.iter().any(|arg| arg.contains(item)) {
             return Err(format!("an argument contains {item:?}"));
+        }
+    }
+    if let Some(flag) = spec.get("cwd_option").and_then(Value::as_str) {
+        let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        let actual = args
+            .iter()
+            .position(|arg| *arg == flag)
+            .and_then(|index| args.get(index + 1));
+        if actual.map(Path::new) != Some(cwd.as_path()) {
+            return Err(format!(
+                "option {flag} was {actual:?}, expected {}",
+                cwd.display()
+            ));
         }
     }
     if let Some(options) = spec.get("options").and_then(Value::as_object) {

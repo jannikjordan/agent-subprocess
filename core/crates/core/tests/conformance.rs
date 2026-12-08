@@ -42,7 +42,9 @@ const DEFAULT_RUN_DEADLINE: f64 = 10.0;
 const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
-const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override or a test hook";
+/// The prefix of the core's test hook variables, which a release core ignores.
+const TEST_HOOK_PREFIX: &str = "AGENT_SUBPROCESS_CORE_TEST_";
 /// A file that receives the release skip set, one case name a line.
 const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 /// A file with a recorded release skip set this run must match.
@@ -166,7 +168,11 @@ fn hooks_ignored() -> bool {
 }
 
 fn needs_debug_core(case: &Value) -> bool {
-    case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
+    let setup = &case["setup"];
+    let sets_hook = setup["host_env"]
+        .as_object()
+        .is_some_and(|env| env.keys().any(|key| key.starts_with(TEST_HOOK_PREFIX)));
+    case["operation"] != "discover" && (setup.get("path_executables").is_some() || sets_hook)
 }
 
 /// The public view of one event, as the SDK would expose it.

@@ -1,0 +1,55 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An uppercase UUID is not canonical and is refused before launch.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0F8FAD5B-D9CB-469F-A165-70867728950E"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "invalid_request"
+      },
+      "text": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": []
+      }
+    }
+  }
+}

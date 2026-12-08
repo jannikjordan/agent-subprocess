@@ -1,0 +1,108 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resumed prompt_only Codex run places every exec option, the read-only sandbox and -C with the workspace before resume <id> -, and checks the help on each side.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "prefix": [
+            "exec",
+            "--json"
+          ],
+          "contains": [
+            "--ignore-user-config",
+            "--strict-config",
+            "--skip-git-repo-check",
+            "features.shell_tool=false"
+          ],
+          "absent": [
+            "--ephemeral"
+          ],
+          "options": {
+            "--sandbox": "read-only"
+          },
+          "cwd_option": "-C",
+          "suffix": [
+            "resume",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "-"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

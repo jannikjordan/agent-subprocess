@@ -1,6 +1,9 @@
 Synthetic help for tests.
 
-Usage: codex exec
+Usage: codex exec [OPTIONS] [PROMPT]
+
+Commands:
+  resume  Mentions --restricted in a description
 
 Options:
       --json
@@ -20,4 +23,6 @@ Options:
   -c, --config <key=value>
           Mentions --restricted in a description
   -m, --model <MODEL>
+          Mentions --restricted in a description
+  -C, --cd <DIR>
           Mentions --restricted in a description

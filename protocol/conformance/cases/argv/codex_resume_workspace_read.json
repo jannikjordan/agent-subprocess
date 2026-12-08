@@ -1,0 +1,114 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resumed workspace_read Codex run sends the workspace permission keys and no sandbox option before resume <id> -.",
+  "tags": [
+    "macos_only"
+  ],
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "prefix": [
+            "exec",
+            "--json"
+          ],
+          "contains": [
+            "features.shell_tool=true",
+            "default_permissions='provider-proxy'",
+            "permissions.provider-proxy.network.enabled=false",
+            "--strict-config"
+          ],
+          "absent": [
+            "features.shell_tool=false",
+            "--ephemeral"
+          ],
+          "absent_prefix": [
+            "--sandbox",
+            "-s"
+          ],
+          "cwd_option": "-C",
+          "suffix": [
+            "resume",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "-"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

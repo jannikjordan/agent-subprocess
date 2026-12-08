@@ -72,7 +72,7 @@ rows guard against SDK defects and protect the provider processes.
 - `hello.core_version` is the core's release version.
 - New request features are opt-in. The core lists the request features it
   implements on the wire in `hello.features` (`output_schema`, `session`,
-  `reports`; none yet). The SDK sends an opt-in request field only when the
+  `reports`; the core lists `session`). The SDK sends an opt-in request field only when the
   core listed its feature (`resume_session_id` belongs to `session`), and
   the core sends an opt-in value only for a request that carried its field:
   the `report` event kind and the `report` member on any event (`reports`),
@@ -116,7 +116,7 @@ operation as `failed` with `core_error`.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable` |
+| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
@@ -144,8 +144,26 @@ UTF-8 within 1 MiB and free of NUL, and the permission profile must be
 supported on this host. Each failure is a `finished` result, never a
 protocol error.
 
+`session` (opt-in feature `session`) is `ephemeral`, the default, or
+`persistent`. An ephemeral run keeps no native session (Claude
+`--no-session-persistence`, Codex `--ephemeral`). A persistent run drops
+only that flag, so the CLI stores the session and the result's
+`native_session_id` names it, also when the run failed or was cancelled
+after the ID was observed. Claude persistent runs also send
+`--system-prompt-snapshot off`, so each launch's own restrictions apply.
+`resume_session_id` continues such a session: it needs `persistent` and a
+lowercase canonical UUID, otherwise `invalid_request` before any launch.
+Claude gets `--resume <id>`; Codex gets every option of a fresh run, then
+`-C <cwd>`, then `resume <id> -`, and each side is checked against its own
+help (`codex exec`, `codex exec resume`). A resumed run is held to its
+permission profile exactly like a fresh one. When the CLI does not find
+the session, the run ends `failed` with `session_not_found`; nothing proves
+where an ID came from, so an ID from the other provider ends the same way.
+A provider without passing live evidence for sessions answers a
+persistent request with `unsupported_setting` before any launch.
+
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0","features":[]}
+{"type":"hello","protocol":1,"core_version":"0.4.0","features":["session"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -320,7 +338,7 @@ core writes a frame.
 | Code | Meaning |
 | --- | --- |
 | `cli_missing` | No usable provider CLI was found or the override does not exist. |
-| `invalid_request` | A request value is invalid: deadline, working directory, prompt, model or effort. |
+| `invalid_request` | A request value is invalid: deadline, working directory, prompt, model, effort or session. |
 | `unsupported_setting` | CLI without a required option, permission profile, host or setting rejected by the CLI. |
 | `permission_denied` | The host denied access, the workspace has project Codex configuration, or the provider exposed or used a tool outside the profile. |
 | `auth_required` | The CLI is not signed in. |
@@ -331,6 +349,7 @@ core writes a frame.
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
+| `session_not_found` | Opt-in (`resume_session_id`). The CLI found no session with the requested ID. |
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 Error messages are short fixed summaries. They never contain raw provider
@@ -402,7 +421,8 @@ stdio, hold a file lock, write its PID to a file, start a new session, end its m
 another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
-`expect_argv` checks the received arguments. `run.record_file_arg` names
+`expect_argv` checks the received arguments; `cwd_option` names a flag
+whose value must be the fake's working directory. `run.record_file_arg` names
 an option whose next argument is a file; the fake records that path and
 the file's text at launch, and a case's `observed.<provider>.recorded_file`
 compares the text as JSON (`json`) and checks that the path is gone once
@@ -542,7 +562,8 @@ system, and it does not re-check a path between validation and use.
   `sdks/python/tests/test_discovery.py` does.
 - A release core honors no test hook, so a harness that runs a hook-free
   core applies one eligibility rule: a wire case (`run` or
-  `list_providers`) is eligible when it has no `setup.path_executables`.
+  `list_providers`) is eligible when it has no `setup.path_executables`
+  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable.
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets

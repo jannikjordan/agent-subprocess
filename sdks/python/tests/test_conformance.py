@@ -89,8 +89,11 @@ def opt_in_fields(spec: dict) -> dict:
 
 
 def needs_hooks(case: dict) -> bool:
-    """The release rule of docs/protocol.md: a wire case that leaves a provider to discovery."""
-    return case["operation"] != "discover" and "path_executables" in case.get("setup", {})
+    """The release rule of docs/protocol.md: a wire case that leaves a
+    provider to discovery or sets a core test hook."""
+    setup = case.get("setup", {})
+    sets_hook = any(key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {}))
+    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook)
 
 
 def feature_skip(case: dict) -> bool:

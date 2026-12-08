@@ -52,6 +52,8 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 /// until `resume` exists there, as if the core were descheduled across the
 /// deadline. Waits at most a minute.
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
+/// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
+pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 
@@ -157,4 +159,15 @@ pub fn gate_delay(label: &str, argv: &[OsString]) -> Option<std::time::Duration>
     matches
         .then(|| millis.parse().ok().map(std::time::Duration::from_millis))
         .flatten()
+}
+
+/// Whether the evidence row of `provider` and `feature` is switched off.
+pub fn evidence_off(provider: &str, feature: &str) -> bool {
+    get(EVIDENCE_OFF)
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|row| row.split_once(':') == Some((provider, feature)))
+        })
 }

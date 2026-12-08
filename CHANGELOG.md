@@ -65,6 +65,14 @@
   regenerates the public API snapshot, and its test names added, removed and
   changed members separately.
 
+- The core implements the opt-in `session` feature and lists it in
+  `hello.features`. `run.session` is `ephemeral` (the default, unchanged
+  provider arguments) or `persistent`, which lets the CLI keep the session;
+  `run.resume_session_id` continues one by its lowercase UUID, with the
+  same restrictions as a fresh run. An unknown session ends `failed` with
+  the new `session_not_found` code. Each provider is enabled by a recorded
+  live check. The Python SDK does not send these fields yet.
+
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
   the `core_error` code.

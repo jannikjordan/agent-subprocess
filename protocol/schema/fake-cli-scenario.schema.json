@@ -201,6 +201,11 @@
           "description": "No argument starts with any of these, which also catches an option with an attached value (--flag=value, -fvalue).",
           "$ref": "#/$defs/strings"
         },
+        "cwd_option": {
+          "description": "This flag's first occurrence must be followed by the process's working directory.",
+          "type": "string",
+          "pattern": "^-"
+        },
         "options": {
           "description": "Each flag's first occurrence must be followed by this value.",
           "type": "object",
