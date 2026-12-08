@@ -51,7 +51,25 @@ struct TemporaryDirectory(PathBuf);
 
 impl TemporaryDirectory {
     fn new() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
+        Self::new_in(platform::temp_bases())
+    }
+
+    /// Create the directory in the first usable base, as Python's
+    /// `tempfile` does, so one stale override does not block every probe.
+    fn new_in(bases: impl IntoIterator<Item = PathBuf>) -> std::io::Result<Self> {
+        bases
+            .into_iter()
+            .find_map(|base| Self::create_in(&base).ok())
+            .ok_or_else(|| {
+                // Python's tempfile raises FileNotFoundError here too.
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no usable temporary directory",
+                )
+            })
+    }
+
+    fn create_in(base: &Path) -> std::io::Result<Self> {
         for attempt in 0u32..100 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -60,9 +78,13 @@ impl TemporaryDirectory {
                 "provider-cli-check-{}-{nanos:x}-{attempt}",
                 std::process::id()
             ));
-            let builder = private_directory_builder();
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(platform::resolve(&path)?)),
+            match private_directory_builder().create(&path) {
+                Ok(()) => {
+                    // Owned from creation, so a failed resolution removes it.
+                    let mut directory = Self(path);
+                    directory.0 = platform::resolve(&directory.0)?;
+                    return Ok(directory);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -568,6 +590,19 @@ pub fn invalid_inventory() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_temp_base_falls_back_to_the_next() {
+        let usable = platform::resolve(&std::env::temp_dir()).unwrap();
+        let stale = usable.join(format!("missing-temp-base-{}", std::process::id()));
+        let directory = TemporaryDirectory::new_in([stale.clone(), usable.clone()]).unwrap();
+        assert!(directory.0.starts_with(&usable) && directory.0.is_dir());
+        let path = directory.0.clone();
+        drop(directory);
+        assert!(!path.exists());
+        let error = TemporaryDirectory::new_in([stale]).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_denied_candidate_is_not_reported_as_missing() {
