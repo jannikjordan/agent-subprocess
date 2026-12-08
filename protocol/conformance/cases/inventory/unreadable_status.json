@@ -1,0 +1,56 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Unreadable account status is auth_check_failed with an unknown sign-in state.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": false,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "raw": "invalid private-status"
+      }
+    },
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "raw": "invalid private-status"
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": "codex-cli 0.171.0",
+        "compatible": true,
+        "auth_status": "unknown",
+        "plan": null,
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": {
+          "code": "auth_check_failed"
+        }
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": "2.1.330 (Claude Code)",
+        "compatible": true,
+        "auth_status": "unknown",
+        "plan": null,
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": {
+          "code": "auth_check_failed"
+        }
+      }
+    ],
+    "redacted": [
+      "private-status"
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A model value that is not a plain identifier is rejected before launch.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "model": "--dangerous"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "invalid_request"
+      },
+      "text": null
+    },
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

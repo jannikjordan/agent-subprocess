@@ -1,0 +1,29 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "On Windows, a quoted PATH entry and the native Codex installer are searched in order.",
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "win32",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": "\"{root}/custom dir\""
+    },
+    "files": [
+      "custom dir/codex.exe",
+      "custom dir/claude.cmd",
+      "Local AppData/Programs/OpenAI/Codex/bin/codex.exe",
+      "home/.local/bin/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "custom dir/codex.exe",
+      "Local AppData/Programs/OpenAI/Codex/bin/codex.exe"
+    ]
+  }
+}

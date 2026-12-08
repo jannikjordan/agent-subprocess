@@ -1,0 +1,55 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An account that cannot run subscription inference stops the run before the prompt is sent.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": null,
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "auth_required"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-status"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version",
+          "account"
+        ],
+        "control_eof": true
+      }
+    }
+  }
+}

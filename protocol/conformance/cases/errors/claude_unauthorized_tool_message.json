@@ -1,0 +1,121 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude using an unapproved tool after a valid init fails the run without exposing the tool input.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "message": {
+                "content": [
+                  {
+                    "type": "tool_use",
+                    "name": "Bash",
+                    "input": {
+                      "command": "fixture-only"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "thinking_delta",
+                  "thinking": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "parent_tool_use_id": "sub",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "Read"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready.",
+              "usage": {
+                "output_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "texts": []
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "permission_denied"
+      },
+      "text": null
+    },
+    "redacted": [
+      "fixture-only"
+    ]
+  }
+}

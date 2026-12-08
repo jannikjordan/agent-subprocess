@@ -1,0 +1,51 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A second terminal event fails the run.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "protocol_error"
+      },
+      "text": null
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex CLI entry points inside desktop application bundles are found in both Applications directories. Other bundle binaries are not.",
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "darwin",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files"
+    },
+    "files": [
+      "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+      "home/Applications/Codex.app/Contents/Resources/codex",
+      "home/Applications/Codex.app/Contents/Resources/codex-app-server"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+      "home/Applications/Codex.app/Contents/Resources/codex"
+    ]
+  }
+}

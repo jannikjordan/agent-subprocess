@@ -1,0 +1,26 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A WinGet user package with the target-named Codex binary is found. Unrelated package directories are not.",
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "win32",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files"
+    },
+    "files": [
+      "Local AppData/Microsoft/WinGet/Packages/OpenAI.Codex-other_source/codex.exe",
+      "Local AppData/Microsoft/WinGet/Packages/OpenAI.Codex_Microsoft.Winget.Source/codex-x86_64-pc-windows-msvc.exe",
+      "Program Files/WinGet/Links/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "Local AppData/Microsoft/WinGet/Packages/OpenAI.Codex_Microsoft.Winget.Source/codex-x86_64-pc-windows-msvc.exe"
+    ]
+  }
+}

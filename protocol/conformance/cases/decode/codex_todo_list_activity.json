@@ -1,0 +1,88 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Codex plan update is visible activity in the prompt_only profile.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "item.started",
+              "item": {
+                "type": "todo_list"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "todo_list"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "head": [
+        {
+          "kind": "started"
+        },
+        {
+          "kind": "activity",
+          "activity": "plan_started"
+        },
+        {
+          "kind": "activity",
+          "activity": "plan_completed"
+        }
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    }
+  }
+}

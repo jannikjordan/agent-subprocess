@@ -1,0 +1,45 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Symlinked binaries resolve to their target and broken links are skipped.",
+  "tags": [
+    "posix_only"
+  ],
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "linux",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": [
+        "{root}/stale",
+        "{root}/linked"
+      ]
+    },
+    "files": [
+      "home/.local/bin/codex"
+    ],
+    "directories": [
+      "stale",
+      "linked"
+    ],
+    "symlinks": [
+      {
+        "path": "stale/codex",
+        "target": "missing"
+      },
+      {
+        "path": "linked/codex",
+        "target": "home/.local/bin/codex"
+      }
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "home/.local/bin/codex"
+    ]
+  }
+}

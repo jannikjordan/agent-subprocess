@@ -1,0 +1,110 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "workspace_read enables the Codex shell with the read-only provider-proxy permission profile and no network.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Read task.md."
+    },
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "features.shell_tool=true",
+            "default_permissions='provider-proxy'",
+            "permissions.provider-proxy.network.enabled=false",
+            "shell_environment_policy.inherit='none'"
+          ],
+          "absent": [
+            "--sandbox",
+            "features.shell_tool=false"
+          ],
+          "contains_substring": [
+            "':workspace_roots'={'.'='read'}"
+          ],
+          "suffix": [
+            "-"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect_prefix": "Read task.md"
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

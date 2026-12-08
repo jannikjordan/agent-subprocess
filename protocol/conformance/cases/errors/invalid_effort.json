@@ -1,0 +1,51 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An effort value that is not a plain identifier is rejected before launch.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "effort": "low high"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "invalid_request"
+      },
+      "text": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": []
+      }
+    }
+  }
+}

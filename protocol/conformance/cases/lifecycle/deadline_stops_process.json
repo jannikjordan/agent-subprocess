@@ -1,0 +1,61 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The deadline stops an active provider and ends the run as timed_out after visible activity.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "deadline_seconds": 3
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "contains_kinds": [
+        "started",
+        "activity"
+      ],
+      "tail": [
+        {
+          "kind": "finished"
+        }
+      ]
+    },
+    "result": {
+      "status": "timed_out",
+      "error": {
+        "code": "timeout"
+      },
+      "text": null
+    }
+  }
+}

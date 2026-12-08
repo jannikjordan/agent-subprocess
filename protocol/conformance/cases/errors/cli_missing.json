@@ -1,0 +1,25 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A missing absolute executable is cli_missing with one terminal event.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "cli_missing"
+      },
+      "text": null
+    }
+  }
+}
