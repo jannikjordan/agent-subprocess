@@ -7,5 +7,5 @@
   "core": {"scenario": {"stdin": "on_demand", "steps": [{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}, {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}]}},
   "fake": {"codex": {"version": "codex-cli 0.171.0"}},
   "control": {"touch_after_result": "release", "cancel": {"after_file": "ready"}},
-  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
+  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false, "settle": {"armed_by": "terminate"}}
 }

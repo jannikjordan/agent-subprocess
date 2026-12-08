@@ -87,6 +87,16 @@ No provider process starts before the operation message, so in each of
 these cases the SDK kills the core on every platform and has made no write
 attempt. Conformance cases assert both, and that no fake CLI was launched.
 
+The first of these causes wins, in the order the SDK observed them; a
+deadline that falls on the same clock tick as an observation counts first.
+A cause does not interrupt a launch still in progress: the launch stays
+pending, and a core that attaches after a cause is killed at once, on POSIX
+too. Only watchdog expiry abandons a launch that never attaches. The result
+settles once the core has exited. The first cause, or an earlier exit of
+the core, arms the [watchdog](#watchdog): when the OS refuses the kill, or a
+descendant keeps stdout open after the core exited, expiry settles the
+operation as `failed` with `core_error`.
+
 ## Messages
 
 | Direction | Frame | Schema | Content |
@@ -195,7 +205,11 @@ The SDK turns frames into the public session contract:
 ## Deadlines and cancellation
 
 - The SDK starts a monotonic deadline when the public operation is called
-  and sends the remaining budget, so startup and the handshake count.
+  and sends the remaining budget, so startup and the handshake count. The
+  frame is encoded before the core starts; the last clock check stamps the
+  remaining budget into a fixed-width slot and the frame is written at
+  once. A deadline that passes before that check means no request is
+  written and the operation times out.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
@@ -243,10 +257,17 @@ core writes a frame.
   on a full pipe could otherwise never finish cleanup and exit.
 - A settled result is final. A `finished` frame that arrives after the
   watchdog expired is never read as a result.
-- On POSIX the SDK never kills a live core, so the core stays the owner of
-  provider cleanup until it exits on its own. On Windows the SDK kills the
-  core at watchdog expiry, and the core's job object ends the provider
-  tree.
+- Settling ends the caller's wait, not the watchdog. After a `finished`
+  frame the SDK closes the core's stdin, which arms the watchdog if nothing
+  did before, and the watchdog runs until the core has exited and stdout is
+  closed. A core that stays alive past expiry is given up as above, closed
+  pipes and, on Windows, the kill, while the settled result stays as it was.
+  The same holds after the SDK settled on its own failure.
+- After a successful handshake, watchdog expiry on POSIX does not kill the
+  core, so the core stays the owner of provider cleanup until it exits on
+  its own. (Before `hello` the SDK kills the core on every platform, as
+  described under the handshake.) On Windows the SDK kills the core at
+  watchdog expiry, and the core's job object ends the provider tree.
 - Partial answer text never turns an interrupted run into a success, and
   public sequence numbers stay contiguous.
 - For an inventory, a core failure yields the usual two entries, `codex`
@@ -538,7 +559,10 @@ fake-core read:
   case instead of passing by expiry. Every spawned handshake failure checks
   it.
 - `settle` names how the operation settled: `armed_by` (what armed the
-  watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`), `at` (what
+  watchdog: `deadline`, `cancel`, `stdin_close` or `core_exit`, and before
+  `hello` `terminate`, the first cause that made the SDK kill the core; the
+  runner matches the arm to that cause's own trace record, not to the kill,
+  which can follow much later during a pending launch), `at` (what
   settled it: `finished`, `expiry`, or `eof_and_exit`), `core_alive` (the
   core still ran when the result returned), `stdout_closed` (the SDK had
   closed its read handle when the watchdog expired) and `once` (it settled

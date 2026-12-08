@@ -2,13 +2,11 @@ name: Build artifacts
 
 # Builds the core for every supported target, the platform wheels and the
 # sdist, then installs each wheel on a clean runner of its OS and
-# architecture. The release workflow calls this before it publishes.
+# architecture. The release workflow calls this before it publishes, and
+# Release checks calls it for every pull request; it has no trigger of its
+# own, so a pull request runs the matrix once.
 on:
   workflow_call:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
   contents: read
@@ -62,6 +60,13 @@ jobs:
           --release-dir "core/target/$TARGET/release"
           --cargo-messages "$RUNNER_TEMP/messages.json"
           --out "$RUNNER_TEMP/core-$TARGET"
+      # The release core skips exactly the cases that need the debug core's
+      # hooks; the smoke job must skip the same recorded set.
+      - name: Run the conformance cases against the release core
+        working-directory: core
+        env:
+          AGENT_SUBPROCESS_RELEASE_SKIP_RECORD: ${{ runner.temp }}/core-${{ matrix.target }}/release-skips.txt
+        run: cargo test --release --locked --target "$TARGET" --test conformance -- --show-output
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: core-${{ matrix.target }}

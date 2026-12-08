@@ -560,9 +560,30 @@ fn the_late_reply_and_partial_request_cases_bound_their_settlement() {
             .any(|step| step.get("emit").is_some())
     );
     let partial = sdk_case(&cases, "settle/partial_request_cancel");
-    // The watchdog must outlast the core's three second read pause.
-    assert!(partial["control"]["watchdog_seconds"].as_f64().unwrap() > 3.0);
     assert_eq!(partial["expect"]["settle"]["within_watchdog"], true);
+    // Read a prefix, signal it, pause reading until the runner saw the SDK
+    // abort stdin, then drain to EOF: the abort barrier, not a sleep.
+    let control = &partial["control"];
+    let steps: Vec<&Value> = partial["core"]["scenario"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step.get("emit").is_none())
+        .collect();
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    assert!(
+        steps[0]["read_stdin"]["bytes"].as_u64().unwrap() > 0,
+        "no prefix read"
+    );
+    assert_eq!(
+        steps[1]["touch"], control["cancel"]["after_file"],
+        "readiness"
+    );
+    assert_eq!(
+        steps[2]["wait_for_file"], control["touch_on_sdk_abort"],
+        "the pause waits for the abort"
+    );
+    assert_eq!(*steps[3], json!({ "read_stdin": {} }), "the drain to EOF");
 }
 
 /// The bytes a `stdout_hex` step writes.

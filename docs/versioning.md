@@ -136,8 +136,10 @@ also how long the build artifacts are kept; delete a leftover draft first.
 
 ## Release assets
 
-**Build artifacts** (`.github/workflows/build-artifacts.yml`) runs on pull
-requests into `main`, on manual dispatch and from **Publish release**:
+**Build artifacts** (`.github/workflows/build-artifacts.yml`) is a reusable
+workflow with no trigger of its own. **Release checks** calls it for every
+pull request into `dev` or `main`, and **Publish release** calls it before
+it publishes:
 
 1. Build the core, the fake CLI and the conformance harness for each Rust
    target on a native GitHub-hosted runner, with the `release` profile
@@ -152,7 +154,12 @@ requests into `main`, on manual dispatch and from **Publish release**:
 3. On a clean runner of each OS and architecture, remove the preinstalled
    Rust toolchain, install the matching wheel from the built files into a
    fresh venv and run `scripts/package.py smoke`: the library and example
-   suites, then the conformance cases against the installed core. The Linux
+   suites, then the conformance cases against the installed core. The
+   cases that need the debug core are deselected and listed by name, and
+   the release conformance run must skip exactly the cases recorded in
+   `release-skips.txt` by `cargo test --release` on the build runner; a
+   missing record fails the smoke. Every conformance run also fails on a
+   skip that is neither a host exclusion nor the release rule. The Linux
    jobs also install the wheel and launch the core in a glibc 2.17
    (`manylinux2014`) and an Alpine (musl) container.
 

@@ -11,7 +11,9 @@
 //! debug core's hooks to confine discovery. A core is hook-free when
 //! `AGENT_SUBPROCESS_RELEASE_CORE` names it, or when cargo built it without
 //! debug assertions (`cargo test --release`). The skipped set must equal the
-//! rule's set (`needs_debug_core`), whichever way the core was chosen.
+//! rule's set (`needs_debug_core`), whichever way the core was chosen. The
+//! run logs that set and can record it or compare it with a recorded one
+//! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
 
 mod common;
 
@@ -19,8 +21,8 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::Platform;
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
-    observations, release_core, repository, run_id, write_scenario,
+    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
+    lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -38,6 +40,10 @@ const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
 const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+/// A file that receives the release skip set, one case name a line.
+const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
+/// A file with a recorded release skip set this run must match.
+const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
 
@@ -768,13 +774,37 @@ enum Verdict {
     Fail(String),
 }
 
-fn run_case(case: &Value, release: bool) -> Verdict {
+/// Why a case may be skipped here: a host exclusion, then the release rule.
+/// Any other skip is a defect, never a pass.
+fn expected_skip(case: &Value, release: bool) -> Option<String> {
     let excluded = excluded_tags(case);
     if !excluded.is_empty() {
-        return Verdict::Skip(format!("not for this host ({})", excluded.join(", ")));
+        return Some(format!("not for this host ({})", excluded.join(", ")));
     }
-    if release && needs_debug_core(case) {
-        return Verdict::Skip(NEEDS_DEBUG_CORE.to_owned());
+    (release && needs_debug_core(case)).then(|| NEEDS_DEBUG_CORE.to_owned())
+}
+
+/// Compare every observed skip and its reason with the expected ones.
+fn check_skips(observed: &[(String, String)], expected: &[(String, String)]) -> Result<(), String> {
+    let unexpected: Vec<_> = observed
+        .iter()
+        .filter(|skip| !expected.contains(skip))
+        .collect();
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|skip| !observed.contains(skip))
+        .collect();
+    if unexpected.is_empty() && missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "skips differ from the host and release exclusions: unexpected {unexpected:?}, missing {missing:?}"
+    ))
+}
+
+fn run_case(case: &Value, release: bool) -> Verdict {
+    if let Some(reason) = expected_skip(case, release) {
+        return Verdict::Skip(reason);
     }
     let outcome = match case["operation"].as_str() {
         Some("discover") => discover(case),
@@ -809,11 +839,10 @@ fn conformance_cases() {
     assert!(!cases.is_empty(), "no conformance cases matched");
     // The hooks exist only in builds with debug assertions.
     let release = release_core().is_some() || !cfg!(debug_assertions);
-    // The cases the release rule leaves out on this host.
-    let ineligible: Vec<String> = cases
+    // Every skip this host and build may have, from the case data alone.
+    let expected: Vec<(String, String)> = cases
         .iter()
-        .filter(|(_, case)| needs_debug_core(case) && excluded_tags(case).is_empty())
-        .map(|(name, _)| name.clone())
+        .filter_map(|(name, case)| Some((name.clone(), expected_skip(case, release)?)))
         .collect();
     let pending = Mutex::new(cases.into_iter());
     let verdicts = Mutex::new(Vec::new());
@@ -853,19 +882,98 @@ fn conformance_cases() {
         "failed cases:\n{}",
         failures.join("\n")
     );
+    let observed: Vec<(String, String)> = verdicts
+        .iter()
+        .filter_map(|(name, verdict)| match verdict {
+            Verdict::Skip(reason) => Some((name.clone(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    check_skips(&observed, &expected).unwrap_or_else(|problem| panic!("{problem}"));
     if release {
-        let left_out: Vec<String> = verdicts
+        let left_out: Vec<String> = observed
             .iter()
-            .filter(|(_, verdict)| {
-                matches!(verdict, Verdict::Skip(reason) if reason == NEEDS_DEBUG_CORE)
-            })
+            .filter(|(_, reason)| reason == NEEDS_DEBUG_CORE)
             .map(|(name, _)| name.clone())
             .collect();
-        assert_eq!(
-            left_out, ineligible,
-            "the release core skipped other cases than its rule names"
-        );
+        compare_skip_sets(&left_out);
     }
+}
+
+/// Log the release skip set, record it, or check it against a recorded one,
+/// so the `cargo test --release` run and the packaged smoke prove one set.
+fn compare_skip_sets(skipped: &[String]) {
+    println!(
+        "release skip set ({}): {}",
+        skipped.len(),
+        skipped.join(" ")
+    );
+    let listed: String = skipped.iter().map(|name| format!("{name}\n")).collect();
+    if let Some(path) = std::env::var_os(SKIP_RECORD) {
+        fs::write(&path, &listed).expect("record the release skip set");
+    }
+    if let Some(path) = std::env::var_os(SKIP_EXPECT) {
+        check_skip_set(&listed, Path::new(&path)).unwrap_or_else(|problem| panic!("{problem}"));
+    }
+}
+
+/// Compare a listed skip set with the record at `path`; a missing or
+/// unreadable record is a failure, never a pass.
+fn check_skip_set(listed: &str, path: &Path) -> Result<(), String> {
+    let recorded = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "read the recorded release skip set {}: {error}",
+            path.display()
+        )
+    })?;
+    if listed != recorded {
+        return Err(format!(
+            "this release skip set differs from the recorded one:\n{listed}recorded:\n{recorded}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_skip_for_any_other_reason_fails() {
+    let skip = |name: &str, reason: &str| (name.to_owned(), reason.to_owned());
+    let expected = [
+        skip("a", NEEDS_DEBUG_CORE),
+        skip("b", "not for this host (windows)"),
+    ];
+    assert!(check_skips(&expected, &expected).is_ok());
+    let unexpected = [
+        expected[0].clone(),
+        expected[1].clone(),
+        skip("c", "setup failed"),
+    ];
+    assert!(
+        check_skips(&unexpected, &expected).is_err(),
+        "an unexpected skip passed"
+    );
+    let reason = [skip("a", "setup failed"), expected[1].clone()];
+    assert!(
+        check_skips(&reason, &expected).is_err(),
+        "a skip with another reason passed"
+    );
+    assert!(
+        check_skips(&expected[..1], &expected).is_err(),
+        "a missing skip passed"
+    );
+}
+
+#[test]
+fn a_release_skip_set_must_match_an_existing_record() {
+    let directory = TempDir::new("skip-record");
+    let record = directory.path.join("release-skips.txt");
+    let missing = check_skip_set("a\n", &record);
+    assert!(missing.is_err(), "a missing record passed");
+    fs::write(&record, "a\nb\n").expect("write the record");
+    assert!(check_skip_set("a\nb\n", &record).is_ok());
+    let smaller = check_skip_set("a\n", &record);
+    assert!(smaller.is_err(), "a smaller set passed");
+    let larger = check_skip_set("a\nb\nc\n", &record);
+    assert!(larger.is_err(), "a larger set passed");
 }
 
 /// Whether an environment variable name is one that confines discovery.
@@ -873,14 +981,32 @@ fn conformance_cases() {
 /// replace the confined value there. The fold is the core's own
 /// (`platform::environment` upper-cases with Unicode rules), so `ſ` reads as `S`.
 fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
-    let key = if case_insensitive { key.to_uppercase() } else { key.to_owned() };
-    ["PATH"].iter().chain(DISCOVERY_ROOTS.iter()).any(|reserved| key == *reserved)
+    let key = if case_insensitive {
+        key.to_uppercase()
+    } else {
+        key.to_owned()
+    };
+    ["PATH"]
+        .iter()
+        .chain(DISCOVERY_ROOTS.iter())
+        .any(|reserved| key == *reserved)
 }
 
 #[test]
 fn reserved_environment_names_match_case_insensitively_on_windows() {
-    for name in ["PATH", "Path", "path", "LocalAppData", "userprofile", "Home", "CODEX_INſTALL_DIR"] {
-        assert!(confines_discovery(name, true), "{name} is reserved on Windows");
+    for name in [
+        "PATH",
+        "Path",
+        "path",
+        "LocalAppData",
+        "userprofile",
+        "Home",
+        "CODEX_INſTALL_DIR",
+    ] {
+        assert!(
+            confines_discovery(name, true),
+            "{name} is reserved on Windows"
+        );
     }
     // On a case-sensitive host only the exact names are the confined ones.
     assert!(confines_discovery("PATH", false));

@@ -2,6 +2,9 @@ import base64
 import hashlib
 import importlib.util
 import io
+import json
+import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -9,7 +12,11 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
 import zipfile
+from collections import Counter
+from contextlib import redirect_stdout
+from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,6 +57,16 @@ def macho(cpu: int, minimum: tuple[int, int]) -> bytes:
     struct.pack_into("<I", data, 16, 1)
     struct.pack_into("<IIII", data, 32, 0x32, 24, 1, minimum[0] << 16 | minimum[1] << 8)
     return bytes(data)
+
+
+def pinned_backend() -> bool:
+    """Whether the installed setuptools is the one the release build pins."""
+    pins = (SCRIPT.parent / "build-requirements.txt").read_text("utf-8")
+    pinned = re.search(r"^setuptools==(\S+)", pins, re.MULTILINE)
+    try:
+        return pinned is not None and metadata.version("setuptools") == pinned.group(1)
+    except metadata.PackageNotFoundError:
+        return False
 
 
 class PackageTest(unittest.TestCase):
@@ -148,6 +165,134 @@ class PackageTest(unittest.TestCase):
         for name in package.asset_names("1.2.3"):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
+
+    @unittest.skipUnless(pinned_backend(), "needs the backend in scripts/build-requirements.txt")
+    def test_staged_test_binaries_never_reach_the_release_assets(self):
+        # Each staged directory holds the core next to fake-cli, fake-core and
+        # the harness, as `stage` leaves it; the wheels and the sdist are
+        # built from it by the real packaging path.
+        headers = {
+            "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
+            "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
+            "x86_64-unknown-linux-musl": elf(62, interpreter=False),
+            "aarch64-unknown-linux-musl": elf(183, interpreter=False),
+            "x86_64-pc-windows-msvc": pe(0x8664),
+            "aarch64-pc-windows-msvc": pe(0xAA64),
+        }
+        marker = b"staged-test-binary-7f3c"
+        cores, python, out = self.root / "cores", self.root / "python", self.root / "assets"
+        for triple, header in headers.items():
+            spec = package.TARGETS[triple]
+            release = self.root / "release" / triple
+            release.mkdir(parents=True)
+            (release / spec.executable(package.CORE)).write_bytes(header)
+            for name in ("fake-cli", "fake-core"):
+                (release / spec.executable(name)).write_bytes(header + marker)
+            harness = self.write(f"conformance-{triple}", marker)
+            messages = self.write(f"messages-{triple}.json", json.dumps({
+                "reason": "compiler-artifact", "target": {"name": "conformance"},
+                "profile": {"test": True}, "executable": str(harness),
+            }).encode())  # fmt: skip
+            with redirect_stdout(io.StringIO()):
+                package.stage(triple, release, messages, cores / f"core-{triple}")
+            self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
+        # Built from a copy, so the checkout gets no build state and none is reused.
+        source = self.root / "source"
+        shutil.copytree(package.PYTHON, source, ignore=shutil.ignore_patterns("build", "*.egg-info"))
+        before = sorted(package.PYTHON.rglob("*"))
+        check_output, hooks = package.subprocess.check_output, []
+
+        def build(command, **kwargs):
+            hooks.append((command[2].split("print(b.")[1].split("(")[0], Path(kwargs["cwd"])))
+            return check_output(command, **kwargs)
+
+        with (
+            patch.object(package, "PYTHON", source),
+            patch.object(package.subprocess, "check_output", build),
+            redirect_stdout(io.StringIO()),
+        ):
+            package.wheels(cores, python)
+            package.assets(cores, python, out)
+        self.assertEqual(hooks, [("build_sdist", source), ("build_wheel", source)], "a hook ran outside the copy")
+        self.assertEqual(sorted(package.PYTHON.rglob("*")), before, "the build wrote into the checkout")
+        version = package.project_version()
+        shipped = {path.name for path in out.iterdir()}
+        self.assertEqual(shipped, package.asset_names(version) | {"SHA256SUMS"})
+        for path in out.iterdir():
+            entries = self.entries(path)
+            for name, data in entries:
+                self.assertNotIn("fake-c", name, path.name)
+                self.assertNotIn("conformance", Path(name).name, path.name)
+                self.assertNotIn(marker, data, f"{path.name}: {name}")
+            if path.suffix == ".whl":
+                cores_shipped = [name for name, _ in entries if "/_core/" in name]
+                self.assertEqual(len(cores_shipped), 1, path.name)
+
+    def test_an_archive_with_a_shadowed_member_is_rejected(self):
+        wheel = self.root / "shadowed.whl"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # zipfile warns about the duplicate name
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("agent_subprocess/_core/core", b"fake")
+                archive.writestr("agent_subprocess/_core/core", b"core")
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            self.entries(wheel)
+
+    def entries(self, path: Path) -> list[tuple[str, bytes]]:
+        """Every entry of a wheel or sdist with its content, read entry by entry.
+
+        A name may occur once: an archive reader that looks names up would
+        see only one of two entries with the same name.
+        """
+        entries = []
+        if path.suffix == ".whl":
+            with zipfile.ZipFile(path) as archive:
+                entries = [(info.filename, archive.open(info).read()) for info in archive.infolist()]
+        elif path.name.endswith(".tar.gz"):
+            with tarfile.open(path) as archive:
+                for member in archive.getmembers():
+                    if member.isfile():
+                        data = archive.extractfile(member).read()
+                    elif member.isdir():
+                        data = b""
+                    else:
+                        self.fail(f"{path.name}: {member.name} is neither a file nor a directory")
+                    entries.append((member.name, data))
+        else:
+            entries = [(path.name, path.read_bytes())]
+        duplicates = [name for name, count in Counter(name for name, _ in entries).items() if count > 1]
+        self.assertEqual(duplicates, [], f"{path.name} has duplicate entries")
+        return entries
+
+    def harness(self, record: bool) -> Path:
+        harness = self.root / "harness"
+        harness.mkdir()
+        suffix = ".exe" if sys.platform == "win32" else ""
+        for name in ("fake-cli", "fake-core", "conformance"):
+            (harness / f"{name}{suffix}").write_bytes(b"")
+        if record:
+            (harness / package.RELEASE_SKIPS).write_text("a\n", "utf-8")
+        return harness
+
+    def test_smoke_refuses_a_harness_without_the_release_skip_record(self):
+        harness = self.harness(record=False)
+        with patch.object(package, "launch") as launch, patch.object(package.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, package.RELEASE_SKIPS):
+                package.smoke(harness)
+        launch.assert_not_called()
+        run.assert_not_called()
+
+    def test_smoke_compares_the_release_skip_record(self):
+        harness = self.harness(record=True)
+        with (
+            patch.object(package, "launch", return_value=Path("core")),
+            patch.object(package.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            package.smoke(harness)
+        env = run.call_args.kwargs["env"]
+        record = (harness / package.RELEASE_SKIPS).resolve()
+        self.assertEqual(env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"], str(record))
 
     def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
         hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'

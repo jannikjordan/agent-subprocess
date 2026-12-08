@@ -12,10 +12,11 @@ jobs:
   fixtures:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-windows-tests'
     runs-on: windows-2025
-    timeout-minutes: 4
+    timeout-minutes: 30
     env:
       DO_NOT_TRACK: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,7 +25,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      # The tests build the debug core and the fakes through _binaries.py.
+      - name: Select the stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: python -m venv .venv
+      - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\build-requirements.txt
       - run: .\.venv\Scripts\python.exe -m pip install .\sdks\python
       - run: .\.venv\Scripts\python.exe -m unittest discover -s sdks/python/tests -v
       - run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v

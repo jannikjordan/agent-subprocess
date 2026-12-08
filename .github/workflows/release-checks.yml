@@ -47,8 +47,16 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      # The asset test builds the wheels and the sdist through scripts/package.py.
+      - run: python -m pip install --require-hashes -r scripts/build-requirements.txt
       - run: python -m pip install ./sdks/python
       # Includes the conformance cases, which run against the fake CLI built above.
       - run: python -m unittest discover -s sdks/python/tests -v
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s examples/analysis_job -v
+
+  # The release pipeline itself: release cores, wheels and the packaged
+  # smoke on every target, without uploading a release.
+  artifacts:
+    name: Build artifacts
+    uses: ./.github/workflows/build-artifacts.yml

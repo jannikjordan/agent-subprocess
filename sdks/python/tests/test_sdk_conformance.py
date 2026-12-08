@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import time
+import types
 import unittest
 import uuid
 from asyncio import base_subprocess
@@ -57,6 +58,8 @@ KNOWN = {
 }  # fmt: skip
 # The trace record each watchdog trigger is checked against.
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
+# A `terminate` arm stands for the handshake cause the transport names.
+CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
 RAN: set[str] = set()
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
@@ -123,6 +126,22 @@ async def wait_until(condition, bound: float) -> bool:
             return False
         await asyncio.sleep(0.01)
     return True
+
+
+async def unlink_when_released(path: Path, bound: float) -> None:
+    """Delete `path`, retrying while Windows still locks it, for at most `bound` seconds.
+
+    Fails with the path and the last `PermissionError` once the bound passed.
+    """
+    give_up = time.monotonic() + bound
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError as error:
+            if time.monotonic() > give_up:
+                raise AssertionError(f"{path} stayed locked for {bound} s: {error}") from error
+        await asyncio.sleep(0.01)
 
 
 class RunnerTrace:
@@ -230,29 +249,31 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         for name in releases:
             (self.root / name).touch()
         if transport._process is not None:  # a core was started
-            transport._kill()
+            transport._kill("test cleanup")
             await asyncio.wait_for(asyncio.shield(transport._exited), CLOSE_BOUND)
         await asyncio.wait({transport._task}, timeout=CLOSE_BOUND)
         self.assertTrue(transport._task.done(), "the transport did not finish")
         await self.wait_for_holders()
 
+    # Windows refuses to delete a running image, so a holder's copy of the
+    # fixture binary is deleted only once the holder is gone.
+    image_locked_while_running = os.name == "nt"
+
     async def wait_for_holders(self) -> None:
-        """Wait for each spawned holder's done file, then free the fixture's binary."""
+        """Wait for each spawned holder's done file, then free the fixture's binary.
+
+        The test body and the cleanup both call it; only the first call
+        waits, so a persistent lock costs one bound and one failure.
+        """
+        if getattr(self, "_holders_checked", False):
+            return
+        self._holders_checked = True
         spawned = [entry for entry in self.fake_records() if entry["event"] == "spawned"]
         for done in getattr(self, "_holders", [])[: len(spawned)]:
             freed = await wait_until((self.root / done).exists, CLOSE_BOUND)
             self.assertTrue(freed, f"a holder never created {done}")
-        if spawned and os.name == "nt":
-            # The holder runs a copy of this binary and is exiting now;
-            # Windows refuses to delete a running image until it is gone.
-            await wait_until(self._unlinked, CLOSE_BOUND)
-
-    def _unlinked(self) -> bool:
-        try:
-            self._binary.unlink(missing_ok=True)
-        except PermissionError:
-            return False
-        return True
+        if spawned and self.image_locked_while_running:
+            await unlink_when_released(self._binary, CLOSE_BOUND)
 
     def fake_records(self) -> list[dict]:
         path = self.root / CORE_OBSERVATIONS
@@ -491,23 +512,33 @@ class TransportConformanceTest(_CoreCase):
         """The arm is at the instant of its trigger, which was recorded first."""
         index, _, detail = armed
         self.assertEqual(detail["by"], cause)
-        trigger = [record for record in trace.records_of(TRIGGER[cause]) if record[0] < index]
-        self.assertTrue(trigger, f"no {TRIGGER[cause]} before the arm")
+        name = CAUSE[detail["cause"]] if cause == "terminate" else TRIGGER[cause]
+        trigger = [record for record in trace.records_of(name) if record[0] < index]
+        self.assertTrue(trigger, f"no {name} before the arm")
         offset = trace.instant(armed) - trace.instant(trigger[0])
-        self.assertLessEqual(abs(offset), EPSILON, f"armed {offset:.3f} s from {TRIGGER[cause]}")
+        self.assertLessEqual(abs(offset), EPSILON, f"armed {offset:.3f} s from {name}")
         if cause == "deadline":
             self.assertGreaterEqual(trace.instant(armed) - started, operation.budget, "armed before the deadline")
 
     def assert_expiry(self, trace: RunnerTrace, armed, watchdog: float) -> None:
-        """Arm, then expiry one watchdog period later, then settlement."""
+        """Arm, then expiry one watchdog period later, then settlement.
+
+        The arm's instant was checked against its trigger's observation; the
+        expiry, the stdout close and the settlement count at the times the
+        runner observed them, never at times the transport claims.
+        """
         expired, settle = trace.first("expired"), trace.first("settle")
         self.assertIsNotNone(expired)
-        arm, expiry = trace.instant(armed[0]), trace.instant(expired)
-        self.assertAlmostEqual(expiry - arm, watchdog, delta=1e-6)
+        due = trace.instant(armed[0]) + watchdog
+        self.assertAlmostEqual(trace.instant(expired), due, delta=1e-6)
         self.assertLess(armed[0][0], expired[0])
         self.assertLess(expired[0], settle[0])
-        self.assertLessEqual(expiry, settle[1], "settled before the watchdog ran out")
-        self.assertLessEqual(settle[1] - expiry, SLACK, "expired late")
+        self.assertGreaterEqual(expired[1], due, "expired before the watchdog ran out")
+        closed = trace.first("stdout_closed")
+        if closed is not None:
+            self.assertGreaterEqual(closed[1], due, "stdout closed before the watchdog ran out")
+        self.assertGreaterEqual(settle[1], due, "settled before the watchdog ran out")
+        self.assertLessEqual(settle[1] - due, SLACK, "expired late")
 
     def assert_frame(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
         verdicts = [entry for entry in observed if entry["event"] == "frame_checked"]
@@ -672,23 +703,213 @@ class CoreTransportTest(_CoreCase):
             pipe = transport._process.get_pipe_transport(fd)
             self.assertTrue(pipe is None or pipe.is_closing(), fd)
         # stdin EOF ends the fake; the exit then closes the process handle.
-        await asyncio.wait_for(asyncio.shield(transport._exited), CLOSE_BOUND)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        self.assertTrue(transport._exited.done())
         self.assertTrue(transport._process.is_closing())
 
-    async def test_a_kill_the_os_refuses_still_settles(self):
-        run_id, core = self.scenario([{"stdout": "[]\n"}, {"wait_for_file": "release", "timeout_ms": 20000}])
+    async def refused_kill(self, steps, *, deadline=RUN_DEADLINE, cancel=False):
+        """Fail a handshake while the OS refuses every kill; return the result and trace."""
+        run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
         with patch.object(base_subprocess.BaseSubprocessTransport, "kill", side_effect=PermissionError):
             transport = self.start(
-                core, self.run_operation(run_id), releases=["release"], watchdog_seconds=1, trace=trace
+                core,
+                self.run_operation(run_id, deadline=deadline),
+                releases=["release"],
+                watchdog_seconds=1,
+                trace=trace,
             )
+            if cancel:
+                self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
+                transport.cancel()
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
-        self.assertEqual(finished.result.error.code, "core_error")
-        self.assertIsNotNone(trace.first("kill_failed"))
-        self.assertEqual(trace.first("settle")[2]["at"], "expiry")
         (self.root / "release").touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        self.assertIsNotNone(trace.first("kill_failed"))
+        self.assertEqual(trace.first("armed")[2]["by"], "terminate")
+        self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+        return finished.result
+
+    async def test_a_kill_the_os_refuses_after_a_bad_hello_expires(self):
+        result = await self.refused_kill([{"stdout": "[]\n"}])
+        self.assertEqual(result.error.code, "core_error")
+
+    async def test_a_kill_the_os_refuses_after_a_cancel_expires_as_a_core_error(self):
+        result = await self.refused_kill([{"touch": "ready"}], cancel=True)
+        self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
+
+    async def test_a_kill_the_os_refuses_after_the_deadline_expires_as_a_core_error(self):
+        result = await self.refused_kill([], deadline=1)
+        self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
+
+    async def test_an_exit_before_hello_with_stdout_held_arms_the_watchdog(self):
+        run_id, core = self.scenario(
+            [
+                {
+                    "spawn": {
+                        "hold_ms": 20000, "ready": "holder-ready", "release": "holder-release", "done": "holder-done"
+                    }
+                },
+                {"wait_for_file": "holder-ready"},
+            ]
+        )
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(
+            core, self.run_operation(run_id), releases=["holder-release"], watchdog_seconds=1, trace=trace
+        )
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "core_error")
+        armed, exit = trace.first("armed"), trace.first("exit")
+        self.assertEqual(armed[2]["by"], "core_exit")
+        self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+        self.assertGreaterEqual(trace.first("stdout_closed")[1], exit[1] + 1, "closed before expiry")
+        (self.root / "holder-release").touch()
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def assert_given_up_after_settling(self, trace: RunnerTrace, watchdog: float) -> None:
+        """The watchdog outlived the settlement: at expiry stdout closed and, on Windows, the kill."""
+        settle, expired = trace.first("settle"), trace.first("expired")
+        self.assertIsNotNone(expired, "the watchdog stopped at the settlement")
+        self.assertLess(settle[0], expired[0])
+        self.assertGreaterEqual(expired[1], trace.instant(trace.first("armed")) + watchdog)
+        if os.name == "nt":
+            kill = trace.first("kill")
+            self.assertTrue(kill is not None and kill[0] > expired[0], "Windows did not kill at expiry")
+            self.assertTrue(await wait_until(trace.exited.is_set, REAP_BOUND), "the core was not killed")
+            self.assertEqual(trace.first("exit")[2]["code"], KILLED)
+        else:
+            # POSIX never kills a live core; it still runs at its barrier.
+            self.assertIsNone(trace.first("exit"))
+
+    async def test_a_core_hung_after_finished_is_given_up_at_expiry(self):
+        run_id, core = self.scenario(
+            [
+                HELLO,
+                {"read_stdin": {"bytes": 1}},
+                {"emit": {"type": "finished", "result": READY}},
+                {"wait_for_file": "release", "timeout_ms": 20000},
+            ]
+        )
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(core, self.run_operation(run_id), releases=["release"], watchdog_seconds=1, trace=trace)
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual((finished.result.status, finished.result.text), ("succeeded", "Ready."))
+        self.assertTrue(await wait_until(lambda: trace.first("expired") is not None, CLOSE_BOUND), "never expired")
+        closed = trace.first("stdout_closed")
+        self.assertTrue(closed is not None and closed[0] > trace.first("expired")[0], "stdout stayed open")
+        await self.assert_given_up_after_settling(trace, 1)
+        self.assertIs(await transport.result(), finished, "expiry replaced the result")
+        (self.root / "release").touch()
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def test_a_failing_sink_with_a_core_that_ignores_eof_is_given_up_at_expiry(self):
+        run_id, core = self.scenario(
+            [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": STARTED}, {"wait_for_file": "release", "timeout_ms": 20000}]
+        )
+        trace = RunnerTrace(self.root, {})
+
+        def sink(value):
+            raise RuntimeError("the caller's sink failed")
+
+        with self.assertLogs("agent_subprocess", "ERROR"):
+            transport = self.start(
+                core, self.run_operation(run_id), sink, releases=["release"], watchdog_seconds=1, trace=trace
+            )
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.message, _core._INTERNAL)
+        self.assertTrue(await wait_until(lambda: trace.first("expired") is not None, CLOSE_BOUND), "never expired")
+        await self.assert_given_up_after_settling(trace, 1)
+        (self.root / "release").touch()
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def test_a_launch_stalled_after_the_core_connected_is_bounded(self):
+        # The core never says hello and ignores stdin EOF; only a kill ends it.
+        run_id, core = self.scenario([{"wait_for_file": "release", "timeout_ms": 20000}])
+        trace = RunnerTrace(self.root, {})
+        loop = asyncio.get_running_loop()
+        launch = loop.subprocess_exec
+
+        async def stalled(*args, **kwargs):
+            await launch(*args, **kwargs)
+            await asyncio.Event().wait()  # connected, but the launch never returns
+
+        with patch.object(loop, "subprocess_exec", stalled):
+            transport = self.start(
+                core,
+                self.run_operation(run_id, deadline=1),
+                releases=["release"],
+                watchdog_seconds=1,
+                trace=trace,
+            )
+            finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+            await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        self.assertEqual(finished.result.error.code, "timeout")
+        kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
+        self.assertTrue(kill[0] < exit[0] < settle[0], (kill, exit, settle))
+        self.assertEqual(exit[2]["code"], KILLED)
+        self.assertTrue(transport._task.cancelled(), "the stalled launch was never given up")
+
+    async def test_a_cancel_after_the_watchdog_ran_out_writes_nothing(self):
+        run_id, core = self.scenario(
+            [
+                HELLO,
+                {"read_stdin": {"lines": 1}},
+                {"touch": "requested"},
+                {"wait_for_file": "release", "timeout_ms": 20000},
+            ]
+        )
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(
+            core, self.run_operation(run_id, deadline=3), releases=["release"], watchdog_seconds=1, trace=trace
+        )
+        self.assertTrue(await wait_until((self.root / "requested").exists, CLOSE_BOUND), "never requested")
+        # The loop is blocked past deadline and expiry, so both timers are still queued.
+        time.sleep(max(0.0, transport._facts.deadline + 1.1 - transport._loop.time()))
+        transport.cancel()
+        self.assertEqual(trace.records_of("cancel_write"), [], "cancel bytes after expiry")
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "core_error")
+        self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+        self.assertEqual(trace.first("armed")[2]["by"], "deadline")
+
+    async def same_tick(self, cancel_first: bool):
+        """A malformed hello and a cancel observed on one clock tick, in either order."""
+        run_id, core = self.scenario(
+            [
+                {"emit": {"type": "hello", "protocol": 2, "core_version": "0.4.0"}},
+                {"wait_for_file": "release", "timeout_ms": 20000},
+            ]
+        )
+        trace = RunnerTrace(self.root, {})
+        loop = asyncio.get_running_loop()
+        transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
+
+        async def on_one_tick(line):
+            tick = loop.time()
+            # A coarse clock for the observations only; timers and the test's
+            # own timeout keep the running clock.
+            transport._now = lambda: (tick, next(transport._observations))
+            if cancel_first:
+                transport.cancel()
+            else:
+                loop.call_soon(transport.cancel)  # right after the hello is rejected
+
+        trace.frame = on_one_tick
+        try:
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        finally:
+            vars(transport).pop("_now", None)
+        facts = transport._facts
+        self.assertIsNotNone(facts.cancelled_at)
+        if facts.handshake_error is not None:
+            self.assertEqual(facts.cancelled_at[0], facts.handshake_error[0][0], "not one tick")
+        return finished.result.error.code
+
+    async def test_a_malformed_hello_then_a_cancel_on_one_tick_is_a_core_error(self):
+        self.assertEqual(await self.same_tick(cancel_first=False), "core_error")
+
+    async def test_a_cancel_then_a_malformed_hello_on_one_tick_is_cancelled(self):
+        self.assertEqual(await self.same_tick(cancel_first=True), "cancelled")
 
     @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
     async def test_stdin_closed_by_the_core_still_arms_the_watchdog(self):
@@ -716,6 +937,7 @@ class CoreTransportTest(_CoreCase):
         finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual(finished.result.error.code, "cancelled")
         self.assertIsNone(transport._process, "a core was started")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
 
     async def test_a_lifecycle_cancelled_before_hello_kills_and_reaps_the_core(self):
         # The fake ignores stdin EOF, so only the kill can end it.
@@ -727,7 +949,10 @@ class CoreTransportTest(_CoreCase):
         started = await wait_until(lambda: transport._facts.process == "running", CLOSE_BOUND)
         self.assertTrue(started, "the launch never finished")
         transport._task.cancel()
-        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+        # closed() is its own future: the cancelled lifecycle does not end it early.
+        await asyncio.wait_for(transport.closed(), REAP_BOUND)
+        self.assertTrue(transport._exited.done() and transport._process.is_closing())
+        finished = await transport.result()
         self.assertEqual(finished.result.error.code, "cancelled")
         kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
         self.assertTrue(kill[0] < exit[0] < settle[0], (kill, exit, settle))
@@ -750,6 +975,252 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(finished.result.error.code, "core_error")
         self.assertEqual([detail["by"] for _, _, detail in trace.records_of("armed")], ["stdin_close"])
         self.assertEqual((trace.writes()[1:], trace.first("settle")[2]["at"]), ([], "expiry"))
+
+
+    def loop_errors(self) -> list[dict]:
+        """Errors the loop reports from callbacks, such as a second exit result."""
+        errors: list[dict] = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        self.addCleanup(loop.set_exception_handler, previous)
+        return errors
+
+    async def assert_cancel_waits_for_the_exit(self, transport, trace: RunnerTrace, errors: list) -> None:
+        """A lifecycle cancelled at its exit wait leaves the core to its own exit."""
+        transport._task.cancel()
+        await asyncio.sleep(0.3)
+        self.assertFalse(transport._cleaned.done(), "cleanup before the core exited")
+        self.assertIsNone(transport._process.get_returncode(), "the core did not stay alive")
+        self.assertEqual(trace.records_of("kill"), [], "the SDK killed a live core")
+        (self.root / "release").touch()
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        await asyncio.wait_for(transport.result(), CLOSE_BOUND)
+        self.assertEqual(trace.first("exit")[2]["code"], 0, "the core did not end on its own")
+        self.assertTrue(transport._process.is_closing())
+        self.assertEqual(errors, [], "a callback failed")
+
+    @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
+    async def test_a_lifecycle_cancelled_at_the_exit_wait_after_eof_keeps_the_core(self):
+        hello = '{"type":"hello","protocol":1,"core_version":"0.4.0"}'
+        release, core = self.root / "release", self.root / "core"
+        # It reads the request, closes stdout and lives until released.
+        core.write_text(
+            f"#!/bin/sh\nprintf '{hello}\\n'\nread line\nexec 1>&-\n"
+            f"while [ ! -e '{release}' ]; do sleep 0.05; done\n"
+        )
+        core.chmod(0o755)
+        errors = self.loop_errors()
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(core, self.run_operation("run-1"), releases=["release"], trace=trace)
+        self.assertTrue(await wait_until(lambda: trace.first("eof") is not None, CLOSE_BOUND), "no EOF")
+        await self.assert_cancel_waits_for_the_exit(transport, trace, errors)
+
+    async def test_a_lifecycle_cancelled_at_the_exit_wait_after_a_sink_failure_keeps_the_core(self):
+        run_id, core = self.scenario(
+            [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": STARTED}, {"wait_for_file": "release", "timeout_ms": 20000}]
+        )
+        errors = self.loop_errors()
+        trace = RunnerTrace(self.root, {})
+
+        def sink(value):
+            raise RuntimeError("the caller's sink failed")
+
+        with self.assertLogs("agent_subprocess", "ERROR"):
+            transport = self.start(core, self.run_operation(run_id), sink, releases=["release"], trace=trace)
+            abandoned = await wait_until(lambda: trace.first("stdout_closed") is not None, CLOSE_BOUND)
+        self.assertTrue(abandoned, "the sink failure never abandoned stdout")
+        await self.assert_cancel_waits_for_the_exit(transport, trace, errors)
+
+    async def test_a_deadline_crossed_before_the_request_write_writes_nothing(self):
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        trace = RunnerTrace(self.root, {})
+        transport = self.start(core, self.run_operation(run_id, deadline=3), trace=trace)
+        record = trace.record
+
+        def slow_hello(event, **detail):
+            record(event, **detail)
+            if event == "hello":  # accepted in time; the deadline passes before the write
+                time.sleep(max(0.0, transport._facts.deadline + 0.1 - transport._loop.time()))
+
+        trace.record = slow_hello
+        finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "timeout")
+        self.assertIsNotNone(trace.first("hello"), "hello was not accepted before the deadline")
+        self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def test_a_deadline_crossed_during_timer_scheduling_writes_nothing(self):
+        # The timer is rescheduled once hello is accepted; a slow call there
+        # must come before the clock sample that authorizes the write.
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        trace = RunnerTrace(self.root, {})
+        loop = asyncio.get_running_loop()
+        call_at, slowed = loop.call_at, []
+        transport = None
+
+        def slow_scheduling(when, callback, *args, **kwargs):
+            if trace.first("hello") is not None and not slowed:
+                slowed.append(when)
+                time.sleep(max(0.0, transport._facts.deadline + 0.1 - loop.time()))
+            return call_at(when, callback, *args, **kwargs)
+
+        with patch.object(loop, "call_at", slow_scheduling):
+            transport = self.start(core, self.run_operation(run_id, deadline=3), trace=trace)
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertTrue(slowed, "no timer was scheduled after hello")
+        self.assertEqual(finished.result.error.code, "timeout")
+        self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def test_a_deadline_crossed_during_frame_preparation_writes_nothing(self):
+        # Encoding and copying the frame is the slow part; it must come before
+        # the last clock check, so a deadline it crosses is seen there.
+        run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
+        trace = RunnerTrace(self.root, {})
+        prepare = _core.RequestFrame.__init__
+        transport = None
+
+        def slow_preparation(frame, data):
+            prepare(frame, data)
+            time.sleep(max(0.0, transport._started + 1.1 - transport._loop.time()))
+
+        with patch.object(_core.RequestFrame, "__init__", slow_preparation):
+            transport = self.start(core, self.run_operation(run_id, deadline=1), trace=trace)
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+        self.assertEqual(finished.result.error.code, "timeout")
+        self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+
+    async def test_a_refused_handshake_kill_leaves_the_expiry_kill(self):
+        run_id, core = self.scenario([{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}])
+        trace = RunnerTrace(self.root, {})
+        kill = base_subprocess.BaseSubprocessTransport.kill
+        refused = []
+
+        def refuse_once(process):
+            if not refused:
+                refused.append(process)
+                raise PermissionError("refused once")
+            kill(process)
+
+        with (
+            patch.object(_core, "_KILL_AT_EXPIRY", True),
+            patch.object(base_subprocess.BaseSubprocessTransport, "kill", refuse_once),
+        ):
+            transport = self.start(
+                core, self.run_operation(run_id), releases=["release"], watchdog_seconds=1, trace=trace
+            )
+            self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
+            running = await wait_until(lambda: transport._facts.process == "running", CLOSE_BOUND)
+            self.assertTrue(running, "the launch never finished")
+            transport.cancel()
+            finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
+            await asyncio.wait_for(transport.closed(), REAP_BOUND)
+        self.assertEqual((finished.result.status, finished.result.error.code), ("failed", "core_error"))
+        self.assertEqual([detail["reason"] for _, _, detail in trace.records_of("kill")], ["handshake", "expiry"])
+        self.assertEqual(len(trace.records_of("kill_failed")), 1)
+        self.assertEqual(trace.first("exit")[2]["code"], KILLED)
+        self.assertIs(await transport.result(), finished, "the expiry kill replaced the result")
+
+    async def gated_launch(self, steps, *, deadline=RUN_DEADLINE, watchdog=_core.WATCHDOG_SECONDS):
+        """Start a transport whose launch waits for the returned event before it starts the core."""
+        run_id, core = self.scenario(steps)
+        trace = RunnerTrace(self.root, {})
+        loop = asyncio.get_running_loop()
+        launch, gate = loop.subprocess_exec, asyncio.Event()
+
+        async def gated(*args, **kwargs):
+            await gate.wait()
+            return await launch(*args, **kwargs)
+
+        patcher = patch.object(loop, "subprocess_exec", gated)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        transport = self.start(
+            core,
+            self.run_operation(run_id, deadline=deadline),
+            releases=["release"],
+            watchdog_seconds=watchdog,
+            trace=trace,
+        )
+        self.assertTrue(await wait_until(lambda: transport._launching, CLOSE_BOUND), "never launching")
+        return transport, trace, gate
+
+    async def assert_killed_on_attach(self, transport, trace: RunnerTrace, gate, code: str) -> None:
+        """Open the gate: the core attaches, is killed at once and settles after its exit."""
+        gate.set()
+        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        self.assertEqual(finished.result.error.code, code)
+        self.assertEqual(trace.writes(), [], "the SDK wrote to a core it was ending")
+        order = [trace.first(event) for event in ("spawn", "kill", "exit", "settle")]
+        self.assertTrue(all(order), order)
+        self.assertEqual(sorted(order), order, "spawn, kill, exit, settle")
+        self.assertEqual(trace.first("exit")[2]["code"], KILLED)
+        self.assertEqual(trace.first("armed")[2]["by"], "terminate")
+
+    async def test_a_core_attaching_after_a_cancel_is_killed(self):
+        steps = [{"wait_for_file": "release", "timeout_ms": 20000}]
+        transport, trace, gate = await self.gated_launch(steps)
+        transport.cancel()
+        self.assertIsNone(trace.first("kill"), "a kill before the core attached")
+        await self.assert_killed_on_attach(transport, trace, gate, "cancelled")
+
+    async def test_a_core_attaching_after_the_deadline_is_killed(self):
+        steps = [{"wait_for_file": "release", "timeout_ms": 20000}]
+        transport, trace, gate = await self.gated_launch(steps, deadline=1)
+        self.assertTrue(await wait_until(lambda: trace.first("deadline") is not None, REAP_BOUND), "no deadline")
+        self.assertTrue(transport._launching, "the deadline gave up the launch")
+        await self.assert_killed_on_attach(transport, trace, gate, "timeout")
+
+    async def test_a_launch_that_never_attaches_is_given_up_at_expiry(self):
+        transport, trace, _ = await self.gated_launch([], watchdog=1)
+        transport.cancel()
+        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        self.assertEqual(finished.result.error.code, "core_error")
+        self.assertEqual(trace.first("settle")[2]["at"], "expiry")
+        self.assertIsNone(trace.first("spawn"), "a core attached")
+        self.assertTrue(transport._task.cancelled(), "the launch was not given up")
+
+
+class UnlinkWhenReleasedTest(unittest.IsolatedAsyncioTestCase):
+    """The fixture binary is deleted once Windows lets go, or the test fails naming it."""
+
+    async def test_a_transient_lock_is_waited_out(self):
+        path = Path("fixture") / "fake-core.exe"
+        with patch.object(Path, "unlink", side_effect=[PermissionError("in use"), None]) as unlink:
+            await unlink_when_released(path, 1)
+        self.assertEqual(unlink.call_count, 2)
+
+    async def test_a_lock_past_the_bound_fails_with_the_path_and_the_error(self):
+        path = Path("fixture") / "fake-core.exe"
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+            with self.assertRaises(AssertionError) as failed:
+                await unlink_when_released(path, 0.05)
+        self.assertIn(str(path), str(failed.exception))
+        self.assertIn("in use", str(failed.exception))
+        self.assertIsInstance(failed.exception.__cause__, PermissionError)
+
+
+    async def test_a_persistent_lock_costs_one_bound_and_one_failure(self):
+        # The test body and the cleanup both call it, as `_CoreCase` does.
+        case = types.SimpleNamespace(
+            fake_records=lambda: [{"event": "spawned"}],
+            _holders=[],
+            _binary=Path("fixture") / "fake-core.exe",
+            image_locked_while_running=True,
+        )
+        unlink = patch.object(Path, "unlink", side_effect=PermissionError("in use"))
+        with patch.dict(globals(), CLOSE_BOUND=0.05), unlink as attempts:
+            with self.assertRaises(AssertionError) as failed:
+                await _CoreCase.wait_for_holders(case)
+            first = attempts.call_count
+            await _CoreCase.wait_for_holders(case)
+        self.assertIn("fake-core.exe", str(failed.exception))
+        self.assertGreater(first, 0)
+        self.assertEqual(attempts.call_count, first, "the cleanup spent a second bound")
 
 
 class CaseCoverageTest(unittest.TestCase):
