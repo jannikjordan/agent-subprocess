@@ -4,7 +4,6 @@ import asyncio
 import os
 import signal
 import sys
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -53,7 +52,7 @@ async def _before_stop(
     raise Failure("timeout", "The run exceeded its deadline.")
 
 
-def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
+async def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
     if os.name == "nt":
         if protocol.job is not None:
             protocol.job.close()
@@ -62,37 +61,37 @@ def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
             with suppress(ProcessLookupError):
                 protocol.process.kill()
         return False
+    pgid = protocol.process.get_pid()
     try:
-        os.killpg(
-            protocol.process.get_pid(), signal.SIGKILL if force else signal.SIGTERM
-        )
+        os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
     except ProcessLookupError:
         return False
     except PermissionError:
-        # macOS answers EPERM, not ESRCH, for a group whose leader is exiting
-        # or exited but not yet reaped. A leader that stays alive means a real
-        # denial (for example a sandbox), which must stay visible.
-        if _leader_alive(protocol.process.get_pid()):
-            raise
-        return False
+        if await _group_gone(protocol, pgid):
+            return False
+        raise
     return True
 
 
-def _leader_alive(pid: int, *, settle: float = 0.1) -> bool:
-    """Report whether the child still runs after a short settle time.
+async def _group_gone(protocol: _ProcessProtocol, pgid: int) -> bool:
+    """Tell a macOS EPERM for an exited group from a real denial.
 
-    Uses a non-reaping wait so asyncio keeps ownership of the exit status.
+    macOS answers EPERM instead of ESRCH while the leader is a zombie. Wait for
+    asyncio to reap the leader, then probe the group: only ESRCH proves it is
+    empty. A surviving member or any other answer keeps the denial visible.
     """
-    deadline = time.monotonic() + settle
-    while True:
-        try:
-            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-                return False
-        except ChildProcessError:
-            return False  # asyncio already reaped it.
-        if time.monotonic() >= deadline:
-            return True
-        time.sleep(0.005)
+    if sys.platform != "darwin":
+        return False
+    done, _ = await asyncio.wait((protocol.exited,), timeout=_GRACE)
+    if not done:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
 
 
 async def _write_input(
@@ -183,7 +182,7 @@ async def _interact(
 
 async def _finish_pipes(protocol: _ProcessProtocol, pipes: asyncio.Future) -> bool:
     for force in (False, True):
-        _stop_tree(protocol, force=force)
+        await _stop_tree(protocol, force=force)
         done, _ = await asyncio.wait((pipes,), timeout=_GRACE)
         if done:
             return True
@@ -192,9 +191,9 @@ async def _finish_pipes(protocol: _ProcessProtocol, pipes: asyncio.Future) -> bo
 
 async def _cleanup(protocol: _ProcessProtocol, worker: asyncio.Task | None) -> None:
     try:
-        if _stop_tree(protocol):
+        if await _stop_tree(protocol):
             await asyncio.sleep(_GRACE)
-            _stop_tree(protocol, force=True)
+            await _stop_tree(protocol, force=True)
         await asyncio.wait((protocol.exited,), timeout=_GRACE)
     finally:
         protocol.process.close()
