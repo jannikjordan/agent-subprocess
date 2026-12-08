@@ -32,7 +32,11 @@
 
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
-  surfaced as `permission_denied`.
+  surfaced as `permission_denied`. The Python package now owns the provider
+  process group as the Rust core does: it observes the group leader's exit
+  without reaping it, reads the remaining members from the process table
+  instead of trusting `killpg`, and reaps the leader only after cleanup, so
+  the group ID cannot be reused while it is signalled.
 
 ## 0.3.0
 

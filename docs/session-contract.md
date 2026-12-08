@@ -45,7 +45,8 @@ workspace and the requested permission profile independently of prompt text.
   caps native records at 1 MiB and total emitted answer text at 4 MiB.
   Cancellation and deadline handling stop the managed process group on POSIX
   or the Win32 Job Object on Windows, then resolve the same terminal outcome
-  for both readers.
+  for both readers. On POSIX the group leader stays unreaped until cleanup
+  ends, so its group ID cannot be reused while the group is signalled.
 
 ## Provider inventory
 

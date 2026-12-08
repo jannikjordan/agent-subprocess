@@ -1,0 +1,94 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A group member left by a provider that exits right after its answer passes 4 MiB is stopped, and the run keeps the answer limit error.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "spawn": {
+              "steps": [
+                {
+                  "close_stdio": true
+                },
+                {
+                  "hold_lock": "member.lock"
+                },
+                {
+                  "touch": "member.started"
+                },
+                {
+                  "sleep_ms": 60000
+                }
+              ]
+            }
+          },
+          {
+            "wait_for_file": "member.started"
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": {
+                    "$repeat": "a",
+                    "count": 500000
+                  }
+                }
+              }
+            },
+            "repeat": 9
+          },
+          {
+            "exit": 0
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "protocol_error",
+        "message_contains": "answer limit"
+      },
+      "text": null
+    },
+    "released_locks": [
+      "member.lock"
+    ]
+  }
+}
