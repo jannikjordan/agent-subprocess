@@ -506,31 +506,34 @@ mod tests {
     use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// The fake CLI binary: `AGENT_SUBPROCESS_FAKE_CLI`, else the one next to
-    /// the test executable's target directory, built with cargo when absent.
+    /// The fake CLI binary: `AGENT_SUBPROCESS_FAKE_CLI`, else the executable
+    /// cargo reports after building it.
     fn fake_cli() -> PathBuf {
         if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-            return PathBuf::from(path);
+            return std::fs::canonicalize(path).expect("the fake CLI named by the environment");
         }
-        let name = format!("fake-cli{}", std::env::consts::EXE_SUFFIX);
-        let exe = std::env::current_exe().expect("the test executable");
-        // target/<profile>/deps/<test> -> target/<profile>/<name>
-        let sibling = exe.parent().and_then(|deps| deps.parent()).map(|dir| dir.join(&name));
-        let sibling = sibling.expect("a target directory");
-        if !sibling.exists() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let built = Command::new(cargo)
-                .args(["build", "--quiet", "--package", "fake-cli"])
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .status()
-                .expect("run cargo build for fake-cli");
-            assert!(built.success(), "building fake-cli failed");
-        }
-        sibling
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = Command::new(cargo)
+            .args(["build", "--quiet", "--package", "fake-cli", "--message-format", "json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for fake-cli");
+        assert!(output.status.success(), "building fake-cli failed");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|message| {
+                (message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli")
+                    .then(|| message["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .expect("cargo reports the fake-cli executable")
     }
 
     /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
