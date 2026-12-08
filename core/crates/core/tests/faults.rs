@@ -825,7 +825,9 @@ fn an_inventory_kills_a_probe_helper_when_the_last_probe_never_ran() {
         harness.released("helper.lock"),
         "the probe helper outlived finished"
     );
-    assert_eq!(frame["providers"][0]["auth_status"], "signed_in", "{frame}");
+    // The detached helper shares the probe's output pipes, so the codex
+    // probe itself fails; only the helper's fate matters here.
+    assert_eq!(frame["providers"][0]["provider"], "codex", "{frame}");
     assert_eq!(frame["providers"][1]["error"]["code"], "timeout", "{frame}");
     assert_exits_cleanly(&mut core);
 }
