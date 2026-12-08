@@ -859,3 +859,26 @@ fn a_holder_that_times_out_ends_with_eof_and_no_output() {
     // Nobody releases it, so the deadline ends the holder; a timeout is not a release.
     assert!(core.stdout().rest().is_empty());
 }
+
+#[test]
+fn check_frame_validates_the_first_line_read_against_the_message_schema() {
+    let verdict = |request: &[u8]| {
+        let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+            { "read_stdin": { "lines": 1 } },
+            { "check_frame": true },
+        ] }));
+        core.send(request);
+        assert_eq!(core.exit_code(), Some(0));
+        events(&core.observations(), "frame_checked")[0].clone()
+    };
+    let valid = verdict(b"{\"type\":\"list_providers\",\"include_usage\":true,\"deadline_seconds\":15}\n");
+    assert_eq!(valid["valid"], json!(true), "{valid}");
+    // Zero is outside the deadline's range, so the schema itself rejects it.
+    let invalid = verdict(b"{\"type\":\"list_providers\",\"include_usage\":true,\"deadline_seconds\":0}\n");
+    assert_eq!(invalid["valid"], json!(false), "{invalid}");
+    let garbled = verdict(b"\xff\n");
+    assert_eq!(garbled["valid"], json!(false), "{garbled}");
+
+    let mut core = Core::start(json!({ "steps": [{ "check_frame": true }] }));
+    assert_eq!(core.exit_code(), Some(99), "no line was read");
+}

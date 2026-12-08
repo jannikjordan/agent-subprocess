@@ -4,16 +4,19 @@ import asyncio
 import importlib.util
 import io
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import _binaries
 import agent_subprocess
 from _binaries import EXPECT_CORE
 from _repository import PACKAGE_SCRIPT
 from agent_subprocess import Prompt, RunRequest, _core, _core_path
+from agent_subprocess._wire import MAX_OUTBOUND_FRAME_BYTES, WireError
 
 # The release scripts check a launched core the same way.
 SPEC = importlib.util.spec_from_file_location("package_script", PACKAGE_SCRIPT)
@@ -45,10 +48,9 @@ class ResolveCoreTest(unittest.TestCase):
     """`resolve_core` reads the override or the package data, never PATH."""
 
     def resolve(self, value):
-        environment = {key: item for key, item in os.environ.items() if key != _core.CORE_PATH_VARIABLE}
-        if value is not None:
-            environment[_core.CORE_PATH_VARIABLE] = value
-        with patch.dict(os.environ, environment, clear=True):
+        # A plain mapping, because os.environ itself refuses a NUL.
+        environment = {} if value is None else {_core.CORE_PATH_VARIABLE: value}
+        with patch.object(_core.os, "environ", environment):
             return _core.resolve_core()
 
     def test_without_an_override_the_package_data_core_is_chosen(self):
@@ -60,7 +62,8 @@ class ResolveCoreTest(unittest.TestCase):
         self.assertEqual(self.resolve(str(path)), path)
 
     def test_a_malformed_override_raises(self):
-        for value in ("", "relative/core", "core", "/core\0x"):
+        # A rooted path without a drive is relative on Windows.
+        for value in ("", "relative/core", "core", "/core\0x", "\\core.exe", "C:core.exe"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.resolve(value)
 
@@ -84,15 +87,20 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, [])
         return finished.result
 
-    async def assert_core_error(self, core, *, names_wheels=True):
+    async def assert_core_error(self, core):
         result = await self.outcome(core)
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
         self.assertIn(str(core), result.error.message)
-        if names_wheels:
-            self.assertIn("platform wheel", result.error.message)
+        self.assertIn("platform wheel", result.error.message)
 
-    async def test_a_missing_override_is_a_core_error(self):
-        await self.assert_core_error(self.root / "missing-core")
+    async def test_a_missing_override_is_a_core_error_even_with_a_core_on_path(self):
+        decoys = self.root / "bin"
+        decoys.mkdir()
+        decoy = decoys / _core.CORE_NAME
+        decoy.write_bytes(Path(sys.executable).read_bytes() if os.name == "nt" else b"#!/bin/sh\n")
+        decoy.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{decoys}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            await self.assert_core_error(self.root / "missing" / _core.CORE_NAME)
 
     async def test_a_directory_is_a_core_error(self):
         await self.assert_core_error(self.root)
@@ -116,7 +124,92 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         core = self.root / _core.CORE_NAME
         core.write_bytes(b"\0not a program\0")
         core.chmod(0o755)
-        await self.assert_core_error(core, names_wheels=False)
+        await self.assert_core_error(core)
+
+    async def blocked_launch(self, interrupt, deadline=5):
+        """A launch that fails only after `interrupt` ran: the interruption wins."""
+        operation = _core.RunOperation(
+            "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
+        )
+        loop = asyncio.get_running_loop()
+        release = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            await release.wait()
+            raise OSError("launch failed late")
+
+        with patch.object(loop, "subprocess_exec", blocked):
+            transport = _core.CoreTransport(Path(sys.executable), operation, lambda value: None)
+            await interrupt(transport)
+            release.set()
+            finished = await asyncio.wait_for(transport.result(), 5)
+            await asyncio.wait_for(transport.closed(), 5)
+        return finished.result.error.code
+
+    async def test_a_launch_failing_after_cancel_stays_cancelled(self):
+        async def cancel(transport):
+            await asyncio.sleep(0.05)
+            transport.cancel()
+
+        self.assertEqual(await self.blocked_launch(cancel), "cancelled")
+
+    async def test_a_launch_failing_after_the_deadline_stays_timed_out(self):
+        self.assertEqual(await self.blocked_launch(lambda _: asyncio.sleep(0.3), deadline=0.1), "timeout")
+
+
+class TestBinaryLookupTest(unittest.TestCase):
+    """An override wins over a build that cached both fakes, in either order."""
+
+    def test_one_override_beats_the_cache_for_its_fake_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = {name: Path(directory, name).resolve() for name in ("fake-cli", "fake-core", "override")}
+            for file in built.values():
+                file.write_bytes(b"")
+            lookups = {"fake-cli": _binaries.fake_cli, "fake-core": _binaries.fake_core}
+            variables = {"fake-cli": _binaries.FAKE_CLI_VARIABLE, "fake-core": _binaries.FAKE_CORE_VARIABLE}
+            for overridden in lookups:
+                for order in (list(lookups), list(reversed(lookups))):
+                    environment = {key: value for key, value in os.environ.items() if key not in variables.values()}
+                    environment[variables[overridden]] = str(built["override"])
+                    cache = {"fake-cli": built["fake-cli"], "fake-core": built["fake-core"]}
+                    with self.subTest(overridden=overridden, order=order), patch.dict(
+                        os.environ, environment, clear=True
+                    ), patch.dict(_binaries._built, cache, clear=True):
+                        for name in order:
+                            expected = built["override"] if name == overridden else built[name]
+                            self.assertEqual(lookups[name](), expected, name)
+
+
+class RequestFrameTest(unittest.TestCase):
+    """The request is encoded once, and its size never changes with the deadline."""
+
+    def request(self, text, executable=None):
+        operation = _core.RunOperation(
+            "run-1", RunRequest("codex", Path(tempfile.gettempdir()), Prompt.text(text)), executable
+        )
+        return _core.prepare(operation)
+
+    def test_a_frame_of_exactly_8_mib_is_sent_whatever_the_deadline(self):
+        _, small = self.request("x")
+        text = "x" * (MAX_OUTBOUND_FRAME_BYTES - len(small) + 1)
+        budget, frame = self.request(text)
+        self.assertEqual(len(frame), MAX_OUTBOUND_FRAME_BYTES)
+        for seconds in (budget, 0.1 + 0.2, 1e-300, 1.7976931348623157e308):
+            self.assertEqual(len(_core.with_deadline(frame, seconds)), MAX_OUTBOUND_FRAME_BYTES, seconds)
+        with self.assertRaises(WireError):
+            self.request(text + "x")
+
+    def test_a_path_like_executable_is_converted_once(self):
+        class Changing:
+            calls = 0
+
+            def __fspath__(self):
+                Changing.calls += 1
+                return f"/opt/codex-{Changing.calls}"
+
+        _, frame = self.request("Synthetic.", Changing())
+        self.assertEqual(Changing.calls, 1)
+        self.assertIn(b"/opt/codex-1", _core.with_deadline(frame, 2.5))
 
 
 if __name__ == "__main__":

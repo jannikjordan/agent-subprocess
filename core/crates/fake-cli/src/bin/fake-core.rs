@@ -30,6 +30,10 @@
 //!   checkpoint and a `write` record precedes the output it announces, so a
 //!   `read` with a lower `seq` than the first `write` is early input too.
 //!
+//! `check_frame` validates the first complete line the fake read against the
+//! protocol's message schema, with the same validator as the Rust schema
+//! tests, so every SDK runner judges its request frame by one implementation.
+//!
 //! What stays undetectable: with a running reader, bytes that arrive after
 //! the `write` record and before the output is flushed cannot be told from a
 //! reply to the frame's first bytes. An SDK runner must record its own first
@@ -41,6 +45,7 @@ use fake_cli::steps::{
     ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_failure,
     stdout_flushed, write_bytes,
 };
+use jsonschema::{Registry, Validator};
 use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -70,6 +75,27 @@ const MAX_HOLD_MS: u64 = 600_000;
 const STDOUT_STEPS: [&str; 4] = ["emit", "stdout", "stdout_hex", "flood"];
 /// Step keys that need the stdin reader to exist.
 const STDIN_STEPS: [&str; 1] = ["read_stdin"];
+const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
+/// The message schema and every schema it refers to, built into the binary
+/// so a staged fake needs no checkout.
+macro_rules! schema {
+    ($name:literal) => {
+        (
+            $name,
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../protocol/schema/", $name)),
+        )
+    };
+}
+const SCHEMAS: [(&str, &str); 8] = [
+    schema!("message.schema.json"),
+    schema!("common.schema.json"),
+    schema!("hello.schema.json"),
+    schema!("run.schema.json"),
+    schema!("list-providers.schema.json"),
+    schema!("cancel.schema.json"),
+    schema!("event.schema.json"),
+    schema!("finished.schema.json"),
+];
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -172,6 +198,8 @@ struct Shared {
     /// The next sequence number; its lock also orders the appends.
     next: Mutex<u64>,
     reader: Mutex<Reader>,
+    /// Every byte the reader took, in order, for `check_frame`.
+    received: Mutex<Vec<u8>>,
     changed: Condvar,
 }
 
@@ -195,6 +223,7 @@ impl Shared {
                 failure: None,
             }),
             changed: Condvar::new(),
+            received: Mutex::new(Vec::new()),
         }
     }
 
@@ -265,6 +294,7 @@ impl Shared {
                             .map(|byte| format!("{byte:02x}"))
                             .collect();
                         self.record("read", json!({ "hex": hex }))?;
+                        lock(&self.received).extend_from_slice(&buffer[..count]);
                         taken = count as u64;
                         newlines = buffer[..count].iter().filter(|byte| **byte == b'\n').count() as u64;
                     }
@@ -432,6 +462,8 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
             let pending = stdio::stdin_pending();
             shared.record("prefix_read", json!({ "bytes": bytes, "pending": pending }))?;
         }
+    } else if step.get("check_frame") == Some(&Value::Bool(true)) {
+        check_frame(shared)?;
     } else if step.contains_key("close_stdout") {
         stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
         shared.record("closed_stdout", Value::Null)?;
@@ -441,6 +473,46 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+/// Validate the first complete line read so far against the message schema
+/// and record the verdict. Invalid JSON or UTF-8 is a verdict, not a failure;
+/// a missing line fails the step.
+fn check_frame(shared: &Shared) -> Result<(), String> {
+    let received = lock(&shared.received).clone();
+    let end = received
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or("check_frame needs a complete line read first")?;
+    let errors: Vec<String> = match serde_json::from_slice::<Value>(&received[..end]) {
+        Ok(frame) => frame_validator()?
+            .iter_errors(&frame)
+            .map(|error| format!("{error} at {}", error.instance_path()))
+            .collect(),
+        Err(error) => vec![format!("not a UTF-8 JSON value: {error}")],
+    };
+    shared.record(
+        "frame_checked",
+        json!({ "valid": errors.is_empty(), "errors": errors }),
+    )
+}
+
+fn frame_validator() -> Result<Validator, String> {
+    let parse = |(name, text): &(&str, &str)| {
+        serde_json::from_str::<Value>(text).map_err(|error| format!("schema {name}: {error}"))
+    };
+    let mut builder = Registry::new();
+    for entry in &SCHEMAS {
+        builder = builder
+            .add(format!("{SCHEMA_BASE}{}", entry.0), parse(entry)?)
+            .map_err(|error| format!("schema {}: {error}", entry.0))?;
+    }
+    let registry = builder.prepare().map_err(|error| format!("schemas: {error}"))?;
+    jsonschema::options()
+        .with_registry(&registry)
+        .should_validate_formats(true)
+        .build(&parse(&SCHEMAS[0])?)
+        .map_err(|error| format!("message schema: {error}"))
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {

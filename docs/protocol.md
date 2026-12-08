@@ -370,6 +370,7 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
 | `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
 | `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. With `lines` (same condition, at least 1): reads one byte at a time until that many line feeds were read, so it ends right after the last one, and fails when stdin ends first. Without either: reads to EOF. |
+| `check_frame` | Validates the first complete line read so far against the message schema with the validator of the Rust schema tests and records `frame_checked` (`valid`, `errors`). Fails when no complete line was read. |
 | `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
 | `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. With `acknowledge` it writes one line to that stdout after it saw the release file, never after a timeout. |
 
@@ -559,8 +560,12 @@ fake-core read:
 - `truncation` says how many live events the public stream kept before the
   one `stream_truncated` that immediately precedes `finished`. Exactly one
   such marker over the whole stream is part of the check itself.
-- `sdk_frame` makes the runner validate the complete operation frame the SDK
-  wrote against the message schema and check the listed fields of it.
+- `sdk_frame` makes the runner check the complete operation frame the SDK
+  wrote. The scenario reads that line and runs `check_frame`, so every SDK
+  is judged by the one schema validator; the runner requires a valid
+  verdict, requires the line fake-core received to equal the bytes the SDK
+  attempted to write, and checks that each listed field is present with the
+  given value.
 - `result.text_repeat` compares a succeeded result's text too large to write
   out.
 - `provider_launched: false` needs a `fake` scenario and means no fake CLI
@@ -575,9 +580,11 @@ that attempt itself), `watchdog_seconds` shortens the 30 second watchdog, and
 `consume` is the one of the other cases. `hold_frame_until_exit` makes the
 runner keep draining the core's stdout and deliver `hello` and live events
 as usual, and hold only the complete terminal `finished` frame at the
-validation boundary until the SDK has observed the process exit; the runner
-then releases it and asserts that order (exit seen, then frame validated),
-so a frame is always buffered before the exit is known. A core that
+validation boundary. Once it holds the frame it creates the `held` file,
+which the scenario waits for before it exits, then waits until the SDK has
+observed the process exit, releases the frame and asserts that order (held,
+exit seen, frame validated, settled), so a frame is always buffered before
+the exit is known. A core that
 must exit on a `cancel` frame reads through the request and cancel line
 feeds with `read_stdin {lines: 2}` and then ends, so it releases only after
 the frame reached its own stdin, whatever the SDK does with stdin

@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# fake-core's check_frame step validates with the schema tests' validator.
+jsonschema.workspace = true
 serde_json.workspace = true
 
 # Platform calls the fakes need: the parent process (lineage evidence), the
@@ -23,6 +25,3 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
-
-[dev-dependencies]
-jsonschema.workspace = true

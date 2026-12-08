@@ -118,6 +118,19 @@
           }
         },
         {
+          "description": "Validate the first complete line read so far against message.schema.json, with the validator of the Rust schema tests, and record the verdict as frame_checked (valid, errors). Fails the step when no complete line was read.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "check_frame"
+          ],
+          "properties": {
+            "check_frame": {
+              "const": true
+            }
+          }
+        },
+        {
           "description": "Close stdout while the process keeps running.",
           "type": "object",
           "additionalProperties": false,

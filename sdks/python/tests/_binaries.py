@@ -33,13 +33,13 @@ def _binary(name: str, variable: str) -> Path:
     Without either, the test is skipped, unless the release smoke expects the
     binaries to be staged.
     """
-    if name in _built:
-        return _built[name]
+    # An override wins even after a build cached both binaries for the other.
     if configured := os.environ.get(variable):
         path = Path(configured)
         if not path.is_absolute() or not path.is_file():
             raise RuntimeError(f"{variable} must name an existing absolute file.")
-        _built[name] = path.resolve()
+        return path.resolve()
+    if name in _built:
         return _built[name]
     if EXPECT_CORE:
         raise RuntimeError(f"The release smoke must stage {name} and set {variable}.")

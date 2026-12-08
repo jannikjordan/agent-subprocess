@@ -147,8 +147,11 @@
           "properties": {"first": {"type": "string", "minLength": 1}}
         },
         "hold_frame_until_exit": {
-          "description": "The runner keeps draining the core's stdout and delivers hello and live events as usual, holds only the complete terminal frame at the validation boundary until the SDK has observed the process exit, then releases it, and asserts that order.",
-          "const": true
+          "description": "The runner keeps draining the core's stdout and delivers hello and live events as usual, holds only the complete terminal frame at the validation boundary, creates the held file (relative to the scenario directory) so the core can exit only then, waits until the SDK has observed the process exit, then releases the frame, and asserts that order.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["held"],
+          "properties": {"held": {"type": "string", "minLength": 1}}
         }
       }
     },
