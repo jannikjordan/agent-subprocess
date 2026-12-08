@@ -14,10 +14,12 @@
 //! names in `record_env`. The scenario format is
 //! `protocol/schema/fake-cli-scenario.schema.json`.
 
-use fake_cli::lineage::{parent_exe, parent_pid};
+use fake_cli::lineage::parent;
 use fake_cli::scenario::{self, Observer};
 use fake_cli::stdio::{self, Stream};
-use fake_cli::steps::{ASSERTION_EXIT, StepResult, common_step, repeated, write_bytes, write_json};
+use fake_cli::steps::{
+    ASSERTION_EXIT, StepResult, common_step, count, repeated, status, write_bytes, write_json,
+};
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
@@ -76,18 +78,11 @@ fn main() {
     let (scenario, base, cli_args) = (opened.scenario, opened.base, opened.args);
     let kind = classify(cli_args);
     let observer = Observer::new(opened.observations, kind);
-    observer.record(json!({
-        "argv": cli_args,
-        "cwd": std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).ok(),
-        "ppid": parent_pid(),
-        "parent_exe": parent_exe().map(|path| path.to_string_lossy().into_owned()),
-        "env": declared_env(&scenario),
-    }));
     let context = Context {
         base,
         observer: Some(&observer),
     };
-    let outcome = match kind {
+    let outcome = record_invocation(&context, &scenario, cli_args).and_then(|()| match kind {
         "version" => version(&scenario),
         "help" => help(&scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
@@ -96,15 +91,30 @@ fn main() {
         "account" => claude_account(&context, &scenario, cli_args),
         "usage" => claude_usage(&context, &scenario, cli_args),
         _ => run(&context, &scenario, cli_args),
-    };
+    });
     match outcome {
         Ok(code) => process::exit(code),
         Err(message) => {
-            observer.record(json!({ "assertion_failed": message }));
+            // Best effort: the failure may be that observations cannot be written.
+            let _ = observer.record(json!({ "assertion_failed": message }));
             eprintln!("fake-cli: assertion failed: {message}");
             process::exit(ASSERTION_EXIT);
         }
     }
+}
+
+/// Record what this invocation received, including who started it.
+fn record_invocation(context: &Context, scenario: &Value, args: &[String]) -> Result<(), String> {
+    let parent = parent();
+    context.record(json!({
+        "argv": args,
+        "cwd": std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).ok(),
+        "ppid": parent.as_ref().map(|parent| parent.pid),
+        "parent_exe": parent
+            .and_then(|parent| parent.executable)
+            .map(|path| path.to_string_lossy().into_owned()),
+        "env": declared_env(scenario),
+    }))
 }
 
 /// Where relative scenario paths resolve, and where observations go.
@@ -118,10 +128,9 @@ impl Context<'_> {
         scenario::resolve(&self.base, value)
     }
 
-    fn record(&self, entry: Value) {
-        if let Some(observer) = self.observer {
-            observer.record(entry);
-        }
+    fn record(&self, entry: Value) -> Result<(), String> {
+        self.observer
+            .map_or(Ok(()), |observer| observer.record(entry))
     }
 }
 
@@ -211,14 +220,13 @@ fn help(scenario: &Value, args: &[String]) -> Outcome {
             .get("stdout")
             .and_then(Value::as_str)
             .unwrap_or("\n");
-        let count = padding.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+        let count = count(padding, "repeat")?.unwrap_or(1);
         let count = usize::try_from(count).map_err(|_| "repeat is too large")?;
         text.push_str(&repeated(chunk, count)?);
     }
     write_bytes(&mut io::stdout(), text.as_bytes(), None);
-    Ok(field("exit_code")
-        .and_then(Value::as_i64)
-        .and_then(|code| i32::try_from(code).ok())
+    Ok(spec
+        .map_or(Ok(None), |spec| status(spec, "exit_code"))?
         .unwrap_or(0))
 }
 
@@ -262,7 +270,7 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
 
     if let Some(request) = read_optional_message(&mut input)? {
         expect_field(&request, "method", &json!("account/rateLimits/read"))?;
-        context.record(json!({ "usage_requested": true }));
+        context.record(json!({ "usage_requested": true }))?;
         let response = match section(scenario, "usage").and_then(|usage| usage.get("result")) {
             Some(result) => json!({ "id": request["id"], "result": result }),
             None => json!({ "id": request["id"], "error": { "message": usage_error(scenario) } }),
@@ -270,8 +278,8 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
         write_json(&mut output, &response);
         expect_eof(&mut input)?;
     }
-    context.record(json!({ "control_eof": true }));
-    Ok(exit_code(account, 0))
+    context.record(json!({ "control_eof": true }))?;
+    exit_code(account, 0)
 }
 
 /// Answer `claude auth status --json`.
@@ -297,7 +305,7 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         .get("result")
         .and_then(|result| result.get("loggedIn"))
         == Some(&Value::Bool(false));
-    Ok(exit_code(account, i32::from(signed_out)))
+    exit_code(account, i32::from(signed_out))
 }
 
 /// Answer the Claude `initialize` and `get_usage` control requests.
@@ -324,7 +332,7 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
         "request",
         &json!({ "subtype": "get_usage", "skip_behaviors": true }),
     )?;
-    context.record(json!({ "usage_requested": true }));
+    context.record(json!({ "usage_requested": true }))?;
     let response = match usage.and_then(|usage| usage.get("result")) {
         Some(result) => json!({
             "request_id": request["request_id"], "subtype": "success", "response": result,
@@ -338,8 +346,8 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
         &json!({ "type": "control_response", "response": response }),
     );
     expect_eof(&mut input)?;
-    context.record(json!({ "control_eof": true }));
-    Ok(usage.map_or(0, |usage| exit_code(usage, 0)))
+    context.record(json!({ "control_eof": true }))?;
+    usage.map_or(Ok(0), |usage| exit_code(usage, 0))
 }
 
 /// Run the section's `before` steps. `Some(code)` ends the process.
@@ -382,11 +390,8 @@ fn answer_account(
     write_bytes(output, format!("{line}\n").as_bytes(), None);
 }
 
-fn exit_code(section: &Map<String, Value>, default: i32) -> i32 {
-    section
-        .get("exit_code")
-        .and_then(Value::as_i64)
-        .map_or(default, |code| code as i32)
+fn exit_code(section: &Map<String, Value>, default: i32) -> Result<i32, String> {
+    Ok(status(section, "exit_code")?.unwrap_or(default))
 }
 
 fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
@@ -448,7 +453,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
     } else if step.contains_key("ignore_sigterm") {
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {
-        stdio::close(&[Stream::Stdin, Stream::Stdout, Stream::Stderr]);
+        stdio::close(&[Stream::Stdin, Stream::Stdout, Stream::Stderr])
+            .map_err(|error| format!("close_stdio: {error}"))?;
     } else if step.contains_key("setsid") {
         start_session()?;
     } else if step.contains_key("exit_main_thread") {
@@ -457,11 +463,11 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
         non_dumpable()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
         hold_lock(&context.path(path)?)?;
-    } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
+    } else if let Some(descriptor) = count(step, "record_descriptor")? {
         context.record(json!({
             "descriptor": descriptor,
             "open": descriptor_open(descriptor),
-        }));
+        }))?;
     } else if let Some(path) = step.get("write_pid").and_then(Value::as_str) {
         fs::write(context.path(path)?, process::id().to_string())
             .map_err(|error| format!("write_pid {path}: {error}"))?;
@@ -500,7 +506,7 @@ fn read_stdin(context: &Context) -> Result<String, String> {
         return Err(format!("stdin exceeds {MAX_STDIN_BYTES} bytes"));
     }
     let text = String::from_utf8(data).map_err(|_| "stdin was not valid UTF-8".to_owned())?;
-    context.record(json!({ "stdin": text }));
+    context.record(json!({ "stdin": text }))?;
     Ok(text)
 }
 

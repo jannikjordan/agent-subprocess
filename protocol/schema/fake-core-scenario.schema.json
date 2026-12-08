@@ -12,7 +12,7 @@
       "minLength": 1
     },
     "stdin": {
-      "description": "continuous (default) reads stdin as it arrives and records every chunk. on_demand reads only what read_stdin steps allow, so a scenario that has none never reads.",
+      "description": "continuous (default) reads stdin as it arrives and records every chunk. on_demand reads only what read_stdin steps allow, so a scenario without them never reads.",
       "enum": [
         "continuous",
         "on_demand"
@@ -90,7 +90,7 @@
           }
         },
         {
-          "description": "Let the stdin reader take this many more bytes and wait until they are read; without bytes, read stdin to EOF. Needs stdin on_demand to stop a reader short of the whole request.",
+          "description": "Let the stdin reader take exactly this many more bytes and wait until they are logged (stdin on_demand only; it fails when stdin ends first), then record prefix_read with the bytes still pending in the pipe. Without bytes, read stdin to EOF.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -123,7 +123,7 @@
           }
         },
         {
-          "description": "Start a child that inherits stdout and stderr and keeps them open for hold_ms milliseconds, then exits. The child outlives the fake-core.",
+          "description": "Start a child that inherits stdout and stderr and keeps them open until the release file exists or hold_ms milliseconds have passed, then exits. It creates the ready file once it holds them. The child outlives the fake-core. ready and release come together or not at all.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -141,7 +141,23 @@
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 600000
+                },
+                "ready": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "release": {
+                  "type": "string",
+                  "minLength": 1
                 }
+              },
+              "dependentRequired": {
+                "ready": [
+                  "release"
+                ],
+                "release": [
+                  "ready"
+                ]
               }
             }
           }

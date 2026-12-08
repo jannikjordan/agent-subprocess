@@ -2,15 +2,31 @@
 
 use std::path::PathBuf;
 
-/// The parent's PID, `None` when the platform cannot say.
+/// The parent process: its PID and, when readable, its executable. The PID
+/// is looked up once and the executable is read for that same PID, so the
+/// two fields cannot describe different parents.
+pub struct Parent {
+    pub pid: u32,
+    pub executable: Option<PathBuf>,
+}
+
+/// The parent of this process, `None` when the platform cannot say.
+pub fn parent() -> Option<Parent> {
+    let pid = parent_pid()?;
+    Some(Parent {
+        pid,
+        executable: executable_of(pid),
+    })
+}
+
 #[cfg(unix)]
-pub fn parent_pid() -> Option<u32> {
+fn parent_pid() -> Option<u32> {
     Some(std::os::unix::process::parent_id())
 }
 
 /// The parent's PID from a ToolHelp process snapshot (Windows has no direct call).
 #[cfg(windows)]
-pub fn parent_pid() -> Option<u32> {
+fn parent_pid() -> Option<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -43,12 +59,12 @@ pub fn parent_pid() -> Option<u32> {
 
 /// The executable image of the process `pid`, `None` when it cannot be read.
 #[cfg(target_os = "linux")]
-pub fn executable_of(pid: u32) -> Option<PathBuf> {
+fn executable_of(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 #[cfg(target_os = "macos")]
-pub fn executable_of(pid: u32) -> Option<PathBuf> {
+fn executable_of(pid: u32) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     // PROC_PIDPATHINFO_MAXSIZE in libproc.h is 4 * MAXPATHLEN.
@@ -67,7 +83,7 @@ pub fn executable_of(pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn executable_of(pid: u32) -> Option<PathBuf> {
+fn executable_of(pid: u32) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -90,11 +106,6 @@ pub fn executable_of(pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn executable_of(_pid: u32) -> Option<PathBuf> {
+fn executable_of(_pid: u32) -> Option<PathBuf> {
     None
-}
-
-/// The executable image of the parent process.
-pub fn parent_exe() -> Option<PathBuf> {
-    executable_of(parent_pid()?)
 }

@@ -111,3 +111,21 @@ pub fn private_directory() -> PathBuf {
     }
     panic!("no unique temporary directory");
 }
+
+/// Make `link` a directory link to `target`: a symbolic link on POSIX and a
+/// junction on Windows, which needs no privilege.
+pub fn link_directory(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+}

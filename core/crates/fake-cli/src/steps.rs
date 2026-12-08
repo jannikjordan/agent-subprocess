@@ -23,42 +23,84 @@ const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REPEAT: u64 = 100_000;
 const DEFAULT_WAIT_MS: u64 = 10_000;
 
+/// Largest integer a JSON number carries exactly as a float.
+const MAX_EXACT_FLOAT: f64 = 9_007_199_254_740_992.0;
+
+/// A scenario number as an integer. JSON Schema calls `5.0` an integer, but
+/// serde_json keeps it a float, so both spellings are accepted here.
+fn integer(value: &Value) -> Option<i128> {
+    let number = value.as_number()?;
+    if let Some(unsigned) = number.as_u64() {
+        return Some(i128::from(unsigned));
+    }
+    if let Some(signed) = number.as_i64() {
+        return Some(i128::from(signed));
+    }
+    let float = number.as_f64()?;
+    (float.fract() == 0.0 && float.abs() <= MAX_EXACT_FLOAT).then_some(float as i128)
+}
+
+/// The non-negative integer in `key`: `None` when the field is absent, an
+/// error when it is present but not such an integer, so a malformed value
+/// never behaves like an omitted one.
+pub fn count(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = map.get(key) else {
+        return Ok(None);
+    };
+    integer(value)
+        .and_then(|number| u64::try_from(number).ok())
+        .map(Some)
+        .ok_or_else(|| format!("{key} must be a non-negative integer, got {value}"))
+}
+
+/// The process exit code in `key`, checked to fit the platform's range.
+pub fn status(map: &Map<String, Value>, key: &str) -> Result<Option<i32>, String> {
+    let Some(value) = map.get(key) else {
+        return Ok(None);
+    };
+    integer(value)
+        .and_then(|number| i32::try_from(number).ok())
+        .map(Some)
+        .ok_or_else(|| format!("{key} must be an exit code that fits 32 bits, got {value}"))
+}
+
 /// Run a step that does not depend on the binary: output, sleeping, files
 /// and exit. `None` when the step is not one of these.
 pub fn common_step(base: &Path, step: &Map<String, Value>) -> Option<StepResult> {
-    let outcome = if let Some(value) = step.get("emit") {
-        emit(step, value)
+    run_common(base, step).transpose()
+}
+
+fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i32>>, String> {
+    let done = if let Some(value) = step.get("emit") {
+        emit(step, value)?
     } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
-        write_text(&mut io::stdout(), step, text)
+        write_text(&mut io::stdout(), step, text)?
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
-        write_text(&mut io::stderr(), step, text)
-    } else if let Some(millis) = step.get("sleep_ms").and_then(Value::as_u64) {
+        write_text(&mut io::stderr(), step, text)?
+    } else if let Some(millis) = count(step, "sleep_ms")? {
         thread::sleep(Duration::from_millis(millis));
-        Ok(None)
+        None
     } else if let Some(name) = step.get("touch").and_then(Value::as_str) {
-        touch(base, name)
+        touch(base, name)?
     } else if let Some(name) = step.get("wait_for_file").and_then(Value::as_str) {
-        let limit = step
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_WAIT_MS);
-        wait_for_file(base, name, Duration::from_millis(limit))
+        let limit = count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
+        wait_for_file(base, name, Duration::from_millis(limit))?
+    } else if let Some(code) = status(step, "exit")? {
+        Some(code)
     } else {
-        let code = step.get("exit").and_then(Value::as_i64)?;
-        Ok(Some(code as i32))
+        return Ok(None);
     };
-    Some(outcome)
+    Ok(Some(done))
 }
 
 fn repeat_of(step: &Map<String, Value>) -> Result<usize, String> {
-    let repeat = step.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+    let repeat = count(step, "repeat")?.unwrap_or(1);
     usize::try_from(repeat).map_err(|_| "repeat is too large".to_owned())
 }
 
-fn chunk_of(step: &Map<String, Value>) -> Option<usize> {
-    step.get("chunk_bytes")
-        .and_then(Value::as_u64)
-        .map(|size| size.max(1) as usize)
+fn chunk_of(step: &Map<String, Value>) -> Result<Option<usize>, String> {
+    let size = count(step, "chunk_bytes")?;
+    Ok(size.map(|size| usize::try_from(size.max(1)).unwrap_or(usize::MAX)))
 }
 
 /// Write one compact JSON line, `repeat` times.
@@ -70,9 +112,10 @@ fn emit(step: &Map<String, Value>, value: &Value) -> StepResult {
     let mut budget = MAX_EXPANSION_BYTES;
     let mut line = expand(value, &mut budget)?.to_string();
     line.push('\n');
+    let chunk = chunk_of(step)?;
     let mut output = io::stdout();
     for _ in 0..repeat {
-        if !write_bytes(&mut output, line.as_bytes(), chunk_of(step)) {
+        if !write_bytes(&mut output, line.as_bytes(), chunk) {
             break;
         }
     }
@@ -81,7 +124,7 @@ fn emit(step: &Map<String, Value>, value: &Value) -> StepResult {
 
 fn write_text(output: &mut impl Write, step: &Map<String, Value>, text: &str) -> StepResult {
     let text = repeated(text, repeat_of(step)?)?;
-    write_bytes(output, text.as_bytes(), chunk_of(step));
+    write_bytes(output, text.as_bytes(), chunk_of(step)?);
     Ok(None)
 }
 

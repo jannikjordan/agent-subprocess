@@ -1,58 +1,150 @@
-//! Drive the fake core binary the way an SDK runner does.
+//! Drive the fake core binary the way an SDK runner does. Nothing here waits
+//! on the CI job timeout: every wait polls up to `PATIENCE` and then fails.
 
 mod common;
 
-use common::{errors, private_directory, registry, validator};
+use common::{errors, link_directory, private_directory, registry, validator};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-core");
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(20);
+const MIB: usize = 1024 * 1024;
 
 fn hello() -> Value {
     json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0" })
 }
 
-/// A running fake core with its scenario directory, killed and removed on drop.
+fn poll_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < PATIENCE, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Everything a child process wrote to one of its pipes, collected on a
+/// thread so a test never blocks on the pipe itself.
+struct Pipe {
+    data: Arc<Mutex<Vec<u8>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Pipe {
+    fn collect(mut source: impl Read + Send + 'static) -> Self {
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (sink, flag) = (Arc::clone(&data), Arc::clone(&closed));
+        thread::spawn(move || {
+            let mut chunk = vec![0u8; 64 * 1024];
+            while let Ok(count) = source.read(&mut chunk) {
+                if count == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&chunk[..count]);
+            }
+            flag.store(true, Ordering::SeqCst);
+        });
+        Self { data, closed }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// The next line, LF included.
+    fn line(&self) -> Vec<u8> {
+        poll_until("a stdout line", || {
+            self.data.lock().unwrap().contains(&b'\n') || self.is_closed()
+        });
+        let mut data = self.data.lock().unwrap();
+        let end = data
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(data.len(), |at| at + 1);
+        data.drain(..end).collect()
+    }
+
+    fn frame(&self) -> Value {
+        let line = self.line();
+        serde_json::from_slice(&line).unwrap_or_else(|error| panic!("{line:?}: {error}"))
+    }
+
+    /// Everything up to the end of the pipe.
+    fn rest(&self) -> Vec<u8> {
+        poll_until("the pipe to close", || self.is_closed());
+        std::mem::take(&mut *self.data.lock().unwrap())
+    }
+}
+
+/// A scenario directory holding `scenario.json`. `check` validates the
+/// scenario against the schema first, as every ordinary test does.
+fn scratch(scenario: &Value, check: bool) -> PathBuf {
+    if check {
+        let registry = registry();
+        let validator = validator(&registry, "fake-core-scenario.schema.json");
+        let problems = errors(&validator, scenario);
+        assert!(problems.is_empty(), "{scenario}\n{}", problems.join("\n"));
+    }
+    let directory = private_directory();
+    fs::write(directory.join("scenario.json"), scenario.to_string()).unwrap();
+    directory
+}
+
+/// A running fake core, killed and removed on drop.
 struct Core {
     directory: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    /// Not drained until a test looks at stdout, so a test can leave the
+    /// pipe full.
+    raw_stdout: Mutex<Option<ChildStdout>>,
+    stdout: OnceLock<Pipe>,
+    stderr: Pipe,
 }
 
 impl Core {
-    /// Write the scenario, after the schema accepted it, and start the fake.
     fn start(scenario: Value) -> Self {
-        let registry = registry();
-        let problems = errors(
-            &validator(&registry, "fake-core-scenario.schema.json"),
-            &scenario,
-        );
-        assert!(problems.is_empty(), "{scenario}\n{}", problems.join("\n"));
-        let directory = private_directory();
-        let path = directory.join("scenario.json");
-        fs::write(&path, scenario.to_string()).unwrap();
+        Self::run(scratch(&scenario, true), Stdio::piped())
+    }
+
+    fn run(directory: PathBuf, stdin: Stdio) -> Self {
         let mut child = Command::new(FAKE)
-            .arg(&path)
+            .arg(directory.join("scenario.json"))
             .current_dir(&directory)
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().map(BufReader::new);
+        let raw_stdout = Mutex::new(child.stdout.take());
+        let stderr = Pipe::collect(child.stderr.take().unwrap());
         Self {
             directory,
             child,
             stdin,
-            stdout,
+            raw_stdout,
+            stdout: OnceLock::new(),
+            stderr,
         }
+    }
+
+    fn stdout(&self) -> &Pipe {
+        self.stdout
+            .get_or_init(|| Pipe::collect(self.raw_stdout.lock().unwrap().take().unwrap()))
+    }
+
+    /// Close the read end of stdout without ever draining it.
+    fn drop_stdout(&mut self) {
+        drop(self.raw_stdout.lock().unwrap().take());
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -65,25 +157,20 @@ impl Core {
         self.stdin = None;
     }
 
-    /// The next stdout line as JSON.
-    fn frame(&mut self) -> Value {
-        let mut line = String::new();
-        self.stdout.as_mut().unwrap().read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{line:?}: {error}"))
-    }
-
-    fn rest_of_stdout(&mut self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        self.stdout
-            .as_mut()
-            .unwrap()
-            .read_to_end(&mut bytes)
-            .unwrap();
-        bytes
-    }
-
     fn exit_code(&mut self) -> Option<i32> {
-        self.child.wait().unwrap().code()
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(started.elapsed() < PATIENCE, "the fake core did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stderr(&mut self) -> String {
+        self.exit_code();
+        String::from_utf8_lossy(&self.stderr.rest()).into_owned()
     }
 
     fn observations(&self) -> Vec<Value> {
@@ -99,11 +186,11 @@ impl Core {
     }
 
     fn wait_for_file(&self, name: &str) {
-        let started = Instant::now();
-        while !self.directory.join(name).exists() {
-            assert!(started.elapsed() < PATIENCE, "{name} did not appear");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        poll_until(name, || self.directory.join(name).exists());
+    }
+
+    fn wait_for_record(&self, event: &str) {
+        poll_until(event, || !events(&self.observations(), event).is_empty());
     }
 }
 
@@ -122,6 +209,10 @@ fn events<'a>(observed: &'a [Value], event: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+fn seq(entry: &Value) -> u64 {
+    entry["seq"].as_u64().unwrap()
+}
+
 /// Every byte the fake read, in order.
 fn inbound(observed: &[Value]) -> Vec<u8> {
     events(observed, "read")
@@ -136,7 +227,7 @@ fn inbound(observed: &[Value]) -> Vec<u8> {
 }
 
 #[test]
-fn frames_raw_text_and_invalid_utf8_reach_stdout_and_the_exit_code_is_scripted() {
+fn frames_raw_text_invalid_utf8_and_stderr_reach_the_runner_and_the_exit_code_is_scripted() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
         { "stdout": "no line feed" },
@@ -146,10 +237,10 @@ fn frames_raw_text_and_invalid_utf8_reach_stdout_and_the_exit_code_is_scripted()
         { "exit": 7 },
         { "emit": { "type": "never" } },
     ] }));
-    assert_eq!(core.frame(), hello());
-    let rest = core.rest_of_stdout();
-    assert_eq!(rest, b"no line feed\n\xff\xfe");
+    assert_eq!(core.stdout().frame(), hello());
     assert_eq!(core.exit_code(), Some(7));
+    assert_eq!(core.stdout().rest(), b"no line feed\n\xff\xfe");
+    assert_eq!(core.stderr(), "diagnostic");
     let observed = core.observations();
     let written: Vec<_> = events(&observed, "write")
         .iter()
@@ -168,42 +259,69 @@ fn frames_raw_text_and_invalid_utf8_reach_stdout_and_the_exit_code_is_scripted()
 }
 
 #[test]
+fn a_frame_over_the_sdk_inbound_cap_arrives_whole_with_its_line_feed() {
+    // 32 MiB is the SDK's cap; one stdout step stops at 16 MiB, so the line
+    // is built from several steps.
+    let half = json!({ "stdout": "a", "repeat": 16 * MIB });
+    let mut core = Core::start(json!({ "steps": [
+        half, half, { "stdout": "aa" }, { "stdout": "\n" }, { "emit": hello() },
+    ] }));
+    let line = core.stdout().line();
+    assert_eq!(line.len(), 32 * MIB + 3);
+    assert!(line[..line.len() - 1].iter().all(|&byte| byte == b'a'));
+    assert_eq!(line.last(), Some(&b'\n'));
+    assert_eq!(core.stdout().frame(), hello());
+    assert_eq!(core.exit_code(), Some(0));
+}
+
+#[test]
 fn a_scenario_without_an_exit_step_ends_with_code_zero() {
     let mut core = Core::start(json!({ "steps": [{ "emit": hello() }] }));
     assert_eq!(core.exit_code(), Some(0));
 }
 
 #[test]
-fn a_delayed_hello_arrives_after_the_delay_and_early_input_is_recorded_before_it() {
+fn the_checkpoint_reports_input_that_arrived_before_the_fake_wrote() {
     let mut core = Core::start(json!({ "steps": [
-        { "sleep_ms": 400 },
+        { "wait_for_file": "go" },
         { "emit": hello() },
         { "read_stdin": {} },
     ] }));
-    let started = Instant::now();
+    // The SDK writes before it has seen anything. Nothing reads stdin yet, so
+    // the bytes are in the pipe when the fake takes its checkpoint.
     core.send(b"early\n");
-    assert_eq!(core.frame(), hello());
-    assert!(started.elapsed() >= Duration::from_millis(350));
+    core.create("go");
+    assert_eq!(core.stdout().frame(), hello());
     core.send(b"late\n");
     core.close_stdin();
     assert_eq!(core.exit_code(), Some(0));
     let observed = core.observations();
-    // One sequence orders the fake's writes and reads: input that arrived
-    // during the delay precedes the write, input after hello follows it.
-    let seq = |entry: &Value| entry["seq"].as_u64().unwrap();
-    let write = events(&observed, "write")[0];
-    let reads = events(&observed, "read");
-    assert_eq!(reads[0]["hex"], "6561726c790a");
-    assert!(seq(reads[0]) < seq(write));
-    assert!(seq(reads.last().unwrap()) > seq(write));
+    assert_eq!(events(&observed, "checkpoint")[0]["pending"], 6);
     assert_eq!(inbound(&observed), b"early\nlate\n");
     assert_eq!(events(&observed, "eof").len(), 1);
 }
 
 #[test]
+fn an_sdk_that_waits_for_hello_leaves_an_empty_checkpoint_and_reads_only_after_the_write() {
+    let mut core = Core::start(json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] }));
+    assert_eq!(core.stdout().frame(), hello());
+    core.send(b"request\n");
+    core.close_stdin();
+    assert_eq!(core.exit_code(), Some(0));
+    let observed = core.observations();
+    let checkpoint = events(&observed, "checkpoint")[0];
+    let write = events(&observed, "write")[0];
+    assert_eq!(checkpoint["pending"], 0);
+    assert!(seq(checkpoint) < seq(write));
+    let reads = events(&observed, "read");
+    assert!(reads.iter().all(|read| seq(read) > seq(write)));
+    assert_eq!(inbound(&observed), b"request\n");
+}
+
+#[test]
 fn every_inbound_byte_is_recorded_including_invalid_utf8_and_a_missing_line_feed() {
     let mut core = Core::start(json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] }));
-    core.frame();
+    core.stdout().frame();
     core.send(&[0xff, 0x00, b'a']);
     core.close_stdin();
     assert_eq!(core.exit_code(), Some(0));
@@ -211,36 +329,65 @@ fn every_inbound_byte_is_recorded_including_invalid_utf8_and_a_missing_line_feed
 }
 
 #[test]
-fn a_fake_that_does_not_read_leaves_the_input_unread() {
-    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
-        { "emit": hello() },
-        { "sleep_ms": 600 },
-    ] }));
-    core.frame();
-    core.send(b"{\"type\":\"run\"}\n");
-    assert_eq!(core.exit_code(), Some(0));
-    let observed = core.observations();
-    assert!(events(&observed, "read").is_empty(), "{observed:?}");
-    assert!(events(&observed, "eof").is_empty());
+fn a_read_in_flight_at_exit_is_logged_before_the_terminal_record() {
+    // Whatever the reader took from the pipe is on record, and the rest is
+    // still in the pipe: together they are everything that was sent.
+    for _ in 0..25 {
+        let mut core = Core::start(json!({ "steps": [
+            { "emit": hello() },
+            { "wait_for_file": "go" },
+        ] }));
+        core.stdout().frame();
+        for _ in 0..4 {
+            core.send(&[7u8; 1024]);
+        }
+        core.create("go");
+        assert_eq!(core.exit_code(), Some(0));
+        let observed = core.observations();
+        let exit = events(&observed, "exit")[0];
+        assert!(observed.iter().all(|entry| seq(entry) <= seq(exit)));
+        assert_eq!(
+            inbound(&observed).len() as u64 + exit["unread"].as_u64().unwrap(),
+            4096
+        );
+    }
 }
 
 #[test]
-fn a_partial_read_stops_at_the_prefix_until_released_and_then_drains_to_eof() {
+fn a_fake_that_does_not_read_leaves_the_input_unread() {
     let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
         { "emit": hello() },
-        { "read_stdin": { "bytes": 5 } },
+        { "wait_for_file": "release" },
+    ] }));
+    core.stdout().frame();
+    core.send(b"{\"type\":\"run\"}\n");
+    core.create("release");
+    assert_eq!(core.exit_code(), Some(0));
+    let observed = core.observations();
+    assert!(events(&observed, "read").is_empty(), "{observed:?}");
+    assert_eq!(events(&observed, "exit")[0]["unread"], 15);
+}
+
+#[test]
+fn a_partial_read_leaves_the_rest_in_the_pipe_and_signals_readiness_after_the_prefix() {
+    // Written as 5.0: JSON Schema counts it as the integer 5.
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() },
+        { "read_stdin": { "bytes": 5.0 } },
         { "touch": "ready" },
         { "wait_for_file": "release" },
         { "read_stdin": {} },
     ] }));
-    core.frame();
+    core.stdout().frame();
     core.send(b"0123456789\nabcdef\n");
     core.wait_for_file("ready");
-    // The prefix is on record when the fake signals readiness, and nothing
-    // beyond it was taken from the pipe while the fake waited.
-    assert_eq!(inbound(&core.observations()), b"01234");
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(inbound(&core.observations()), b"01234");
+    let observed = core.observations();
+    assert_eq!(inbound(&observed), b"01234");
+    let prefix = events(&observed, "prefix_read")[0];
+    assert_eq!(
+        (prefix["bytes"].as_u64(), prefix["pending"].as_u64()),
+        (Some(5), Some(13))
+    );
     core.create("release");
     core.close_stdin();
     assert_eq!(core.exit_code(), Some(0));
@@ -248,19 +395,110 @@ fn a_partial_read_stops_at_the_prefix_until_released_and_then_drains_to_eof() {
 }
 
 #[test]
+fn a_blocked_writer_stays_blocked_during_the_prefix_pause_and_finishes_after_release() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() },
+        { "read_stdin": { "bytes": 5 } },
+        { "touch": "ready" },
+        { "wait_for_file": "release" },
+        { "read_stdin": {} },
+    ] }));
+    core.stdout().frame();
+    let payload: Vec<u8> = (0..MIB).map(|at| (at % 251) as u8).collect();
+    let written = Arc::new(AtomicUsize::new(0));
+    let (progress, bytes, mut stdin) = (
+        Arc::clone(&written),
+        payload.clone(),
+        core.stdin.take().unwrap(),
+    );
+    let writer = thread::spawn(move || {
+        for chunk in bytes.chunks(4096) {
+            stdin.write_all(chunk).unwrap();
+            progress.fetch_add(chunk.len(), Ordering::SeqCst);
+        }
+        // Dropping stdin ends the input.
+    });
+    core.wait_for_file("ready");
+    // A pipe holds far less than 1 MiB, so a reader that took more than the
+    // prefix could not leave the writer blocked this long.
+    assert!(written.load(Ordering::SeqCst) < payload.len());
+    assert_eq!(inbound(&core.observations()), payload[..5]);
+    core.create("release");
+    writer.join().unwrap();
+    assert_eq!(core.exit_code(), Some(0));
+    assert_eq!(inbound(&core.observations()), payload);
+}
+
+#[test]
+fn a_finite_read_needs_on_demand_and_a_short_end_of_input_fails() {
+    let mut core = Core::start(json!({ "steps": [
+        { "emit": hello() }, { "read_stdin": { "bytes": 3 } }, { "touch": "ready" },
+    ] }));
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("on_demand"));
+    assert!(!core.directory.join("ready").exists());
+
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "emit": hello() }, { "read_stdin": { "bytes": 10 } }, { "touch": "ready" },
+    ] }));
+    core.stdout().frame();
+    core.send(b"abc");
+    core.close_stdin();
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("stdin ended before 10 bytes"));
+    assert!(!core.directory.join("ready").exists());
+    assert_eq!(inbound(&core.observations()), b"abc");
+}
+
+#[test]
+fn numbers_are_read_as_integers_and_out_of_range_values_fail_the_step() {
+    let mut core = Core::start(json!({ "steps": [
+        { "flood": { "frame": { "type": "event" }, "bytes": 65536.0 } },
+        { "sleep_ms": 1.0 },
+        { "exit": 3.0 },
+    ] }));
+    // Start draining first: the flood blocks while nobody reads stdout.
+    core.stdout();
+    assert_eq!(core.exit_code(), Some(3));
+    let observed = core.observations();
+    assert!(
+        events(&observed, "flood_done")[0]["bytes"]
+            .as_u64()
+            .unwrap()
+            >= 65536
+    );
+    assert!(core.stdout().rest().len() >= 65536);
+
+    let invalid = [
+        json!({ "exit": 4_294_967_296u64 }),
+        json!({ "exit": 1.5 }),
+        json!({ "sleep_ms": -1 }),
+        json!({ "flood": { "frame": {}, "bytes": 1_099_511_627_776u64 } }),
+        json!({ "flood": { "frame": {} } }),
+        json!({ "spawn": { "hold_ms": 700_000 } }),
+    ];
+    for step in invalid {
+        let directory = scratch(&json!({ "steps": [step] }), false);
+        let mut core = Core::run(directory, Stdio::piped());
+        assert_eq!(core.exit_code(), Some(99), "{step}");
+    }
+}
+
+#[test]
 fn a_flood_blocks_until_stdout_is_drained_and_then_reports_its_size() {
-    let flood = 2 * 1024 * 1024;
+    let flood = 2 * MIB;
     let mut core = Core::start(json!({ "steps": [
         { "flood": { "frame": { "type": "event", "text": "x" }, "bytes": flood } },
     ] }));
-    std::thread::sleep(Duration::from_millis(300));
-    let observed = core.observations();
-    assert!(events(&observed, "flood_done").is_empty());
-    assert_eq!(events(&observed, "write")[0]["step"], "flood");
-    let drained = core.rest_of_stdout();
-    assert!(drained.len() >= flood);
-    assert!(drained.ends_with(b"\n"));
+    core.wait_for_record("write");
+    // A pipe cannot hold 2 MiB, so the step is still writing.
+    assert!(events(&core.observations(), "flood_done").is_empty());
+    poll_until("the flood", || {
+        core.stdout().data.lock().unwrap().len() >= flood
+    });
     assert_eq!(core.exit_code(), Some(0));
+    let drained = core.stdout().rest();
+    assert!(drained.ends_with(b"\n"));
     let observed = core.observations();
     assert_eq!(
         events(&observed, "flood_done")[0]["bytes"]
@@ -273,49 +511,57 @@ fn a_flood_blocks_until_stdout_is_drained_and_then_reports_its_size() {
 #[test]
 fn a_flood_stops_when_the_reader_goes_away() {
     let mut core = Core::start(json!({ "steps": [
-        { "flood": { "frame": { "type": "event" }, "bytes": 1024 * 1024 * 1024 } },
+        { "flood": { "frame": { "type": "event" }, "bytes": 1024 * MIB } },
     ] }));
-    core.stdout = None;
+    core.drop_stdout();
     assert_eq!(core.exit_code(), Some(0));
     assert_eq!(events(&core.observations(), "flood_stopped").len(), 1);
 }
 
 #[test]
-fn stdout_closes_while_the_process_stays_alive() {
+fn stdout_closes_once_however_often_it_is_closed_and_later_output_goes_nowhere() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
         { "close_stdout": true },
+        { "close_stdout": true },
+        { "touch": "marker" },
+        { "emit": { "type": "after the close" } },
         { "touch": "closed" },
         { "wait_for_file": "release" },
     ] }));
-    assert_eq!(core.frame(), hello());
-    assert_eq!(core.rest_of_stdout(), b"");
+    assert_eq!(core.stdout().frame(), hello());
+    assert!(core.stdout().rest().is_empty());
     core.wait_for_file("closed");
     assert!(core.child.try_wait().unwrap().is_none());
+    // The marker took the place a closed descriptor would have freed; output
+    // written after the close must not have landed in it.
+    assert_eq!(
+        fs::metadata(core.directory.join("marker")).unwrap().len(),
+        0
+    );
     core.create("release");
     assert_eq!(core.exit_code(), Some(0));
+    assert_eq!(events(&core.observations(), "closed_stdout").len(), 2);
 }
 
 #[test]
-fn a_child_keeps_stdout_open_after_the_core_exited() {
+fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
-        { "spawn": { "hold_ms": 1500 } },
+        { "spawn": { "hold_ms": 60000, "ready": "holder.ready", "release": "holder.release" } },
         { "exit": 3 },
     ] }));
-    assert_eq!(core.frame(), hello());
+    assert_eq!(core.stdout().frame(), hello());
+    core.wait_for_file("holder.ready");
     assert_eq!(core.exit_code(), Some(3));
-    let exited = Instant::now();
-    assert_eq!(core.rest_of_stdout(), b"");
-    assert!(
-        exited.elapsed() >= Duration::from_millis(700),
-        "stdout closed with the core instead of with its child"
-    );
+    assert!(!core.stdout().is_closed(), "stdout closed with the core");
     let observed = core.observations();
     let child = events(&observed, "spawned")[0]["child_pid"]
         .as_u64()
         .unwrap();
     assert_ne!(child, u64::from(core.child.id()));
+    core.create("holder.release");
+    assert!(core.stdout().rest().is_empty());
 }
 
 #[test]
@@ -337,9 +583,77 @@ fn scenario_paths_cannot_leave_their_directory() {
     assert_eq!(core.exit_code(), Some(99));
     assert!(!outside.exists());
 
+    // The observations file cannot be placed there, so the fake refuses to start.
     let mut core = Core::start(json!({ "observe": "../elsewhere.jsonl", "steps": [] }));
     assert_eq!(core.exit_code(), Some(2));
     assert!(!core.directory.join("../elsewhere.jsonl").exists());
+}
+
+#[test]
+fn links_cannot_carry_a_scenario_out_of_its_directory() {
+    let outside = private_directory();
+    // A refused step fails the run (99); a refused observations file stops the start (2).
+    for (steps, observe, code) in [
+        (
+            json!([{ "touch": "link/planted" }]),
+            "observations.jsonl",
+            99,
+        ),
+        (json!([{ "touch": "link" }]), "observations.jsonl", 99),
+        (json!([]), "link/observations.jsonl", 2),
+    ] {
+        let directory = scratch(&json!({ "observe": observe, "steps": steps }), true);
+        link_directory(&directory.join("link"), &outside);
+        let mut core = Core::run(directory, Stdio::piped());
+        assert_eq!(core.exit_code(), Some(code), "{steps} {observe}");
+        assert!(core.stderr().contains("inside the scenario directory"));
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "{steps} {observe}"
+        );
+    }
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_file_cannot_be_written_through() {
+    let outside = private_directory();
+    let target = outside.join("victim");
+    fs::write(&target, "keep").unwrap();
+    let directory = scratch(&json!({ "steps": [{ "touch": "alias" }] }), true);
+    std::os::unix::fs::symlink(&target, directory.join("alias")).unwrap();
+    let mut core = Core::run(directory, Stdio::piped());
+    assert_eq!(core.exit_code(), Some(99));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn an_unwritable_observation_file_fails_the_run_instead_of_vanishing() {
+    let directory = scratch(
+        &json!({ "observe": "obs", "steps": [{ "emit": hello() }] }),
+        true,
+    );
+    // A directory cannot be opened for appending.
+    fs::create_dir(directory.join("obs")).unwrap();
+    let mut core = Core::run(directory, Stdio::piped());
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("cannot write observations"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdin_read_error_fails_the_run_instead_of_looking_like_the_end_of_input() {
+    // The step waits for the end of stdin, so the reader has certainly read.
+    let steps = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
+    let directory = scratch(&steps, true);
+    // Reading a directory fails with EISDIR; the reader must report it.
+    let stdin = Stdio::from(fs::File::open(&directory).unwrap());
+    let mut core = Core::run(directory, stdin);
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("read stdin"));
 }
 
 #[test]
@@ -354,11 +668,20 @@ fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
         json!({ "steps": [{ "emit": hello() }] }).to_string(),
     )
     .unwrap();
-    let output = Command::new(&binary)
+    let mut child = Command::new(&binary)
         .current_dir(&directory)
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert_eq!(output.stdout, format!("{}\n", hello()).as_bytes());
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert_eq!(stdout, format!("{}\n", hello()));
+    child.wait().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

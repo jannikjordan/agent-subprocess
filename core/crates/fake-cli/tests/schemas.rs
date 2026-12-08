@@ -198,7 +198,7 @@ fn fake_core_scenarios_are_validated() {
         { "touch": "ready" },
         { "wait_for_file": "release", "timeout_ms": 1000 },
         { "close_stdout": true },
-        { "spawn": { "hold_ms": 100 } },
+        { "spawn": { "hold_ms": 100, "ready": "up", "release": "go" } },
         { "exit": 3 },
     ] });
     let problems = errors(&validator, &valid);
@@ -210,6 +210,7 @@ fn fake_core_scenarios_are_validated() {
         json!({ "steps": [{ "flood": { "frame": {} } }] }),
         json!({ "steps": [{ "flood": { "frame": {}, "bytes": 0 } }] }),
         json!({ "steps": [{ "spawn": {} }] }),
+        json!({ "steps": [{ "spawn": { "hold_ms": 1, "ready": "up" } }] }),
         json!({ "steps": [{ "read_stdin": { "bytes": -1 } }] }),
         json!({ "steps": [{ "emit": {}, "exit": 1 }] }),
         json!({ "stdin": "never", "steps": [] }),

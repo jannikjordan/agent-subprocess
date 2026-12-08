@@ -336,7 +336,8 @@ control messages up to 1 MiB, one generated string or raw write up to
 records per step. It checks a size before allocating. A step over a limit
 is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
 `hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
-scenario's directory; anything else fails the step.
+scenario's directory, also after resolving symbolic links and junctions;
+anything else fails the step.
 
 ### Fake core
 
@@ -357,20 +358,45 @@ and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 | Step | Effect |
 | --- | --- |
 | `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
-| `flood` | Whole copies of one frame until a byte count is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
-| `read_stdin` | Lets the reader take `bytes` more bytes and waits until they are read, or reads to EOF without `bytes`. |
-| `close_stdout` | Closes stdout while the process keeps running. |
-| `spawn` | Starts a child that inherits stdout and stderr and keeps them open for `hold_ms`, so stdout stays open after the fake exits. |
+| `flood` | Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
+| `read_stdin` | With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many bytes, waits until they are logged, fails when stdin ends first, and records `prefix_read` with the bytes still pending in the pipe. Without `bytes`: reads to EOF. |
+| `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
+| `spawn` | Starts a child that inherits stdout and stderr and keeps them open until the `release` file exists or `hold_ms` has passed, and creates the `ready` file once it holds them, so stdout stays open after the fake exits. |
 
-A reader thread takes stdin from the start (`"stdin": "continuous"`) or only
-as `read_stdin` steps allow (`"on_demand"`; with none, the fake never reads).
-It reads without a buffer, so bytes beyond an allowed prefix stay in the
-pipe. Every inbound chunk is appended to the observations file as a `read`
-record with its bytes in `hex`. Each stdout-writing step first records a
-`write`. One `seq` counter orders all records, so a runner proves that the
-SDK sent nothing before `hello` when no `read` precedes the first `write`.
+Numbers in a scenario are integers whatever their spelling (`5.0` is 5). A
+value that is present but not a fitting non-negative integer, or an exit
+code outside 32 bits, fails the step; it never behaves like an omitted field.
+
+The reader thread starts at the first step that writes stdout or reads stdin
+(`"stdin": "continuous"`, the default, takes every byte as it arrives;
+`"on_demand"` takes only what `read_stdin` steps allow, so a scenario
+without them never reads). It reads without a buffer, so bytes beyond an
+allowed prefix stay in the pipe, and it reads only when stdin has data or has
+ended, so shutdown never waits on an open pipe: the fake stops the reader
+after the read in progress is logged. Every inbound chunk is a `read` record
+with its bytes in `hex`.
+
+Two pieces of evidence show that an SDK sent nothing before `hello`:
+
+- `checkpoint` is the first record, taken before the reader starts. Its
+  `pending` is the number of bytes already in the stdin pipe, a fact about
+  the pipe rather than about thread timing. Above 0 means the SDK wrote
+  before it saw any output.
+- `seq` numbers the records in the order they were appended to the file; it
+  says nothing about when bytes crossed the pipe. Each stdout-writing step
+  records a `write` first, so a `read` with a lower `seq` than the first
+  `write` is early input too.
+
+Bytes sent in the instant between the checkpoint and the first write are
+not distinguishable from a reply to `hello` and are not covered.
+
 Other records: `eof`, `closed_stdout`, `spawned` (`child_pid`),
-`flood_done`, `flood_stopped`, `assertion_failed` and `exit`.
+`flood_done`, `flood_stopped`, `assertion_failed`, and `exit` (with `code`
+and `unread`, the bytes still in the pipe). Everything the reader took is
+logged before `exit`, so `read` bytes plus `unread` account for everything
+sent. A failure to write observations or to read stdin fails the run with
+exit code 99 and a message on stderr. Scenario paths must stay inside the
+scenario directory after symbolic links and junctions are resolved.
 
 ### Runners
 

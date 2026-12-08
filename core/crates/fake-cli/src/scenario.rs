@@ -1,7 +1,7 @@
 //! Locating, loading and observing a scenario.
 
 use serde_json::{Map, Value, json};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
@@ -56,19 +56,31 @@ fn load(path: &Path) -> Result<Value, String> {
 }
 
 /// Resolve a path the scenario names. It must stay inside the scenario's
-/// directory, so a fixture cannot touch files elsewhere.
+/// directory, so a fixture cannot touch files elsewhere. The check follows
+/// symbolic links and junctions: an existing target, or the directory that
+/// will hold a new one, must resolve to a place under the directory.
 pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
     let relative = Path::new(name);
-    let inside = !relative.as_os_str().is_empty()
+    let plain = !relative.as_os_str().is_empty()
         && relative
             .components()
             .all(|part| matches!(part, Component::Normal(_)));
-    if inside {
-        Ok(base.join(relative))
+    let outside =
+        || format!("path {name:?} must be relative and stay inside the scenario directory");
+    if !plain {
+        return Err(outside());
+    }
+    let path = base.join(relative);
+    let root = fs::canonicalize(base).map_err(|error| format!("scenario directory: {error}"))?;
+    // A dangling link exists but cannot be resolved, so it is refused too.
+    let anchor = if path.symlink_metadata().is_ok() {
+        fs::canonicalize(&path)
     } else {
-        Err(format!(
-            "path {name:?} must be relative and stay inside the scenario directory"
-        ))
+        fs::canonicalize(path.parent().unwrap_or(base))
+    };
+    match anchor {
+        Ok(anchor) if anchor.starts_with(&root) => Ok(path),
+        _ => Err(outside()),
     }
 }
 
@@ -111,7 +123,9 @@ impl Observer {
         Self { path, kind }
     }
 
-    pub fn record(&self, entry: Value) {
+    /// Append one record. A failure is returned, because a missing record
+    /// would make a runner's evidence look complete when it is not.
+    pub fn record(&self, entry: Value) -> Result<(), String> {
         let mut entry = match entry {
             Value::Object(map) => map,
             other => Map::from_iter([("value".to_owned(), other)]),
@@ -121,12 +135,11 @@ impl Observer {
         let mut line = Value::Object(entry).to_string();
         line.push('\n');
         // One write per line keeps entries whole when processes append concurrently.
-        if let Ok(mut file) = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .map_err(|error| format!("cannot write observations {}: {error}", self.path.display()))
     }
 }
