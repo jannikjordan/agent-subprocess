@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _binaries
+import _scenarios
 import agent_subprocess
 from _binaries import EXPECT_CORE
 from _repository import PACKAGE_SCRIPT
@@ -219,11 +220,11 @@ class TestBinaryLookupTest(unittest.TestCase):
                             expected = built["override"] if name == overridden else built[name]
                             self.assertEqual(lookups[name](), expected, name)
 
-
     def test_a_staged_fake_cli_does_not_stand_in_for_the_core(self):
         # A checkout with a staged fake and no core override still requires
-        # the core on its own: the real-core fixtures ask `real_core`, which
-        # builds the debug core instead of returning with the fake.
+        # the core: the shared fixture entry point `install_fake` asks
+        # `real_core`, which builds the debug core instead of returning with
+        # the fake.
         with tempfile.TemporaryDirectory() as directory:
             staged = Path(directory, "fake-cli").resolve()
             staged.write_bytes(b"")
@@ -248,7 +249,9 @@ class TestBinaryLookupTest(unittest.TestCase):
             ):
                 self.assertEqual(_binaries.fake_cli(), staged)
                 self.assertEqual(builds, [], "the staged fake needs no build")
-                self.assertEqual(_binaries.real_core(), built)
+                launcher = _scenarios.install_fake(Path(directory), "codex", {})
+                self.assertEqual(launcher[0], str(staged))
+                self.assertEqual(len(builds), 1, "the fixture did not require the core")
                 self.assertEqual(os.environ[_binaries.DEBUG_CORE_VARIABLE], str(built))
 
 
