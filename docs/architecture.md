@@ -1,9 +1,9 @@
 # Multi-language architecture plan
 
-Status: proposed. This plan moves Agent Subprocess from a Python-only
-package to one Rust core with SDKs for Python, Node.js and C#. The
-[vision](../VISION.md) states the goals. This page records the design,
-the trust boundary, failure cases and the delivery order.
+Status: phases 1 to 4 of the [delivery order](#delivery-order) are built.
+Version 0.4.0 ships the Rust core and the Python SDK. The Node.js and C#
+SDKs are planned. This page records the design, the trust boundary, failure
+cases and the delivery order. The [vision](../VISION.md) states the goals.
 
 ## Decision
 
@@ -250,9 +250,10 @@ protocol/
   schema/          JSON Schema 2020-12 for every message
   conformance/     cases: request, fake CLI script, expected events and result
 sdks/python/       agent_subprocess
-sdks/node/         TypeScript ESM package and platform packages
-sdks/dotnet/       AgentSubprocess, net8.0
-docs/              shared docs, one page per SDK for API details
+sdks/node/         planned: TypeScript ESM package and platform packages
+sdks/dotnet/       planned: AgentSubprocess, net8.0
+examples/python/   Python example projects
+docs/              shared docs and the Python API contract
 ```
 
 The Python package lives in `sdks/python/src/agent_subprocess`.
@@ -264,10 +265,11 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
   decoding, error classification, discovery order, deadlines, cancellation,
   overflow, frame caps, handshake failures and process cleanup.
 - Each SDK runs every conformance case through the real core with a small
-  runner: pytest, `node:test` and xUnit.
-- CI runs the core and all shipped SDKs on macOS, Windows and Linux.
-  Python 3.11 to 3.14, Node active LTS, .NET 8 and 10. Offline coverage on
-  an OS is reported separately from live provider evidence.
+  runner: `unittest` for Python. The planned runners are `node:test` and
+  xUnit.
+- CI runs the core and the Python SDK on macOS, Windows and Linux with
+  Python 3.11. A later SDK adds its own runtime versions. Offline coverage
+  on an OS is reported separately from live provider evidence.
 - Live checks stay opt-in on an authorized host and record the installed CLI
   versions. Claude Code text deltas and snapshots stay in parity coverage.
   Live Claude Code checks use Haiku only.
@@ -276,33 +278,34 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
 
 Each phase is one or more PRs into `dev` with independent review.
 
-1. **Protocol and conformance.** Write `protocol/schema` and
-   `docs/protocol.md`. Turn the scenarios in `sdks/python/tests/test_sessions.py`,
-   `sdks/python/tests/test_inventory.py` and `sdks/python/tests/test_discovery.py` into
-   conformance cases. Run them against the current Python package, which
-   is the reference behavior.
-2. **Rust core at parity.** `agent-subprocess-core` and `fake-cli` pass all
-   conformance cases and the fault tests on macOS, Windows and Linux.
-3. **Release pipeline.** Build the six core targets and Python wheels with
-   the core as package data and run the clean-install smoke tests. Dry runs
-   of the release workflow prove this phase; the first published release
-   assets come with `0.4.0`. The Python package keeps its pure runtime in
-   this phase, so the smoke tests also run the bundled core directly against
-   the conformance cases.
-4. **Python cutover.** The Python SDK runs on the core with the same public
-   API. The first release on the core is a new minor version, `0.4.0`.
-   Release notes name the supported targets, the install command for the
-   release wheels, and `v0.3.0` as the rollback pin. Installing from a Git
-   tag then needs a Rust toolchain. Before publication, the installed
-   `0.4.0` candidate proves through the public SDK that it delegates to the
-   bundled core: `hello` is observed and the fake CLI records the core as
-   its parent.
-5. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
+1. **Protocol and conformance (done).** `protocol/schema`,
+   `docs/protocol.md` and conformance cases taken from the behavior of the
+   0.3 Python package.
+2. **Rust core at parity (done).** `agent-subprocess-core` and `fake-cli`
+   pass the conformance cases and the fault tests on macOS, Windows and
+   Linux.
+3. **Release pipeline (done).** Six core targets, Python wheels with the
+   core as package data and clean-install smoke tests. The first published
+   release assets come with `0.4.0`.
+4. **Python cutover (done, ships in 0.4.0).** The Python SDK runs on the
+   core with the same public API. Release notes name the supported targets,
+   the install command for the release wheels, and `v0.3.0` as the rollback
+   pin. A Git, source or sdist install carries no core: it installs, and
+   every operation fails with `core_error` until
+   `AGENT_SUBPROCESS_CORE_PATH` names a core built with a Rust toolchain.
+   The installed candidate proves through the public SDK that it delegates
+   to the bundled core: `hello` is observed and the fake CLI records the
+   core as its parent.
+5. **Assistant features.** Explicit resume, live Codex text deltas, final
+   JSON Schema output and opt-in live task reports, built once in the core
+   and exposed in Python first.
+6. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
    `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
-   `ListProvidersAsync`. Added to the release pipeline and smoke tests.
-6. **Node SDK.** `client.run`, `client.start` with an async iterator and
-   `AbortSignal`, `client.listProviders`. Added to the release pipeline and
-   smoke tests.
+   `ListProvidersAsync`. It inherits the assistant features from the core.
+   Added to the release pipeline and smoke tests.
+7. **Node SDK.** `client.run`, `client.start` with an async iterator and
+   `AbortSignal`, `client.listProviders`, with the same inherited features.
+   Added to the release pipeline and smoke tests.
 
 ## Owner decisions
 

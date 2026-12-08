@@ -1,9 +1,9 @@
 # Core protocol
 
-Status: version 1, specified. The Rust core and the SDKs that speak it
-arrive in later phases of the [architecture plan](architecture.md). The
-Python package 0.3 runs the same session logic in process and is the
-reference behavior for the [conformance suite](#conformance-suite).
+Status: version 1. The Rust core implements it and the Python SDK speaks it
+from 0.4. The [conformance suite](#conformance-suite) took its reference
+behavior from the Python package 0.3, which ran the session logic in
+process.
 
 The JSON Schemas in [`protocol/schema`](../protocol/schema) are the
 normative message definitions. This page explains how the messages fit

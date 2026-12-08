@@ -1,6 +1,7 @@
 """Build and check the release assets: core binaries, Python wheels and the sdist."""
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import importlib.metadata
@@ -35,6 +36,8 @@ HOOK_MARKERS = (b"AGENT_SUBPROCESS_CORE_TEST_", b"test-hook:")
 EXECUTABLE_MODE = stat.S_IFREG | 0o755
 REGULAR_MODE = stat.S_IFREG | 0o644
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+# The deployment override of the core (see agent_subprocess._core).
+CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
 
@@ -323,24 +326,81 @@ def assets(cores: Path, python: Path, out: Path) -> None:
 
 
 def check_sdist(sdist: Path) -> None:
-    """Install the built sdist into a fresh venv with the pinned backend."""
+    """Check the built sdist's contents and that installing it gives no core."""
     with tarfile.open(sdist) as archive:
         members = [name.partition("/")[2] for name in archive.getnames()]
     unwanted = [name for name in members if name.startswith("tests/") or "/_core/" in name]
     if unwanted:
         raise ValueError(f"The sdist must not contain {unwanted[0]}.")
+    check_coreless(str(sdist.resolve()))
+
+
+def check_source() -> None:
+    """Check that the source tree and a Git install of HEAD ship no core."""
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, encoding="utf-8"
+    ).strip()
+    check_coreless(str(PYTHON))
+    with tempfile.TemporaryDirectory() as temporary:
+        clone = Path(temporary).resolve() / "clone"
+        subprocess.run(["git", "clone", "--quiet", str(ROOT), str(clone)], check=True)
+        subdirectory = PYTHON.relative_to(ROOT).as_posix()
+        check_coreless(f"git+{clone.as_uri()}@{head}#subdirectory={subdirectory}")
+
+
+def check_coreless(requirement: str) -> None:
+    """Install `requirement` into a fresh venv with the pinned backend and run `coreless`."""
     with tempfile.TemporaryDirectory() as temporary:
         venv.create(temporary, with_pip=True)
         python = Path(temporary) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         pip = [str(python), "-m", "pip", "install"]
         requirements = ROOT / "scripts/build-requirements.txt"
         subprocess.run([*pip, "--require-hashes", "-r", str(requirements)], check=True)
+        subprocess.run([*pip, "--no-index", "--no-build-isolation", requirement], check=True)
+        env = {key: value for key, value in os.environ.items() if key != CORE_PATH_VARIABLE}
+        # -I keeps the checkout and PYTHONPATH off the import path.
         subprocess.run(
-            [*pip, "--no-index", "--no-build-isolation", str(sdist.resolve())], check=True
+            [str(python), "-I", str(Path(__file__).resolve()), "coreless"],
+            cwd=temporary,
+            env=env,
+            check=True,
         )
-        probe = "import agent_subprocess; assert agent_subprocess._core_path() is None"
-        subprocess.run([str(python), "-I", "-c", probe], cwd=temporary, check=True)
-    print(f"{sdist.name} installs without a core.")
+    print(f"{requirement} installs without a core.")
+
+
+def coreless() -> None:
+    """Check that the installed package, which bundles no core, fails closed.
+
+    A run and an inventory must report `core_error`, name the release wheels
+    and start no provider.
+    """
+    from agent_subprocess import Client, Prompt, RunRequest, _core_path
+
+    if _core_path() is not None:
+        raise ValueError("The installed package bundles a core.")
+
+    async def operate(workspace: Path):
+        marker = workspace / "launched"
+        provider = (
+            sys.executable,
+            "-c",
+            f"import pathlib; pathlib.Path({str(marker)!r}).touch()",
+        )
+        client = Client(executables={"codex": provider, "claude": provider})
+        request = RunRequest("codex", workspace, Prompt.text("Synthetic."), deadline_seconds=30)
+        return await client.run(request), await client.list_providers(), marker.exists()
+
+    with tempfile.TemporaryDirectory() as temporary:
+        result, entries, launched = asyncio.run(operate(Path(temporary).resolve()))
+    errors = [result.error, *(entry.error for entry in entries)]
+    if result.status != "failed" or len(entries) != 2:
+        raise ValueError(f"Unexpected outcomes without a core: {result.status}, {len(entries)}.")
+    for error in errors:
+        if error is None or error.code != "core_error" or "platform wheel" not in error.message:
+            raise ValueError(f"Expected core_error naming the release wheels, got {error}.")
+    if launched:
+        raise ValueError("A provider started without a core.")
+    print("Without a core every operation reports core_error and starts no provider.")
 
 
 def launch() -> Path:
@@ -399,7 +459,7 @@ def smoke(harness: Path) -> None:
         commands = (
             [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
             [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-            [sys.executable, "-m", "unittest", "discover", "-s", "examples/analysis_job"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "examples/python/analysis_job"],
         )
         for command in commands:
             print("+", " ".join(command[1:]), flush=True)
@@ -449,6 +509,8 @@ def main() -> int:
     assets_parser.add_argument("--out", type=Path, required=True)
     sdist_parser = commands.add_parser("check-sdist", help="install the built sdist")
     sdist_parser.add_argument("sdist", type=Path)
+    commands.add_parser("check-source", help="install the source tree and HEAD from Git")
+    commands.add_parser("coreless", help="check an installed package without a core")
     commands.add_parser("launch", help="start the installed wheel's core")
     smoke_parser = commands.add_parser("smoke", help="test an installed wheel")
     smoke_parser.add_argument("--harness", type=Path, required=True)
@@ -465,6 +527,10 @@ def main() -> int:
             assets(args.cores, args.python, args.out)
         elif args.command == "check-sdist":
             check_sdist(args.sdist)
+        elif args.command == "check-source":
+            check_source()
+        elif args.command == "coreless":
+            coreless()
         elif args.command == "launch":
             launch()
         else:

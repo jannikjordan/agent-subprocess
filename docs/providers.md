@@ -176,8 +176,8 @@ account ID or raw status response.
 ## Process containment in the Rust core
 
 The `agent-subprocess-core` binary in `core/crates/core` implements
-protocol version 1 with the same adapters, compatibility checks and discovery as
-the Python package. No SDK uses it yet. It cleans up every provider
+protocol version 1 and holds the adapters, compatibility checks and
+discovery. The Python SDK runs every operation on it. It cleans up every provider
 process on the paths it controls: completion, cancellation, deadline,
 protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
 aborts after signalling every live provider group.
