@@ -134,6 +134,7 @@ class HostDeathTest(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         (self.root / "workspace").mkdir()
         self.handles: dict[str, ProcessHandle] = {}
+        self.released = False
 
     def start_host(self, *steps: dict) -> subprocess.Popen:
         """Run the host with a fake Codex whose tree holds both locks, then `steps`."""
@@ -165,21 +166,25 @@ class HostDeathTest(unittest.TestCase):
         self.addCleanup(self.release, host)
         return host
 
-    def release(self, host: subprocess.Popen) -> None:
-        """End what the test left, safest owner first.
+    def release(self, host: subprocess.Popen) -> bool:
+        """End what the test left, safest owner first, once; True if all ended on their own.
 
         The host is the test's own child, so killing it is safe; the core
         answers its death by stopping the provider tree and exiting. Only a
         process still running after that bound is killed, through its handle.
         """
+        if self.released:
+            return True
+        self.released = True
         host.kill()
         host.wait()
-        eventually(lambda: all(handle.exited() for handle in self.handles.values()), RELEASE_BOUND)
+        ended = eventually(lambda: all(handle.exited() for handle in self.handles.values()), RELEASE_BOUND)
         for handle in self.handles.values():
             try:
                 handle.kill()
             finally:
                 handle.close()
+        return ended
 
     def hold(self, name: str, pid: int) -> None:
         """Open a handle at once; `release` ends and closes it."""
@@ -232,8 +237,7 @@ class HostDeathTest(unittest.TestCase):
         host = self.start_host({"sleep_ms": 60_000})
         self.assertFalse(self.hold_until_ready(host, bound=3), "the fixture got ready")
         self.assertIn("core", self.handles, "the core was not published at launch")
-        self.release(host)
-        self.assertTrue(all(handle.exited() for handle in self.handles.values()), "a process outlived the cleanup")
+        self.assertTrue(self.release(host), "a process outlived the host's death")
         self.assertFalse(any(lock_held(self.root / lock) for lock in LOCKS), "a provider lock outlived the cleanup")
 
 
