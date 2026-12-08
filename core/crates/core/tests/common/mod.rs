@@ -367,6 +367,11 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
 
 impl Core {
     pub fn start(launch: Launch) -> Self {
+        // The core counts a request's budget from its hello, so the slow,
+        // once-per-process setup (building the fake CLI, compiling the
+        // schemas) must not fall between the hello and the request.
+        fake_cli();
+        message_validator();
         let mut command = Command::new(core_binary());
         command
             .envs(launch.env)

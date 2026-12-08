@@ -74,6 +74,11 @@ class PackageTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        # CI exports the debug core as an override, which the smoke refuses.
+        environment = patch.dict(package.os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        package.os.environ.pop(package.CORE_PATH_VARIABLE, None)
 
     def write(self, name: str, data: bytes) -> Path:
         path = self.root / name
