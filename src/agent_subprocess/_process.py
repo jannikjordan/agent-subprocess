@@ -52,7 +52,7 @@ async def _before_stop(
     raise Failure("timeout", "The run exceeded its deadline.")
 
 
-def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
+async def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
     if os.name == "nt":
         if protocol.job is not None:
             protocol.job.close()
@@ -61,13 +61,37 @@ def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
             with suppress(ProcessLookupError):
                 protocol.process.kill()
         return False
+    pgid = protocol.process.get_pid()
     try:
-        os.killpg(
-            protocol.process.get_pid(), signal.SIGKILL if force else signal.SIGTERM
-        )
+        os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        if await _group_gone(protocol, pgid):
+            return False
+        raise
     return True
+
+
+async def _group_gone(protocol: _ProcessProtocol, pgid: int) -> bool:
+    """Tell a macOS EPERM for an exited group from a real denial.
+
+    macOS answers EPERM instead of ESRCH while the leader is a zombie. Wait for
+    asyncio to reap the leader, then probe the group: only ESRCH proves it is
+    empty. A surviving member or any other answer keeps the denial visible.
+    """
+    if sys.platform != "darwin":
+        return False
+    done, _ = await asyncio.wait((protocol.exited,), timeout=_GRACE)
+    if not done:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
 
 
 async def _write_input(
@@ -158,7 +182,7 @@ async def _interact(
 
 async def _finish_pipes(protocol: _ProcessProtocol, pipes: asyncio.Future) -> bool:
     for force in (False, True):
-        _stop_tree(protocol, force=force)
+        await _stop_tree(protocol, force=force)
         done, _ = await asyncio.wait((pipes,), timeout=_GRACE)
         if done:
             return True
@@ -167,9 +191,9 @@ async def _finish_pipes(protocol: _ProcessProtocol, pipes: asyncio.Future) -> bo
 
 async def _cleanup(protocol: _ProcessProtocol, worker: asyncio.Task | None) -> None:
     try:
-        if _stop_tree(protocol):
+        if await _stop_tree(protocol):
             await asyncio.sleep(_GRACE)
-            _stop_tree(protocol, force=True)
+            await _stop_tree(protocol, force=True)
         await asyncio.wait((protocol.exited,), timeout=_GRACE)
     finally:
         protocol.process.close()

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Report the real outcome when a CLI exits at once after an answer overflow.
+  On macOS, stopping the exited process group raised a permission error that
+  surfaced as `permission_denied`.
+
 ## 0.3.0
 
 - Rename the Python distribution to `agent-subprocess` and the import to

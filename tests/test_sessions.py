@@ -6,9 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from _process_fixture import lock_byte
+from agent_subprocess import _process
 from agent_subprocess import Client, Prompt, RunRequest
 
 
@@ -699,6 +701,68 @@ for _ in range(10):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.error.code, "protocol_error")
         self.assertIn("answer limit", result.error.message)
+
+    async def test_answer_limit_survives_immediate_exit(self):
+        # The fake exits right after the overflow. On macOS, killpg then raises
+        # EPERM for the exited, unreaped leader and masked the real outcome.
+        binary = self.fake(
+            CLAUDE_INIT
+            + """
+line = json.dumps({'type': 'stream_event', 'event': {
+    'type': 'content_block_delta',
+    'delta': {'type': 'text_delta', 'text': 'a' * 500_000}}}) + '\\n'
+os.write(1, (line * 10).encode())
+os._exit(0)
+""",
+            provider="claude",
+        )
+        for _ in range(10):
+            result = await Client(executables={"claude": binary}).run(
+                self.request("claude")
+            )
+            self.assertEqual(result.error.code, "protocol_error")
+            self.assertIn("answer limit", result.error.message)
+
+    async def stop_tree(self, killpg, *, platform="darwin", exited=True):
+        protocol = SimpleNamespace(
+            job=None,
+            process=SimpleNamespace(get_pid=lambda: 4242),
+            exited=asyncio.get_running_loop().create_future(),
+        )
+        if exited:
+            protocol.exited.set_result(0)
+        with (
+            patch("agent_subprocess._process.os.killpg", killpg),
+            patch("agent_subprocess._process.sys.platform", platform),
+            patch("agent_subprocess._process._GRACE", 0.01),
+        ):
+            return await _process._stop_tree(protocol)
+
+    @staticmethod
+    def denied_then_gone(pgid, sig):
+        # The signal is denied; the probe (signal 0) reports ESRCH.
+        if sig:
+            raise PermissionError(errno.EPERM, "denied")
+        raise ProcessLookupError(errno.ESRCH, "gone")
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    async def test_eperm_for_exited_group_means_gone(self):
+        self.assertFalse(await self.stop_tree(self.denied_then_gone))
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    async def test_eperm_for_live_group_is_reraised(self):
+        def denied(pgid, sig):
+            raise PermissionError(errno.EPERM, "denied")
+
+        with self.assertRaises(PermissionError):
+            await self.stop_tree(denied)
+        with self.assertRaises(PermissionError):
+            await self.stop_tree(self.denied_then_gone, exited=False)
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    async def test_eperm_off_macos_is_reraised(self):
+        with self.assertRaises(PermissionError):
+            await self.stop_tree(self.denied_then_gone, platform="linux")
 
     def test_prompt_file_size_and_encoding(self):
         path = self.root / "prompt.txt"
