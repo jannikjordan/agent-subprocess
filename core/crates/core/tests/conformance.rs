@@ -1234,12 +1234,16 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
         let accounts: Vec<Value> = observations(&path)
             .unwrap()
             .into_iter()
-            .filter(|entry| entry["kind"] == "account")
+            // Invocation entries carry argv and cwd; later entries of the same
+            // probe (such as control_eof) do not.
+            .filter(|entry| entry["kind"] == "account" && entry.get("argv").is_some())
             .collect();
         assert!(!accounts.is_empty(), "{provider} had no account probe");
         let base = base.to_string_lossy();
         for entry in accounts {
-            let cwd = entry["cwd"].as_str().unwrap();
+            let cwd = entry["cwd"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{provider} probe without a cwd: {entry}"));
             assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
         }
     }
