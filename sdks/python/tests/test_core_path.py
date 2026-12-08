@@ -219,6 +219,38 @@ class TestBinaryLookupTest(unittest.TestCase):
                             self.assertEqual(lookups[name](), expected, name)
 
 
+    def test_a_staged_fake_cli_does_not_stand_in_for_the_core(self):
+        # A checkout with a staged fake and no core override still requires
+        # the core on its own: the real-core fixtures ask `real_core`, which
+        # builds the debug core instead of returning with the fake.
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory, "fake-cli").resolve()
+            staged.write_bytes(b"")
+            built = Path(directory, "core").resolve()
+            environment = {
+                key: value for key, value in os.environ.items() if key != _binaries.DEBUG_CORE_VARIABLE
+            }
+            environment[_binaries.FAKE_CLI_VARIABLE] = str(staged)
+            builds = []
+
+            def build(cargo):
+                builds.append(cargo)
+                _binaries._built["agent-subprocess-core"] = built
+                os.environ.setdefault(_binaries.DEBUG_CORE_VARIABLE, str(built))
+
+            with (
+                patch.dict(os.environ, environment, clear=True),
+                patch.dict(_binaries._built, {}, clear=True),
+                patch.object(_binaries, "EXPECT_CORE", False),
+                patch.object(_binaries.shutil, "which", return_value="cargo"),
+                patch.object(_binaries, "_build", build),
+            ):
+                self.assertEqual(_binaries.fake_cli(), staged)
+                self.assertEqual(builds, [], "the staged fake needs no build")
+                self.assertEqual(_binaries.real_core(), built)
+                self.assertEqual(os.environ[_binaries.DEBUG_CORE_VARIABLE], str(built))
+
+
 class RequestFrameTest(unittest.TestCase):
     """The request is encoded once, and its size never changes with the deadline."""
 

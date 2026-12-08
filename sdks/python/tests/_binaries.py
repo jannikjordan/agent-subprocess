@@ -52,6 +52,23 @@ def debug_core() -> Path:
     return _binary("agent-subprocess-core", DEBUG_CORE_VARIABLE)
 
 
+def real_core() -> Path:
+    """The core a real-core fixture runs, required on its own, never through a fake.
+
+    The release smoke runs the core its installed wheel bundles; everywhere
+    else this is `debug_core`, which also exports it for `Client`. A staged
+    fake CLI or fake core therefore never stands in for the core's setup.
+    """
+    if EXPECT_CORE:
+        from agent_subprocess import _core
+
+        path = _core.core_path()
+        if path is None:
+            raise RuntimeError("The release smoke's installed package bundles no core.")
+        return path
+    return debug_core()
+
+
 def needs_debug_core(test):
     """Mark a test that needs the debug core's hooks.
 

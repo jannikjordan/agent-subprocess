@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_cli
+from _binaries import fake_cli, real_core
 from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches
 from agent_subprocess import Client, Prompt, RunRequest, _core
 
@@ -66,6 +66,7 @@ class CoreOnlyLaunchTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         fake_cli()  # builds the binaries before any spy is active
+        real_core()
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

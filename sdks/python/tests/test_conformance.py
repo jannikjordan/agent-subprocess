@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _case_outcomes
-from _binaries import EXPECT_CORE, fake_cli, needs_debug_core
+from _binaries import EXPECT_CORE, fake_cli, needs_debug_core, real_core
 from _process_fixture import lock_byte
 from _repository import CASES
 from _scenarios import install_fake, install_sidecar, read_observations
@@ -222,6 +222,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.fake = fake_cli()
+        real_core()
 
     def executables(self, case):
         """Overrides for every provider not left to discovery."""

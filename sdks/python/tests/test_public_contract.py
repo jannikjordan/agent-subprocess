@@ -17,7 +17,7 @@ import unittest
 from contextlib import chdir
 from pathlib import Path
 
-from _binaries import fake_cli
+from _binaries import fake_cli, real_core
 from _scenarios import (
     ANSWER,
     READ_PROMPT,
@@ -48,6 +48,7 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
         self.workspace = self.root / "workspace.with spaces"
         self.workspace.mkdir()
         self.fake = fake_cli()
+        real_core()
 
     def client(self, *steps):
         return self.client_for(codex_scenario(*steps))

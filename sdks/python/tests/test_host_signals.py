@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 import agent_subprocess
+from _binaries import real_core
 from _process_fixture import lock_byte
 from _scenarios import READ_PROMPT, codex_scenario, install_fake
 
@@ -24,6 +25,7 @@ READY_TIMEOUT = 30
 @unittest.skipUnless(os.name == "posix", "terminal Ctrl-C is process-group based on POSIX")
 class HostSigintTest(unittest.TestCase):
     def setUp(self):
+        real_core()  # the host resolves it through the exported override
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

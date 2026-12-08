@@ -3,11 +3,14 @@
 Usage: _sigint_host.py FAKE_CLI SCENARIO WORKSPACE
 
 Prints one JSON line when the interrupt arrives: the session's settled result
-and whether the SDK left the SIGINT handler alone.
+and whether the SDK left the SIGINT handler alone. With CORE_PID_FILE set, it
+writes the core's PID there as soon as the core is launched, so a test can
+hold the core before anything else happened.
 """
 
 import asyncio
 import json
+import os
 import signal
 import sys
 
@@ -16,7 +19,27 @@ from agent_subprocess import Client, Prompt, RunRequest
 report = {}
 
 
+CORE_PID_FILE = "CORE_PID_FILE"
+
+
+def publish_core_pid(path: str) -> None:
+    """Write the PID of each process the loop launches, atomically, once it exists."""
+    loop = asyncio.get_running_loop()
+    launch = loop.subprocess_exec
+
+    async def published(*args, **kwargs):
+        transport, protocol = await launch(*args, **kwargs)
+        with open(path + ".tmp", "w") as file:
+            file.write(str(transport.get_pid()))
+        os.replace(path + ".tmp", path)
+        return transport, protocol
+
+    loop.subprocess_exec = published
+
+
 async def main(fake: str, scenario: str, workspace: str) -> None:
+    if CORE_PID_FILE in os.environ:
+        publish_core_pid(os.environ[CORE_PID_FILE])
     before = signal.getsignal(signal.SIGINT)
     client = Client(executables={"codex": (fake, scenario)})
     request = RunRequest("codex", workspace, Prompt.text("Hold."), deadline_seconds=60)
