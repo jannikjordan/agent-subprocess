@@ -6,7 +6,16 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import agent_subprocess
 from analyze import workspace_prompt
+
+
+def setUpModule() -> None:
+    """Run only where the library has a core: a platform wheel or the override."""
+    if agent_subprocess._core_path() is None:
+        raise unittest.SkipTest(
+            "No core: install a platform wheel or set AGENT_SUBPROCESS_CORE_PATH to a built core."
+        )
 
 
 class AnalysisJobTest(unittest.TestCase):

@@ -406,6 +406,7 @@ def smoke(harness: Path) -> None:
             subprocess.run(command, cwd=ROOT, env=env, check=True)
         names = deselected.read_text("utf-8").split() if deselected.exists() else []
         print(f"Deselected (needs_debug_core): {', '.join(sorted(set(names))) or 'none'}")
+        check_python_skips(names, record)
     print(f"+ conformance against {core}", flush=True)
     env["AGENT_SUBPROCESS_RELEASE_CORE"] = str(core)
     env["AGENT_SUBPROCESS_REPOSITORY"] = str(ROOT)
@@ -416,6 +417,19 @@ def smoke(harness: Path) -> None:
         env=env,
         check=True,
     )
+
+
+def check_python_skips(deselected: list[str], record: Path) -> None:
+    """The Python conformance runner left out exactly the cases the Rust harness recorded."""
+    runner = "test_conformance.ProcessConformanceTest."
+    python = {name.removeprefix(runner) for name in deselected if name.startswith(runner)}
+    rust = {"test_" + name.replace("/", "_") for name in record.read_text("utf-8").split()}
+    if python != rust:
+        raise ValueError(
+            f"the Python release skip set differs from {record}: "
+            f"only Python {sorted(python - rust)}, only Rust {sorted(rust - python)}"
+        )
+    print(f"Python and Rust release skip sets match ({len(python)}).")
 
 
 class ArgumentParser(argparse.ArgumentParser):

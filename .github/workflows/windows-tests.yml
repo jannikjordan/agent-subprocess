@@ -28,6 +28,11 @@ jobs:
       # The tests build the debug core and the fakes through _binaries.py.
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      # The SDK and example tests start the debug core, as a deployment's override would.
+      - name: Use the debug core
+        run: >-
+          cargo build --locked --quiet --manifest-path core/Cargo.toml --package agent-subprocess-core &&
+          python -c "import os, pathlib; core = pathlib.Path('core/target/debug/agent-subprocess-core' + ('.exe' if os.name == 'nt' else '')).resolve(strict=True); open(os.environ['GITHUB_ENV'], 'a').write(f'AGENT_SUBPROCESS_CORE_PATH={core}\n')"
       - run: python -m venv .venv
       - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\build-requirements.txt
       - run: .\.venv\Scripts\python.exe -m pip install .\sdks\python
