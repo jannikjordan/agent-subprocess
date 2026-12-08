@@ -28,6 +28,7 @@ import itertools
 import logging
 import math
 import os
+import select
 import stat
 import subprocess
 import threading
@@ -450,8 +451,8 @@ class _CoreProcess:
     no operation state alive. The `Popen` stays referenced until its exit
     status is recorded, so it never reports a running child when collected.
 
-    On POSIX the thread waits for the exit without reaping (`WNOWAIT`) and
-    then reaps under the lock that `kill` holds, so a kill never reaches a
+    On POSIX the thread waits for the exit without reaping (`waitid` with
+    `WNOWAIT`, or a kqueue exit watch on macOS) and then reaps under the lock that `kill` holds, so a kill never reaches a
     reused PID. On Windows the pipes are overlapped, as the proactor needs.
     """
 
@@ -511,17 +512,41 @@ class _CoreProcess:
             pass  # it ends at stdin EOF; this owner still reaps it
 
     def _run(self) -> None:
-        if os.name == "nt":
-            self._popen.wait()
-        else:
-            try:
-                os.waitid(os.P_PID, self._popen.pid, os.WEXITED | os.WNOWAIT)
-            except ChildProcessError:
-                pass  # reaped elsewhere; `wait` records that
+        self._await_exit()
         with self._lock:
             self._popen.wait()
             self._reaped = True
         self._report()
+
+    def _await_exit(self) -> None:
+        """Block until the core exited, without reaping it on POSIX.
+
+        Linux has `waitid`; macOS Python before 3.13 lacks it, so there a
+        kqueue exit watch stands in. A core that already exited cannot be
+        watched (`ESRCH`) and needs no wait.
+        """
+        if os.name == "nt":
+            self._popen.wait()
+        elif hasattr(os, "waitid"):
+            try:
+                os.waitid(os.P_PID, self._popen.pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                pass  # reaped elsewhere; `wait` records that
+        else:
+            watch = select.kevent(
+                self._popen.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            queue = select.kqueue()
+            try:
+                queue.control([watch], 0, 0)
+                queue.control(None, 1, None)
+            except ProcessLookupError:
+                pass
+            finally:
+                queue.close()
 
     def _report(self) -> None:
         with self._lock:
