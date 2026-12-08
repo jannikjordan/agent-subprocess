@@ -743,6 +743,55 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
     assert_exits_cleanly(&mut core);
 }
 
+/// Hook value that holds the orphan drain and marks its start in `harness`.
+fn settle_hold(harness: &Harness) -> (String, std::path::PathBuf) {
+    let marker = harness.path("settling");
+    (format!("3000:{}", marker.display()), marker)
+}
+
+/// The operation is over but `finished` is not sent while the core drains
+/// orphans; an invalid frame then still decides the result.
+#[test]
+fn an_invalid_frame_while_orphans_settle_fails_the_run() {
+    let harness = Harness::new("invalid-settle-run");
+    let (hold, marker) = settle_hold(&harness);
+    let mut steps = vec![json!({ "read_stdin": {} })];
+    steps.extend(answer());
+    let mut core = harness.launch(&[(hooks::SETTLE_HOLD, &hold)], None);
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Answer.", 30.0));
+    assert!(eventually(PATIENCE, || marker.exists()), "no drain");
+    let _ = core.send_raw(b"not json\n");
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "failed", "{frame}");
+    assert_eq!(frame["result"]["error"]["code"], "invalid_request");
+    assert!(frame["result"]["text"].is_null());
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn an_invalid_frame_while_orphans_settle_fails_the_inventory() {
+    let harness = Harness::new("invalid-settle-inventory");
+    let (hold, marker) = settle_hold(&harness);
+    let claude = json!({ "version": "2.1.330 (Claude Code)", "account": claude_account() });
+    let mut core = harness.launch(&[(hooks::SETTLE_HOLD, &hold)], None);
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": 30,
+        "executables": {
+            "codex": fake_override(&harness.root.path, "codex", &codex(json!([]))),
+            "claude": fake_override(&harness.root.path, "claude", &claude),
+        },
+    }));
+    assert!(eventually(PATIENCE, || marker.exists()), "no drain");
+    let _ = core.send_raw(b"not json\n");
+    let (frame, _) = finished(&core, PATIENCE);
+    for entry in frame["providers"].as_array().unwrap() {
+        assert_eq!(entry["error"]["code"], "invalid_request", "{frame}");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
 // ---- Cleanup confirmation ---------------------------------------------------
 
 /// A descendant that starts its own session leaves the provider group, so
@@ -1159,6 +1208,48 @@ fn a_failed_job_list_is_terminated_at_once_but_withholds_finished() {
     );
     assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+/// After one failed list read the job hides its live member: later reads
+/// list nothing, the accounting reports no active process and termination
+/// does nothing. Only the system-wide sweep finds the member, so `finished`
+/// must wait until termination works again and the member has ended.
+#[cfg(windows)]
+#[test]
+fn a_member_the_job_hides_after_a_failed_list_is_found_by_the_sweep() {
+    let harness = Harness::new("hidden-member");
+    let window = Duration::from_millis(3000);
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "write_pid": "leader.pid" }),
+        json!({ "spawn": { "steps": [
+            { "write_pid": "grandchild.pid" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "grandchild.started" }),
+        json!({ "wait_for_file": "watching" }),
+    ];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let hook = format!("run:{}", window.as_millis());
+    let mut core = harness.launch(&[(hooks::HIDE_MEMBERS, &hook)], None);
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 30.0));
+    assert!(eventually(PATIENCE, || harness
+        .path("grandchild.started")
+        .exists()));
+    let watch = harness.watch_tree();
+    let started = Instant::now();
+    std::fs::File::create(harness.path("watching")).unwrap();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(watch.terminated(), "the hidden member outlived finished");
+    let waited = started.elapsed();
+    assert!(
+        waited >= window,
+        "finished after {waited:?}, inside the window"
+    );
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
     assert_exits_cleanly(&mut core);
 }
 

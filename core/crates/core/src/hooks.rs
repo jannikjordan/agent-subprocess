@@ -37,6 +37,15 @@ pub const TRACK_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_TRACK_FAULT";
 /// invocation reads its job's process list on, the read fails, for that
 /// long.
 pub const LIST_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_LIST_FAULT";
+/// `<label>:<milliseconds>`: on Windows, from the first time that
+/// invocation reads its job's process list on, for that long, the first
+/// read fails, later reads list no process, the job's accounting reports no
+/// active process, and termination is reported without being requested.
+/// Only the system-wide sweep can then find a live member.
+pub const HIDE_MEMBERS: &str = "AGENT_SUBPROCESS_CORE_TEST_HIDE_MEMBERS";
+/// `<milliseconds>:<path>`: when an operation starts to settle its orphans,
+/// create the file at `path`, then hold the drain for that long.
+pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
@@ -84,11 +93,26 @@ pub fn list_fault(label: &str) -> bool {
     window_open(LIST_FAULT, label, &START)
 }
 
+/// True while the [`HIDE_MEMBERS`] window for `label` is open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hide_members(label: &str) -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    window_open(HIDE_MEMBERS, label, &START)
+}
+
 /// True while the [`TRACK_FAULT`] window for `label` is open.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn track_fault(label: &str) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     window_open(TRACK_FAULT, label, &START)
+}
+
+/// The [`SETTLE_HOLD`] duration and marker path, if the hook is set.
+pub fn settle_hold() -> Option<(std::time::Duration, std::path::PathBuf)> {
+    let value = get(SETTLE_HOLD)?.into_string().ok()?;
+    let (millis, path) = value.split_once(':')?;
+    let hold = std::time::Duration::from_millis(millis.parse().ok()?);
+    Some((hold, std::path::PathBuf::from(path)))
 }
 
 /// The spawn delay for an invocation label, if the hook names it.

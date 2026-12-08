@@ -80,14 +80,14 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
                 run_id: request.run_id.clone(),
                 provider: request.provider,
             });
-            let result = operation::run(request, writer, &stop, start).await;
+            let outcome = operation::run(request, writer, &stop, start).await;
             process::settle_orphans().await;
-            writer.finish_run(result);
+            writer.finish_run(outcome.finish(&stop));
         }
         Inbound::Inventory(request) => {
-            let providers = operation::inventory(request, &stop, start).await;
+            let entries = operation::inventory(request, &stop, start).await;
             process::settle_orphans().await;
-            writer.finish_inventory(providers);
+            writer.finish_inventory(operation::finish_inventory(entries, &stop));
         }
         Inbound::InvalidRun { run_id, provider } => {
             let failure = failure::Failure::new("invalid_request", "The request frame is invalid.");

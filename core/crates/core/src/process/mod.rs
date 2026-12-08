@@ -453,6 +453,10 @@ async fn cleanup(child: &mut Child) {
 /// child left. Like tree cleanup it retries without limit. Elsewhere it
 /// has nothing to do.
 pub async fn settle_orphans() {
+    if let Some((hold, marker)) = hooks::settle_hold() {
+        let _ = std::fs::write(marker, b"");
+        tokio::time::sleep(hold).await;
+    }
     let started = Instant::now();
     while !sys::orphans_gone() {
         let pause = if started.elapsed() < BACKOFF_AFTER {

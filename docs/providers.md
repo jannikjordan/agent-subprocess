@@ -244,9 +244,16 @@ as on POSIX, and the SDK watchdog reports `core_error`; the processes are
 already terminated. If the job's process list could not be read, a member
 may have gone unseen, so confirmation then also sweeps the system's
 process list, which keeps a process until its object is deleted, and
-retains every process there that is in the job. A process the core may
-not open at all is not a member, since members run as the core's user. It
-confirms the tree is gone only when every
+retains every process there that is in the job. The sweep counts only a
+complete snapshot. System and other users' processes routinely refuse to
+be opened, so a refused process keeps cleanup unconfirmed only when its
+chain of parents in the snapshot reaches a process the core retained as a
+member; other refused processes are skipped. A member whose parent ended
+before the core ever retained it breaks that chain, and is then missed
+only if the core may not open it either, which needs a member that changed
+its own security descriptor. An unrelated refused process whose recorded
+parent ID a member reused keeps cleanup retrying until it ends. Confirmation
+holds only when every
 handle has signaled, the job reports no active process and no process
 joined the job during the check. A process that joins and leaves the job
 between two checks, before Windows signals its handle, is not observed.

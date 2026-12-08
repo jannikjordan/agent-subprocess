@@ -16,19 +16,20 @@
 use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_BAD_FORMAT,
     ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_EXE_MARKED_INVALID, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_EXE_SIGNATURE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_INVALID_EXE_SIGNATURE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -502,8 +503,14 @@ fn retain(job: HANDLE, pid: u32, label: &str) -> Retained {
     }
 }
 
-/// The IDs of every process on the system, from a ToolHelp snapshot.
-fn system_process_ids() -> Option<Vec<u32>> {
+/// Every process on the system with its parent's ID, from a ToolHelp
+/// snapshot. `None` unless the whole snapshot was read.
+///
+/// `Process32NextW` reports the end of the list with `ERROR_NO_MORE_FILES`;
+/// any other failure leaves the list partial
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-process32nextw>).
+/// A list without the core itself is not a complete snapshot either.
+fn system_processes() -> Option<Vec<(u32, u32)>> {
     // SAFETY: a process snapshot takes no process ID.
     let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
     if snapshot.0 == INVALID_HANDLE_VALUE {
@@ -512,15 +519,49 @@ fn system_process_ids() -> Option<Vec<u32>> {
     // SAFETY: an all-zero entry is valid once its size is set.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    let mut pids = Vec::new();
+    let mut processes = Vec::new();
     // SAFETY: the snapshot is open and the entry's size is set.
-    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-    while more {
-        pids.push(entry.th32ProcessID);
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return None;
     }
-    Some(pids)
+    loop {
+        processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: as above.
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            break;
+        }
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return None;
+    }
+    let own = std::process::id();
+    processes
+        .iter()
+        .any(|&(pid, _)| pid == own)
+        .then_some(processes)
+}
+
+/// True when `pid`'s chain of parents reaches one of `roots`.
+///
+/// A snapshot entry records the ID of the process that created it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w>).
+/// The walk stops at a parent that is not in the snapshot, and at a cycle,
+/// which a reused ID can form.
+fn descends_from(pid: u32, parents: &HashMap<u32, u32>, roots: &[u32]) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = pid;
+    loop {
+        if roots.contains(&current) {
+            return true;
+        }
+        if !seen.insert(current) {
+            return false;
+        }
+        match parents.get(&current) {
+            Some(&parent) => current = parent,
+            None => return false,
+        }
+    }
 }
 
 /// The process IDs the job lists now.
@@ -680,7 +721,12 @@ impl Tree {
                 ptr::null_mut(),
             )
         };
-        (ok != 0).then_some((info.TotalProcesses, info.ActiveProcesses))
+        let active = if hooks::hide_members(self.label) {
+            0
+        } else {
+            info.ActiveProcesses
+        };
+        (ok != 0).then_some((info.TotalProcesses, active))
     }
 
     /// Open a handle to every process the job lists that has no live handle
@@ -696,6 +742,10 @@ impl Tree {
         };
         let listed = if hooks::list_fault(self.label) {
             None
+        } else if hooks::hide_members(self.label) {
+            // The first read fails, later ones show an empty job.
+            static FAILED: AtomicBool = AtomicBool::new(false);
+            FAILED.swap(true, Ordering::Relaxed).then(Vec::new)
         } else {
             process_ids(job.0)
         };
@@ -726,18 +776,37 @@ impl Tree {
     ///
     /// The system's process list keeps a process until its object is
     /// deleted, which is after its handle signals, so a member that the
-    /// job's list or count no longer shows is still found here. A process
-    /// the core may not open at all is not a member: members run as the
-    /// core's user and are opened with the same rights elsewhere. False
-    /// when the sweep could not complete.
+    /// job's list or count no longer shows is still found here.
+    ///
+    /// Opening a process is checked against its security descriptor
+    /// (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess>),
+    /// and system and other users' processes routinely refuse it, so a
+    /// refusal alone says nothing about membership. A refused process
+    /// therefore keeps the sweep unconfirmed only when it descends from the
+    /// tree: its chain of parents in the snapshot reaches a process that
+    /// was retained as a member, the leader included. Retained handles keep
+    /// those IDs from being reused. Other refused processes are skipped.
+    ///
+    /// Residual: a member whose parent ended before it was ever retained
+    /// breaks its chain; if the core may not open it either, the sweep
+    /// cannot tell it from an unrelated process and skips it. Members run
+    /// as the core's user, so that needs a member that changed its own
+    /// security descriptor. Conversely, an unrelated process the core may
+    /// not open whose recorded parent ID was since reused by a member counts
+    /// as a descendant, and keeps cleanup retrying until it ends.
+    ///
+    /// False when the snapshot is incomplete, a process could not be
+    /// checked, or a descendant was refused.
     fn sweep(&mut self) -> bool {
         let Some(job) = self.job.as_ref() else {
             return false;
         };
-        let Some(pids) = system_process_ids() else {
+        let Some(processes) = system_processes() else {
             return false;
         };
-        for pid in pids {
+        let roots: Vec<u32> = self.members.iter().map(|(pid, _)| *pid).collect();
+        let parents: HashMap<u32, u32> = processes.iter().copied().collect();
+        for &(pid, _) in &processes {
             if self
                 .members
                 .iter()
@@ -747,8 +816,9 @@ impl Tree {
             }
             match retain(job.0, pid, self.label) {
                 Retained::Member(handle) => self.members.push((pid, handle)),
-                Retained::Gone | Retained::Denied => {}
-                Retained::Unknown => return false,
+                Retained::Gone => {}
+                Retained::Denied if !descends_from(pid, &parents, &roots) => {}
+                Retained::Denied | Retained::Unknown => return false,
             }
         }
         true
@@ -788,6 +858,9 @@ impl Tree {
             return false;
         }
         self.track();
+        if hooks::hide_members(self.label) {
+            return true;
+        }
         let Some(job) = &self.job else { return false };
         // SAFETY: the job handle is open.
         unsafe { TerminateJobObject(job.0, 1) != 0 }
@@ -809,5 +882,35 @@ impl Tree {
     /// Close the job, which also ends anything still inside it.
     pub fn release(&mut self) {
         self.job = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::descends_from;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_descendant_is_found_through_live_parents_only() {
+        // 10 is the leader; 11 its child, 12 a grandchild; 20 is unrelated;
+        // 31's parent 30 is not in the snapshot; 40 and 41 form a cycle.
+        let parents: HashMap<u32, u32> = [
+            (10, 4),
+            (11, 10),
+            (12, 11),
+            (20, 4),
+            (31, 30),
+            (40, 41),
+            (41, 40),
+        ]
+        .into_iter()
+        .collect();
+        let roots = [10];
+        assert!(descends_from(12, &parents, &roots));
+        assert!(descends_from(10, &parents, &roots));
+        assert!(!descends_from(20, &parents, &roots));
+        assert!(!descends_from(31, &parents, &roots));
+        assert!(!descends_from(40, &parents, &roots));
+        assert!(descends_from(31, &parents, &[30]));
     }
 }

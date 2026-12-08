@@ -361,8 +361,46 @@ async fn execute(
     Ok(())
 }
 
-/// Run one provider session and return the `finished` result.
-pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant) -> Value {
+/// A run's outcome before the core settles its orphans.
+pub struct RunOutcome {
+    run_id: String,
+    provider: Provider,
+    error: Option<Failure>,
+    decoder: Decoder,
+}
+
+impl RunOutcome {
+    /// The `finished` result. Call it only after the last process of the
+    /// operation is gone: an invalid frame that arrives until then still
+    /// turns the result into `invalid_request` (docs/protocol.md).
+    pub fn finish(self, stop: &Stop) -> Value {
+        let error = if stop.reason() == Some(StopReason::Invalid) {
+            Some(Failure::invalid_frame())
+        } else {
+            self.error
+        };
+        let status = match error.as_ref().map(|failure| failure.code) {
+            None => "succeeded",
+            Some("timeout") => "timed_out",
+            Some("cancelled") => "cancelled",
+            Some(_) => "failed",
+        };
+        let decoder = self.decoder;
+        json!({
+            "run_id": self.run_id,
+            "provider": self.provider.name(),
+            "status": status,
+            "text": if error.is_none() { decoder.text } else { None },
+            "error": error.as_ref().map(Failure::to_json),
+            "native_session_id": decoder.native_session_id,
+            "actual_model": decoder.actual_model,
+            "usage": decoder.usage,
+        })
+    }
+}
+
+/// Run one provider session and return its outcome.
+pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant) -> RunOutcome {
     let deadline = deadline_after(request.deadline_seconds, start);
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
@@ -375,31 +413,16 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
         writer,
     };
     let outcome = execute(&request, &mut state, stop, deadline).await;
-    let mut error = outcome.err().map(Error::into_failure);
-    if stop.reason() == Some(StopReason::Invalid) {
-        error = Some(Failure::invalid_frame());
+    RunOutcome {
+        run_id: request.run_id,
+        provider: request.provider,
+        error: outcome.err().map(Error::into_failure),
+        decoder: state.decoder,
     }
-    let status = match error.as_ref().map(|failure| failure.code) {
-        None => "succeeded",
-        Some("timeout") => "timed_out",
-        Some("cancelled") => "cancelled",
-        Some(_) => "failed",
-    };
-    let decoder = state.decoder;
-    json!({
-        "run_id": request.run_id,
-        "provider": request.provider.name(),
-        "status": status,
-        "text": if error.is_none() { decoder.text } else { None },
-        "error": error.as_ref().map(Failure::to_json),
-        "native_session_id": decoder.native_session_id,
-        "actual_model": decoder.actual_model,
-        "usage": decoder.usage,
-    })
 }
 
 /// One inventory entry, built up as the probes succeed.
-struct ProviderInfo {
+pub struct ProviderInfo {
     provider: Provider,
     executable: Option<String>,
     version: Option<String>,
@@ -510,8 +533,8 @@ async fn provider_info(
     info
 }
 
-/// Probe both providers concurrently and return the `finished` entries.
-pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<Value> {
+/// Probe both providers concurrently and return their entries.
+pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
         provider_info(
@@ -529,8 +552,14 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
             deadline
         ),
     );
+    vec![codex, claude]
+}
+
+/// The `finished` inventory entries, built after the last probe process is
+/// gone, so that an invalid frame until then fails every entry.
+pub fn finish_inventory(entries: Vec<ProviderInfo>, stop: &Stop) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
-    [codex, claude]
+    entries
         .into_iter()
         .map(|mut info| {
             if invalid {
