@@ -75,7 +75,8 @@
     inventory. The probe directory goes to the first of `TMPDIR`, `TEMP`,
     `TMP`, the platform defaults and the current directory that can hold
     files, as with Python's `tempfile`. It is private to the user, also on
-    Windows, and cleanup removes only the directory the core created.
+    Windows, and cleanup removes only the directory the core created. Codex
+    probes skip a directory whose path is not valid Unicode.
   - Claude reset times with ISO week dates or fractional UTC offsets keep
     their `resets_at`.
   - Deeply nested members that the core ignores in native events and in

@@ -122,16 +122,12 @@ pub fn home_directory() -> Option<PathBuf> {
 
 fn home_from(var: Lookup) -> Option<PathBuf> {
     if cfg!(windows) {
-        // A set but empty variable counts, as in Python's `ntpath`, and an
-        // empty home is the current directory, as `Path("")` is.
-        let home = match var("USERPROFILE") {
-            Some(profile) => PathBuf::from(profile),
-            None => PathBuf::from(var("HOMEDRIVE").unwrap_or_default()).join(var("HOMEPATH")?),
-        };
-        return Some(if home.as_os_str().is_empty() {
+        // An empty home is the current directory, as `Path("")` is.
+        let home = windows_home_text(var)?;
+        return Some(if home.is_empty() {
             ".".into()
         } else {
-            home
+            home.into()
         });
     }
     let home = match var("HOME") {
@@ -144,6 +140,17 @@ fn home_from(var: Lookup) -> Option<PathBuf> {
     } else {
         home.into()
     })
+}
+
+/// The Windows home as Python's `ntpath.expanduser` writes it, before any
+/// path handling. A set but empty variable counts, as it does there.
+fn windows_home_text(var: Lookup) -> Option<OsString> {
+    if let Some(profile) = var("USERPROFILE") {
+        return Some(profile);
+    }
+    let path = var("HOMEPATH")?;
+    let drive = var("HOMEDRIVE").unwrap_or_default();
+    Some(PathBuf::from(drive).join(path).into_os_string())
 }
 
 /// The account's home directory from the user database.
@@ -201,7 +208,11 @@ fn temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .collect();
     if cfg!(windows) {
-        bases.extend(home_from(var).map(|home| home.join(r"AppData\Local\Temp")));
+        // Python expands `~\AppData\Local\Temp` as text, so an empty or
+        // drive-only home keeps the root, and no home keeps the `~`.
+        let mut local = windows_home_text(var).unwrap_or_else(|| "~".into());
+        local.push(r"\AppData\Local\Temp");
+        bases.push(local.into());
         bases.extend(set("SYSTEMROOT").map(|root| PathBuf::from(root).join("Temp")));
         bases.extend([r"c:\temp", r"c:\tmp", r"\temp", r"\tmp"].map(PathBuf::from));
     } else {
@@ -273,7 +284,6 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn create_private_directory(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -303,13 +313,30 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let wide: Vec<u16> = extended_length(path).into_iter().chain([0]).collect();
     // SAFETY: the path is NUL-terminated and the attributes stay alive.
     let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
     let error = io::Error::last_os_error();
     // SAFETY: the descriptor came from the conversion above.
     unsafe { LocalFree(descriptor) };
     if created == 0 { Err(error) } else { Ok(()) }
+}
+
+/// An absolute path in the extended-length form, so a direct Win32 call
+/// accepts it beyond 260 units, as the standard library's own calls do.
+#[cfg(windows)]
+fn extended_length(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = path.as_os_str().encode_wide();
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => r"\\?\".encode_utf16().chain(wide).collect(),
+            // `\\server\share` becomes `\\?\UNC\server\share`.
+            Prefix::UNC(..) => r"\\?\UNC".encode_utf16().chain(wide.skip(1)).collect(),
+            _ => wide.collect(),
+        },
+        _ => wide.collect(),
+    }
 }
 
 /// A directory's file-system identity, without following a final link.
@@ -360,7 +387,9 @@ impl Identity {
 
 /// A private, uniquely named directory for probes. It is bound to the
 /// directory it created: whatever replaces that path is never used or
-/// removed.
+/// removed. Like Python's `mkdtemp`, it trusts the parent: a principal that
+/// can replace entries there can still swap the directory between the
+/// identity checks.
 pub struct TemporaryDirectory {
     path: PathBuf,
     identity: Identity,
@@ -369,17 +398,21 @@ pub struct TemporaryDirectory {
 impl TemporaryDirectory {
     /// Create one in the first usable temporary base.
     pub fn new() -> io::Result<Self> {
-        Self::new_in(temp_bases())
+        Self::new_in(temp_bases(), false)
     }
 
-    /// Like Python's `tempfile`, skip bases that cannot hold files. Skip
-    /// bases that are not Unicode too: Codex settings name the directory in
-    /// text and must not point elsewhere.
-    fn new_in(bases: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
+    /// Like `new`, but skip a directory whose path is not Unicode. Codex
+    /// settings name the directory in text and must not point elsewhere.
+    pub fn new_unicode() -> io::Result<Self> {
+        Self::new_in(temp_bases(), true)
+    }
+
+    /// Like Python's `tempfile`, skip bases that cannot hold files.
+    fn new_in(bases: impl IntoIterator<Item = PathBuf>, unicode: bool) -> io::Result<Self> {
         bases
             .into_iter()
-            .filter(|base| base.to_str().is_some() && holds_files(base))
-            .find_map(|base| Self::create_in(&base, resolve).ok())
+            .filter(|base| holds_files(base))
+            .find_map(|base| Self::create_in(&base, unicode, resolve).ok())
             .ok_or_else(|| {
                 // Python's tempfile raises FileNotFoundError here too.
                 io::Error::new(io::ErrorKind::NotFound, "no usable temporary directory")
@@ -388,12 +421,13 @@ impl TemporaryDirectory {
 
     fn create_in(
         base: &Path,
+        unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
         for attempt in 0u32..100 {
             let path = base.join(unique_name("provider-cli-check", attempt));
             match create_private_directory(&path) {
-                Ok(()) => return Self::bind(path, resolve),
+                Ok(()) => return Self::bind(path, unicode, resolve),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -405,6 +439,7 @@ impl TemporaryDirectory {
     /// then resolve its path and confirm it still names that directory.
     fn bind(
         created: PathBuf,
+        unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
         let identity = match Identity::of(&created) {
@@ -420,14 +455,17 @@ impl TemporaryDirectory {
             identity,
         };
         let resolved = resolve(&directory.path)?;
-        if Identity::of(&resolved)? != directory.identity || resolved.to_str().is_none() {
+        if Identity::of(&resolved)? != directory.identity {
             return Err(io::Error::other("the probe directory changed"));
+        }
+        if unicode && resolved.to_str().is_none() {
+            return Err(io::Error::other("the probe directory is not Unicode"));
         }
         directory.path = resolved;
         Ok(directory)
     }
 
-    /// The resolved directory. Its path is valid Unicode.
+    /// The resolved directory. From `new_unicode`, its path is Unicode.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -566,6 +604,48 @@ mod tests {
         );
         assert_eq!(home(&[("HOMEPATH", "")]), Some(".".into()));
         assert_eq!(home(&[]), None);
+        // The temp candidate expands the home as text, as Python does.
+        let local = |pairs| temp_bases_from(&lookup(pairs), None)[0].clone();
+        let rooted = absolute_normalized(Path::new(r"\AppData\Local\Temp")).unwrap();
+        assert_eq!(local(&[("USERPROFILE", "")]), rooted);
+        assert_eq!(
+            local(&[("HOMEDRIVE", "D:"), ("HOMEPATH", "")]),
+            PathBuf::from(r"D:\AppData\Local\Temp")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_base_holds_private_directories() {
+        let root = scratch("long");
+        let base = (0..6).fold(root.clone(), |path, index| {
+            path.join(format!("{index}{}", "x".repeat(50)))
+        });
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(base.as_os_str().len() > 260);
+        let directory = TemporaryDirectory::new_in([base], false).unwrap();
+        assert!(directory.path().is_dir());
+        drop(directory);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_unicode_probes_skip_a_base_that_is_not_unicode() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = scratch("native");
+        let native = root.join(OsStr::from_bytes(b"caf\xe9"));
+        let text = root.join("text");
+        std::fs::create_dir(&native).unwrap();
+        std::fs::create_dir(&text).unwrap();
+        let bases = [native.clone(), text.clone()];
+        let any = TemporaryDirectory::new_in(bases.clone(), false).unwrap();
+        assert!(any.path().starts_with(&native));
+        let unicode = TemporaryDirectory::new_in(bases, true).unwrap();
+        assert!(unicode.path().starts_with(&text));
+        drop((any, unicode));
+        assert_eq!(std::fs::read_dir(&native).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -589,7 +669,7 @@ mod tests {
     fn temp_directories_fall_back_to_a_usable_base() {
         let usable = scratch("usable");
         let stale = usable.join("missing");
-        let directory = TemporaryDirectory::new_in([stale.clone(), usable.clone()]).unwrap();
+        let directory = TemporaryDirectory::new_in([stale.clone(), usable.clone()], false).unwrap();
         assert!(directory.path().starts_with(&usable) && directory.path().is_dir());
         #[cfg(unix)]
         {
@@ -603,7 +683,7 @@ mod tests {
         let path = directory.path().to_owned();
         drop(directory);
         assert!(!path.exists());
-        let error = TemporaryDirectory::new_in([stale]).err().unwrap();
+        let error = TemporaryDirectory::new_in([stale], false).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         std::fs::remove_dir_all(&usable).unwrap();
     }
@@ -622,7 +702,7 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         std::fs::create_dir(&open).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let directory = TemporaryDirectory::new_in([locked.clone(), open.clone()]).unwrap();
+        let directory = TemporaryDirectory::new_in([locked.clone(), open.clone()], false).unwrap();
         assert!(directory.path().starts_with(&open));
         drop(directory);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -632,7 +712,8 @@ mod tests {
     #[test]
     fn a_failed_resolution_removes_the_created_directory() {
         let base = scratch("unresolved");
-        let result = TemporaryDirectory::create_in(&base, |_| Err(io::Error::other("injected")));
+        let result =
+            TemporaryDirectory::create_in(&base, false, |_| Err(io::Error::other("injected")));
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
         std::fs::remove_dir_all(&base).unwrap();
@@ -643,7 +724,7 @@ mod tests {
         let base = scratch("redirected");
         let other = base.join("other");
         std::fs::create_dir(&other).unwrap();
-        let result = TemporaryDirectory::create_in(&base, |_| Ok(other.clone()));
+        let result = TemporaryDirectory::create_in(&base, false, |_| Ok(other.clone()));
         assert!(result.is_err());
         let left: Vec<PathBuf> = std::fs::read_dir(&base)
             .unwrap()
@@ -656,7 +737,7 @@ mod tests {
     #[test]
     fn a_replaced_directory_is_not_removed() {
         let base = scratch("replaced");
-        let directory = TemporaryDirectory::create_in(&base, resolve).unwrap();
+        let directory = TemporaryDirectory::create_in(&base, false, resolve).unwrap();
         let path = directory.path().to_owned();
         std::fs::rename(&path, base.join("moved")).unwrap();
         std::fs::create_dir(&path).unwrap();

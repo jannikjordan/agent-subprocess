@@ -6,6 +6,7 @@
 use jsonschema::{Registry, Validator};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -295,6 +296,8 @@ fn read_lines(
 #[derive(Default)]
 pub struct Launch {
     pub env: Vec<(String, String)>,
+    /// Variables set after `env` whose values need not be Unicode.
+    pub native_env: Vec<(OsString, OsString)>,
     /// Hold stdout reads after `hello` until the gate opens.
     pub gate: Option<Gate>,
     /// A file the core inherits as descriptor [`INHERITED_DESCRIPTOR`],
@@ -338,6 +341,7 @@ impl Core {
         let mut command = Command::new(core_binary());
         command
             .envs(launch.env)
+            .envs(launch.native_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

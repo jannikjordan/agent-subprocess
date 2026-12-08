@@ -271,6 +271,7 @@ impl Case<'_> {
     fn start_core(&self) -> Core {
         let core = Core::start(Launch {
             env: self.core_env(),
+            native_env: Vec::new(),
             gate: None,
             inherit: None,
         });
@@ -1044,6 +1045,7 @@ fn release_core_ignores_test_hooks() {
     }
     let mut core = Core::start(Launch {
         env,
+        native_env: Vec::new(),
         gate: None,
         inherit: None,
     });
@@ -1088,4 +1090,61 @@ fn release_core_ignores_test_hooks() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+}
+
+/// Native bytes survive end to end: the core discovers the fake in a PATH
+/// entry that is not Unicode, where the file system allows one, and the fake
+/// receives an allowlisted value that is not Unicode byte for byte.
+#[cfg(unix)]
+#[test]
+fn native_path_entries_and_values_reach_the_provider() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if release_core().is_some() {
+        println!("skip: {NEEDS_DEBUG_CORE}");
+        return;
+    }
+    let root = TempDir::new("native");
+    // APFS refuses names that are not UTF-8; there only the value is native.
+    let directory = [OsStr::from_bytes(b"bin-\xe9"), OsStr::new("bin")]
+        .into_iter()
+        .map(|name| root.path.join(name))
+        .find(|directory| fs::create_dir(directory).is_ok())
+        .unwrap();
+    let binary = directory.join("codex");
+    executable::copy(fake_cli(), &binary).unwrap();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "record_env": ["LC_ALL"] });
+    let sidecar = directory.join("codex.scenario.json");
+    write_scenario(&sidecar, &scenario, "observations.jsonl");
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![
+            ("PATH".into(), directory.clone().into_os_string()),
+            ("LC_ALL".into(), OsStr::from_bytes(b"caf\xe9").to_owned()),
+        ],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "executables": {},
+    }));
+    let finished = match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    let codex = &finished["providers"][0];
+    assert_eq!(
+        codex["executable"],
+        json!(binary.to_string_lossy()),
+        "{codex}"
+    );
+    let entries = observations(&directory.join("observations.jsonl")).unwrap();
+    assert!(!entries.is_empty(), "the fake was not started");
+    for entry in entries {
+        assert_eq!(entry["env"]["LC_ALL"], json!({ "hex": "636166e9" }));
+    }
 }

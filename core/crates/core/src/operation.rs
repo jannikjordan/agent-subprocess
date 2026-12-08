@@ -108,6 +108,15 @@ fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>)
     }
 }
 
+/// The private directory the probes of `provider` run in. Codex settings
+/// name it in text, so only Codex needs a Unicode path.
+fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
+    match provider {
+        Provider::Codex => platform::TemporaryDirectory::new_unicode(),
+        Provider::Claude => platform::TemporaryDirectory::new(),
+    }
+}
+
 /// Validate an executable override from the SDK: an absolute path without NUL.
 fn check_executable(executable: Option<&[String]>) -> std::result::Result<(), Failure> {
     let valid = executable.is_none_or(|argv| {
@@ -187,7 +196,7 @@ async fn execute(
     };
     let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
-        let check = platform::TemporaryDirectory::new()?;
+        let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
         let installation = find_installation(
             request.provider,
@@ -360,7 +369,7 @@ async fn probe_provider(
 ) -> Result<()> {
     let platform = check_platform()?;
     check_executable(executable)?;
-    let check = platform::TemporaryDirectory::new()?;
+    let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
     let run = match info.provider {
         Provider::Codex => codex_run_launch(

@@ -90,6 +90,7 @@ impl Harness {
         );
         let core = Core::start(Launch {
             env,
+            native_env: Vec::new(),
             gate,
             inherit: None,
         });
@@ -1144,6 +1145,7 @@ fn the_provider_does_not_inherit_unrelated_descriptors() {
     let env = confined_env(&harness.root.path, None, &[]);
     let core = Core::start(Launch {
         env,
+        native_env: Vec::new(),
         gate: None,
         inherit: Some(leaked()),
     });
@@ -1365,6 +1367,7 @@ fn discovery_does_not_skip_a_candidate_whose_job_assignment_fails() {
     env.push((hooks::FAIL_ASSIGN.to_owned(), "1".to_owned()));
     let core = Core::start(Launch {
         env,
+        native_env: Vec::new(),
         gate: None,
         inherit: None,
     });

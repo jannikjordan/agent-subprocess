@@ -355,7 +355,8 @@ parent executable, stdin, probe progress and failed assertions) to its
 observations file. `ppid` and `parent_exe` come from the operating system on
 macOS, Linux and Windows (`null` when it cannot say), so a test can prove
 which process started the fake. It records
-only the environment variables the scenario lists in `record_env`, and a
+only the environment variables the scenario lists in `record_env` (a
+value that is not Unicode as `{"hex": ...}` with its exact bytes), and a
 case may only assert variables it declared there. A failed assertion fails
 the case. The schema is
 [`fake-cli-scenario.schema.json`](../protocol/schema/fake-cli-scenario.schema.json).
