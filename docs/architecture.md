@@ -154,7 +154,7 @@ the core with its own crash exposure, which is not worth the complexity
 now. The provider guide records the residual, and a later phase can add a
 supervisor if a consuming project needs it. On Linux the core is a child
 subreaper, so a CLI descendant that starts its own session is still the
-core's to wait for; on macOS it escapes this model, as it does today.
+core's to kill and reap; on macOS it escapes this model, as it does today.
 
 **Windows.** The core creates a non-inheritable Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns it at process creation

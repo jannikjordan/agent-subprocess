@@ -747,10 +747,11 @@ fn an_invalid_frame_during_cancellation_cleanup_wins_over_cancel() {
 
 /// A descendant that starts its own session leaves the provider group, so
 /// no group signal or scan reaches it. As the child subreaper the core
-/// inherits it once its parent dies and withholds `finished` until it ends.
+/// inherits it once its parent dies, kills it and reaps it before
+/// `finished`.
 #[cfg(target_os = "linux")]
 #[test]
-fn finished_waits_for_a_descendant_that_left_the_group() {
+fn a_descendant_that_left_the_group_is_killed_before_finished() {
     let harness = Harness::new("setsid");
     let mut scenario = long_run(false);
     let steps = scenario["run"]["steps"].as_array_mut().unwrap();
@@ -760,13 +761,16 @@ fn finished_waits_for_a_descendant_that_left_the_group() {
             { "setsid": true },
             { "hold_lock": "escapee.lock" },
             { "touch": "escapee.started" },
-            { "sleep_ms": 2000 }
+            { "sleep_ms": 60000 }
         ] } }),
     );
     steps.insert(4, json!({ "wait_for_file": "escapee.started" }));
     let mut core = harness.running(&scenario, &[]);
+    let cancelled = Instant::now();
     core.send(&json!({ "type": "cancel" }));
     let (frame, _) = finished(&core, PATIENCE);
+    let waited = cancelled.elapsed();
+    assert!(waited < Duration::from_secs(5), "finished after {waited:?}");
     assert!(
         harness.released("escapee.lock"),
         "a descendant outside the group outlived finished"

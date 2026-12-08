@@ -69,6 +69,9 @@ static HELD: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 #[cfg(target_os = "linux")]
 static ADOPTS_ORPHANS: AtomicBool = AtomicBool::new(false);
 
+/// Provider trees of this core that are not released yet.
+static LIVE_TREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn held() -> std::sync::MutexGuard<'static, Vec<i32>> {
     HELD.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -161,17 +164,25 @@ fn is_own_thread_listed() -> bool {
 /// True when the core has no living child besides the leaders it holds.
 ///
 /// As a subreaper the core is the parent of every descendant that left its
-/// group or lost its parent, whatever `/proc` shows of it. Exited orphans
-/// are reaped here; a living one keeps the cleanup unconfirmed.
+/// group or lost its parent, whatever `/proc` shows of it, so each such
+/// child descends from one of this operation's provider trees and the core
+/// owns it. Exited orphans are reaped here.
+///
+/// While another tree is live, a living orphan may be its descendant, so
+/// it is left alone and the last tree to confirm handles it. The last tree
+/// kills each living orphan when `force` is set, with its process group
+/// when it leads one that is neither a held leader's nor the core's, and
+/// stays unconfirmed until none is left.
 #[cfg(target_os = "linux")]
-fn strays_gone() -> bool {
-    if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
+fn strays_gone(force: bool) -> bool {
+    if !ADOPTS_ORPHANS.load(Ordering::SeqCst) || LIVE_TREES.load(Ordering::SeqCst) > 1 {
         return true;
     }
     let held = held();
     let Ok(children) = own_children() else {
         return false;
     };
+    let mut gone = true;
     for pid in children {
         if held.contains(&pid) {
             continue;
@@ -192,19 +203,32 @@ fn strays_gone() -> bool {
             if last_error().raw_os_error() == Some(libc::ECHILD) {
                 continue;
             }
-            return false;
+            gone = false;
+            continue;
         }
         // SAFETY: waitid filled the SIGCHLD fields when it found the child.
-        if unsafe { info.si_pid() } != pid {
-            return false;
+        if unsafe { info.si_pid() } == pid {
+            let mut status = 0;
+            // SAFETY: reaps an exited orphan that no tree holds.
+            unsafe {
+                libc::waitpid(pid, &mut status, libc::WNOHANG);
+            }
+            continue;
         }
-        let mut status = 0;
-        // SAFETY: reaps an exited orphan that no tree holds.
-        unsafe {
-            libc::waitpid(pid, &mut status, libc::WNOHANG);
+        gone = false;
+        if force {
+            // SAFETY: the orphan is our unreaped child, so its PID and the
+            // group it leads cannot be reused while it is signalled.
+            unsafe {
+                let group = libc::getpgid(pid);
+                if group == pid && !held.contains(&group) && group != libc::getpgrp() {
+                    libc::killpg(group, libc::SIGKILL);
+                }
+                libc::kill(pid, libc::SIGKILL);
+            }
         }
     }
-    true
+    gone
 }
 
 /// Install a panic hook that kills every live provider group.
@@ -673,6 +697,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     }
     held.push(pid);
     drop(held);
+    LIVE_TREES.fetch_add(1, Ordering::SeqCst);
     drop((
         stdin_read,
         stdout_write,
@@ -894,7 +919,8 @@ impl Tree {
 
     /// True when the leader exited and a scan shows no other member that
     /// counts. Conclusive only right after a SIGKILL to the group.
-    fn empty(&mut self) -> bool {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn empty(&mut self, force: bool) -> bool {
         if hooks::cleanup_fault(self.label) || self.exited().is_none() {
             return false;
         }
@@ -910,7 +936,7 @@ impl Tree {
                     .all(|&(pid, live)| pid == leader || (cfg!(target_os = "linux") && !live))
         });
         #[cfg(target_os = "linux")]
-        let scanned = scanned && strays_gone();
+        let scanned = scanned && strays_gone(force);
         scanned
     }
 
@@ -1001,13 +1027,13 @@ impl Tree {
     /// Wait for the group to look empty, at most `limit`. Only shortens the
     /// grace period; it confirms nothing.
     pub async fn wait_settled(&mut self, limit: Duration) -> bool {
-        poll_until(limit, || self.empty()).await
+        poll_until(limit, || self.empty(false)).await
     }
 
     /// Kill the group and check that it is empty.
     pub async fn kill_and_confirm(&mut self) -> bool {
         self.stop(true).await;
-        self.empty()
+        self.empty(true)
     }
 
     /// Leave the panic registry. Returns false when the panic hook claimed
@@ -1032,6 +1058,7 @@ impl Tree {
             return;
         }
         let exited = self.exited().is_some();
+        LIVE_TREES.fetch_sub(1, Ordering::SeqCst);
         if !exited {
             if self.gated {
                 let _ = signal_group(self.pid, libc::SIGKILL);

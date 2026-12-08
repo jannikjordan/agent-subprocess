@@ -204,9 +204,12 @@ runs in its own process group:
   its own session, becomes the core's child, whatever `/proc` shows of
   it. Cleanup reads the core's own child list (`/proc/self/task/*/children`,
   readable under `hidepid`), reaps exited orphans and stays unconfirmed
-  while any child other than a held group leader runs. Such a descendant
-  therefore delays `finished` until it exits; it is not signalled, since
-  it may belong to another invocation of the same operation. Without the
+  while any child other than a held group leader runs. Every such child
+  descends from one of the operation's provider trees, so the core owns
+  it: the last tree to confirm its cleanup kills each living orphan, with
+  the process group it leads, and reaps it before `finished`. While
+  another tree of the operation still runs, for example the second probe
+  of an inventory, orphans are left to that final confirmation. Without the
   child lists (a kernel built without `CONFIG_PROC_CHILDREN`) cleanup
   relies on the group scan alone. On macOS a CLI that starts its own
   session still escapes cleanup.
