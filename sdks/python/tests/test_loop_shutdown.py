@@ -3,7 +3,8 @@
 fake-core is the deployment's core. When `asyncio.run` cancels the tasks it
 leaves behind, the SDK cancels the operation and stays the owner of the core
 until it exits, and a session nobody awaited still publishes its result, so
-a later loop can read it.
+a later loop can read it. A core that outlives the watchdog is killed and
+awaited (Windows), or handed to a reaper that outlives the loop (POSIX).
 """
 
 import asyncio
@@ -11,8 +12,12 @@ import gc
 import logging
 import os
 import tempfile
+import time
 import unittest
+import uuid
 import warnings
+import weakref
+from asyncio import base_subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -141,6 +146,86 @@ class LoopShutdownTest(unittest.TestCase):
         session = self.run_to_shutdown(main)
         self.assert_published(session, "cancelled")
         self.assertFalse((self.root / OBSERVATIONS).exists(), "a core was started")
+
+    def expire(self, answer: str):
+        """`asyncio.run` until the watchdog gave up a core that answered and stays alive.
+
+        Returns a weak reference to the transport, the result, the core's PID
+        and whether the exit and the closed pipes were seen when the lifecycle ended.
+        """
+        run_id = uuid.uuid4().hex
+        result = {**READY, "text": answer}
+        self.install(
+            run_id,
+            [
+                HELLO,
+                {"read_stdin": {"lines": 1}},
+                {"emit": {"type": "finished", "result": result}},
+                {"wait_for_file": "release", "timeout_ms": 30000},
+            ],
+        )
+        operation = _core.RunOperation(run_id, self.request, self.executable)
+
+        async def main():
+            transport = _core.CoreTransport(self.core, operation, lambda value: None, watchdog_seconds=1)
+            finished = await transport.result()
+            for _ in range(int(READY_BOUND / 0.01)):  # the lifecycle ends at expiry or exit
+                if transport._task.done():
+                    break
+                await asyncio.sleep(0.01)
+            confirmed = transport._exited.done() and transport._cleaned.done()
+            return weakref.ref(transport), finished.result, transport._process.get_pid(), confirmed
+
+        self.addCleanup((self.root / "release").touch)
+        return self.run_to_shutdown(main)
+
+    @unittest.skipIf(os.name == "nt", "Windows kills the core at expiry")
+    def test_shutdown_after_expiry_leaves_a_live_core_to_a_reaper_and_drops_the_operation(self):
+        transport, result, pid, confirmed = self.expire("x" * 1_000_000)
+        self.assertEqual(len(result.text), 1_000_000)
+        self.assertFalse(confirmed)
+        del result
+        gc.collect()
+        self.assertIsNone(transport(), "the core kept the transport and its result alive")
+        os.kill(pid, 0)  # never killed: the core still runs at its barrier
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            (self.root / "release").touch()
+            self.assert_reaped(pid)
+            gc.collect()
+        self.assertEqual([str(warning.message) for warning in caught], [])
+        events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
+        self.assertIn("exit", events, "the core did not end on its own")
+
+    def test_shutdown_after_a_kill_at_expiry_waits_for_the_exit_and_the_pipes(self):
+        kill = base_subprocess.BaseSubprocessTransport.kill
+
+        def slow_kill(process):
+            # The exit is reported well after the kill, as a busy host may.
+            asyncio.get_running_loop().call_later(0.3, kill, process)
+
+        with (
+            patch.object(_core, "_KILL_AT_EXPIRY", True),
+            patch.object(base_subprocess.BaseSubprocessTransport, "kill", slow_kill),
+        ):
+            transport, result, pid, confirmed = self.expire("Ready.")
+        self.assertEqual(result.status, "succeeded")
+        self.assertTrue(confirmed, "the lifecycle ended before the kill was confirmed")
+        events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
+        self.assertNotIn("exit", events, "the core was not killed")
+        if os.name != "nt":
+            self.assert_reaped(pid)
+
+    def assert_reaped(self, pid: int) -> None:
+        """The PID is gone, not a zombie: whoever owned the core reaped it."""
+        give_up = time.monotonic() + READY_BOUND
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            self.assertLess(time.monotonic(), give_up, "the core was never reaped")
+            time.sleep(0.01)
 
     def assert_published(self, session: Session, code: str) -> None:
         """A fresh loop reads the full stream and the result the closed loop published."""

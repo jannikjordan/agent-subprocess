@@ -8,9 +8,8 @@ cleanup belong to the core.
 """
 
 import asyncio
-import os
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -20,38 +19,6 @@ from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
-
-
-def _host_relative(executable: object) -> object:
-    """Resolve a relative program against the host's directory, as before the core.
-
-    `Client` accepts only absolute programs; a session built directly may
-    still name one relative to the host process, which the core, whose
-    path checks are absolute-only, could not resolve. The path is not
-    required to exist: the core reports a missing one as `cli_missing`. A
-    value that is not a path is left for the wire to reject.
-    """
-    if executable is None:
-        return None
-    items = (
-        tuple(executable)
-        if isinstance(executable, Sequence) and not isinstance(executable, str)
-        else (executable,)
-    )
-    if not items:
-        return executable
-    try:
-        program = os.fspath(items[0])  # type: ignore[call-overload]
-    except Exception:  # __fspath__ is the caller's code, so anything can fail
-        return executable
-    if not isinstance(program, str) or not program or "\0" in program:
-        return executable
-    if not Path(program).is_absolute():
-        try:
-            program = str(Path(program).resolve())
-        except (OSError, RuntimeError):
-            program = os.path.abspath(program)
-    return (program, *items[1:])
 
 
 class Session:
@@ -77,7 +44,7 @@ class Session:
         self._result: asyncio.Future[RunResult] = asyncio.get_running_loop().create_future()
         self._transport = CoreTransport(
             core,
-            RunOperation(self.run_id, request, _host_relative(executable)),
+            RunOperation(self.run_id, request, executable),
             self._on_frame,
             on_settled=self._publish,
         )

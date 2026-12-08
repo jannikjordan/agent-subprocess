@@ -160,9 +160,12 @@ class DecideTest(unittest.TestCase):
                 )
                 self.assertEqual(actual, expected)
 
-    def test_the_request_is_authorized_with_the_budget_left(self):
+    def test_the_request_carries_the_budget_left_when_hello_was_read(self):
+        # Both sides count from the handshake, so time after it is not
+        # taken off the budget a second time.
         cases = [
-            ("greeted before the deadline", GREETED, 3, 7.0),
+            ("greeted before the deadline", GREETED, 3, DEADLINE - GREETED["hello_at"][0]),
+            ("read before it was handled", {**GREETED, "hello_read": 0.5}, 3, DEADLINE - 0.5),
             ("greeted, but the deadline passed before the write", {**GREETED}, 10, None),
             ("not greeted", RUNNING, 3, None),
             ("settled", {**GREETED, "internal_at": (2, 0)}, 3, None),

@@ -2,9 +2,11 @@
 
 Settings the wire cannot carry fail as `unsupported_setting`, as the Python
 runtime reported them, and a session built directly still resolves a
-relative program against the host's directory before the core sees it.
+relative program against the host's directory when its operation is
+prepared, before the core sees it.
 """
 
+import asyncio
 import dataclasses
 import sys
 from contextlib import chdir
@@ -37,17 +39,21 @@ class ValidationParityTest(_FakeCodexTest):
         install_sidecar(self.fake, self.root / name, scenario, "codex.observations.jsonl")
         return name
 
-    async def test_a_session_resolves_a_relative_program_against_the_host_directory(self):
+    async def first_run_in(self, directory, program: str):
+        """Build a session elsewhere, then let its operation be prepared in `directory`."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        with chdir(elsewhere):
+            session = Session(self.request(), program)
+        with chdir(directory):
+            await asyncio.sleep(0)  # the session's task takes its first step here
+        return await session.wait()
+
+    async def test_a_session_resolves_a_relative_program_where_its_operation_runs(self):
         name = self.relative_launcher()
-        with chdir(self.root):
-            session = Session(self.request(), name)
-        # The program is resolved when the session is built; the run itself
-        # no longer depends on the host's directory.
-        result = await session.wait()
+        result = await self.first_run_in(self.root, name)
         self.assertEqual((result.status, result.error), ("succeeded", None))
 
     async def test_a_session_with_a_missing_relative_program_reports_cli_missing(self):
-        with chdir(self.root):
-            session = Session(self.request(), "missing-codex")
-        result = await session.wait()
+        result = await self.first_run_in(self.root, "missing-codex")
         self.assertEqual((result.status, result.error.code), ("failed", "cli_missing"))
