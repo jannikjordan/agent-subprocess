@@ -12,7 +12,7 @@
       "minLength": 1
     },
     "record_env": {
-      "description": "Environment variables to record for each invocation, null when unset. Nothing else from the environment is written.",
+      "description": "Environment variables to record for each invocation, null when unset. A value that is not Unicode is recorded as {\"hex\": ...} with its exact bytes (WTF-8 on Windows). Nothing else from the environment is written.",
       "type": "array",
       "uniqueItems": true,
       "items": {

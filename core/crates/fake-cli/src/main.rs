@@ -134,8 +134,9 @@ impl Context<'_> {
     }
 }
 
-/// Values of the variables the scenario names, null when unset. Nothing else
-/// from the environment is written to disk.
+/// Values of the variables the scenario names, null when unset. A value that
+/// is not Unicode keeps its exact bytes as `{"hex": ...}`. Nothing else from
+/// the environment is written to disk.
 fn declared_env(scenario: &Value) -> Map<String, Value> {
     scenario
         .get("record_env")
@@ -144,8 +145,13 @@ fn declared_env(scenario: &Value) -> Map<String, Value> {
         .flatten()
         .filter_map(Value::as_str)
         .map(|name| {
-            let value = std::env::var_os(name)
-                .map(|value| Value::String(value.to_string_lossy().into_owned()));
+            let value = std::env::var_os(name).map(|value| match value.into_string() {
+                Ok(text) => Value::String(text),
+                Err(native) => {
+                    let bytes = native.as_encoded_bytes().iter();
+                    json!({ "hex": bytes.map(|byte| format!("{byte:02x}")).collect::<String>() })
+                }
+            });
             (name.to_owned(), value.unwrap_or(Value::Null))
         })
         .collect()

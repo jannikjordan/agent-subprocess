@@ -47,6 +47,11 @@ pub const HIDE_MEMBERS: &str = "AGENT_SUBPROCESS_CORE_TEST_HIDE_MEMBERS";
 /// create the file at `path`, then hold the drain for that long.
 pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 
+/// `<label>:<directory>`: once the core observed that invocation's exit
+/// within the budget, create `exited` in the directory and block the thread
+/// until `resume` exists there, as if the core were descheduled across the
+/// deadline. Waits at most a minute.
+pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 
@@ -113,6 +118,25 @@ pub fn settle_hold() -> Option<(std::time::Duration, std::path::PathBuf)> {
     let (millis, path) = value.split_once(':')?;
     let hold = std::time::Duration::from_millis(millis.parse().ok()?);
     Some((hold, std::path::PathBuf::from(path)))
+}
+
+/// Hold the thread at the [`EXIT_GATE`] for `label`, if the hook names it.
+pub fn exit_gate(label: &str) {
+    let Some(value) = get(EXIT_GATE).and_then(|value| value.into_string().ok()) else {
+        return;
+    };
+    let Some(directory) = value
+        .split_once(':')
+        .filter(|(hook_label, _)| *hook_label == label)
+        .map(|(_, directory)| std::path::PathBuf::from(directory))
+    else {
+        return;
+    };
+    let _ = std::fs::write(directory.join("exited"), b"");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !directory.join("resume").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// The spawn delay for an invocation label, if the hook names it.

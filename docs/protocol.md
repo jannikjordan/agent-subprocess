@@ -119,8 +119,8 @@ events and cancellation from the first moment. The core echoes the ID in
 every event and in the result. `prompt` is text: the SDK reads prompt files
 (a regular file, at most 1 MiB plus one byte read, strict UTF-8) and the
 core never opens them. `deadline_seconds` is the remaining budget when the
-SDK writes the frame; the core counts it from before it queued `hello`
-(see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
+SDK writes the frame; the core counts it from its receipt of the complete
+request frame (see [deadlines](#deadlines-and-cancellation)). An SDK rejects a deadline that is not a finite
 number above zero with `invalid_request` before it starts the core, because
 JSON cannot carry infinity or NaN.
 
@@ -223,12 +223,25 @@ The SDK turns frames into the public session contract:
 - A request still not fully written when the deadline passes is aborted:
   the SDK closes stdin, so the core sees a truncated first frame and exits
   without `finished`, and the operation settles `timed_out` at EOF and exit.
-- The deadline bounds provider processes until they exit, not the cleanup
-  after them. A CLI that exited within the budget completes the operation
-  even when draining a stream a descendant holds, settling orphans or
-  writing `finished` ends after the deadline. Such a `finished` is within
-  the budget by these rules, so the SDK accepts it when it reads it after
-  its own deadline, up to watchdog expiry.
+- The deadline bounds provider processes and the output that decides
+  their result, not the cleanup after them. The core accepts output only
+  before the deadline, by the clock, even when it runs late, and a CLI's
+  exit counts only when the core observed it within the budget. A
+  descendant can hold the output streams open after the exit: the core
+  reads them until they end, the deadline passes, or the forced stop
+  leaves them open.
+- A CLI whose exit the core observes only after the deadline times out.
+  After an exit observed in time, a run with a terminal record decoded in
+  time keeps that result however the drain ends, even when the drain,
+  settling orphans or writing `finished` ends after the deadline. Without
+  one it times out at the deadline, or fails with `protocol_error` for a
+  stream left open. Such a
+  `finished` is within the budget by these rules, so the SDK accepts it
+  when it reads it after its own deadline, up to watchdog expiry.
+- Required probes (help and account status) fail the same way when their
+  output is incomplete. Optional metadata does not fail the operation: the
+  version is left out, and Codex usage is reported without limits when the
+  plan was read.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
@@ -374,7 +387,8 @@ parent executable, stdin, probe progress and failed assertions) to its
 observations file. `ppid` and `parent_exe` come from the operating system on
 macOS, Linux and Windows (`null` when it cannot say), so a test can prove
 which process started the fake. It records
-only the environment variables the scenario lists in `record_env`, and a
+only the environment variables the scenario lists in `record_env` (a
+value that is not Unicode as `{"hex": ...}` with its exact bytes), and a
 case may only assert variables it declared there. A failed assertion fails
 the case. The schema is
 [`fake-cli-scenario.schema.json`](../protocol/schema/fake-cli-scenario.schema.json).

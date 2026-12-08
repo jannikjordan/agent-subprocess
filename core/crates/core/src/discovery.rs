@@ -6,9 +6,10 @@
 //! conformance suite can simulate any platform layout.
 
 use crate::hooks;
-use crate::platform::{self, Platform};
+use crate::platform::{self, Environment, Platform};
 use crate::providers::Provider;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 const MAX_WINGET_PACKAGES: usize = 16;
@@ -72,7 +73,7 @@ impl Host {
     }
 }
 
-fn absolute_path(value: Option<&str>) -> Option<PathBuf> {
+fn absolute_path(value: Option<&OsStr>) -> Option<PathBuf> {
     let value = value.filter(|value| !value.is_empty())?;
     let path = PathBuf::from(value);
     path.is_absolute().then_some(path)
@@ -183,7 +184,7 @@ impl Search<'_> {
 }
 
 /// Candidate paths in search order, before resolution.
-fn candidate_paths(provider: Provider, env: &HashMap<String, String>, host: &Host) -> Vec<PathBuf> {
+fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
     let windows = host.platform == Platform::Win32;
     let target = host.npm_target();
     let mut search = Search {
@@ -193,16 +194,15 @@ fn candidate_paths(provider: Provider, env: &HashMap<String, String>, host: &Hos
         names: Search::binary_names(provider, host, target),
         out: Vec::new(),
     };
-    let get = |key: &str| env.get(key).map(String::as_str);
+    let get = |key: &str| env.get(OsStr::new(key)).map(OsString::as_os_str);
     let home = absolute_path(get(if windows { "USERPROFILE" } else { "HOME" }));
-    let separator = if cfg!(windows) { ';' } else { ':' };
     let path_dirs = unique(
         get("PATH")
-            .unwrap_or_default()
-            .split(separator)
+            .into_iter()
+            .flat_map(platform::split_list)
             .filter_map(|entry| {
                 absolute_path(Some(if windows {
-                    entry.trim_matches('"')
+                    platform::trim_quotes(entry)
                 } else {
                     entry
                 }))
@@ -332,7 +332,7 @@ fn executable(_path: &Path) -> bool {
 }
 
 /// Resolved, existing launchers in search order, without duplicates.
-pub fn candidates(provider: Provider, env: &HashMap<String, String>, host: &Host) -> Vec<PathBuf> {
+pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for path in candidate_paths(provider, env, host) {
@@ -360,7 +360,7 @@ pub fn candidates(provider: Provider, env: &HashMap<String, String>, host: &Host
 
 /// Discovery on the running host with the core's own trusted environment.
 pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
-    let env: HashMap<String, String> = platform::environment().into_iter().collect();
+    let env = platform::environment();
     let found = candidates(provider, &env, &Host::current(platform));
     match hooks::get(hooks::CONFINE) {
         Some(root) => {
@@ -377,5 +377,28 @@ pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
                 .collect()
         }
         None => found,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_entries_that_are_not_utf8_are_searched() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
+        let mut path = odd.to_os_string();
+        path.push(":/usr/bin");
+        let env: Environment = [("PATH".into(), path)].into();
+        let host = Host {
+            platform: Platform::Linux,
+            machine: "x64".to_owned(),
+            system_bin_dirs: Vec::new(),
+            mac_applications: PathBuf::from("/Applications"),
+        };
+        let found = candidate_paths(Provider::Claude, &env, &host);
+        let expected = [Path::new(odd).join("claude"), "/usr/bin/claude".into()];
+        assert_eq!(found[..2], expected);
     }
 }

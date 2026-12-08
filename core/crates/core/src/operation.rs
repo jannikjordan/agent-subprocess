@@ -5,14 +5,14 @@ use crate::compat::Installation;
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
-use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
+use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
-    recognized_error, run_launch,
+    config_path, recognized_error, run_launch,
 };
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -29,15 +29,6 @@ pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     start + budget.min(LONGEST_DEADLINE)
 }
 
-/// A frame that arrived after its budget times out before anything else is
-/// checked, so a late request never reports a settings or path error.
-fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
-    if Instant::now() >= deadline {
-        return Err(Failure::timeout());
-    }
-    Ok(())
-}
-
 fn check_platform() -> std::result::Result<Platform, Failure> {
     platform::current().ok_or_else(|| {
         Failure::new(
@@ -45,46 +36,6 @@ fn check_platform() -> std::result::Result<Platform, Failure> {
             "Provider processes require macOS, Windows or Linux.",
         )
     })
-}
-
-/// Owner-only on POSIX; on Windows the user's temp directory ACL applies.
-fn private_directory_builder() -> std::fs::DirBuilder {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-}
-
-/// A private, uniquely named directory for probes, removed on drop.
-struct TemporaryDirectory(PathBuf);
-
-impl TemporaryDirectory {
-    fn new() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
-        for attempt in 0u32..100 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.subsec_nanos());
-            let path = base.join(format!(
-                "provider-cli-check-{}-{nanos:x}-{attempt}",
-                std::process::id()
-            ));
-            let builder = private_directory_builder();
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(platform::resolve(&path)?)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(std::io::Error::other("no unique probe directory"))
-    }
-}
-
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 async fn find_installation<'a>(
@@ -155,6 +106,15 @@ fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>)
             "Install the requested official provider CLI.",
         )
         .into()),
+    }
+}
+
+/// The private directory the probes of `provider` run in. Codex settings
+/// name it in text, so only Codex needs a Unicode path.
+fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
+    match provider {
+        Provider::Codex => platform::TemporaryDirectory::new_unicode(),
+        Provider::Claude => platform::TemporaryDirectory::new(),
     }
 }
 
@@ -238,14 +198,14 @@ async fn execute(
     };
     let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
-        let check = TemporaryDirectory::new()?;
-        let account = account_launch(request.provider, &check.0);
+        let check = probe_directory(request.provider)?;
+        let account = account_launch(request.provider, check.path())?;
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
             &[&account, &run],
-            &check.0,
+            check.path(),
             stop,
             deadline,
         )
@@ -256,7 +216,7 @@ async fn execute(
         check_subscription(
             request.provider,
             &installation.argv,
-            &check.0,
+            check.path(),
             stop,
             deadline,
             false,
@@ -276,7 +236,7 @@ async fn execute(
         blank_records: false,
         label: "run",
     };
-    let (code, stderr) = run_child(
+    let exit = run_child(
         invocation,
         &mut on_record,
         stop,
@@ -285,6 +245,15 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
+    // A terminal result decoded within the budget stands, however the
+    // drain after the exit ended; without one, the output missing at the
+    // end could have decided the run.
+    if let Some(failure) = exit.incomplete()
+        && !decoder.terminal
+    {
+        return Err(failure.into());
+    }
+    let (code, stderr) = (exit.code, exit.stderr);
     if let Some(error) = &decoder.error {
         let error = if error.code == "provider_error" {
             recognized_error(&stderr).unwrap_or_else(|| error.clone())
@@ -412,19 +381,24 @@ async fn probe_provider(
     check_deadline(deadline)?;
     let platform = check_platform()?;
     check_executable(executable)?;
-    let check = TemporaryDirectory::new()?;
+    let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
     let run = match info.provider {
-        Provider::Codex => codex_run_launch(Permission::PromptOnly, None, None, &check.0),
+        Provider::Codex => codex_run_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            config_path(check.path())?,
+        ),
         Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
     };
-    let account = account_launch(info.provider, &check.0);
+    let account = account_launch(info.provider, check.path())?;
     let mut installation = find_installation(
         info.provider,
         platform,
         executable,
         &[&account, &run],
-        &check.0,
+        check.path(),
         stop,
         deadline,
     )
@@ -432,12 +406,12 @@ async fn probe_provider(
     info.executable = installation
         .argv
         .first()
-        .map(|path| path.to_string_lossy().into_owned());
+        .map(|path| platform::display_path(path));
     info.compatible = installation.compatible();
     let outcome = account_info(
         info,
         &mut installation,
-        &check.0,
+        check.path(),
         include_usage,
         stop,
         deadline,
