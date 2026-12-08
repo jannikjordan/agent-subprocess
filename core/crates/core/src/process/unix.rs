@@ -625,21 +625,37 @@ impl Stat {
 /// The members of group `pgid`, each with whether it may still run.
 #[cfg(target_os = "linux")]
 fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
-    // SAFETY: geteuid has no preconditions.
-    let own = unsafe { libc::geteuid() };
-    members_in(std::path::Path::new("/proc"), pgid, own)
+    members_in(std::path::Path::new("/proc"), pgid, group_of)
+}
+
+/// The process group of `pid`, or `None` once the process is gone. Needs
+/// no `/proc` access.
+#[cfg(target_os = "linux")]
+fn group_of(pid: i32) -> io::Result<Option<i32>> {
+    // SAFETY: getpgid only reads the process table.
+    let group = unsafe { libc::getpgid(pid) };
+    if group >= 0 {
+        Ok(Some(group))
+    } else if last_error().raw_os_error() == Some(libc::ESRCH) {
+        Ok(None)
+    } else {
+        Err(last_error())
+    }
 }
 
 /// The members of group `pgid` in the process table at `root`.
 ///
-/// A process that leaves the system during the scan is skipped. So is one
-/// whose status the core may not read and that belongs to another user:
-/// `/proc` mounted with `hidepid` hides other users' processes, and
-/// provider processes run as the core's user. Any other failure to read
-/// the table is an error.
+/// A process that leaves the system during the scan is skipped. When its
+/// status may not be read, for example under `hidepid` or for a
+/// non-dumpable process, `group` decides membership: an unrelated process
+/// is skipped whoever owns it, and a member whose state cannot be read
+/// counts as live. Any other failure to read the table is an error.
 #[cfg(target_os = "linux")]
-fn members_in(root: &std::path::Path, pgid: i32, own: u32) -> io::Result<Vec<(i32, bool)>> {
-    use std::os::unix::fs::MetadataExt;
+fn members_in(
+    root: &std::path::Path,
+    pgid: i32,
+    group: impl Fn(i32) -> io::Result<Option<i32>>,
+) -> io::Result<Vec<(i32, bool)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -654,11 +670,10 @@ fn members_in(root: &std::path::Path, pgid: i32, own: u32) -> io::Result<Vec<(i3
             Ok(stat) => stat,
             Err(error) if vanished(&error) => continue,
             Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
-                match std::fs::metadata(entry.path()) {
-                    Ok(owner) if owner.uid() != own => continue,
-                    Err(gone) if vanished(&gone) => continue,
-                    _ => return Err(error),
+                if group(pid)? == Some(pgid) {
+                    found.push((pid, true));
                 }
+                continue;
             }
             Err(error) => return Err(error),
         };
@@ -959,12 +974,14 @@ mod tests {
         assert!(!stat(b'S', 7, 1).unwrap().exited());
     }
 
-    /// A fake process table: an own member, a zombie with a live thread,
-    /// and an entry whose status cannot be read.
+    /// A fake process table: a member, a zombie member with a live thread,
+    /// and an entry whose status cannot be read. The unreadable entry
+    /// belongs to the test's own user, like a non-dumpable process of the
+    /// core's user under `hidepid`.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_scan_skips_unreadable_processes_of_other_users_only() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn a_scan_decides_unreadable_processes_by_their_group() {
+        use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             // Root reads every file, so the denied entry cannot be faked.
@@ -981,13 +998,26 @@ mod tests {
         std::fs::create_dir_all(root.join("self")).unwrap();
         let hidden = root.join("102").join("stat");
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let owner = std::fs::metadata(root.join("102")).unwrap().uid();
+        let scan = |group: Option<i32>| {
+            super::members_in(&root, 7, |pid| {
+                assert_eq!(pid, 102, "only the unreadable entry needs its group");
+                Ok(group)
+            })
+            .map(|mut found| {
+                found.sort_unstable();
+                found
+            })
+        };
 
-        let found = super::members_in(&root, 7, owner + 1).unwrap();
-        let mut found = found;
-        found.sort_unstable();
-        assert_eq!(found, [(100, true), (101, true)]);
-        assert!(super::members_in(&root, 7, owner).is_err());
+        // Outside the managed group: skipped although our own user owns it.
+        assert_eq!(scan(Some(9)).unwrap(), [(100, true), (101, true)]);
+        // Gone since the listing: skipped.
+        assert_eq!(scan(None).unwrap(), [(100, true), (101, true)]);
+        // In the managed group: counts as live, since its state is unknown.
+        assert_eq!(
+            scan(Some(7)).unwrap(),
+            [(100, true), (101, true), (102, true)]
+        );
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }

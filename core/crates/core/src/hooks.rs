@@ -28,6 +28,10 @@ pub const FAIL_ASSIGN: &str = "AGENT_SUBPROCESS_CORE_TEST_FAIL_ASSIGN";
 /// on, stop requests are not sent and every check that the tree is gone
 /// fails, for that long.
 pub const CLEANUP_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT";
+/// `<label>:<milliseconds>`: on Windows, from the first time that
+/// invocation collects its job's members on, no new member can be
+/// retained, for that long.
+pub const TRACK_FAULT: &str = "AGENT_SUBPROCESS_CORE_TEST_TRACK_FAULT";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
@@ -55,11 +59,24 @@ fn labeled_duration(name: &str, label: &str) -> Option<std::time::Duration> {
         .flatten()
 }
 
+/// True while the window a `<label>:<milliseconds>` hook sets for `label`
+/// is open. The window starts at the first check.
+fn window_open(name: &str, label: &str, start: &std::sync::OnceLock<std::time::Instant>) -> bool {
+    labeled_duration(name, label)
+        .is_some_and(|window| start.get_or_init(std::time::Instant::now).elapsed() < window)
+}
+
 /// True while the [`CLEANUP_FAULT`] window for `label` is open.
 pub fn cleanup_fault(label: &str) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    labeled_duration(CLEANUP_FAULT, label)
-        .is_some_and(|window| START.get_or_init(std::time::Instant::now).elapsed() < window)
+    window_open(CLEANUP_FAULT, label, &START)
+}
+
+/// True while the [`TRACK_FAULT`] window for `label` is open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn track_fault(label: &str) -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    window_open(TRACK_FAULT, label, &START)
 }
 
 /// The spawn delay for an invocation label, if the hook names it.

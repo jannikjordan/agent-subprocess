@@ -90,6 +90,9 @@ pub struct Tree {
     /// Every process seen in the job, by PID, with a handle that signals
     /// once it has terminated. The leader comes first.
     members: Vec<(u32, Owned)>,
+    /// PIDs seen in the job that could not be retained yet. Cleanup is not
+    /// confirmed while any is left.
+    unresolved: Vec<u32>,
     code: Option<i32>,
     /// The invocation label, for test hooks.
     label: &'static str,
@@ -441,6 +444,52 @@ fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
     }
 }
 
+/// What an attempt to retain a process seen in a job found.
+enum Retained {
+    /// A live member, with a handle that signals once it has terminated.
+    Member(Owned),
+    /// The process no longer exists: its ID is free, belongs to a process
+    /// outside the job (so the original was deleted), or it terminated.
+    Gone,
+    /// It could not be opened or checked; try again later.
+    Unknown,
+}
+
+/// Open the process `pid` and check that it is in `job`.
+fn retain(job: HANDLE, pid: u32, label: &str) -> Retained {
+    if hooks::track_fault(label) {
+        return Retained::Unknown;
+    }
+    // SAFETY: opens a new handle that `Owned` closes.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        // A process ID is freed only when the process object is deleted.
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        {
+            Retained::Gone
+        } else {
+            Retained::Unknown
+        };
+    }
+    let handle = Owned(handle);
+    let mut inside = 0;
+    // SAFETY: both handles are open.
+    if unsafe { IsProcessInJob(handle.0, job, &mut inside) } == 0 {
+        return Retained::Unknown;
+    }
+    if inside == 0 || handle.signaled() {
+        Retained::Gone
+    } else {
+        Retained::Member(handle)
+    }
+}
+
 /// The process IDs the job lists now.
 fn process_ids(job: HANDLE) -> Option<Vec<u32>> {
     let header =
@@ -543,6 +592,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
         tree: Tree {
             job: Some(job),
             members: vec![(information.dwProcessId, leader)],
+            unresolved: Vec::new(),
             code: None,
             label: spec.label,
         },
@@ -600,15 +650,22 @@ impl Tree {
     }
 
     /// Open a handle to every process the job lists that has no live handle
-    /// here yet. False when the job or a member could not be read.
+    /// here yet, and retry every PID that could not be retained before.
+    ///
+    /// False while the job cannot be read or any process seen in it is
+    /// unresolved. A PID stays unresolved until a later attempt opens it or
+    /// shows that its process no longer exists, so the uncertainty
+    /// persists across attempts.
     fn track(&mut self) -> bool {
         let Some(job) = self.job.as_ref() else {
             return false;
         };
-        let Some(listed) = process_ids(job.0) else {
-            return false;
-        };
-        for pid in listed {
+        let listed = process_ids(job.0);
+        let mut candidates: Vec<u32> = listed.iter().flatten().copied().collect();
+        candidates.append(&mut self.unresolved);
+        candidates.sort_unstable();
+        candidates.dedup();
+        for pid in candidates {
             if self
                 .members
                 .iter()
@@ -616,34 +673,13 @@ impl Tree {
             {
                 continue;
             }
-            // SAFETY: opens a new handle that `Owned` closes.
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
-                    pid,
-                )
-            };
-            if handle.is_null() {
-                // The process is gone and so is its ID.
-                if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
-                {
-                    continue;
-                }
-                return false;
-            }
-            let handle = Owned(handle);
-            let mut inside = 0;
-            // SAFETY: both handles are open.
-            if unsafe { IsProcessInJob(handle.0, job.0, &mut inside) } == 0 {
-                return false;
-            }
-            // Outside the job, the ID was reused by an unrelated process.
-            if inside != 0 && !handle.signaled() {
-                self.members.push((pid, handle));
+            match retain(job.0, pid, self.label) {
+                Retained::Member(handle) => self.members.push((pid, handle)),
+                Retained::Gone => {}
+                Retained::Unknown => self.unresolved.push(pid),
             }
         }
-        true
+        listed.is_some() && self.unresolved.is_empty()
     }
 
     /// True when every process seen in the job has terminated, the job has
@@ -666,18 +702,17 @@ impl Tree {
     /// their termination can be confirmed later. Windows has no polite
     /// stop, so `force` changes nothing.
     ///
-    /// Returns true when the members were tracked and the job was
-    /// terminated. A failed tracking still terminates the job, which is
-    /// the safer choice, but that round confirms nothing.
+    /// Returns true when the job was terminated. Until every process seen
+    /// in the job is retained, the job is not terminated: a process killed
+    /// without a handle could leave the job's list before its termination
+    /// is observable. The cleanup retries without limit, like on POSIX.
     pub async fn stop(&mut self, _force: bool) -> bool {
-        if hooks::cleanup_fault(self.label) {
+        if hooks::cleanup_fault(self.label) || !self.track() {
             return false;
         }
-        let tracked = self.track();
         let Some(job) = &self.job else { return false };
         // SAFETY: the job handle is open.
-        let terminated = unsafe { TerminateJobObject(job.0, 1) != 0 };
-        tracked && terminated
+        unsafe { TerminateJobObject(job.0, 1) != 0 }
     }
 
     /// Wait until the tree is gone, at most `limit`. A failed query is not

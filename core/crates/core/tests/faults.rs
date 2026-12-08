@@ -1020,6 +1020,36 @@ fn cancel_interrupts_a_start_up_held_at_the_exec_gate() {
 
 #[cfg(windows)]
 #[test]
+fn the_job_is_not_terminated_until_every_member_is_retained() {
+    let harness = Harness::new("track-fault");
+    let window = Duration::from_millis(3000);
+    let mut core = harness.running(
+        &long_run(true),
+        &[(hooks::TRACK_FAULT, &format!("run:{}", window.as_millis()))],
+    );
+    let watch = harness.watch_tree();
+    let cancelled = Instant::now();
+    core.send(&json!({ "type": "cancel" }));
+    // The grandchild cannot be retained yet, so nothing is terminated.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        harness.held("grandchild.lock"),
+        "the job was terminated blind"
+    );
+    let (frame, _) = finished(&core, PATIENCE);
+    let waited = cancelled.elapsed();
+    assert!(
+        waited >= window,
+        "finished after {waited:?}, inside the fault window"
+    );
+    assert!(watch.terminated(), "a provider process outlived finished");
+    assert!(harness.released("leader.lock") && harness.released("grandchild.lock"));
+    assert_eq!(frame["result"]["status"], "cancelled", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_rejected_job_assignment_fails_closed_before_any_launch() {
     let harness = Harness::new("assign-failure");
     let mut core = harness.launch(&[(hooks::FAIL_ASSIGN, "1")], None);

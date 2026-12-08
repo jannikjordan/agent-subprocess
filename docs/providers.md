@@ -184,10 +184,10 @@ runs in its own process group:
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
   `proc_listpids` on macOS). Without that it fails with `provider_error`.
-  On Linux the scan skips processes of other users whose status it may not
-  read, so `/proc` mounted with `hidepid=1` or `hidepid=2` works. Provider
-  processes run as the core's user and stay readable, except one that
-  makes itself non-dumpable on such a host, which the scan cannot see.
+  On Linux a process whose status the core may not read, for example under
+  `hidepid=1` or `hidepid=2` or a non-dumpable process, is placed with
+  `getpgid`: outside a provider group it is skipped whoever owns it, and
+  inside one it counts as still running, so cleanup keeps retrying.
 - **Confirmation:** the group leader stays unreaped until the group is
   confirmed empty, so its group ID cannot be reused while the core or its
   panic hook may still signal it. On Linux a group SIGKILL and a fork
@@ -219,8 +219,11 @@ The job's active process count can reach zero before a process has
 terminated, so cleanup does not rely on it alone. The core keeps the CLI's
 process handle and, before every termination of the job (also the one
 that frees output pipes a descendant holds after the CLI exited), opens a
-handle to every process the job lists. A termination whose tracking failed
-still happens but confirms nothing. It confirms the tree is gone only when every
+handle to every process the job lists. The job is not terminated while any
+process seen in it could not be opened: a PID stays unresolved until a
+later attempt opens it or shows that it no longer exists. If that never
+succeeds, cleanup retries without limit, as on POSIX, and the SDK watchdog
+reports `core_error`. It confirms the tree is gone only when every
 handle has signaled, the job reports no active process and no process
 joined the job during the check. A process that joins and leaves the job
 between two checks, before Windows signals its handle, is not observed.
