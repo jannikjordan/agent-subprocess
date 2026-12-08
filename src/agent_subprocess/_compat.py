@@ -62,7 +62,8 @@ class Installation:
         self.provider = provider
         self.argv = argv
         self.version: str | None = None
-        self.problem: str | None = None
+        # Incompatible until checked.
+        self.problem: str | None = "The CLI was not checked."
         self._probe = (cwd, stop, deadline)
         self._help: dict[tuple[str, ...], set[str] | None] = {}
 

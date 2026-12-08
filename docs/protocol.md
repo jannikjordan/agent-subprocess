@@ -306,7 +306,7 @@ each invocation:
 | Kind | Arguments | Behavior |
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`. |
-| `help` | `... --help` | Prints the provider's file from `protocol/conformance/help`, changed by `help`. |
+| `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
 | `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
 | `usage` | `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |

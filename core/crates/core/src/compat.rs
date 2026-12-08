@@ -111,7 +111,8 @@ impl<'a> Installation<'a> {
         Self {
             argv,
             version: None,
-            problem: None,
+            // Incompatible until checked.
+            problem: Some("The CLI was not checked.".to_owned()),
             provider,
             cwd,
             stop,
