@@ -79,6 +79,8 @@ class _Tree:
         return self.gone()
 
 
+# asyncio has no public write-pipe protocol for StreamWriter; its own
+# SubprocessStreamProtocol builds on the same FlowControlMixin base.
 class _InputProtocol(asyncio.streams.FlowControlMixin, asyncio.Protocol):
     """Flow control for the stdin pipe, so ``StreamWriter.drain`` can wait."""
 

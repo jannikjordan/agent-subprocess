@@ -53,7 +53,9 @@ workspace and the requested permission profile independently of prompt text.
   cannot be ended therefore keeps the run from finishing for as long as it
   lives. A host where the library cannot list its own process group (on
   Linux, a `/proc` from another PID namespace) gets `provider_error` before
-  any CLI starts. An exit status above 255 counts by its low byte, as
+  any CLI starts. Process ownership is supported on Linux, macOS and Windows
+  only; other POSIX systems fail with `provider_error` the same way. An exit
+  status above 255 counts by its low byte, as
   `waitpid` reports it.
 
 ## Provider inventory

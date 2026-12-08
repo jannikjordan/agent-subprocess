@@ -40,7 +40,9 @@
   a forced stop until the group is confirmed gone, so a refused signal no
   longer replaces the run's outcome with `permission_denied`. A host whose
   process table the package cannot read (on Linux, a `/proc` from another
-  PID namespace) fails with `provider_error` before any CLI starts.
+  PID namespace) fails with `provider_error` before any CLI starts. Process
+  ownership is supported on Linux, macOS and Windows only; other POSIX
+  systems fail the same way.
 - Count an exit status above 255 by its low byte on macOS in the Python
   package and the core, as `waitpid` and Linux report it.
 
