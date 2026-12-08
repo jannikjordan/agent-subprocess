@@ -95,11 +95,11 @@ belong to the consuming orchestrator.
    checks recorded separately. Move the Python package onto the core without
    changing its public API, then add the C# and Node.js SDKs. The
    [architecture plan](docs/architecture.md) records the design and order.
-3. **Assistant and workflow features.** Add explicit resume, live Codex
-   text deltas (Claude Code already streams them), final JSON Schema output and opt-in live task
-   reports, once in the core and exposed in every SDK. Prove the same
-   packages can drive an app's streamed assistant and a background worker.
-   Keep the web transport and rendering in the app.
+3. **Assistant and workflow features.** Add explicit resume, live Codex text
+   deltas (Claude Code already streams them), final JSON Schema output and
+   opt-in live task reports, once in the core and exposed in every SDK.
+   Prove the same packages can drive an app's streamed assistant and a
+   background worker. Keep the web transport and rendering in the app.
 4. **Tool integrations.** Document how a consuming project can enable
    bounded tools and pass visible tool status or validated results through
    the session. Establish the permission boundary before adding examples
