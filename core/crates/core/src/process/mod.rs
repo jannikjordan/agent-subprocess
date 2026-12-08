@@ -260,18 +260,16 @@ pub async fn run_child(
             started();
         }
         let (interactive, blank_records) = (invocation.interactive, invocation.blank_records);
-        before_stop(
-            interact(
-                &mut child,
-                invocation.input,
-                on_record,
-                interactive,
-                blank_records,
-            ),
+        interact(
+            &mut child,
+            invocation.input,
+            on_record,
+            interactive,
+            blank_records,
             stop,
             deadline,
         )
-        .await?
+        .await
     }
     .await;
     cleanup(&mut child).await;
@@ -283,12 +281,20 @@ enum Input {
     Close,
 }
 
+/// Exchange records with the CLI until it exits and its streams end.
+///
+/// The deadline bounds the CLI, not the bookkeeping after it: once the CLI
+/// exited within its budget, draining a stream a descendant still holds
+/// cannot turn the completed invocation into a timeout. A stop request
+/// interrupts every phase.
 async fn interact(
     child: &mut Child,
     input: Vec<u8>,
     on_record: &mut RecordHandler<'_>,
     interactive: bool,
     blank_records: bool,
+    stop: &Stop,
+    deadline: Instant,
 ) -> Result<(i32, String)> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -313,6 +319,8 @@ async fn interact(
         biased;
         result = &mut pipes => Some(result),
         _ = child.tree.wait() => None,
+        () = stop.wait() => return Err(Failure::cancelled().into()),
+        () = sleep_until(deadline) => return Err(Failure::timeout().into()),
     };
     let (_, (), stderr) = match finished {
         Some(result) => result?,
@@ -321,7 +329,12 @@ async fn interact(
             let mut drained = None;
             for force in [false, true] {
                 child.tree.stop(force).await;
-                if let Ok(result) = timeout(GRACE, &mut pipes).await {
+                let drain = tokio::select! {
+                    biased;
+                    result = timeout(GRACE, &mut pipes) => result,
+                    () = stop.wait() => return Err(Failure::cancelled().into()),
+                };
+                if let Ok(result) = drain {
                     drained = Some(result);
                     break;
                 }
@@ -337,7 +350,10 @@ async fn interact(
             }
         }
     };
-    Ok((child.tree.wait().await, stderr))
+    // Streams that ended before the exit leave the CLI running, still under
+    // the deadline; after the exit this returns at once.
+    let code = before_stop(child.tree.wait(), stop, deadline).await?;
+    Ok((code, stderr))
 }
 
 async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) {

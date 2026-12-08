@@ -42,9 +42,10 @@ pub fn main_entry() -> ! {
         Err(_) => std::process::exit(STARTUP_EXIT),
     };
     let identity = Arc::new(Mutex::new(None));
-    // The budget counts from before `hello` is queued. The SDK stamps the
-    // remaining budget only after it read `hello`, so the core's deadline
-    // never falls after the caller's, however long the frame takes to arrive.
+    // Both sides count the budget from the handshake: the core from before
+    // `hello` is queued, the SDK from when it read `hello`, so the budget it
+    // sends never ends after the caller's deadline and time the SDK spends
+    // before the write is counted once (docs/protocol.md "Deadlines").
     let start = Instant::now();
     let Ok((writer, output)) = Writer::start(Arc::clone(&identity)) else {
         std::process::exit(STARTUP_EXIT);

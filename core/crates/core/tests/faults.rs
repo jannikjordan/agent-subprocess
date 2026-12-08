@@ -671,8 +671,8 @@ fn unattributable_first_frames_exit_with_status_2() {
 fn the_budget_counts_from_hello_so_a_late_frame_times_out_without_launch() {
     let harness = Harness::new("late-frame");
     let mut core = harness.launch(&[], None);
-    // The SDK stamps the budget after reading `hello`; a frame that arrives
-    // later than that budget allows was already out of time at the SDK.
+    // The SDK sends the budget left when it read `hello`; a frame that
+    // arrives later than that budget allows was already out of time there.
     std::thread::sleep(Duration::from_millis(600));
     core.send(&harness.run_frame(&codex(json!([])), "Hi", 0.3));
     let (finished, events) = finished(&core, PATIENCE);
@@ -681,6 +681,96 @@ fn the_budget_counts_from_hello_so_a_late_frame_times_out_without_launch() {
     assert_eq!(finished["result"]["error"]["code"], "timeout");
     assert_exits_cleanly(&mut core);
     assert_no_launch(&harness);
+}
+
+#[test]
+fn a_late_run_frame_times_out_before_its_settings_are_checked() {
+    let harness = Harness::new("late-settings");
+    let mut core = harness.launch(&[], None);
+    std::thread::sleep(Duration::from_millis(400));
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 0.1);
+    frame["permissions"] = json!("full_access");
+    frame["cwd"] = json!(harness.path("missing").to_string_lossy());
+    core.send(&frame);
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["error"]["code"], "timeout", "{finished}");
+    assert_exits_cleanly(&mut core);
+    assert_no_launch(&harness);
+}
+
+#[test]
+fn a_late_inventory_frame_times_out_before_its_overrides_are_checked() {
+    let harness = Harness::new("late-inventory");
+    let mut core = harness.launch(&[], None);
+    std::thread::sleep(Duration::from_millis(400));
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": 0.1,
+        "executables": { "codex": ["relative-codex"], "claude": ["relative-claude"] },
+    }));
+    let (finished, _) = finished(&core, PATIENCE);
+    let providers = finished["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2, "{finished}");
+    for entry in providers {
+        assert_eq!(entry["error"]["code"], "timeout", "{finished}");
+    }
+    assert_exits_cleanly(&mut core);
+}
+
+#[test]
+fn work_that_fits_the_budget_after_a_slow_request_succeeds() {
+    // The SDK took its time between `hello` and the request; the budget it
+    // sent is what was left at `hello`, so the run still fits.
+    let harness = Harness::new("slow-request");
+    let mut core = harness.launch(&[], None);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut steps = vec![json!({ "read_stdin": {} })];
+    steps.extend(answer());
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 20.0));
+    let (finished, _) = finished(&core, PATIENCE);
+    assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+    assert_exits_cleanly(&mut core);
+}
+
+/// A CLI that exits within its budget succeeds, even though a descendant
+/// holding its stdout delays the drain, and so `finished`, past the deadline.
+#[cfg(unix)]
+#[test]
+fn a_cli_that_exits_within_its_budget_succeeds_when_cleanup_crosses_the_deadline() {
+    let harness = Harness::new("drain-past-deadline");
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "grandchild.started" }),
+        json!({ "wait_for_file": "go", "timeout_ms": 20000 }),
+    ];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let budget = Duration::from_secs(3);
+    let mut core = harness.launch(&[], None);
+    // The core's clock started just before `hello`, which was read here.
+    let launched = Instant::now();
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", budget.as_secs_f64()));
+    assert!(eventually(PATIENCE, || harness
+        .path("grandchild.started")
+        .exists()));
+    // The CLI exits about 120 ms before the deadline; the grandchild ignores
+    // SIGTERM, so the drain waits one 250 ms grace before it kills it.
+    let go = launched + budget - Duration::from_millis(120);
+    std::thread::sleep(go.saturating_duration_since(Instant::now()));
+    std::fs::File::create(harness.path("go")).unwrap();
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(
+        launched.elapsed() > budget,
+        "cleanup ended before the deadline"
+    );
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
 }
 
 #[test]
