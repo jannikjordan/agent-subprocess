@@ -1,0 +1,171 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Any well-formed CLI version runs when its help declares the required options.",
+  "operation": "run",
+  "setup": {
+    "host_env": {
+      "FAKE_APP_PRIVATE_VAR": "synthetic"
+    }
+  },
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "A Unicode ✓ prompt"
+    },
+    "model": "test-model",
+    "effort": "low"
+  },
+  "fake": {
+    "codex": {
+      "record_env": [
+        "FAKE_APP_PRIVATE_VAR",
+        "DO_NOT_TRACK",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
+      ],
+      "version": "codex-cli 99.0.0-alpha.1",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        },
+        "expect_argv": {
+          "prefix": [
+            "app-server",
+            "--listen",
+            "stdio://"
+          ],
+          "contains": [
+            "features.shell_tool=false",
+            "approval_policy='never'"
+          ],
+          "absent_substring": [
+            "forced_login_method"
+          ]
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "prefix": [
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--strict-config",
+            "--skip-git-repo-check"
+          ],
+          "suffix": [
+            "--model",
+            "test-model",
+            "-"
+          ],
+          "contains": [
+            "model_reasoning_effort=\"low\"",
+            "features.shell_tool=false",
+            "project_doc_max_bytes=0",
+            "approval_policy='never'",
+            "features.hooks=false",
+            "--strict-config"
+          ],
+          "options": {
+            "--sandbox": "read-only",
+            "--color": "never"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "A Unicode ✓ prompt"
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_snapshot",
+        "finished"
+      ],
+      "texts": [
+        "Ready."
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "test-thread",
+      "actual_model": null,
+      "usage": {
+        "input_tokens": 2
+      }
+    },
+    "redacted": [
+      "hidden"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version",
+          "help",
+          "help",
+          "account",
+          "run"
+        ],
+        "env": {
+          "FAKE_APP_PRIVATE_VAR": null,
+          "DO_NOT_TRACK": "1",
+          "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+          "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED": "1"
+        },
+        "run_cwd": "workspace",
+        "run_stdin": "A Unicode ✓ prompt"
+      }
+    }
+  }
+}

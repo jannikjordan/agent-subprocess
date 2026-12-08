@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 
 ANSWER = "18 tickets closed. Wednesday had the highest count with 9."
 SESSION = "00000000-0000-4000-8000-000000000001"
@@ -92,6 +93,10 @@ def main() -> int:
         return 2
     if "--version" in sys.argv:
         print("codex-cli 0.171.0" if provider == "codex" else "2.1.330 (Claude Code)")
+        return 0
+    if sys.argv[-1] == "--help":
+        help_dir = Path(__file__).resolve().parents[2] / "protocol/conformance/help"
+        print((help_dir / f"{provider}.txt").read_text(encoding="utf-8"), end="")
         return 0
     if account_status(provider):
         return 0

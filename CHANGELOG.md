@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- Accept any installed Codex and Claude Code version. Exact version checks are
+  replaced by a check that each CLI's help declares the options the operation
+  passes. A CLI without them reports `unsupported_setting` with their names.
+  See `docs/providers.md` for what this check does not detect.
+- Run `codex exec` with `--strict-config`.
+- Deny the temporary directories in the Codex `workspace_read` profile, except
+  for a workspace inside them.
+- Remove `cli_versions` from the protocol's `hello` message. This is a change
+  before the first release of protocol version 1.
+
 ### Added
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
@@ -23,7 +35,8 @@
 
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
-  surfaced as `permission_denied`.
+  surfaced as `permission_denied`. The Python package now also waits for the
+  group to empty, which could take a moment after the CLI exited.
 
 ## 0.3.0
 

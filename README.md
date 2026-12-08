@@ -17,7 +17,7 @@ runs, or wait for the final result. The first two providers are
 
 - Find supported CLIs installed through Homebrew, WinGet, npm, native installers
   and known macOS desktop bundles.
-- Check CLI versions, subscription sign-in and available usage windows before
+- Check CLI compatibility, subscription sign-in and available usage windows before
   running a prompt.
 - Set the provider, model, effort, workspace and permission profile per run.
   Stop a run yourself or give it a deadline.
@@ -25,8 +25,8 @@ runs, or wait for the final result. The first two providers are
   one final result with a stable error code on failure.
 
 ✅ Python 3.11+ on macOS, Linux and Windows with zero runtime dependencies.
-Check the [provider compatibility table](docs/providers.md) for CLI versions
-and platform-specific permissions.
+Check the [provider guide](docs/providers.md) for compatibility checks and
+platform-specific permissions.
 
 ## How a run works
 
@@ -69,7 +69,7 @@ python -m pip install .
 See [versions and releases](docs/versioning.md#pin-a-version) to pin a
 release in another project.
 
-Install a [supported CLI version](docs/providers.md) and sign in through the
+Install the official [provider CLI](docs/providers.md) and sign in through the
 CLI. Save the script below as `hello_agent.py` and run
 `python hello_agent.py` from a trusted directory.
 

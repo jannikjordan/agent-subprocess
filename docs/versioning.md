@@ -13,9 +13,10 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 For changes awaiting a release, replace the tag with a full commit SHA
 you have reviewed.
 
-The package version in `pyproject.toml` tracks the Python API. CLI
-compatibility is a separate pin in the [provider guide](providers.md).
-Check both when upgrading.
+The package version in `pyproject.toml` tracks the Python API. Provider CLI
+versions are not pinned. The library checks the options it needs against the
+installed CLI, and the [provider guide](providers.md#compatibility-checks)
+records what was tested.
 
 ## Report bugs and request changes
 

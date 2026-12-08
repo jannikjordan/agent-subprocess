@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 /// Exit code for a failed scenario assertion. Observations name the cause.
 const ASSERTION_EXIT: i32 = 99;
+const CODEX_HELP: &str = include_str!("../../../../protocol/conformance/help/codex.txt");
+const CLAUDE_HELP: &str = include_str!("../../../../protocol/conformance/help/claude.txt");
 /// Exit code when the scenario has no answer for this invocation.
 const UNCONFIGURED_EXIT: i32 = 3;
 const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
@@ -95,6 +97,7 @@ fn main() {
     };
     let outcome = match kind {
         "version" => version(&scenario),
+        "help" => Ok(help(&scenario, cli_args)),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -209,6 +212,8 @@ fn classify(args: &[String]) -> &'static str {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args == ["--version"] {
         "version"
+    } else if args.last() == Some(&"--help") {
+        "help"
     } else if args.first() == Some(&"app-server") || args.ends_with(&["auth", "status", "--json"]) {
         "account"
     } else if args
@@ -242,6 +247,42 @@ fn version(scenario: &Value) -> Outcome {
             Ok(UNCONFIGURED_EXIT)
         }
     }
+}
+
+/// Print the provider's synthetic help, as the scenario's `help` section changes it.
+fn help(scenario: &Value, args: &[String]) -> i32 {
+    let spec = section(scenario, "help");
+    let field = |name: &str| spec.and_then(|spec| spec.get(name));
+    let codex = matches!(
+        args.first().map(String::as_str),
+        Some("exec" | "app-server")
+    );
+    let default = if codex { CODEX_HELP } else { CLAUDE_HELP };
+    let omitted: Vec<&str> = field("omit")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let declares = |line: &str, option: &str| {
+        // Only declaration lines are removed; descriptions stay as decoys.
+        !line.starts_with("          ")
+            && !line.contains("description")
+            && line.split([' ', ',']).any(|word| word == option)
+    };
+    let text = match field("raw").and_then(Value::as_str) {
+        Some(raw) => raw.to_owned(),
+        None => default
+            .lines()
+            .filter(|line| !omitted.iter().any(|option| declares(line, option)))
+            .map(|line| format!("{line}\n"))
+            .collect(),
+    };
+    write_bytes(&mut io::stdout(), text.as_bytes(), None);
+    field("exit_code")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+        .unwrap_or(0)
 }
 
 fn section<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {

@@ -139,6 +139,8 @@
       "codex": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account"
         ],
         "usage_requested": true,
@@ -147,6 +149,8 @@
       "claude": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account",
           "usage"
         ],

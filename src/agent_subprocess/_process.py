@@ -74,24 +74,30 @@ async def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool
 
 
 async def _group_gone(protocol: _ProcessProtocol, pgid: int) -> bool:
-    """Tell a macOS EPERM for an exited group from a real denial.
+    """Tell a macOS EPERM for an exiting group from a real denial.
 
-    macOS answers EPERM instead of ESRCH while the leader is a zombie. Wait for
-    asyncio to reap the leader, then probe the group: only ESRCH proves it is
-    empty. A surviving member or any other answer keeps the denial visible.
+    macOS answers EPERM instead of ESRCH while the group is still emptying. Wait
+    for asyncio to reap the leader, then probe until the group is gone: only
+    ESRCH proves it is empty. A group that outlasts the grace period keeps the
+    denial visible.
     """
     if sys.platform != "darwin":
         return False
     done, _ = await asyncio.wait((protocol.exited,), timeout=_GRACE)
     if not done:
         return False
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    return False
+    loop = asyncio.get_running_loop()
+    give_up = loop.time() + _GRACE
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        if loop.time() >= give_up:
+            return False
+        await asyncio.sleep(0.01)
 
 
 async def _write_input(
@@ -111,6 +117,7 @@ async def _read_stdout(
     stream: asyncio.StreamReader,
     on_record: Callable[[bytes], bytes | None],
     replies: asyncio.StreamWriter | None,
+    blank_records: bool,
 ) -> None:
     while True:
         try:
@@ -123,7 +130,7 @@ async def _read_stdout(
             return
         if len(record) > _MAX_RECORD:
             raise Failure("protocol_error", "The CLI sent a record larger than 1 MiB.")
-        if record.strip():
+        if blank_records or record.strip():
             response = on_record(record)
             if replies is not None and response is not None:
                 if response:
@@ -144,6 +151,7 @@ async def _interact(
     prompt: bytes,
     on_record: Callable[[bytes], bytes | None],
     interactive: bool,
+    blank_records: bool,
 ) -> tuple[int, str]:
     assert (
         protocol.stdin is not None
@@ -156,7 +164,10 @@ async def _interact(
         ),
         asyncio.create_task(
             _read_stdout(
-                protocol.stdout, on_record, protocol.stdin if interactive else None
+                protocol.stdout,
+                on_record,
+                protocol.stdin if interactive else None,
+                blank_records,
             )
         ),
         asyncio.create_task(_read_stderr(protocol.stderr)),
@@ -213,6 +224,7 @@ async def run_child(
     on_started: Callable[[], None] | None = None,
     *,
     interactive: bool = False,
+    blank_records: bool = False,
 ) -> tuple[int, str]:
     """Run a managed process. Interactive callbacks return bytes to send or empty bytes for EOF."""
     if stop.done():
@@ -264,7 +276,7 @@ async def run_child(
         if on_started is not None:
             on_started()
         worker = asyncio.create_task(
-            _interact(protocol, prompt, on_record, interactive)
+            _interact(protocol, prompt, on_record, interactive, blank_records)
         )
         return await _before_stop(worker, stop, deadline)
     finally:

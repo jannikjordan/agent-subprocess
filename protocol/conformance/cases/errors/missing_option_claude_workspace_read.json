@@ -1,27 +1,26 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An outdated CLI version is refused for workspace_read before any prompt.",
+  "description": "A Claude CLI without an option the profile needs stops before any account probe or prompt, even when descriptions name it.",
   "tags": [
     "macos_only"
   ],
   "operation": "run",
   "request": {
-    "provider": "codex",
+    "provider": "claude",
     "prompt": {
       "text": "Follow the synthetic instructions."
     },
     "permissions": "workspace_read"
   },
   "fake": {
-    "codex": {
-      "version": "codex-cli 0.170.0",
+    "claude": {
+      "version": "2.1.329 (Claude Code)",
       "account": {
         "result": {
-          "account": {
-            "type": "chatgpt",
-            "planType": "prolite"
-          },
-          "requiresOpenaiAuth": true
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
         }
       },
       "run": {
@@ -29,6 +28,11 @@
           {
             "touch": "inference-started"
           }
+        ]
+      },
+      "help": {
+        "omit": [
+          "--allowedTools"
         ]
       }
     }
@@ -42,14 +46,17 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "unsupported_setting"
+        "code": "unsupported_setting",
+        "message_contains": "The CLI lacks required options: --allowedTools."
       },
       "text": null
     },
     "observed": {
-      "codex": {
+      "claude": {
         "invocations": [
-          "version"
+          "version",
+          "help",
+          "help"
         ]
       }
     }

@@ -24,6 +24,28 @@
       "description": "Printed as one line for --version. Absent means the probe exits with code 3 and no output.",
       "type": "string"
     },
+    "help": {
+      "description": "Changes the answer to --help probes. Absent prints the provider's synthetic help from protocol/conformance/help.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "omit": {
+          "description": "Option names whose declaration lines are left out.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^-"
+          }
+        },
+        "raw": {
+          "description": "Literal stdout instead of the synthetic help.",
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        }
+      }
+    },
     "account": {
       "description": "Answer to the Codex App Server account/read request, or to claude auth status --json.",
       "type": "object",

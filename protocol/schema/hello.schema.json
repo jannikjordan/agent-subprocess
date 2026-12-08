@@ -7,8 +7,7 @@
   "required": [
     "type",
     "protocol",
-    "core_version",
-    "cli_versions"
+    "core_version"
   ],
   "properties": {
     "type": {
@@ -21,24 +20,6 @@
     "core_version": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$"
-    },
-    "cli_versions": {
-      "description": "The exact provider CLI version output the core supports.",
-      "type": "object",
-      "required": [
-        "codex",
-        "claude"
-      ],
-      "properties": {
-        "codex": {
-          "type": "string",
-          "minLength": 1
-        },
-        "claude": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
     }
   }
 }

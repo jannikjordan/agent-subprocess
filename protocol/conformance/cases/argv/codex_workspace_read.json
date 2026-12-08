@@ -30,14 +30,16 @@
             "features.shell_tool=true",
             "default_permissions='provider-proxy'",
             "permissions.provider-proxy.network.enabled=false",
-            "shell_environment_policy.inherit='none'"
+            "shell_environment_policy.inherit='none'",
+            "--strict-config"
           ],
           "absent": [
             "--sandbox",
             "features.shell_tool=false"
           ],
           "contains_substring": [
-            "':workspace_roots'={'.'='read'}"
+            "':workspace_roots'={'.'='read'}",
+            "':slash_tmp'='deny', ':tmpdir'='deny'"
           ],
           "suffix": [
             "-"
@@ -101,6 +103,8 @@
       "codex": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account",
           "run"
         ]

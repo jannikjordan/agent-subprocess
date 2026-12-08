@@ -18,6 +18,11 @@
           },
           "requiresOpenaiAuth": true
         }
+      },
+      "help": {
+        "omit": [
+          "--ephemeral"
+        ]
       }
     }
   },
@@ -53,7 +58,9 @@
     "observed": {
       "codex": {
         "invocations": [
-          "version"
+          "version",
+          "help",
+          "help"
         ]
       }
     }

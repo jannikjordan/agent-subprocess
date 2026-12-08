@@ -68,8 +68,7 @@ rows guard against SDK defects and protect the provider processes.
   number, and each SDK pins the exact core version it bundles. A new error
   code or activity name is therefore a minor contract change: it is listed
   in the changelog, and an SDK only ever meets the values of its pinned core.
-- `hello.core_version` is the core's release version. `hello.cli_versions`
-  is the exact `--version` output the core accepts for each provider CLI.
+- `hello.core_version` is the core's release version.
 
 ## Handshake
 
@@ -88,7 +87,7 @@ assert that no fake CLI was launched.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `cli_versions` |
+| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version` |
 | SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
@@ -117,7 +116,7 @@ supported on this host. Each failure is a `finished` result, never a
 protocol error.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0","cli_versions":{"codex":"codex-cli 0.171.0","claude":"2.1.330 (Claude Code)"}}
+{"type":"hello","protocol":1,"core_version":"0.4.0"}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -251,7 +250,7 @@ core writes a frame.
 | --- | --- |
 | `cli_missing` | No usable provider CLI was found or the override does not exist. |
 | `invalid_request` | A request value is invalid: deadline, working directory, prompt, model or effort. |
-| `unsupported_setting` | Unsupported CLI version, permission profile, host or setting rejected by the CLI. |
+| `unsupported_setting` | CLI without a required option, permission profile, host or setting rejected by the CLI. |
 | `permission_denied` | The host denied access, the workspace has project Codex configuration, or the provider exposed or used a tool outside the profile. |
 | `auth_required` | The CLI is not signed in. |
 | `subscription_required` | The account is not a supported subscription. |
@@ -306,6 +305,7 @@ each invocation:
 | Kind | Arguments | Behavior |
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`. |
+| `help` | `... --help` | Prints the provider's file from `protocol/conformance/help`, changed by `help`. |
 | `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
 | `usage` | `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |

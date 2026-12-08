@@ -403,6 +403,7 @@
           "items": {
             "enum": [
               "version",
+              "help",
               "account",
               "usage",
               "run"

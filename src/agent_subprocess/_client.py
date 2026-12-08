@@ -1,16 +1,16 @@
 import asyncio
 import math
 import os
-import re
 import sys
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ._auth import check_subscription
+from ._auth import account_requirements, check_subscription, usage_requirements
+from ._compat import Installation, Requirement
 from ._discovery import executable_candidates
 from ._models import (
     MAX_PROMPT_BYTES,
@@ -25,9 +25,10 @@ from ._models import (
 from ._models import RunRequest, RunResult, RunStatus
 from ._process import run_child
 from ._providers import (
-    CLI_VERSIONS,
     Decoder,
     Failure,
+    claude_command_options,
+    codex_run_options,
     command_options,
 )
 from ._providers import recognized_error
@@ -35,20 +36,6 @@ from ._providers import recognized_error
 _BUFFERED_EVENTS = 128
 _MAX_ANSWER_BYTES = 4_194_304
 _Executable = str | Path | tuple[str | Path, ...]
-_SEMVER = rb"[0-9]{1,9}(?:\.[0-9]{1,9}){2}(?:[-+][A-Za-z0-9][A-Za-z0-9.+-]{0,40})?"
-_VERSION_OUTPUT = {
-    "codex": re.compile(rb"codex-cli " + _SEMVER),
-    "claude": re.compile(_SEMVER + rb" \(Claude Code\)"),
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _Installation:
-    argv: tuple[str, ...]
-    version: str | None
-
-    def compatible(self, provider: Provider) -> bool:
-        return self.version == CLI_VERSIONS[provider].decode("ascii")
 
 
 def _validate_deadline(seconds: float) -> None:
@@ -70,45 +57,14 @@ def _check_platform() -> None:
         )
 
 
-def _unsupported_version(provider: Provider) -> Failure:
-    expected = CLI_VERSIONS[provider].decode("ascii")
-    return Failure(
-        "unsupported_setting", f"Use the verified provider CLI version: {expected}."
-    )
-
-
-async def _read_version(
-    provider: Provider,
-    argv: tuple[str, ...],
-    cwd: Path,
-    stop: asyncio.Future[None],
-    deadline: float,
-) -> str | None:
-    version = None
-
-    def check(record: bytes) -> None:
-        nonlocal version
-        line = record.strip()
-        if version is not None or not _VERSION_OUTPUT[provider].fullmatch(line):
-            raise _unsupported_version(provider)
-        version = line.decode("ascii")
-
-    try:
-        code, _ = await run_child([*argv, "--version"], cwd, b"", check, stop, deadline)
-    except Failure as failure:
-        if failure.error.code != "unsupported_setting":
-            raise
-        return None
-    return version if code == 0 else None
-
-
 async def _find_installation(
     provider: Provider,
     executable: tuple[str, ...] | None,
+    requirements: list[Requirement],
     cwd: Path,
     stop: asyncio.Future[None],
     deadline: float,
-) -> _Installation:
+) -> Installation:
     if executable is not None:
         binary = Path(executable[0]).resolve(strict=True)
         if os.name == "nt" and binary.suffix.lower() != ".exe":
@@ -117,26 +73,30 @@ async def _find_installation(
                 "Windows requires a native .exe provider launcher.",
             )
         argv = (str(binary), *executable[1:])
-        return _Installation(
-            argv, await _read_version(provider, argv, cwd, stop, deadline)
-        )
+        installation = Installation(provider, argv, cwd, stop, deadline)
+        await installation.check(requirements)
+        return installation
 
     first_incompatible = None
     for binary in executable_candidates(provider, os.environ):
-        argv = (str(binary),)
+        installation = Installation(provider, (str(binary),), cwd, stop, deadline)
         try:
-            installation = _Installation(
-                argv, await _read_version(provider, argv, cwd, stop, deadline)
-            )
+            await installation.check(requirements)
         except OSError:
             continue
-        if installation.compatible(provider):
+        if installation.compatible:
             return installation
         if first_incompatible is None:
             first_incompatible = installation
     if first_incompatible is not None:
         return first_incompatible
     raise Failure("cli_missing", "Install the requested official provider CLI.")
+
+
+def _run_requirement(provider: Provider, options: list[str]) -> Requirement:
+    if provider == "codex":
+        return Requirement(tuple(options[:1]), options[1:])
+    return Requirement((), options)
 
 
 def _os_error(error: OSError) -> RunError:
@@ -161,24 +121,37 @@ async def _provider_info(
         _check_platform()
         with TemporaryDirectory(prefix="provider-cli-check-") as directory:
             cwd = Path(directory).resolve()
+            # Compatible means: account status and a prompt_only run can launch.
+            run = (
+                codex_run_options("prompt_only", None, None, cwd)
+                if provider == "codex"
+                else claude_command_options("prompt_only", None, None)
+            )
+            requirements = [
+                *account_requirements(provider, cwd),
+                _run_requirement(provider, run),
+            ]
             installation = await _find_installation(
-                provider, executable, cwd, stop, deadline
+                provider, executable, requirements, cwd, stop, deadline
             )
             info = replace(
                 info,
                 executable=Path(installation.argv[0]),
                 version=installation.version,
-                compatible=installation.compatible(provider),
+                compatible=installation.compatible,
             )
-            if not info.compatible:
-                raise _unsupported_version(provider)
+            if installation.problem:
+                raise Failure("unsupported_setting", installation.problem)
+            usage = include_usage and not await installation.missing(
+                usage_requirements(provider)
+            )
             account = await check_subscription(
                 provider,
                 installation.argv,
                 cwd,
                 stop,
                 deadline,
-                include_usage=include_usage,
+                include_usage=usage,
             )
         return replace(
             info,
@@ -334,15 +307,20 @@ class Session:
         deadline = started_at + seconds
         with TemporaryDirectory(prefix="provider-cli-check-") as directory:
             check_cwd = Path(directory).resolve()
+            provider = self._request.provider
             installation = await _find_installation(
-                self._request.provider,
+                provider,
                 self._executable,
+                [
+                    *account_requirements(provider, check_cwd),
+                    _run_requirement(provider, options),
+                ],
                 check_cwd,
                 self._stop,
                 deadline,
             )
-            if not installation.compatible(self._request.provider):
-                raise _unsupported_version(self._request.provider)
+            if installation.problem:
+                raise Failure("unsupported_setting", installation.problem)
             argv = installation.argv
             await check_subscription(
                 self._request.provider, argv, check_cwd, self._stop, deadline

@@ -38,6 +38,7 @@ emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Read
       'usage': {'output_tokens': 2, 'internal': 42}})
 """
 
+HELP_DIR = Path(__file__).resolve().parents[1] / "protocol" / "conformance" / "help"
 CLI_VERSIONS = {"codex": "codex-cli 0.171.0", "claude": "2.1.330 (Claude Code)"}
 WORKSPACE_POLICY = "agent_subprocess._providers._WORKSPACE_READ_SUPPORTED"
 PROCESS_FIXTURE = Path(__file__).with_name("_process_fixture.py").resolve()
@@ -102,6 +103,9 @@ class SessionsTest(unittest.IsolatedAsyncioTestCase):
             "def emit(event): print(json.dumps(event), flush=True)\n"
             "if sys.argv[1:] == ['--version']:\n"
             f"    print({version!r})\n"
+            "    sys.exit()\n"
+            "if sys.argv[-1] == '--help':\n"
+            f"    print(Path({str(HELP_DIR / f'{provider}.txt')!r}).read_text(), end='')\n"
             "    sys.exit()\n" + auth_fixture(provider, auth) + body,
             encoding="utf-8",
         )
@@ -395,7 +399,10 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
             attempted.append(binary)
             if binary == unusable:
                 raise OSError("synthetic launch error")
-            if command[-1] == "--version":
+            if command[-1] == "--help":
+                help_text = (HELP_DIR / "codex.txt").read_bytes()
+                on_record(help_text)
+            elif command[-1] == "--version":
                 on_record(
                     b"unsupported"
                     if binary == unsupported
@@ -409,17 +416,22 @@ assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'dontAsk'
                 on_record(b'{"type":"turn.completed"}')
             return 0, ""
 
+        async def probe_fixture(*args, blank_records):
+            return await run_fixture(*args)
+
         with (
             patch(
                 "agent_subprocess._client.executable_candidates",
                 return_value=iter((unusable, unsupported, verified)),
             ),
             patch("agent_subprocess._client.run_child", side_effect=run_fixture),
+            patch("agent_subprocess._compat.run_child", side_effect=probe_fixture),
             patch("agent_subprocess._client.check_subscription") as check,
         ):
             result = await Client().run(self.request())
         self.assertEqual(result.text, "Ready.")
-        self.assertEqual(attempted, [unusable, unsupported, verified, verified])
+        # Version, two help texts, then the run.
+        self.assertEqual(attempted, [unusable, unsupported, *[verified] * 4])
         self.assertEqual(check.call_args.args[1], (str(verified),))
 
     async def test_unverified_subscription_never_receives_prompt(self):

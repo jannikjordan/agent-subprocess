@@ -10,7 +10,7 @@ subscription-backed runs.
 
 1. Use a supported host with the official provider CLI installed and
    authorized for the intended workload. Check the [compatibility record](providers.md)
-   for that binary version, OS and permission profile. On Windows, install
+   for the OS and permission profile, and what the compatibility checks cover. On Windows, install
    the native executable and run with Python's default Proactor event loop.
 2. Resolve the provider, model, effort, deadline and workspace from trusted
    application settings. Validate model and provider choices against the

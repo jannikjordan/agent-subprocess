@@ -110,6 +110,8 @@
       "codex": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account"
         ],
         "usage_requested": false,
@@ -118,6 +120,8 @@
       "claude": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account"
         ]
       }

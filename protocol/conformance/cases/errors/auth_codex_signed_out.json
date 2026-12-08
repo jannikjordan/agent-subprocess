@@ -46,6 +46,8 @@
       "codex": {
         "invocations": [
           "version",
+          "help",
+          "help",
           "account"
         ],
         "control_eof": true

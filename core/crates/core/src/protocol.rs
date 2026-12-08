@@ -460,10 +460,6 @@ fn hello() -> Value {
         "type": "hello",
         "protocol": PROTOCOL,
         "core_version": env!("CARGO_PKG_VERSION"),
-        "cli_versions": {
-            "codex": Provider::Codex.cli_version(),
-            "claude": Provider::Claude.cli_version(),
-        },
     })
 }
 
