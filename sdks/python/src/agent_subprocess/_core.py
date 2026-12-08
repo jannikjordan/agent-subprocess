@@ -8,6 +8,13 @@ the recorded facts into an outcome, watchdog included. Every path, internal
 failures included, settles the operation exactly once; reaping continues in
 the background under the same watchdog and never delays the caller.
 
+Loop shutdown (`asyncio.run` cancelling the remaining tasks) and any other
+cancellation of the lifecycle count as a cancel of the operation: the
+lifecycle stays the owner until the core exits or the watchdog expires, so
+shutdown waits at most that long. A POSIX core still running at expiry is
+left to finish its own provider cleanup; the SDK then holds only its
+process handle, which a loop that closes first cannot reap.
+
 Frames hold prompts and answers, so nothing here logs or raises their
 contents. Core stderr is drained and discarded.
 """
@@ -390,6 +397,9 @@ class _CoreProtocol(asyncio.SubprocessProtocol):
     def process_exited(self) -> None:
         self._owner._on_exit()
 
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._owner._on_disconnected()
+
     def resume_writing(self) -> None:
         self._owner._on_flushed()
 
@@ -398,9 +408,11 @@ class CoreTransport:
     """One operation over one core process.
 
     Start it inside a running loop. `sink` receives each validated event and
-    the `finished` frame that settles the operation. `result` returns the
-    settled `Finished`; `closed` waits for the cleanup; `cancel` asks the
-    core to stop. `watchdog_seconds` and `trace` exist for tests: a trace has
+    the `finished` frame that settles the operation. `on_settled` is called
+    once with the settled `Finished`, synthesized ones included, at the
+    moment it settles, so a result reaches it even while the loop shuts
+    down. `result` returns the settled `Finished`; `closed` waits for the
+    cleanup; `cancel` asks the core to stop. `watchdog_seconds` and `trace` exist for tests: a trace has
     `record(event, **detail)` and an awaitable `frame(line)`, called with
     each complete line before it is validated.
 
@@ -418,6 +430,7 @@ class CoreTransport:
         sink: Sink,
         *,
         watchdog_seconds: float = WATCHDOG_SECONDS,
+        on_settled: Callable[[Finished], None] | None = None,
         trace=None,
     ):
         self._loop = asyncio.get_running_loop()
@@ -427,21 +440,24 @@ class CoreTransport:
         self._core = core
         self._operation = operation
         self._sink = sink
+        self._on_settled = on_settled
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
         self._facts = Facts()
         self._settled: asyncio.Future[Finished] = self._loop.create_future()
         self._cleaned: asyncio.Future[None] = self._loop.create_future()
         self._stdout = asyncio.StreamReader(limit=_STREAM_LIMIT)
-        # Set only by the exit callback; awaited through a shield, so a
-        # cancelled lifecycle never mistakes its own cancellation for an exit.
+        # Set only by the exit callback, the one proof that the core is gone.
         self._exited: asyncio.Future[None] = self._loop.create_future()
+        # Set at the exit or the expiry: the lifecycle owns the core until then.
+        self._released: asyncio.Future[None] = self._loop.create_future()
         self._process: asyncio.SubprocessTransport | None = None
+        self._disconnected = False
         self._stdin: asyncio.WriteTransport | None = None
         self._inbound = operation.inbound()
         self._request: RequestFrame | None = None
         self._timer: asyncio.TimerHandle | None = None
-        self._launching = False
+        self._launching: asyncio.Task | None = None
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -494,11 +510,11 @@ class CoreTransport:
     # Lifecycle -------------------------------------------------------------
 
     async def _lifecycle(self) -> None:
-        """Run the operation, then stay the reaping owner until the core exits."""
+        """Run the operation, then stay the owner until the core exits or expires."""
         try:
             if await self._spawn():
                 await self._read()
-                await asyncio.shield(self._exited)
+                await self._outlast(self._released)
         except Exception as error:  # a defect here or in the caller's sink
             _LOG.error("The core transport failed: %s.", type(error).__name__)
             self._facts.internal_at = self._now()
@@ -506,17 +522,42 @@ class CoreTransport:
             self._abandon()
             self._evaluate()
             if self._process is not None:
-                await asyncio.shield(self._exited)
+                await self._outlast(self._released)
         finally:
             self._dispose()
+        if self._reaped():
+            # The pipes close on later loop turns; a loop that shut down
+            # before them would leak their handles.
+            await self._outlast(self._cleaned)
+
+    async def _outlast(self, future: asyncio.Future) -> None:
+        """Wait until `future` is done, ignoring its result.
+
+        A cancellation of the lifecycle meanwhile counts as a cancel of the
+        operation, and the wait goes on.
+        """
+        while not future.done():
+            try:
+                await asyncio.wait((future,))
+            except asyncio.CancelledError:
+                self._cancelled_from_outside()
+
+    def _cancelled_from_outside(self) -> None:
+        """Loop shutdown or a caller cancelled the lifecycle: cancel the operation.
+
+        The lifecycle goes on draining stdout and waiting for the exit, so
+        the core's own cleanup runs and the process is reaped; the watchdog
+        bounds the wait.
+        """
+        self._task.uncancel()
+        self.cancel()
 
     def _on_done(self, task: asyncio.Task) -> None:
-        """A cancelled lifecycle is a cancel with stdout abandoned.
+        """A lifecycle cancelled before its first step is a cancel; no core was started.
 
-        Loop shutdown cancels it, and so does expiry while the launch is
-        still awaited. It may be cancelled before its first step; then no
-        core was started. The exit callback and the timer stay the owners of
-        what remains.
+        Every later cancellation is absorbed by `_outlast`, so this is the
+        only way the lifecycle ends cancelled. The exit callback and the
+        timer stay the owners of anything else.
         """
         _LIVE.discard(task)
         if not task.cancelled():
@@ -537,24 +578,51 @@ class CoreTransport:
         self._give_up_stdin()
         self._close_pipe(1, "stdout_closed")
         self._facts.eof = True
-        if self._launching:
-            self._task.cancel()
+        if self._launching is not None:
+            self._launching.cancel()
 
     def _dispose(self) -> None:
         """Release the handles; the process transport only once the core is gone.
 
         Closing it while the core runs would kill the core on POSIX, so a core
-        left running here keeps its process handle until `_on_exit`.
+        left running here keeps its process handle until `_on_exit`, and
+        nothing else: the pipes close and the operation's state is dropped.
         """
         if self._process is not None and not self._reaped():
             self._give_up_stdin()
             self._close_pipe(1, "stdout_closed")
             self._close_pipe(2, "stderr_closed")
+            self._drop_operation()
             return
         if self._process is not None:
             self._process.close()
-        if not self._cleaned.done():
+        self._finish_cleanup()
+
+    def _on_disconnected(self) -> None:
+        """asyncio closed every pipe of the core and saw its exit."""
+        self._disconnected = True
+        self._finish_cleanup()
+
+    def _finish_cleanup(self) -> None:
+        """Cleanup ends once the process handle was closed and all its pipes are."""
+        if self._cleaned.done():
+            return
+        if self._process is None or self._process.is_closing() and self._disconnected:
             self._cleaned.set_result(None)
+
+    def _drop_operation(self) -> None:
+        """Forget the request, the caller's callbacks and unread output.
+
+        Only a core that outlived its lifecycle needs this: the process handle
+        and the facts that decide its cleanup are all that stay reachable.
+        """
+        self._operation = self._request = None  # type: ignore[assignment]
+        self._sink = lambda frame: None
+        self._on_settled = None
+        self._inbound = None  # type: ignore[assignment]
+        self._facts.finished = None
+        self._stdout = asyncio.StreamReader()
+        self._stdout.feed_eof()
 
     async def _spawn(self) -> bool:
         """Validate and encode the request, then start the core with three pipes."""
@@ -567,20 +635,7 @@ class CoreTransport:
         self._facts.deadline = self._started + budget
         # Scheduled before the launch, so the deadline also bounds the launch.
         if not self._evaluate().terminate and _runnable(self._core):
-            self._launching = True
-            try:
-                await self._loop.subprocess_exec(
-                    lambda: _CoreProtocol(self),
-                    str(self._core),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    **_NEW_GROUP,
-                )
-            except (OSError, NotImplementedError):
-                pass
-            finally:
-                self._launching = False
+            await self._launch()
         if self._process is None:
             self._facts.process = "never"
             self._request = None
@@ -591,6 +646,34 @@ class CoreTransport:
         self._facts.process = "running"
         self._evaluate()
         return True
+
+    async def _launch(self) -> None:
+        """Start the core in a task of its own and wait for it.
+
+        A cancellation of the lifecycle meanwhile is a cancel and leaves the
+        launch to finish, so a core it started is served and reaped. Only
+        expiry, or loop shutdown cancelling every task, cancels the launch
+        itself; asyncio then kills and reaps the core it started.
+        """
+        launch = self._loop.create_task(
+            self._loop.subprocess_exec(
+                lambda: _CoreProtocol(self),
+                str(self._core),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_NEW_GROUP,
+            )
+        )
+        self._launching = launch
+        try:
+            await self._outlast(launch)
+        finally:
+            self._launching = None
+        if not launch.cancelled():
+            error = launch.exception()
+            if error is not None and not isinstance(error, (OSError, NotImplementedError)):
+                raise error
 
     def _connected(self, process: asyncio.SubprocessTransport) -> None:
         self._process = process
@@ -612,6 +695,8 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("exit", code=self._process.get_returncode())
         self._exited.set_result(None)
+        if not self._released.done():
+            self._released.set_result(None)
         self._evaluate()
         if self._task.done():  # the lifecycle was abandoned; this is the last owner
             self._dispose()
@@ -735,7 +820,7 @@ class CoreTransport:
     async def _read(self) -> None:
         """Drain stdout to EOF; after a bad frame, keep draining and discard."""
         lines = LineReader()
-        while chunk := await self._stdout.read(_READ_CHUNK):
+        while chunk := await self._chunk():
             try:
                 for line in lines.feed(chunk):
                     await self._frame(line)
@@ -754,6 +839,14 @@ class CoreTransport:
         else:
             self._give_up_stdin()
             self._evaluate()
+
+    async def _chunk(self) -> bytes:
+        """The next stdout chunk; a cancellation meanwhile is a cancel, and reading goes on."""
+        while True:
+            try:
+                return await self._stdout.read(_READ_CHUNK)
+            except asyncio.CancelledError:
+                self._cancelled_from_outside()
 
     async def _frame(self, line: bytearray) -> None:
         if self._trace is not None:
@@ -800,11 +893,17 @@ class CoreTransport:
             return decision
         if self._trace is not None:
             self._tell(decision)
+        if decision.deadline_passed and self._request_pending:
+            # A request still crossing the pipe is out of time: the core sees
+            # a truncated frame and exits, and EOF and exit settle `timed_out`.
+            self._give_up_stdin()
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
             if _KILL_AT_EXPIRY:
                 self._kill("expiry")
+            if not self._released.done():  # the lifecycle stops serving the core
+                self._released.set_result(None)
         if decision.terminate:
             self._terminate()
         if decision.outcome is not None and not self._settled.done():
@@ -838,3 +937,5 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("settle", at=at, alive=not self._reaped())
         self._settled.set_result(finished)
+        if self._on_settled is not None:
+            self._on_settled(finished)

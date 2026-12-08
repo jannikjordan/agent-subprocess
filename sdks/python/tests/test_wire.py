@@ -718,9 +718,6 @@ class OutboundLimitsTest(unittest.TestCase):
         cases = {
             "model number": lambda: encode_run("r1", request(model=123)),
             "effort list": lambda: encode_run("r1", request(effort=["low"])),
-            "permissions None": lambda: encode_run("r1", request(permissions=None)),
-            "unknown provider": lambda: encode_run("r1", request(provider="gemini")),
-            "provider unhashable": lambda: encode_run("r1", request(provider=[])),
             "run id": lambda: encode_run("a b", request()),
             "run id empty": lambda: encode_run("", request()),
             "run id newline": lambda: encode_run("r1\n", request()),
@@ -741,6 +738,19 @@ class OutboundLimitsTest(unittest.TestCase):
                 with self.assertRaises(WireError) as caught:
                     call()
                 self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_settings_the_wire_cannot_carry_are_unsupported(self):
+        cases = {
+            "permissions None": lambda: encode_run("r1", request(permissions=None)),
+            "permissions number": lambda: encode_run("r1", request(permissions=7)),
+            "unknown provider": lambda: encode_run("r1", request(provider="gemini")),
+            "provider unhashable": lambda: encode_run("r1", request(provider=[])),
+        }
+        for name, call in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(WireError) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, "unsupported_setting")
 
     def test_one_normalizer_turns_paths_and_argv_into_wire_lists(self):
         for executable, expected in (

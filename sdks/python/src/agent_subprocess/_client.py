@@ -8,8 +8,9 @@ cleanup belong to the core.
 """
 
 import asyncio
+import os
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,6 +20,38 @@ from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
+
+
+def _host_relative(executable: object) -> object:
+    """Resolve a relative program against the host's directory, as before the core.
+
+    `Client` accepts only absolute programs; a session built directly may
+    still name one relative to the host process, which the core, whose
+    path checks are absolute-only, could not resolve. The path is not
+    required to exist: the core reports a missing one as `cli_missing`. A
+    value that is not a path is left for the wire to reject.
+    """
+    if executable is None:
+        return None
+    items = (
+        tuple(executable)
+        if isinstance(executable, Sequence) and not isinstance(executable, str)
+        else (executable,)
+    )
+    if not items:
+        return executable
+    try:
+        program = os.fspath(items[0])  # type: ignore[call-overload]
+    except Exception:  # __fspath__ is the caller's code, so anything can fail
+        return executable
+    if not isinstance(program, str) or not program or "\0" in program:
+        return executable
+    if not Path(program).is_absolute():
+        try:
+            program = str(Path(program).resolve())
+        except (OSError, RuntimeError):
+            program = os.path.abspath(program)
+    return (program, *items[1:])
 
 
 class Session:
@@ -39,10 +72,15 @@ class Session:
         self._sequence = 0
         self._consumer = False
         self._overflow = False
+        # Published from the settlement itself, not from a task, so a
+        # session nobody awaits still gets its result while the loop shuts down.
+        self._result: asyncio.Future[RunResult] = asyncio.get_running_loop().create_future()
         self._transport = CoreTransport(
-            core, RunOperation(self.run_id, request, executable), self._on_frame
+            core,
+            RunOperation(self.run_id, request, _host_relative(executable)),
+            self._on_frame,
+            on_settled=self._publish,
         )
-        self._task = asyncio.get_running_loop().create_task(self._finish())
 
     async def events(self) -> AsyncIterator[RunEvent]:
         """Read queued events, through the single terminal event."""
@@ -57,7 +95,7 @@ class Session:
 
     async def wait(self) -> RunResult:
         """Return the same result whether or not a stream is being consumed."""
-        return await asyncio.shield(self._task)
+        return await asyncio.shield(self._result)
 
     async def cancel(self) -> RunResult:
         """Request cancellation of an active run and wait for cleanup."""
@@ -87,15 +125,14 @@ class Session:
             RunEvent(self.run_id, self._provider, self._sequence, kind, text, activity, result)
         )
 
-    async def _finish(self) -> RunResult:
-        finished = await self._transport.result()
+    def _publish(self, finished: Finished) -> None:
         result = finished.result
         assert isinstance(result, RunResult)
         # The core's own overflow and the queue's merge into one activity.
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
-        return result
+        self._result.set_result(result)
 
 
 class Client:

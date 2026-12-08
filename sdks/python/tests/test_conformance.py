@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, needs_debug_core
 from _process_fixture import lock_byte
 from _repository import CASES
@@ -53,17 +54,16 @@ DISCOVERY_ROOTS = (
 SYSTEM_BIN_DIRS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS"
 APPLICATIONS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS"
 CONFINE_HOOK = "AGENT_SUBPROCESS_CORE_TEST_CONFINE"
+# Left by a PATH entry that something ran through a shell.
+SHELL_RAN = "shell-ran"
 DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
-RAN: set[str] = set()
+# The case paths whose check passed in this process.
+PASSED: set[str] = set()
 
 
-def load_cases() -> list[tuple[str, dict]]:
-    """Return (test name, case) pairs in a stable order."""
-    cases = []
-    for path in sorted(CASES.rglob("*.json")):
-        relative = path.relative_to(CASES).with_suffix("")
-        cases.append(("test_" + "_".join(relative.parts), json.loads(path.read_text("utf-8"))))
-    return cases
+def load_cases() -> list[tuple[str, str, dict]]:
+    """Return (test name, case path, case) triples in a stable order."""
+    return _case_outcomes.load(CASES)
 
 
 def excluded_tags(case: dict) -> list[str]:
@@ -200,6 +200,20 @@ class _CaseMixin:
         for key in ("text", "native_session_id", "actual_model", "usage"):
             if key in expected:
                 self.assertEqual(view[key], expected[key], key)
+        if repeat := expected.get("text_repeat"):
+            self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
+
+    def assert_providers(self, expected, providers, fake):
+        """The codex then claude entries match the case's, key by key."""
+        views = [provider_view(info, fake, self.root) for info in providers]
+        self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
+        for view, entry in zip(views, expected):
+            for key, value in entry.items():
+                if key == "error":
+                    self.assert_error(view["error"], value, view["provider"])
+                else:
+                    self.assertEqual(view[key], value, f"{view['provider']} {key}")
+        return views
 
 
 class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
@@ -257,7 +271,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             directory = self.root / f"path-{index}"
             directory.mkdir()
             binary = directory / name
-            if "unusable" in entry:
+            if "batch_shim" in entry:
+                # Only a batch file: anything that ran it would leave the marker.
+                shim = directory / (spec["provider"] + ".cmd")
+                shim.write_text(f'@echo ran > "{self.root / SHELL_RAN}"\r\n', "utf-8")
+            elif "unusable" in entry:
                 binary.write_bytes(b"not an executable\n")
                 binary.chmod(0o700)
             elif "launch_error" in entry:
@@ -395,6 +413,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 client, request, case.get("control", {}), lambda: self.assert_released(locks)
             )
         self.assert_observed(case, workspace)
+        self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
         self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
@@ -411,38 +430,37 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
             )
         self.assert_observed(case, None)
-        views = [provider_view(info, self.fake, self.root) for info in providers]
-        self.assertEqual([view["provider"] for view in views], list(PROVIDERS))
-        for view, expected in zip(views, expect["providers"]):
-            for key, value in expected.items():
-                if key == "error":
-                    self.assert_error(view["error"], value, view["provider"])
-                else:
-                    self.assertEqual(view[key], value, f"{view['provider']} {key}")
+        views = self.assert_providers(expect["providers"], providers, self.fake)
         self.assert_redacted(views, expect.get("redacted", ()))
 
 
 class CaseFilesTest(unittest.TestCase):
     def test_every_area_has_cases(self):
-        areas = {path.parent.name for path in CASES.rglob("*.json")}
+        areas = {path.split("/")[0] for _, path, _ in load_cases()}
         self.assertTrue(
             {"argv", "decode", "discovery", "errors", "inventory", "lifecycle"} <= areas
         )
 
 
 def tearDownModule():
-    """A run that started the cases must have run every one this host and core can run."""
-    expected = {name for name, case in load_cases() if runs_here(case)}
-    if RAN and RAN != expected:
-        raise AssertionError(f"conformance cases that did not run: {sorted(expected - RAN)}")
+    """Every case this host and core can run passed; the smoke also gets the rest.
+
+    The wire cases for this host that did not pass are exactly the release
+    skip set in the smoke, which compares them with the Rust harness's record.
+    """
+    cases = load_cases()
+    wire = {path for _, path, case in cases if case["operation"] != "discover" and not excluded_tags(case)}
+    _case_outcomes.write_unpassed(wire - PASSED)
+    expected = {path for _, path, case in cases if runs_here(case)}
+    _case_outcomes.check("process conformance", expected, PASSED)
 
 
-def _case_test(name: str, case: dict):
+def _case_test(name: str, path: str, case: dict):
     check = "check_run" if case["operation"] == "run" else "check_inventory"
 
     async def test(self):
-        RAN.add(name)
         await getattr(self, check)(case)
+        PASSED.add(path)
 
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.
@@ -454,6 +472,6 @@ def _case_test(name: str, case: dict):
     return needs_debug_core(test) if needs_hooks(case) else test
 
 
-for _name, _case in load_cases():
-    setattr(ProcessConformanceTest, _name, _case_test(_name, _case))
-del _name, _case  # A module-level class alias would load every test twice.
+for _name, _path, _case in load_cases():
+    setattr(ProcessConformanceTest, _name, _case_test(_name, _path, _case))
+del _name, _path, _case  # A module-level class alias would load every test twice.
