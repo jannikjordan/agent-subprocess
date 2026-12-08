@@ -814,11 +814,13 @@ fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outco
         ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
     }
     if expected["absent_after"] == true {
-        // A dangling link is still an entry, so the metadata of the link itself counts.
-        ensure!(
-            Path::new(path).symlink_metadata().is_err(),
-            "{name}: {path} still exists after the run"
-        );
+        // A dangling link is still an entry, so the metadata of the link
+        // itself counts; only a lookup that says "not found" proves absence.
+        match Path::new(path).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(format!("{name}: {path} still exists after the run")),
+            Err(error) => return Err(format!("{name}: cannot check {path}: {error}")),
+        }
     }
     Ok(())
 }
@@ -1475,6 +1477,22 @@ fn opt_in_expectations_fail_when_wrong() {
             check_recorded_file("run", &records, &gone).is_err(),
             "a dangling link passed"
         );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = case.root.path.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let inside = locked.join("schema.json");
+        let record = json!({ "file_arg": { "path": inside.to_string_lossy(), "content": null } });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = inside.symlink_metadata().err().map(|error| error.kind());
+        let outcome = check_recorded_file("run", &[record], &gone);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads through any mode, so the check needs a real denial.
+        if denied == Some(std::io::ErrorKind::PermissionDenied) {
+            assert!(outcome.is_err(), "a denied lookup passed as absent");
+        }
     }
     let absent = json!({ "file_arg": { "path": null, "content": null } });
     assert!(

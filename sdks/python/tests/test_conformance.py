@@ -263,8 +263,13 @@ class _CaseMixin:
             self.assertIsNotNone(records[0]["content"], f"{name}: the file was unreadable")
             self.assert_json(json.loads(records[0]["content"]), expected["json"], name)
         if expected.get("absent_after"):
-            # lexists: a dangling link is still an entry.
-            self.assertFalse(os.path.lexists(path), f"{name}: {path} still exists after the run")
+            # lstat: a dangling link is still an entry. Only "not found"
+            # proves absence; any other error propagates.
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return
+            self.fail(f"{name}: {path} still exists after the run")
 
     def assert_providers(self, expected, providers, fake):
         """The codex then claude entries match the case's, key by key."""
@@ -574,6 +579,16 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         path.unlink()
         self.assert_recorded_file("run", record, {"absent_after": True})
         if os.name == "posix":
+            locked = self.root / "locked"
+            locked.mkdir()
+            inside = [{"file_arg": {"path": str(locked / "schema.json"), "content": None}}]
+            locked.chmod(0o000)
+            try:
+                if not os.access(locked, os.X_OK):  # root reads through any mode
+                    with self.assertRaises(PermissionError):
+                        self.assert_recorded_file("run", inside, {"absent_after": True})
+            finally:
+                locked.chmod(0o700)
             path.symlink_to(self.root / "nowhere")
             with self.assertRaises(AssertionError):
                 self.assert_recorded_file("run", record, {"absent_after": True})
