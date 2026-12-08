@@ -27,7 +27,7 @@ their answer included, and exits the worker at once.
 placeholders), `control` (cancel, consume), `fault` and, optionally,
 `hold_bound` (seconds, default HOLD_BOUND). `fault` is None or one of the
 harness's own regressions: "never_publish", "absorb_cancel" or
-"slow_reap" (`_slow_reaps`).
+"slow_reap" (`_slow_reaps`, POSIX only).
 """
 
 import asyncio
@@ -180,7 +180,11 @@ def _slow_reaps(reports) -> None:
     """The "slow_reap" fault: every reap reports ("reaping", pid) and takes a second.
 
     A signal sent to a PID meanwhile is reported as ("signalled_reaped", pid).
+    POSIX only: Windows reaps nothing, and its `Popen` has no exit status
+    handler to slow.
     """
+    if os.name == "nt":
+        raise ValueError("the slow_reap fault exists on POSIX only")
     reaping: set[int] = set()
     handle_exitstatus, kill = subprocess.Popen._handle_exitstatus, os.kill
 
