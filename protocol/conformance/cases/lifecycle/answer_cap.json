@@ -1,0 +1,70 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Answer text over 4 MiB in total fails the run while the provider is still running.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": {
+                    "$repeat": "a",
+                    "count": 500000
+                  }
+                }
+              }
+            },
+            "repeat": 10
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "protocol_error",
+        "message_contains": "answer limit"
+      },
+      "text": null
+    }
+  }
+}

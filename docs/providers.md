@@ -1,17 +1,46 @@
 # Provider compatibility
 
-The adapters use the official binaries installed on the worker. The table
-records live smoke tests through the Python API on macOS 27.2 on 2026-11-23.
-Both CLIs used their existing signed-in accounts and synthetic inputs.
+The adapters use the official binaries installed on the worker and accept any
+CLI version. The table is evidence only: it records the last live smoke tests,
+through the Python API and the core, on macOS 27.2 on 2026-12-08. Both CLIs
+used their existing signed-in accounts and synthetic inputs.
 
 | Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
-| Codex | `0.171.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
-| Claude Code | `2.1.330` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
+| Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
+| Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
 
-Both permission profiles require the exact CLI versions in the table.
-The wrapper checks the version before sending the prompt so a CLI update
-cannot silently change the permission flags. `workspace_read` is available
+## Compatibility checks
+
+Before the account check and the prompt, each operation probes the binary:
+
+- Only help decides, and a run does not read the version. The provider
+  inventory reads `--version` after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when that probe gets no answer in time or the
+  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Every option the operation is about to pass must be declared in the `Options:`
+  block of the matching `--help` output. An option that is only mentioned in a
+  description does not count. Help is read from stdout, up to 256 KiB.
+- A candidate that fails returns `unsupported_setting`, naming the missing
+  options. Without an override, discovery tries the next candidate.
+- Results are not cached across operations.
+
+`ProviderInfo.compatible` means the account check and a `prompt_only` run can
+be launched. A run also checks the options of its own profile, model and
+effort. If only the usage read needs a missing option, usage is `unavailable`.
+
+### What this does not detect
+
+Permissions are set through CLI flags and configuration that the installed CLI
+is trusted to honour. `codex exec` runs with `--strict-config`, which rejects
+unknown top-level and `features.*` settings, not unknown nested settings such
+as those under `permissions.*`. A future CLI that silently ignores a renamed
+nested setting, or changes what a flag or setting means, is not detected yet.
+Claude Code ignores unknown `--settings` keys. Administrator-managed
+configuration, including its hooks, is trusted and is the administrator's
+responsibility.
+
+`workspace_read` is available
 on macOS. The `prompt_only` process runner also targets Windows and Linux.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
 task file. Local inference was exercised on macOS. Separate fixture runs
@@ -24,11 +53,35 @@ check the OS-specific startup, pipes and process cleanup.
   `model_reasoning_effort` config override. Use the caller's selected
   directory as the child working directory. `--skip-git-repo-check` is
   available for authorized workspaces outside Git.
+- Every `exec` launch passes `--ignore-rules`, so user and project
+  execpolicy `.rules` files cannot allow a command outside the sandbox. A
+  CLI without the option fails the help check.
+- Every Codex launch, including the account probe that reads the user's
+  Codex home, pins the credential-routing endpoints with `--config`:
+  `chatgpt_base_url` to Codex's default `https://chatgpt.com/backend-api/`
+  and an empty `openai_base_url`, which Codex reads as unset. User and
+  profile configuration cannot redirect these endpoints; managed
+  requirements still apply. App Server refreshes the model catalog with the account's
+  credential at startup, so the account probe turns off API-key model
+  discovery: a cached API key fetches nothing. A ChatGPT login keeps
+  Codex's catalog routing and cache.
+- Residual risk: the account probe reads the user's own Codex
+  configuration, and a `model_providers.openai.model_catalog_url` set there
+  receives that refresh with the ChatGPT login token, exactly as it does for
+  plain `codex`. Codex accepts only its ChatGPT host allowlist there:
+  `chatgpt.com`, `chat.openai.com`, `chatgpt-staging.com` and their
+  subdomains, staging hosts included
+  ([allowlist](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/http-client/src/chatgpt_hosts.rs)).
+  The wrapper keeps Codex's routing here instead of pinning it.
+- The realtime endpoint keys are not pinned: an empty value would replace
+  the endpoint, and no launch starts a realtime session.
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.
 - `workspace_read` enables Codex's bounded shell profile. Agent commands may
   read the approved workspace and Codex's `:minimal` runtime system paths.
+  The temporary directories (`/tmp`, `/var/tmp` and `TMPDIR`) are denied,
+  except for a workspace inside them.
   The native sandbox probe allowed the workspace read and denied writes, a
   read outside the workspace, a symlink escape and a loopback connection.
 - `exec --json` emits structured work events and completed messages. To
@@ -52,6 +105,8 @@ check the OS-specific startup, pipes and process cleanup.
   fixture read returned only the approved workspace marker and a fixture
   project hook did not run. The live CLI reported `claude-haiku-5-5` for the
   `haiku` alias.
+- Stream-json output can contain `keep_alive` lines, which both decoders
+  ignore.
 - Leave login with the official binary. For hosted use, check the intended
   authentication and deployment model against Anthropic's terms.
 
@@ -116,7 +171,7 @@ changes still affect what the provider accepts when a job starts.
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
-version is compatible, sign-in status, and the plan when available.
+CLI is compatible, sign-in status, and the plan when available.
 
 ```python
 async def show_providers(client):
@@ -140,6 +195,135 @@ account ID or raw status response.
 [Codex rate limits](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
 [Claude usage control](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03169)
 
+## Process containment in the Rust core
+
+The `agent-subprocess-core` binary in `core/crates/core` implements
+protocol version 1 and holds the adapters, compatibility checks and
+discovery. The Python SDK runs every operation on it. It cleans up every provider
+process on the paths it controls: completion, cancellation, deadline,
+protocol errors, stdin EOF (the SDK host died) and a Rust panic, which
+aborts after signalling every live provider group.
+
+The core writes `finished` only after it has confirmed that the process tree
+is gone. After the grace period every check follows a forced stop of the
+whole tree, and a failed stop or check is retried. A provider process that
+cannot be ended therefore keeps the core running for as long as it lives.
+The SDK watchdog then reports `core_error`, but the core still owns the
+cleanup until it ends.
+
+On macOS and Linux every invocation, including version and account probes,
+runs in its own process group:
+
+- **Start:** the child creates its group and reports ready. The core
+  registers the group, then lets the child continue. The child marks every
+  inherited descriptor above stderr close-on-exec, so the CLI gets no
+  unrelated SDK handles. It then starts the CLI with `execve`, which never
+  searches PATH and never hands a file the OS refuses to execute to
+  `/bin/sh`. If the core dies before it lets the child continue, the child
+  exits without running the CLI. The core waits for the child's reports
+  without blocking, so cancellation and the deadline also interrupt a
+  start-up that hangs; a child that never passed the gate is killed and
+  reaped directly.
+- **Descriptors:** the core lists its open descriptors before the fork
+  (`/proc/self/fd` on Linux, `proc_pidinfo` on macOS) and the child marks
+  exactly those. Linux also applies `close_range(CLOSE_RANGE_CLOEXEC)` in
+  the child when the kernel supports it, which covers the whole table at
+  exec time. On Linux either the list or `close_range` is enough; the run
+  fails with `provider_error` only without both. On macOS it fails without
+  a complete list. A descriptor the child cannot mark also fails the run
+  with `provider_error` before the CLI starts, unless it was closed since
+  the listing. On macOS a descriptor that another core thread opens
+  without close-on-exec between the listing and the fork would still be
+  inherited. The core's own code opens every descriptor close-on-exec, so
+  only descriptors the SDK passed in at start-up need the listing.
+- **Visibility:** before the first provider starts, the core checks that it
+  can list the members of its own process group (`/proc` on Linux,
+  `proc_listpids` on macOS), and on Linux that `/proc` is its own PID
+  namespace: `/proc/self` names its PID and, where the kernel reports it
+  (Linux 4.1 and later), the `NStgid` line of `/proc/self/status` lists
+  that PID alone. Without that it fails with
+  `provider_error`.
+  On Linux a process whose status the core may not read, for example under
+  `hidepid=1` or `hidepid=2` or a non-dumpable process, is placed with
+  `getpgid`: outside a provider group it is skipped whoever owns it, and
+  inside one it counts as still running, so cleanup keeps retrying, unless
+  `waitid` (without reaping) shows it is an exited child of the core, such
+  as an orphan the core adopted; the orphan drain then reaps it. With
+  `hidepid=2` a process can be missing from `/proc` altogether, which the
+  child subreaper below covers. The leader's exit is proven by `waitid`,
+  not by `/proc`, so a non-dumpable leader hidden even as a zombie still
+  completes cleanup.
+- **Confirmation:** the group leader stays unreaped until the group is
+  confirmed empty, so its group ID cannot be reused while the core or its
+  panic hook may still signal it. On Linux a group SIGKILL and a fork
+  complete atomically, so after the SIGKILL the group is empty when only
+  zombies remain whose thread count in `/proc/<pid>/stat` is at most one:
+  a zombie leader can still have a live thread, for example one stuck in
+  kernel I/O. Process status is read as bytes, so an unusual name of any
+  process cannot break the scan. On macOS a dying member can still finish
+  a fork, so the listing must show the leader and nothing else.
+- **Descendants outside the group (Linux):** the core is a child
+  subreaper, so every descendant whose parent died, also one that started
+  its own session, becomes the core's child, whatever `/proc` shows of
+  it. Every such child descends from one of the operation's provider
+  trees, so the core owns it. Once per operation, after every provider
+  tree was confirmed and released and before `finished`, the core reaps
+  whatever exited with `waitid(P_ALL)`, kills each living child named in
+  its own child list (`/proc/self/task/*/children`, readable under
+  `hidepid`) together with the process group it leads, and repeats until
+  `waitid` reports that the core has no child left. An orphan adopted
+  while this runs, such as the child of a helper that was just killed, is
+  caught by the next pass. Without the child lists (a kernel built
+  without `CONFIG_PROC_CHILDREN`) cleanup relies on the group scan alone.
+  On macOS a CLI that starts its own session still escapes cleanup.
+
+On Linux the direct CLI child also receives SIGKILL through
+`PR_SET_PDEATHSIG` when the core dies. If the core alone is killed with
+SIGKILL, for example by the OOM killer, the CLI's descendants on Linux and
+the whole CLI group on macOS can outlive it. Version 0.3 has the same
+exposure when its Python host is killed. The fault tests assert this
+residual so a change in behavior is noticed.
+
+On Windows each invocation starts inside a non-inheritable Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through
+`PROC_THREAD_ATTRIBUTE_JOB_LIST`. No provider process runs outside the job,
+also under a parent job. When the core exits for any reason, Windows ends
+the provider tree. If the job cannot be created or assigned, the operation
+fails with `provider_error` and no provider starts. When `CreateProcessW`
+fails for a reason other than the executable or its image, the core starts
+its own executable suspended in the same job to tell the two apart; if that
+probe is inconclusive the launch also fails with `provider_error`.
+
+The job's active process count can reach zero before a process has
+terminated, so cleanup does not rely on it alone. The core keeps the CLI's
+process handle and, before every termination of the job (also the one
+that frees output pipes a descendant holds after the CLI exited), opens a
+handle to every process the job lists. Requesting termination is separate
+from confirming it: after that best-effort pass the job is always
+terminated at once. A PID that could not be opened stays unresolved until a
+later attempt opens it or shows that it no longer exists, and `finished`
+waits until then. If that never succeeds, cleanup retries without limit,
+as on POSIX, and the SDK watchdog reports `core_error`; the processes are
+already terminated. If the job's process list could not be read, a member
+may have gone unseen, so confirmation then also sweeps the system's
+process list, which keeps a process until its object is deleted, and
+retains every process there that is in the job. The sweep counts only a
+complete snapshot. System and other users' processes routinely refuse to
+be opened, so a refused process keeps cleanup unconfirmed only when its
+chain of parents in the snapshot reaches a process the core retained as a
+member, including one the same sweep retained; other refused processes are
+skipped. A member whose parent ended
+before the core ever retained it breaks that chain, and is then missed
+only if the core may not open it either, which needs a member that changed
+its own security descriptor. An unrelated refused process whose recorded
+parent ID a member reused keeps cleanup retrying until it ends. Confirmation
+holds only when every
+handle has signaled, the job reports no active process and no process
+joined the job during the check. A process that joins and leaves the job
+between two checks, before Windows signals its handle, is not observed.
+The checks run every 10 ms during cleanup, so this needs a member that is
+created and killed within that window.
+
 ## Windows setup
 
 Use the native `codex.exe` or `claude.exe` from the provider. If the CLI was
@@ -149,7 +333,7 @@ for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
 can run the library in a dedicated worker process.
 
-[Codex release binaries](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+[Codex release binaries](https://github.com/openai/codex/releases)
 [Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)
 [Python subprocess support](https://docs.python.org/3/library/asyncio-subprocess.html)
 

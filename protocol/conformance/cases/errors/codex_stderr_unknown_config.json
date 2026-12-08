@@ -1,0 +1,50 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Codex strict-config rejection maps to a stable code and stays out of the result.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "stderr": "Error loading config.toml: unknown configuration field `private-diagnostic` in -c/--config override"
+          },
+          {
+            "exit": 2
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-diagnostic"
+    ]
+  }
+}

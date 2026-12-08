@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Stdout EOF and a core exit without finished, with no cancel and no deadline, settle as core_error.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "settle": {"at": "eof_and_exit"}}
+}

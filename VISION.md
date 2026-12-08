@@ -1,24 +1,29 @@
 # Agent Subprocess
 
-A Python library for running Codex and Claude Code from an existing
-application or script. A caller selects the provider, model, effort,
-permissions and working directory, then gives the CLI a starting prompt.
-The caller can wait for a result or follow the run as it happens. The
-library uses the official, installed provider CLIs on the worker host.
+A library for running Codex and Claude Code from an existing application or
+script written in Python, Node.js or C#. A caller selects the provider,
+model, effort, permissions and working directory, then gives the CLI a
+starting prompt. The caller can wait for a result or follow the run as it
+happens. The library uses the official, installed provider CLIs on the
+worker host. One core, written once in Rust, does the work for every
+language. Each SDK is a thin, idiomatic layer over that core, so all
+languages behave the same and a provider change is made in one place.
+Python is the first SDK. Node.js and C# are planned.
 
 ## Who uses it
 
-- A personal web app sends page context and the owner's question to an
-  installed CLI. The app streams updates and owns chat history and rendering.
+- A personal web app, in Node.js or Python, sends page context and the
+  owner's question to an installed CLI. The app streams updates and owns
+  chat history and rendering.
 - A script asks a CLI to read and follow `task.md`, or supplies the prompt
   directly. It waits for the final answer and a status it can handle in code.
-- A background worker runs a data analysis job in a specified workspace.
-  It forwards progress to the calling app and returns text or a validated
-  object for the next step. The app owns scheduling, concurrency and retries.
+- A .NET service or background worker runs a data analysis job in a
+  specified workspace. It forwards progress to the calling app and returns
+  text or a validated object for the next step. The app owns scheduling, concurrency and retries.
 
 ## One session contract
 
-| Part | What the Python caller gets |
+| Part | What the caller gets in every language |
 | --- | --- |
 | Request | Provider, model, effort, working directory, permission settings and a prompt source. Pass literal text, load a trusted prompt file into the request, or send `Read task.md and follow its instructions.` when the CLI should open the file itself. That last form needs permission to read the workspace. |
 | Lifecycle | Start a local process, wait for its result, stream its events, or cancel it. A deadline also ends a run. Durable background execution belongs to the caller's worker system. |
@@ -42,10 +47,14 @@ remain data. The caller verifies any report that would trigger an action.
 
 ## Provider and application boundaries
 
-Use one process runner and a provider adapter for each CLI. The runner owns
-subprocess startup, stdout and stderr draining, deadlines and cleanup. An
-adapter builds a request from supported settings and translates provider
-events into the shared contract. A requested capability without a verified
+The core holds one process runner and a provider adapter for each CLI. The
+runner owns subprocess startup, stdout and stderr draining, deadlines and
+cleanup. An adapter builds a request from supported settings and translates
+provider events into the shared contract. Each SDK starts the bundled core
+for one operation and exchanges versioned JSON lines with it over stdio. The
+SDK maps those messages to the language's own types, async iteration and
+cancellation. Hosts need no runtime beyond the one their application
+already uses. A requested capability without a verified
 mapping fails explicitly. Model names and efforts are provider-specific.
 
 The host supplies the installed binary, account setup and workspace. Keep
@@ -74,31 +83,39 @@ belong to the consuming orchestrator.
 
 ## Delivery order
 
-1. **Headless jobs.** Import the Python package from another project. Run
-   the same small read-only task with both providers in a temporary workspace,
-   using inline and file-backed prompts. Confirm model and effort selection,
-   final text, live events, and actionable errors. Exercise cancellation,
-   deadlines and process cleanup with fake CLIs. Run deterministic tests
-   without account access and opt-in compatibility checks with the official
-   binaries. Check that restricted runs deny writes and cannot activate
-   inherited hooks or MCP servers. Verify the runner on macOS, Windows and
-   Linux. Use Haiku for every live Claude Code test.
-2. **Assistant and workflow features.** Add explicit resume, native text
-   deltas where supported, final JSON Schema output and opt-in live task
-   reports. Prove the same package can drive an app's streamed assistant
-   and a background worker. Keep the web transport and rendering in the app.
-3. **Tool integrations.** Document how a consuming project can enable
+1. **Headless jobs (done in Python 0.3).** Run the same small read-only
+   task with both providers in a temporary workspace, using inline and
+   file-backed prompts. Confirm model and effort selection, final text,
+   live events, and actionable errors. Exercise cancellation, deadlines and
+   process cleanup with fake CLIs. Check that restricted runs deny writes
+   and cannot activate inherited hooks or MCP servers. Verify on macOS,
+   Windows and Linux. Use Haiku for every live Claude Code test.
+2. **One core, Python on it (ships in 0.4.0).** Specify the core protocol
+   and a shared conformance suite. Port the runtime to a Rust core that
+   passes it, with offline fake-CLI tests on all three operating systems and
+   live provider checks recorded separately. Move the Python package onto
+   the core without changing its public API.
+3. **Assistant and workflow features.** Add explicit resume, live Codex text
+   deltas (Claude Code already streams them), final JSON Schema output and
+   opt-in live task reports, once in the core and exposed in Python first.
+   Prove the same package can drive an app's streamed assistant and a
+   background worker. Keep the web transport and rendering in the app.
+4. **More languages.** Add the Node.js SDK, then the C# SDK. Both inherit these
+   features from the core. The [architecture plan](docs/architecture.md)
+   records the design and order.
+5. **Tool integrations.** Document how a consuming project can enable
    bounded tools and pass visible tool status or validated results through
    the session. Establish the permission boundary before adding examples
    that use a network service or VM.
 
 Maintain a versioned compatibility guide with invocation examples, supported
-settings, event samples, permission limits and real-runtime checks. Start
-with the Python standard library for process and stream handling. Add a
-dependency when a verified need justifies it. Distribute an importable
-package without a separate service.
+settings, event samples, permission limits and real-runtime checks. Keep
+each SDK free of runtime dependencies beyond its language's standard
+library. The core adds a dependency only when a verified need justifies it.
+Ship each SDK as an importable package that bundles the core binary for its
+platform. The core runs per operation, with no separate service.
 
-The [integration documentation](docs/README.md) describes the current Python
+The [integration documentation](docs/README.md) describes the current
 contract and the checks needed before another project can rely on it.
 
 The Corduno documentation assistant is the reference for embedded chat. Its

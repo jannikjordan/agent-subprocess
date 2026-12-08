@@ -1,0 +1,1157 @@
+//! Provider adapters: Codex and Claude Code arguments, the child
+//! environment, native event decoding and error classification.
+
+use crate::failure::Failure;
+use crate::platform::{self, Environment, Platform};
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Codex,
+    Claude,
+}
+
+impl Provider {
+    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    PromptOnly,
+    WorkspaceRead,
+}
+
+/// One CLI invocation. It drives both the argv and the options to verify.
+pub struct Launch {
+    pub globals: Vec<String>,
+    pub scope: Vec<String>,
+    pub args: Vec<String>,
+}
+
+/// The option tokens among launch arguments, exactly as they are passed.
+fn options(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|arg| arg.starts_with('-') && *arg != "-")
+        .collect()
+}
+
+impl Launch {
+    fn new(scope: &[&str], args: Vec<String>) -> Self {
+        Self {
+            globals: Vec::new(),
+            scope: scope.iter().map(|&word| word.to_owned()).collect(),
+            args,
+        }
+    }
+
+    pub fn argv(&self) -> impl Iterator<Item = &String> {
+        self.globals.iter().chain(&self.scope).chain(&self.args)
+    }
+
+    /// The options each subcommand's help has to declare.
+    pub fn required(&self) -> impl Iterator<Item = (&[String], Vec<&str>)> {
+        let globals = (!self.globals.is_empty()).then(|| (&[][..], options(&self.globals)));
+        globals
+            .into_iter()
+            .chain([(self.scope.as_slice(), options(&self.args))])
+    }
+}
+
+/// Request settings that select the provider command line.
+pub struct Settings<'a> {
+    pub provider: Provider,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub permissions: &'a str,
+}
+
+const NONESSENTIAL_ENV: [(&str, &str); 3] = [
+    ("DO_NOT_TRACK", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1"),
+];
+const ENV_KEYS: [&str; 8] = [
+    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
+];
+const WINDOWS_ENV_KEYS: [&str; 10] = [
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "WINDIR",
+];
+const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+
+/// Settings every Codex launch pins, above user and profile configuration.
+///
+/// The endpoint keys are the credential-routing keys Codex itself refuses
+/// from project config (`PROJECT_LOCAL_CONFIG_DENYLIST` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/loader/mod.rs).
+/// `chatgpt_base_url` gets Codex's default, `DEFAULT_CHATGPT_BASE_URL` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/model-provider/src/chatgpt_base_url.rs;
+/// pinned, it only loses the FedRAMP fallback for API-key accounts, which
+/// the subscription check refuses anyway. An empty `openai_base_url` is
+/// read as unset, so the built-in `openai` provider keeps its default
+/// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
+/// Managed requirements still take precedence.
+const CODEX_CONFIG: [&str; 28] = [
+    "approval_policy='never'",
+    "model_provider='openai'",
+    "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+    "openai_base_url=''",
+    "cli_auth_credentials_store='auto'",
+    "check_for_update_on_startup=false",
+    "analytics.enabled=false",
+    "feedback.enabled=false",
+    "otel.exporter='none'",
+    "otel.trace_exporter='none'",
+    "otel.metrics_exporter='none'",
+    "web_search='disabled'",
+    "project_doc_max_bytes=0",
+    "project_root_markers=[]",
+    "features.apps=false",
+    "features.apply_patch_freeform=false",
+    "features.browser_use=false",
+    "features.code_mode=false",
+    "features.computer_use=false",
+    "features.fast_mode=false",
+    "features.goals=false",
+    "features.hooks=false",
+    "features.memories=false",
+    "features.multi_agent=false",
+    "features.remote_control=false",
+    "features.shell_snapshot=false",
+    "features.ultrafast_mode=false",
+    "features.view_image=false",
+];
+
+/// True for a plain model, effort or native identifier.
+pub fn is_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && rest.len() <= 199
+        && rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
+}
+
+/// The allowlisted environment given to every provider process.
+///
+/// Built once from the core's own environment. Discovery reads the full
+/// trusted environment separately.
+pub fn child_environment() -> Vec<(OsString, OsString)> {
+    static ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
+    ENVIRONMENT
+        .get_or_init(|| build_child_environment(&platform::environment()))
+        .clone()
+}
+
+fn build_child_environment(source: &Environment) -> Vec<(OsString, OsString)> {
+    let windows = cfg!(windows);
+    let allowed = |key: &OsStr| {
+        let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
+        (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)))
+            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+            && key != "PATH"
+    };
+    let mut env: Vec<(OsString, OsString)> = source
+        .iter()
+        .filter(|(key, _)| allowed(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    env.extend(
+        NONESSENTIAL_ENV
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into())),
+    );
+    let entries = source
+        .get(OsStr::new("PATH"))
+        .into_iter()
+        .flat_map(|path| platform::split_list(path).filter(|entry| Path::new(entry).is_absolute()));
+    let mut path = OsString::new();
+    for entry in entries {
+        if !path.is_empty() {
+            path.push(platform::LIST_SEPARATOR);
+        }
+        path.push(entry);
+    }
+    if path.is_empty() && !windows {
+        path.push("/bin:/usr/bin");
+    }
+    env.push(("PATH".into(), path));
+    env
+}
+
+fn workspace_has_codex_config(cwd: &Path) -> bool {
+    // The user's default CLI configuration is suppressed by --ignore-user-config.
+    let home = platform::home_directory().map(|home| platform::resolve_lenient(&home));
+    cwd.ancestors()
+        .filter(|directory| home.as_deref() != Some(*directory))
+        .any(|directory| directory.join(".codex").symlink_metadata().is_ok())
+}
+
+/// JSON string syntax, which TOML accepts for basic strings.
+fn json_string(value: &str) -> String {
+    Value::String(value.to_owned()).to_string()
+}
+
+/// A directory as text for Codex settings. They are TOML and cannot carry
+/// other bytes, so such a path is refused instead of being passed changed.
+pub fn config_path(path: &Path) -> Result<&str, Failure> {
+    path.to_str().ok_or_else(|| {
+        Failure::new(
+            "unsupported_setting",
+            "Codex needs a directory path that is valid Unicode.",
+        )
+    })
+}
+
+/// Apply the same provider and credential routing to Codex subprocesses.
+pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
+    let project_key = json_string(cwd);
+    let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
+    CODEX_CONFIG
+        .iter()
+        .map(|setting| (*setting).to_owned())
+        .chain(Some(project))
+        .chain(extra.iter().cloned())
+        .flat_map(|setting| ["--config".to_owned(), setting])
+        .collect()
+}
+
+/// Turns off API-key model discovery in the account probe. App Server
+/// refreshes the model catalog with the account's credential at startup
+/// (https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/models_refresh_worker.rs);
+/// with the feature off, a cached API key fetches nothing
+/// (`load_catalog` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/models-manager/src/manager.rs,
+/// applied in app-server/src/model_catalog.rs). ChatGPT accounts keep
+/// Codex's own catalog routing and cache; a catalog URL in the user's
+/// Codex home is limited to ChatGPT hosts by Codex
+/// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
+const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
+
+/// Build the App Server launch that reads account status.
+pub fn codex_account_launch(cwd: &str) -> Launch {
+    let directory = json_string(cwd);
+    let config = codex_config_options(
+        cwd,
+        &[
+            CODEX_PROBE_DISCOVERY.to_owned(),
+            "features.shell_tool=false".to_owned(),
+            format!("sqlite_home={directory}"),
+            format!("log_dir={directory}"),
+        ],
+    );
+    let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
+    args.extend(config);
+    Launch::new(&["app-server"], args)
+}
+
+/// Build the Claude Code launch that reads account status.
+pub fn claude_status_launch() -> Launch {
+    Launch {
+        globals: ["--safe-mode", "--restricted"].map(str::to_owned).into(),
+        ..Launch::new(&["auth", "status"], vec!["--json".to_owned()])
+    }
+}
+
+/// Build a restricted local Claude process for a prompt or control messages.
+pub fn claude_launch(
+    permissions: Permission,
+    model: Option<&str>,
+    effort: Option<&str>,
+    input_format: &str,
+) -> Launch {
+    let mut args: Vec<String> = [
+        "--print",
+        "--input-format",
+        input_format,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--no-session-persistence",
+        "--safe-mode",
+        "--restricted",
+        "--no-chrome",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--settings",
+        r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false}"#,
+        "--permission-prompts",
+        "none",
+        "--permission-mode",
+        "dontAsk",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    if permissions == Permission::WorkspaceRead {
+        let tools = CLAUDE_READ_TOOLS.join(",");
+        args.extend([
+            "--tools".to_owned(),
+            tools.clone(),
+            "--allowedTools".to_owned(),
+            tools,
+        ]);
+    } else {
+        args.extend(["--tools".to_owned(), String::new()]);
+    }
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+        args.extend(["--effort".to_owned(), effort.to_owned()]);
+    }
+    Launch::new(&[], args)
+}
+
+/// Build a restricted `codex exec` process reading the prompt from stdin.
+pub fn codex_run_launch(
+    permissions: Permission,
+    model: Option<&str>,
+    effort: Option<&str>,
+    cwd: &str,
+) -> Launch {
+    let mut config = Vec::new();
+    if let Some(effort) = effort {
+        config.push(format!("model_reasoning_effort={}", json_string(effort)));
+    }
+    let mut args: Vec<String> = [
+        "--json",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--strict-config",
+        "--skip-git-repo-check",
+        "--color",
+        "never",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    if permissions == Permission::WorkspaceRead {
+        config.extend(
+            [
+                "features.shell_tool=true",
+                "default_permissions='provider-proxy'",
+                "permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read', ':workspace_roots'={'.'='read'}, ':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'}",
+                "permissions.provider-proxy.network.enabled=false",
+                "shell_environment_policy.inherit='none'",
+            ]
+            .map(str::to_owned),
+        );
+    } else {
+        args.extend(["--sandbox".to_owned(), "read-only".to_owned()]);
+        config.push("features.shell_tool=false".to_owned());
+    }
+    args.extend(codex_config_options(cwd, &config));
+    if let Some(model) = model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    args.push("-".to_owned());
+    Launch::new(&["exec"], args)
+}
+
+/// Validate the settings and build the provider arguments for a run.
+pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
+    for value in [settings.model, settings.effort].into_iter().flatten() {
+        if !is_token(value) {
+            return Err(Failure::new(
+                "invalid_request",
+                "Model or effort is not a valid identifier.",
+            ));
+        }
+    }
+    let permissions = match settings.permissions {
+        "prompt_only" => Permission::PromptOnly,
+        "workspace_read" => Permission::WorkspaceRead,
+        _ => {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Unknown permission profile.",
+            ));
+        }
+    };
+    if permissions == Permission::WorkspaceRead && platform::current() != Some(Platform::Darwin) {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "Workspace-only reads are supported on macOS.",
+        ));
+    }
+    let model = settings.model.filter(|model| !model.is_empty());
+    let effort = settings.effort.filter(|effort| !effort.is_empty());
+    match settings.provider {
+        Provider::Codex => {
+            if workspace_has_codex_config(cwd) {
+                return Err(Failure::new(
+                    "permission_denied",
+                    "Choose a workspace without project Codex configuration.",
+                ));
+            }
+            Ok((
+                permissions,
+                codex_run_launch(permissions, model, effort, config_path(cwd)?),
+            ))
+        }
+        Provider::Claude => Ok((
+            permissions,
+            claude_launch(permissions, model, effort, "text"),
+        )),
+    }
+}
+
+/// Classify a provider diagnostic into a public failure, if recognized.
+pub fn recognized_error(diagnostic: &str) -> Option<Failure> {
+    let message = diagnostic.to_lowercase();
+    let contains = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
+    if contains(&[
+        "unknown option",
+        "unknown configuration field",
+        "unexpected argument",
+        "invalid value",
+        "invalid effort",
+        "unknown model",
+        "model not found",
+        "model is not supported",
+        "model is not available",
+        "does not support this model",
+        "not supported when using codex",
+    ]) {
+        return Some(Failure::new(
+            "unsupported_setting",
+            "The CLI rejected a requested setting.",
+        ));
+    }
+    if contains(&[
+        "not logged in",
+        "please log in",
+        "please login",
+        "authentication required",
+        "unauthorized",
+        "invalid api key",
+        "missing api key",
+        "please run /login",
+        "not authenticated",
+        "authentication_error",
+        "login required",
+    ]) {
+        return Some(Failure::new(
+            "auth_required",
+            "Sign in using the provider CLI and retry.",
+        ));
+    }
+    if contains(&[
+        "rate limit",
+        "rate_limit",
+        "usage limit",
+        "hit your limit",
+        "quota exceeded",
+        "insufficient_quota",
+        "credit balance",
+        "resource_exhausted",
+        "status 429",
+    ]) {
+        return Some(Failure::new(
+            "quota_exceeded",
+            "The provider reported a usage or rate limit.",
+        ));
+    }
+    None
+}
+
+fn token(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| is_token(text))
+        .map(str::to_owned)
+}
+
+fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
+    let counts: Map<String, Value> = value?
+        .as_object()?
+        .iter()
+        .filter(|(key, count)| USAGE_SHAPE.member(key).is_some() && count.is_u64())
+        .map(|(key, count)| (key.clone(), count.clone()))
+        .collect();
+    (!counts.is_empty()).then_some(counts)
+}
+
+/// The part of a provider's JSON message the core reads. The parser builds
+/// only this part and skips every other member without nesting limits, so
+/// large or deeply nested metadata the core ignores cannot fail a run or a
+/// probe.
+pub enum Shape {
+    /// A scalar. A nested value here becomes an empty one of the same kind.
+    Leaf,
+    /// A token count, read from its exact JSON text: a whole number from 0
+    /// to 2^64-1, with `-0` as 0. Anything else becomes null, so only this
+    /// count is lost.
+    Count,
+    Array(&'static Shape),
+    Object(&'static [(&'static str, Shape)]),
+}
+
+const USAGE_SHAPE: Shape = Shape::Object(&[
+    ("input_tokens", Shape::Count),
+    ("output_tokens", Shape::Count),
+    ("cached_input_tokens", Shape::Count),
+    ("cache_write_input_tokens", Shape::Count),
+    ("cache_read_input_tokens", Shape::Count),
+    ("cache_creation_input_tokens", Shape::Count),
+    ("reasoning_output_tokens", Shape::Count),
+]);
+
+const CODEX_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("thread_id", Shape::Leaf),
+    ("message", Shape::Leaf),
+    ("usage", USAGE_SHAPE),
+    ("error", Shape::Object(&[("message", Shape::Leaf)])),
+    (
+        "item",
+        Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+    ),
+]);
+
+const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+
+const CLAUDE_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("subtype", Shape::Leaf),
+    ("session_id", Shape::Leaf),
+    ("model", Shape::Leaf),
+    ("tools", Shape::Array(&Shape::Leaf)),
+    ("mcp_servers", Shape::Array(&Shape::Leaf)),
+    ("parent_tool_use_id", Shape::Leaf),
+    ("result", Shape::Leaf),
+    ("is_error", Shape::Leaf),
+    ("errors", Shape::Array(&Shape::Leaf)),
+    ("usage", USAGE_SHAPE),
+    (
+        "event",
+        Shape::Object(&[
+            ("type", Shape::Leaf),
+            ("content_block", CLAUDE_BLOCK),
+            (
+                "delta",
+                Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+            ),
+        ]),
+    ),
+    (
+        "message",
+        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+    ),
+]);
+
+impl Shape {
+    fn member(&self, name: &str) -> Option<&'static Shape> {
+        match self {
+            Self::Object(members) => members
+                .iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &'static Shape {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        match self {
+            Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
+            _ => deserializer.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for &'static Shape {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        match self {
+            Shape::Array(item) => {
+                while let Some(value) = items.next_element_seed(*item)? {
+                    kept.push(value);
+                }
+            }
+            _ => while items.next_element::<IgnoredAny>()?.is_some() {},
+        }
+        Ok(Value::Array(kept))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(name) = members.next_key::<String>()? {
+            match self.member(&name) {
+                Some(shape) => {
+                    kept.insert(name, members.next_value_seed(shape)?);
+                }
+                None => {
+                    members.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(kept))
+    }
+}
+
+/// The count a JSON number's text gives, as [`Shape::Count`] reads it.
+fn count(text: &str) -> Value {
+    let zero = text
+        .strip_prefix('-')
+        .is_some_and(|digits| digits.bytes().all(|digit| digit == b'0'));
+    let digits = if zero { "0" } else { text };
+    digits.parse::<u64>().map_or(Value::Null, Value::from)
+}
+
+/// Parse one JSON object, keeping only the members `shape` names. `None`
+/// when the text is not one JSON object.
+pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Value>> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = shape.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    match value {
+        Value::Object(members) => Some(members),
+        _ => None,
+    }
+}
+
+/// The kind of a decoded live event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Started,
+    Activity,
+    AnswerDelta,
+    AnswerSnapshot,
+}
+
+impl EventKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Activity => "activity",
+            Self::AnswerDelta => "answer_delta",
+            Self::AnswerSnapshot => "answer_snapshot",
+        }
+    }
+}
+
+pub type Decoded = Option<(EventKind, String)>;
+
+/// Interprets native events without exporting raw diagnostics or reasoning.
+pub struct Decoder {
+    provider: Provider,
+    permissions: Permission,
+    pub text: Option<String>,
+    pub native_session_id: Option<String>,
+    pub actual_model: Option<String>,
+    pub usage: Option<Map<String, Value>>,
+    pub error: Option<Failure>,
+    pub hint: Option<Failure>,
+    pub terminal: bool,
+    claude_initialized: bool,
+}
+
+fn invalid_record() -> Failure {
+    Failure::protocol("The CLI sent an invalid event record.")
+}
+
+impl Decoder {
+    pub fn new(provider: Provider, permissions: Permission) -> Self {
+        Self {
+            provider,
+            permissions,
+            text: None,
+            native_session_id: None,
+            actual_model: None,
+            usage: None,
+            error: None,
+            hint: None,
+            terminal: false,
+            claude_initialized: false,
+        }
+    }
+
+    fn claude_tools(&self) -> &'static [&'static str] {
+        match self.permissions {
+            Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
+            Permission::PromptOnly => &[],
+        }
+    }
+
+    pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
+        let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
+        let shape = match self.provider {
+            Provider::Codex => &CODEX_EVENT,
+            Provider::Claude => &CLAUDE_EVENT,
+        };
+        let event = parse_object(text, shape).ok_or_else(invalid_record)?;
+        let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
+            return Err(invalid_record());
+        };
+        match self.provider {
+            Provider::Codex => self.codex(&kind, &event),
+            Provider::Claude => self.claude(&kind, &event),
+        }
+    }
+
+    fn complete(&mut self) -> Result<(), Failure> {
+        if self.terminal {
+            return Err(Failure::protocol(
+                "The CLI sent more than one terminal result.",
+            ));
+        }
+        self.terminal = true;
+        Ok(())
+    }
+
+    fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        match kind {
+            "thread.started" => self.native_session_id = token(event.get("thread_id")),
+            "turn.started" => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
+            "turn.completed" => {
+                self.complete()?;
+                self.usage = usage(event.get("usage"));
+            }
+            "turn.failed" => {
+                self.complete()?;
+                let message = event
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str);
+                if let Some(message) = message {
+                    self.error = recognized_error(message);
+                }
+                if self.error.is_none() {
+                    self.error = Some(self.hint.clone().unwrap_or_else(|| {
+                        Failure::new("provider_error", "Codex reported a failed turn.")
+                    }));
+                }
+            }
+            "error" => {
+                if let Some(message) = event.get("message").and_then(Value::as_str)
+                    && let Some(hint) = recognized_error(message)
+                {
+                    self.hint = Some(hint);
+                }
+            }
+            "item.started" | "item.completed" => {
+                let Some(item) = event.get("item").and_then(Value::as_object) else {
+                    return Ok(None);
+                };
+                let item_type = item.get("type").and_then(Value::as_str);
+                if item_type == Some("agent_message") && kind == "item.completed" {
+                    if self.terminal {
+                        return Err(Failure::protocol(
+                            "Codex sent assistant text after the turn ended.",
+                        ));
+                    }
+                    let Some(text) = item.get("text").and_then(Value::as_str) else {
+                        return Err(Failure::protocol(
+                            "Codex emitted a malformed assistant message.",
+                        ));
+                    };
+                    self.text = Some(text.to_owned());
+                    return Ok(Some((EventKind::AnswerSnapshot, text.to_owned())));
+                }
+                let activity = match item_type {
+                    Some("command_execution") => "command",
+                    Some("file_change") => "file_change",
+                    Some("mcp_tool_call") => "tool",
+                    Some("web_search") => "web_search",
+                    Some("todo_list") => "plan",
+                    _ => return Ok(None),
+                };
+                let item_type = item_type.unwrap_or_default();
+                if item_type != "todo_list"
+                    && (self.permissions == Permission::PromptOnly
+                        || item_type != "command_execution")
+                {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        "Codex used a tool outside the requested profile.",
+                    ));
+                }
+                let suffix = if kind == "item.started" {
+                    "started"
+                } else {
+                    "completed"
+                };
+                return Ok(Some((EventKind::Activity, format!("{activity}_{suffix}"))));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn claude(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
+            return self.claude_init(event);
+        }
+        if kind == "result" {
+            return self.claude_result(event);
+        }
+        if !self.claude_initialized {
+            return Ok(None);
+        }
+        let primary = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        if kind == "stream_event"
+            && let Some(stream) = event.get("event").and_then(Value::as_object)
+        {
+            let stream_type = stream.get("type").and_then(Value::as_str);
+            if stream_type == Some("content_block_start") {
+                self.claude_tool_use(stream.get("content_block"))?;
+            }
+            if primary
+                && stream_type == Some("content_block_delta")
+                && let Some(delta) = stream.get("delta").and_then(Value::as_object)
+                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
+                && let Some(text) = delta.get("text").and_then(Value::as_str)
+            {
+                return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
+            }
+        }
+        if (kind == "assistant" || kind == "user")
+            && let Some(message) = event.get("message").and_then(Value::as_object)
+            && let Some(content) = message.get("content").and_then(Value::as_array)
+        {
+            if kind == "assistant" {
+                let mut tools_used = false;
+                for item in content {
+                    tools_used = self.claude_tool_use(Some(item))? || tools_used;
+                }
+                if primary && tools_used {
+                    return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
+                }
+            } else if primary
+                && content
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            {
+                return Ok(Some((EventKind::Activity, "tool_completed".to_owned())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        let tools = event.get("tools").and_then(Value::as_array);
+        let servers = event.get("mcp_servers").and_then(Value::as_array);
+        let (Some(tools), Some(servers)) = (tools, servers) else {
+            return Err(Self::invalid_capabilities());
+        };
+        if self.claude_initialized || !tools.iter().all(Value::is_string) {
+            return Err(Self::invalid_capabilities());
+        }
+        let allowed = self.claude_tools();
+        if tools
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|tool| !allowed.contains(&tool))
+        {
+            return Err(Failure::new(
+                "permission_denied",
+                "Claude exposed tools outside the requested profile.",
+            ));
+        }
+        if !servers.is_empty() {
+            return Err(Failure::new(
+                "permission_denied",
+                "Claude loaded an unexpected tool server.",
+            ));
+        }
+        self.native_session_id = token(event.get("session_id"));
+        self.actual_model = token(event.get("model"));
+        self.claude_initialized = true;
+        Ok(Some((EventKind::Activity, "turn_started".to_owned())))
+    }
+
+    fn invalid_capabilities() -> Failure {
+        Failure::protocol("Claude sent invalid tool capability metadata.")
+    }
+
+    fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        self.complete()?;
+        self.native_session_id = token(event.get("session_id")).or(self.native_session_id.take());
+        self.usage = usage(event.get("usage"));
+        let text = event.get("result");
+        let subtype = event.get("subtype");
+        let is_error = event.get("is_error");
+        let failed_subtype = subtype
+            .and_then(Value::as_str)
+            .is_some_and(|subtype| subtype != "success");
+        if is_error == Some(&Value::Bool(true)) || failed_subtype {
+            let mut hint = text.and_then(Value::as_str).and_then(recognized_error);
+            if hint.is_none()
+                && let Some(errors) = event.get("errors").and_then(Value::as_array)
+            {
+                hint = errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find_map(recognized_error);
+            }
+            self.error = Some(hint.unwrap_or_else(|| {
+                Failure::new("provider_error", "Claude reported a failed turn.")
+            }));
+            return Ok(None);
+        }
+        let Some(text) = text.and_then(Value::as_str).filter(|_| {
+            subtype.and_then(Value::as_str) == Some("success")
+                && is_error == Some(&Value::Bool(false))
+        }) else {
+            return Err(Failure::protocol(
+                "Claude emitted a malformed terminal result.",
+            ));
+        };
+        if !self.claude_initialized {
+            return Err(Failure::protocol(
+                "Claude did not report its tool capabilities.",
+            ));
+        }
+        self.text = Some(text.to_owned());
+        Ok(Some((EventKind::AnswerSnapshot, text.to_owned())))
+    }
+
+    fn claude_tool_use(&self, block: Option<&Value>) -> Result<bool, Failure> {
+        let Some(block) = block.and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        let block_type = block.get("type").and_then(Value::as_str);
+        if !matches!(block_type, Some("tool_use" | "server_tool_use")) {
+            return Ok(false);
+        }
+        let name = block.get("name").and_then(Value::as_str);
+        if block_type != Some("tool_use")
+            || !name.is_some_and(|name| self.claude_tools().contains(&name))
+        {
+            return Err(Failure::new(
+                "permission_denied",
+                "Claude used a tool outside the requested profile.",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_follow_the_reference_pattern() {
+        assert!(is_token("gpt-6-luna"));
+        assert!(is_token("claude-haiku:1/2+3.4_5"));
+        assert!(!is_token(""));
+        assert!(!is_token("-low"));
+        assert!(!is_token("low effort"));
+        assert!(is_token(&"a".repeat(200)));
+        assert!(!is_token(&"a".repeat(201)));
+    }
+
+    #[test]
+    fn child_environment_is_allowlisted() {
+        let source = [
+            ("HOME", "/home/user"),
+            ("SECRET", "x"),
+            ("PATH", "relative:/usr/bin::/bin"),
+            ("DO_NOT_TRACK", "0"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into();
+        let env = build_child_environment(&source);
+        let get = |name: &str| {
+            env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, v)| v.to_str().unwrap())
+        };
+        assert_eq!(get("SECRET"), None);
+        assert_eq!(get("DO_NOT_TRACK"), Some("1"));
+        assert_eq!(get("HOME"), Some("/home/user"));
+        if cfg!(unix) {
+            assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
+        }
+        assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_environment_keeps_values_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
+        let mut path = odd.to_os_string();
+        path.push(":relative:/usr/bin");
+        let source: Environment = [("PATH".into(), path), ("LANG".into(), odd.into())].into();
+        let env = build_child_environment(&source);
+        let get = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, v)| v);
+        let mut expected = odd.to_os_string();
+        expected.push(":/usr/bin");
+        assert_eq!(get("PATH"), Some(&expected));
+        assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn deeply_nested_ignored_members_do_not_fail_decoding() {
+        let deep = nested(10_000);
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(
+            r#"{{"type":"turn.completed","meta":{deep},"usage":{{"input_tokens":3,"x":{deep}}}}}"#
+        );
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let usage = codex.usage.expect("usage");
+        assert_eq!(Value::Object(usage), serde_json::json!({"input_tokens": 3}));
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::WorkspaceRead);
+        let init = r#"{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let tool = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Read","input":{deep}}}]}}}}"#
+        );
+        assert_eq!(
+            claude.decode(tool.as_bytes()),
+            Ok(Some((EventKind::Activity, "tool_started".to_owned())))
+        );
+    }
+
+    #[test]
+    fn an_unusable_count_drops_only_itself() {
+        let big = "9".repeat(401);
+        let usage = format!(
+            r#"{{"input_tokens":{big},"output_tokens":-0,"cached_input_tokens":1.0,"reasoning_output_tokens":18446744073709551615,"cache_read_input_tokens":-3}}"#
+        );
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(r#"{{"type":"turn.completed","usage":{usage}}}"#);
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let expected = serde_json::json!({
+            "output_tokens": 0,
+            "reasoning_output_tokens": u64::MAX,
+        });
+        assert_eq!(Value::Object(codex.usage.unwrap()), expected);
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let result = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{usage}}}"#
+        );
+        assert_eq!(
+            claude.decode(result.as_bytes()),
+            Ok(Some((EventKind::AnswerSnapshot, "Done.".to_owned())))
+        );
+        assert_eq!(Value::Object(claude.usage.unwrap()), expected);
+    }
+
+    #[test]
+    fn kept_members_keep_their_kind() {
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let servers = format!(
+            r#"{{"type":"system","subtype":"init","tools":[],"mcp_servers":[{{"name":{}}}]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(servers.as_bytes()).unwrap_err().code,
+            "permission_denied"
+        );
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let tools = format!(
+            r#"{{"type":"system","subtype":"init","tools":[{}],"mcp_servers":[]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(tools.as_bytes()).unwrap_err().code,
+            "protocol_error"
+        );
+        assert!(claude.decode(b"{\"type\":\"result\"} x").is_err());
+    }
+
+    #[test]
+    fn recognized_errors_are_classified() {
+        assert_eq!(
+            recognized_error("Error: Unknown option --x").unwrap().code,
+            "unsupported_setting"
+        );
+        assert_eq!(
+            recognized_error("Please LOG IN").unwrap().code,
+            "auth_required"
+        );
+        assert_eq!(
+            recognized_error("status 429").unwrap().code,
+            "quota_exceeded"
+        );
+        assert!(recognized_error("something else").is_none());
+    }
+}

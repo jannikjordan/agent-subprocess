@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A failed Codex turn that names a usage limit maps to quota_exceeded.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "turn.failed",
+              "error": {
+                "message": "usage limit reached private-diagnostic"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "quota_exceeded"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-diagnostic"
+    ]
+  }
+}

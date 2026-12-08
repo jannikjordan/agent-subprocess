@@ -1,0 +1,162 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Opt-in usage normalizes session and weekly windows, keeps a reported zero and converts resets to UTC.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": true,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite",
+            "email": "private-user@example.com"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "usage": {
+        "result": {
+          "rateLimitsByLimitId": {
+            "codex": {
+              "primary": {
+                "usedPercent": 12.5,
+                "windowDurationMins": 10080
+              },
+              "secondary": {
+                "usedPercent": 0,
+                "windowDurationMins": 300,
+                "resetsAt": 1730947200
+              }
+            },
+            "other": {
+              "primary": {
+                "usedPercent": 99,
+                "windowDurationMins": 300
+              }
+            }
+          }
+        }
+      }
+    },
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      },
+      "usage": {
+        "result": {
+          "subscription_type": "max",
+          "rate_limits_available": true,
+          "rate_limits": {
+            "five_hour": {
+              "utilization": 0,
+              "resets_at": "2026-06-15T20:00:00+02:00"
+            },
+            "limits": [
+              {
+                "kind": "weekly_scoped",
+                "percent": 123,
+                "scope": {
+                  "model": "Haiku"
+                }
+              },
+              {
+                "kind": "weekly_all",
+                "percent": 58.5
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": "codex-cli 0.171.0",
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "prolite",
+        "limits": [
+          {
+            "kind": "session",
+            "used_percent": 0.0,
+            "resets_at": "2024-11-07T02:40:00+00:00",
+            "window_minutes": 300
+          },
+          {
+            "kind": "weekly",
+            "used_percent": 12.5,
+            "resets_at": null,
+            "window_minutes": 10080
+          }
+        ],
+        "usage_status": "available",
+        "error": null
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": "2.1.330 (Claude Code)",
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "max",
+        "limits": [
+          {
+            "kind": "session",
+            "used_percent": 0.0,
+            "resets_at": "2026-06-15T18:00:00+00:00",
+            "window_minutes": 300
+          },
+          {
+            "kind": "weekly",
+            "used_percent": 58.5,
+            "resets_at": null,
+            "window_minutes": 10080
+          }
+        ],
+        "usage_status": "available",
+        "error": null
+      }
+    ],
+    "redacted": [
+      "private-user"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "version"
+        ],
+        "usage_requested": true,
+        "control_eof": true
+      },
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "usage",
+          "version"
+        ],
+        "usage_requested": true,
+        "control_eof": true
+      }
+    }
+  }
+}

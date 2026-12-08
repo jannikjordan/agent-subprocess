@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/list-providers.schema.json",
+  "title": "list_providers",
+  "description": "SDK to core. Reads installation and account snapshots for both providers without inference.",
+  "type": "object",
+  "required": [
+    "type",
+    "include_usage",
+    "deadline_seconds"
+  ],
+  "properties": {
+    "type": {
+      "const": "list_providers"
+    },
+    "include_usage": {
+      "type": "boolean"
+    },
+    "deadline_seconds": {
+      "$ref": "common.schema.json#/$defs/deadline_seconds"
+    },
+    "executables": {
+      "type": "object",
+      "properties": {
+        "codex": {
+          "$ref": "common.schema.json#/$defs/executable"
+        },
+        "claude": {
+          "$ref": "common.schema.json#/$defs/executable"
+        }
+      }
+    }
+  }
+}

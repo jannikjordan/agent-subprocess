@@ -1,0 +1,20 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A frame after a valid finished is ignored: the settled result stays.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 2, "kind": "activity", "activity": "working"}}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "Ready."}, "transport_events": ["started", "finished"], "settle": {"at": "finished", "once": true}}
+}

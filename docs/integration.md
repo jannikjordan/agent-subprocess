@@ -1,6 +1,6 @@
 # Integrate with an existing Python project
 
-Run the [offline example](../examples/analysis_job/README.md) to see a
+Run the [offline example](../examples/python/analysis_job/README.md) to see a
 complete request before connecting your own script, local web app or job
 worker. These examples use the [public Python API](session-contract.md).
 Follow the [personal-use scope](../README.md#personal-use) for
@@ -8,15 +8,19 @@ subscription-backed runs.
 
 ## Set up the worker
 
-1. Use a supported host with the official provider CLI installed and
+1. Install the library with its core: the
+   [platform wheel](versioning.md#install-a-release-wheel), or a
+   [source install](versioning.md#install-from-source) with
+   `AGENT_SUBPROCESS_CORE_PATH` set by your deployment.
+2. Use a supported host with the official provider CLI installed and
    authorized for the intended workload. Check the [compatibility record](providers.md)
-   for that binary version, OS and permission profile. On Windows, install
+   for the OS and permission profile, and what the compatibility checks cover. On Windows, install
    the native executable and run with Python's default Proactor event loop.
-2. Resolve the provider, model, effort, deadline and workspace from trusted
+3. Resolve the provider, model, effort, deadline and workspace from trusted
    application settings. Validate model and provider choices against the
    app's allowlist. Resolve workspace paths against the configured root for
    the job.
-3. Choose the prompt source in the application. Use `Prompt.text(...)` for
+4. Choose the prompt source in the application. Use `Prompt.text(...)` for
    inline instructions. Use `Prompt.from_file(...)` to load a trusted file
    in Python and send its contents as the starting prompt. Use a text prompt
    such as `Read task.md and follow its instructions.` with `workspace_read`

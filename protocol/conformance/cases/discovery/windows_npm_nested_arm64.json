@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A nested arm64 Codex payload next to a PATH shim is found on arm64.",
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "win32",
+    "machine": "arm64",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": "{root}/npm"
+    },
+    "files": [
+      "npm/codex.cmd",
+      "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe"
+    ]
+  }
+}

@@ -2,22 +2,27 @@ name: Release checks
 
 on:
   pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main, dev]
+    # edited covers a retarget. A pull request into main runs on every edit,
+    # because GitHub judges the required checks by the latest run. Other
+    # edits are ignored.
+    types: [opened, reopened, synchronize, ready_for_review, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-checks-${{ github.event.pull_request.number || github.ref }}
+  # An ignored edit gets its own group, so it cancels no run.
+  group: release-checks-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && github.base_ref != 'main' && '-edit' || '' }}
   cancel-in-progress: true
 
 jobs:
   fixtures:
     name: Offline fixtures (${{ matrix.os }})
+    if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +30,10 @@ jobs:
     env:
       DO_NOT_TRACK: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      CARGO_TERM_COLOR: never
+      # Every conformance case must pass and the example integration tests
+      # must find a core: a skipped or missing case fails the run.
+      AGENT_SUBPROCESS_REQUIRE_CASES: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +41,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Select the stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Core tests
+        working-directory: core
+        run: cargo test --locked -- --show-output
+      # The SDK and example tests start the debug core, as a deployment's override would.
+      - name: Use the debug core
+        run: python sdks/python/tests/_binaries.py debug-core --github-env
       - run: python -m venv .venv
       - name: Select the Windows venv
         if: runner.os == 'Windows'
@@ -41,6 +58,54 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
-      - run: python -m pip install .
+      # The asset test builds the wheels and the sdist through scripts/package.py.
+      - run: python -m pip install --require-hashes -r scripts/build-requirements.txt
+      - run: python -m pip install ./sdks/python
+      # A source or Git install ships no core and must fail closed.
+      - run: python scripts/package.py check-source
+      # Includes the conformance cases, which run against the fake CLI built above.
+      - run: python -m unittest discover -s sdks/python/tests -v
       - run: python -m unittest discover -s tests -v
-      - run: python -m unittest discover -s examples/analysis_job -v
+      - run: python scripts/check_examples.py --verbose
+
+  # The release pipeline is expensive, so a pull request into dev runs it
+  # only when it changes how packages are built. Release pull requests into
+  # main and manual runs always do.
+  scope:
+    name: Select the build matrix
+    if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifacts: ${{ steps.select.outputs.artifacts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its first parent, the pull request's base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether to build the artifacts
+        id: select
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        # A failing diff counts as a change, so an error builds too much.
+        run: |
+          artifacts=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$BASE_REF" != main ] &&
+            git diff --quiet HEAD^1 HEAD -- scripts/package.py \
+              .github/workflows/build-artifacts.yml sdks/python/pyproject.toml \
+              'core/Cargo.*'; then
+            artifacts=false
+          fi
+          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
+
+  # The release pipeline itself: release cores, wheels and the packaged
+  # smoke on every target, without uploading a release.
+  artifacts:
+    name: Build artifacts
+    needs: scope
+    # A pull request into main builds even if the selection step failed.
+    if: >-
+      !cancelled() && needs.scope.result != 'skipped' &&
+      (github.base_ref == 'main' || needs.scope.outputs.artifacts == 'true')
+    uses: ./.github/workflows/build-artifacts.yml

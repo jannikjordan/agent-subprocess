@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/fake-core-scenario.schema.json",
+  "title": "fake-core scenario",
+  "description": "Script for fake-core, a stand-in for agent-subprocess-core. It runs the steps in order and exits with code 0. Relative paths resolve against the scenario file's directory and may not leave it. The steps that write output, sleep, touch and wait for files, and exit are the fake-cli ones.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "observe": {
+      "description": "JSON-lines file that receives observations. Defaults to observations.jsonl.",
+      "type": "string",
+      "minLength": 1
+    },
+    "stdin": {
+      "description": "continuous (default) reads stdin as it arrives and records every chunk. on_demand reads only what read_stdin steps allow, so a scenario without them never reads.",
+      "enum": [
+        "continuous",
+        "on_demand"
+      ]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    }
+  },
+  "$defs": {
+    "step": {
+      "oneOf": [
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_emit"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_stdout"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_stderr"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_sleep_ms"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_touch"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_wait_for_file"
+        },
+        {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_exit"
+        },
+        {
+          "description": "Write raw bytes to stdout, given as hex digits. Reaches invalid UTF-8 and any other byte sequence.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stdout_hex"
+          ],
+          "properties": {
+            "stdout_hex": {
+              "type": "string",
+              "pattern": "^([0-9a-fA-F]{2})*$"
+            }
+          }
+        },
+        {
+          "description": "Write whole copies of one frame until at least this many bytes are out, then record flood_done, or flood_stopped when the reader went away. A reader that does not drain stdout blocks the step.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "flood"
+          ],
+          "properties": {
+            "flood": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "frame",
+                "bytes"
+              ],
+              "properties": {
+                "frame": {},
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1073741824
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "Let the stdin reader take exactly this many more bytes and wait until they are logged (stdin on_demand only; it fails when stdin ends first), then record prefix_read with the bytes still pending in the pipe. Without bytes, read stdin to EOF.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "read_stdin"
+          ],
+          "properties": {
+            "read_stdin": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lines": {
+                  "description": "Read one byte at a time until this many line feeds were read, so the read ends right after the last one. Needs stdin on_demand and excludes bytes.",
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "not": {
+                "required": ["bytes", "lines"]
+              }
+            }
+          }
+        },
+        {
+          "description": "Validate the first complete line read so far against message.schema.json, with the validator of the Rust schema tests, and record the verdict as frame_checked (valid, errors). Fails the step when no complete line was read.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "check_frame"
+          ],
+          "properties": {
+            "check_frame": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Close stdout while the process keeps running.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "close_stdout"
+          ],
+          "properties": {
+            "close_stdout": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Start a child that inherits stdout and stderr and keeps them open until the release file exists or hold_ms milliseconds have passed, then exits. It creates the ready file once it holds them. The child outlives the fake-core. ready and release come together or not at all. With acknowledge, the child writes one line to the stdout it holds after it saw the release file (never when hold_ms ran out), so a runner can prove the pipe was still open.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "spawn"
+          ],
+          "properties": {
+            "spawn": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "hold_ms"
+              ],
+              "properties": {
+                "hold_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 600000
+                },
+                "ready": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "release": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "acknowledge": {
+                  "type": "boolean"
+                },
+                "done": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "dependentRequired": {
+                "ready": [
+                  "release"
+                ],
+                "release": [
+                  "ready"
+                ],
+                "acknowledge": [
+                  "release"
+                ],
+                "done": [
+                  "release"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A large finished frame written right before the core exits is still read in full, whatever the SDK saw of the exit first.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": {"$repeat": "x", "count": 2097152}, "error": null}}},
+        {"wait_for_file": "held", "timeout_ms": 20000}
+      ]
+    }
+  },
+  "control": {"hold_frame_until_exit": {"held": "held"}},
+  "expect": {"result": {"status": "succeeded", "error": null, "text_repeat": {"text": "x", "count": 2097152}}, "settle": {"at": "finished"}}
+}

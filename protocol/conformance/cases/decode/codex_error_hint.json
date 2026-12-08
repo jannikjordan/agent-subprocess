@@ -1,0 +1,53 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An error event's recognized cause explains a later run without a terminal event.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "error",
+              "message": "login required private-diagnostic"
+            }
+          },
+          {
+            "exit": 1
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "auth_required"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-diagnostic"
+    ]
+  }
+}

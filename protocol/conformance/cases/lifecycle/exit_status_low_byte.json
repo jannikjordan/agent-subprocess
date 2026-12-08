@@ -1,0 +1,83 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An exit status above 255 counts by its low byte, as waitpid reports it: exit(256) after a complete answer succeeds.",
+  "tags": [
+    "posix_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          },
+          {
+            "exit": 256
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    }
+  }
+}

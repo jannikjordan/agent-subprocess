@@ -1,0 +1,81 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "At the deadline, a provider that ignores SIGTERM and its grandchild are both stopped.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "deadline_seconds": 3
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "ignore_sigterm": true
+          },
+          {
+            "hold_lock": "leader.lock"
+          },
+          {
+            "spawn": {
+              "steps": [
+                {
+                  "ignore_sigterm": true
+                },
+                {
+                  "hold_lock": "grandchild.lock"
+                },
+                {
+                  "touch": "grandchild.started"
+                },
+                {
+                  "sleep_ms": 60000
+                }
+              ]
+            }
+          },
+          {
+            "wait_for_file": "grandchild.started"
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "timed_out",
+      "error": {
+        "code": "timeout"
+      },
+      "text": null
+    },
+    "released_locks": [
+      "leader.lock",
+      "grandchild.lock"
+    ]
+  }
+}

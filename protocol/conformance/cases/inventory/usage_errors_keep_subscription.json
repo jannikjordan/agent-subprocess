@@ -1,0 +1,72 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A failed usage read leaves the verified subscription in place and reports usage as unavailable.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": true,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite",
+            "email": "private-user@example.com"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "usage": {
+        "error": "private-status"
+      }
+    },
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      },
+      "usage": {
+        "error": "private-status"
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": "codex-cli 0.171.0",
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "prolite",
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": null
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": "2.1.330 (Claude Code)",
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "max",
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": null
+      }
+    ],
+    "redacted": [
+      "private-status",
+      "private-user"
+    ]
+  }
+}

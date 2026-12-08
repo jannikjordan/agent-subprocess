@@ -1,0 +1,20 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Partial answer text before a deadline's missing finished keeps the timed_out status.",
+  "scope": "public",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 2, "kind": "answer_snapshot", "text": "Partial answer"}},
+        {"sleep_ms": 2500}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}, "events": {"kinds": ["started", "answer_snapshot", "finished"], "texts": ["Partial answer"]}}
+}

@@ -1,0 +1,1250 @@
+//! Run every conformance case in protocol/conformance against the built core.
+//!
+//! The harness acts as a minimal SDK: it starts the core, checks `hello`,
+//! sends the case's operation and turns frames into public events the way
+//! docs/protocol.md describes, including the SDK's 128-event queue for cases
+//! that read only after the result. Discovery cases call the core's
+//! discovery function directly with a simulated host.
+//!
+//! Against a hook-free core the harness runs the cases that give every
+//! provider an absolute executable override and skips the ones that need the
+//! debug core's hooks to confine discovery. A core is hook-free when
+//! `AGENT_SUBPROCESS_RELEASE_CORE` names it, or when cargo built it without
+//! debug assertions (`cargo test --release`). The skipped set must equal the
+//! rule's set (`needs_debug_core`), whichever way the core was chosen. The
+//! run logs that set and can record it or compare it with a recorded one
+//! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
+
+mod common;
+
+use agent_subprocess_core::discovery::{self, Host};
+use agent_subprocess_core::platform::{Environment, Platform};
+use agent_subprocess_core::providers::Provider;
+use common::{
+    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
+    lock_held, observations, release_core, repository, run_id, write_scenario,
+};
+use fake_cli::executable;
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Left by an unusable PATH entry if a shell ever runs it.
+const SHELL_RAN: &str = "shell-ran";
+
+const PROVIDERS: [&str; 2] = ["codex", "claude"];
+const DEFAULT_RUN_DEADLINE: f64 = 10.0;
+const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
+const SDK_QUEUE: usize = 128;
+/// Why a wire case is not run against a release core.
+const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+/// A file that receives the release skip set, one case name a line.
+const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
+/// A file with a recorded release skip set this run must match.
+const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
+/// Time a case may take beyond its own deadline before the harness gives up.
+const SLACK: Duration = Duration::from_secs(30);
+
+type Outcome = Result<(), String>;
+
+macro_rules! ensure {
+    ($condition:expr, $($message:tt)+) => {
+        if !$condition {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+fn ensure_eq(actual: &Value, expected: &Value, context: &str) -> Outcome {
+    ensure!(
+        values_equal(actual, expected),
+        "{context}: got {actual}, expected {expected}"
+    );
+    Ok(())
+}
+
+/// JSON equality that treats 0 and 0.0 as the same number.
+fn values_equal(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| values_equal(x, y)))
+        }
+        _ => actual == expected,
+    }
+}
+
+fn host_allows(tag: &str) -> bool {
+    match tag {
+        "posix_only" => cfg!(unix),
+        "windows_only" => cfg!(windows),
+        "macos_only" => cfg!(target_os = "macos"),
+        "linux_only" => cfg!(target_os = "linux"),
+        "non_macos" => !cfg!(target_os = "macos"),
+        other => panic!("unknown tag {other}"),
+    }
+}
+
+/// The wire and discovery cases. The `sdk` area next to them belongs to the
+/// SDK runners and is never read here.
+fn case_files() -> Vec<(String, PathBuf)> {
+    let root = repository().join("protocol/conformance/cases");
+    let mut files = Vec::new();
+    for area in fs::read_dir(&root).expect("cases") {
+        let area = area.expect("area").path();
+        for entry in fs::read_dir(&area).expect("area directory") {
+            let path = entry.expect("case").path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                let name = format!(
+                    "{}/{}",
+                    area.file_name().unwrap().to_string_lossy(),
+                    path.file_stem().unwrap().to_string_lossy()
+                );
+                files.push((name, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn load_cases() -> Vec<(String, Value)> {
+    case_files()
+        .into_iter()
+        .map(|(name, path)| {
+            let text = fs::read_to_string(&path).expect("case file");
+            (name, serde_json::from_str(&text).expect("case JSON"))
+        })
+        .collect()
+}
+
+/// The case's tags that exclude this host.
+fn excluded_tags(case: &Value) -> Vec<&str> {
+    case["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|tag| !host_allows(tag))
+        .collect()
+}
+
+/// The release rule of docs/protocol.md: a wire case that leaves a provider
+/// to discovery needs the debug core's hooks to keep that search inside the
+/// case. Every other wire case names an absolute executable for each
+/// provider, so a release core never reaches an installed CLI. Discovery
+/// cases call the library in process and run on every build.
+/// Whether the core under test ignores the test hooks: a prebuilt release
+/// core, or this release build's own core. The hooks exist only in builds
+/// with debug assertions.
+fn hooks_ignored() -> bool {
+    release_core().is_some() || !cfg!(debug_assertions)
+}
+
+fn needs_debug_core(case: &Value) -> bool {
+    case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
+}
+
+/// The public view of one event, as the SDK would expose it.
+#[derive(Clone, Debug)]
+struct Event {
+    kind: String,
+    text: Value,
+    activity: Value,
+}
+
+impl Event {
+    fn view(&self, sequence: usize) -> Value {
+        json!({ "sequence": sequence, "kind": self.kind, "text": self.text, "activity": self.activity })
+    }
+}
+
+struct Case<'a> {
+    case: &'a Value,
+    root: TempDir,
+}
+
+impl Case<'_> {
+    fn setup(&self) -> &Value {
+        &self.case["setup"]
+    }
+
+    fn expect(&self) -> &Value {
+        &self.case["expect"]
+    }
+
+    /// The provider left to discovery, if any.
+    fn discovered(&self) -> Option<&str> {
+        self.setup()["path_executables"]["provider"].as_str()
+    }
+
+    /// Overrides for every provider not left to discovery.
+    fn executables(&self) -> Map<String, Value> {
+        let mut executables = Map::new();
+        for provider in PROVIDERS {
+            if Some(provider) == self.discovered() {
+                continue;
+            }
+            let argv = match self.case["fake"].get(provider) {
+                Some(scenario) => fake_override(&self.root.path, provider, scenario),
+                None => vec![
+                    self.root
+                        .path
+                        .join("absent.exe")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+            };
+            assert!(
+                Path::new(&argv[0]).is_absolute(),
+                "the {provider} override {argv:?} is not absolute"
+            );
+            executables.insert(provider.to_owned(), json!(argv));
+        }
+        executables
+    }
+
+    /// Lay out the PATH directories of `path_executables` and return PATH.
+    fn path_directories(&self) -> Option<String> {
+        let spec = self.setup().get("path_executables")?;
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let name = format!("{}{suffix}", spec["provider"].as_str().unwrap());
+        let mut directories = Vec::new();
+        for (index, entry) in spec["entries"].as_array().unwrap().iter().enumerate() {
+            let directory = self.root.path.join(format!("path-{index}"));
+            fs::create_dir(&directory).unwrap();
+            let binary = directory.join(&name);
+            if entry.get("batch_shim").is_some() {
+                // Running it through cmd.exe would leave the marker.
+                let marker = self.root.path.join(SHELL_RAN);
+                let shim = directory.join(format!("{}.cmd", spec["provider"].as_str().unwrap()));
+                fs::write(&shim, format!("@echo ran > \"{}\"\r\n", marker.display())).unwrap();
+            } else if entry.get("unusable").is_some() {
+                // No shebang, so exec fails with ENOEXEC. A libc that falls
+                // back to /bin/sh would run it and leave the marker.
+                let marker = self.root.path.join(SHELL_RAN);
+                let script = format!("echo ran > '{}'\n", marker.display());
+                executable::write(&binary, script.as_bytes()).unwrap();
+            } else if let Some(error) = entry.get("launch_error") {
+                // The kernel reports the interpreter's error for the launch.
+                let interpreter = directory.join("interpreter");
+                if error == "permission_denied" {
+                    fs::write(&interpreter, "not executable\n").unwrap();
+                }
+                let shebang = format!("#!{}\n", interpreter.display());
+                executable::write(&binary, shebang.as_bytes()).unwrap();
+            } else {
+                executable::copy(fake_cli(), &binary).unwrap();
+                let sidecar = directory.join(format!("{name}.scenario.json"));
+                write_scenario(&sidecar, &entry["scenario"], "observations.jsonl");
+            }
+            directories.push(directory);
+        }
+        Some(
+            std::env::join_paths(directories)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn core_env(&self) -> Vec<(String, String)> {
+        let host_env: Vec<(String, String)> = self.setup()["host_env"]
+            .as_object()
+            .map(|env| {
+                env.iter()
+                    .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The case may add variables, never move the search outside its directory.
+        for (key, _) in &host_env {
+            assert!(
+                !confines_discovery(key, cfg!(windows)),
+                "host_env sets {key}, which confines discovery"
+            );
+        }
+        // Every discovery root and, without PATH entries, PATH itself point
+        // here: an empty directory that belongs to the case.
+        fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
+        confined_env(&self.root.path, self.path_directories(), &host_env)
+    }
+
+    fn start_core(&self) -> Core {
+        let core = Core::start(Launch {
+            env: self.core_env(),
+            native_env: Vec::new(),
+            gate: None,
+            inherit: None,
+        });
+        core.hello();
+        core
+    }
+
+    /// Check the core's exit and that discovery stayed inside the case.
+    fn finish_core(&self, core: &mut Core) -> Outcome {
+        let status = core
+            .wait_exit(Duration::from_secs(10))
+            .ok_or("the core did not exit after finished")?;
+        ensure!(status.success(), "the core exited with {status}");
+        let stderr = core.stderr_text();
+        ensure!(
+            !stderr.contains(common::hooks::ESCAPE_MARKER),
+            "discovery considered a candidate outside the case"
+        );
+        ensure!(
+            !self.root.path.join(SHELL_RAN).exists(),
+            "a file the OS refused to execute ran through a shell"
+        );
+        Ok(())
+    }
+
+    fn released(&self) -> Outcome {
+        for lock in self.expect()["released_locks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let path = self.root.path.join(lock.as_str().unwrap());
+            ensure!(path.exists(), "{} was never created", path.display());
+            ensure!(
+                !lock_held(&path),
+                "a provider process still held {} at the terminal result",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn prompt(&self) -> Result<String, String> {
+        let spec = &self.case["request"]["prompt"];
+        if let Some(text) = spec.get("file").and_then(Value::as_str) {
+            // The SDK reads prompt files; the core never opens them.
+            let path = self.root.path.join("task.md");
+            fs::write(&path, text.as_bytes()).unwrap();
+            let data = fs::read(&path).unwrap();
+            return String::from_utf8(data).map_err(|_| "prompt file is not UTF-8".to_owned());
+        }
+        Ok(spec["text"].as_str().unwrap().to_owned())
+    }
+
+    fn run(&self) -> Outcome {
+        let workspace = self.root.path.join("workspace.with spaces");
+        if self.setup()["workspace"].as_str().unwrap_or("present") == "present" {
+            fs::create_dir(&workspace).unwrap();
+        }
+        if self.setup()["codex_config_in_parent"] == true {
+            fs::create_dir(self.root.path.join(".codex")).unwrap();
+        }
+        let request = &self.case["request"];
+        let provider = request["provider"].as_str().unwrap();
+        let run_id = run_id();
+        let mut frame = json!({
+            "type": "run",
+            "run_id": run_id,
+            "provider": provider,
+            "cwd": workspace.to_string_lossy(),
+            "prompt": self.prompt()?,
+            "model": request.get("model"),
+            "effort": request.get("effort"),
+            "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
+        });
+        let mut executables = self.executables();
+        if let Some(executable) = executables.remove(provider) {
+            frame["executable"] = executable;
+        }
+        let deadline = frame["deadline_seconds"].as_f64().unwrap_or(0.0).max(0.0);
+        let mut core = self.start_core();
+        core.send(&frame);
+        let control = &self.case["control"];
+        let after_result = control["consume"] == "after_result";
+        let cancel_after = control["cancel_after_events"]
+            .as_u64()
+            .or(control["leave_after_events"].as_u64());
+        let limit = Duration::from_secs_f64(deadline) + SLACK;
+        let mut events: Vec<Event> = Vec::new();
+        let mut sdk_overflow = false;
+        let mut core_sequence = 0;
+        let result = loop {
+            let frame = match core.next_line(limit) {
+                Some(Line::Frame(frame)) => frame,
+                Some(other) => return Err(format!("core stdout ended early: {other:?}")),
+                None => return Err("no finished frame within the case budget".to_owned()),
+            };
+            match frame["type"].as_str() {
+                Some("event") => {
+                    core_sequence += 1;
+                    ensure!(
+                        frame["sequence"] == core_sequence,
+                        "core sequence {} after {}",
+                        frame["sequence"],
+                        core_sequence - 1
+                    );
+                    ensure!(frame["run_id"] == run_id.as_str(), "event run id");
+                    ensure!(frame["provider"] == provider, "event provider");
+                    if after_result && events.len() >= SDK_QUEUE {
+                        sdk_overflow = true;
+                        continue;
+                    }
+                    events.push(Event {
+                        kind: frame["kind"].as_str().unwrap().to_owned(),
+                        text: frame["text"].clone(),
+                        activity: frame["activity"].clone(),
+                    });
+                    if Some(events.len() as u64) == cancel_after {
+                        core.send(&json!({ "type": "cancel" }));
+                    }
+                }
+                Some("finished") => {
+                    // Released locks are checked once, when the result arrives.
+                    self.released()?;
+                    if sdk_overflow || frame["truncated"] == true {
+                        events.push(Event {
+                            kind: "activity".to_owned(),
+                            text: Value::Null,
+                            activity: json!("stream_truncated"),
+                        });
+                    }
+                    events.push(Event {
+                        kind: "finished".to_owned(),
+                        text: Value::Null,
+                        activity: Value::Null,
+                    });
+                    break frame;
+                }
+                other => return Err(format!("unexpected frame type {other:?}")),
+            }
+        };
+        let result = &result["result"];
+        ensure!(result["provider"] == provider, "result provider");
+        ensure!(result["run_id"] == run_id.as_str(), "result run id");
+        if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
+            return Err(format!("frame after finished: {extra}"));
+        }
+        self.finish_core(&mut core)?;
+        self.observed(&workspace)?;
+        let views: Vec<Value> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| event.view(index + 1))
+            .collect();
+        self.check_events(&views)?;
+        self.check_result(result)?;
+        self.check_redacted(&json!([views, result]), &core.stderr_text())
+    }
+
+    fn check_events(&self, views: &[Value]) -> Outcome {
+        let expected = &self.expect()["events"];
+        let kinds: Vec<&str> = views
+            .iter()
+            .map(|view| view["kind"].as_str().unwrap())
+            .collect();
+        if let Some(expected_kinds) = expected.get("kinds") {
+            ensure_eq(&json!(kinds), expected_kinds, "event kinds")?;
+        }
+        let head = expected["head"].as_array().cloned().unwrap_or_default();
+        let tail = expected["tail"].as_array().cloned().unwrap_or_default();
+        ensure!(
+            views.len() >= head.len() && views.len() >= tail.len(),
+            "too few events: {kinds:?}"
+        );
+        let tail_views = &views[views.len() - tail.len()..];
+        for (matches, selected) in [(&head, &views[..head.len()]), (&tail, tail_views)] {
+            for (expected, view) in matches.iter().zip(selected) {
+                for (key, value) in expected.as_object().unwrap() {
+                    ensure_eq(&view[key], value, &format!("event {key} in {kinds:?}"))?;
+                }
+            }
+        }
+        if let Some(texts) = expected.get("texts") {
+            let actual: Vec<&Value> = views
+                .iter()
+                .map(|view| &view["text"])
+                .filter(|text| !text.is_null())
+                .collect();
+            ensure_eq(&json!(actual), texts, "event texts")?;
+        }
+        for kind in expected["contains_kinds"].as_array().into_iter().flatten() {
+            ensure!(
+                kinds.contains(&kind.as_str().unwrap()),
+                "missing {kind} in {kinds:?}"
+            );
+        }
+        let min = expected["min_count"].as_u64().unwrap_or(1) as usize;
+        let max = expected["max_count"]
+            .as_u64()
+            .map_or(usize::MAX, |max| max as usize);
+        ensure!(
+            (min..=max).contains(&views.len()),
+            "{} events, expected {min} to {max}",
+            views.len()
+        );
+        Ok(())
+    }
+
+    fn check_result(&self, result: &Value) -> Outcome {
+        let expected = &self.expect()["result"];
+        ensure_eq(
+            &result["status"],
+            &expected["status"],
+            &format!("status ({})", result["error"]),
+        )?;
+        if let Some(error) = expected.get("error") {
+            check_error(&result["error"], error, "result")?;
+        }
+        for key in ["text", "native_session_id", "actual_model", "usage"] {
+            if let Some(value) = expected.get(key) {
+                ensure_eq(&result[key], value, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_redacted(&self, public: &Value, stderr: &str) -> Outcome {
+        let text = public.to_string();
+        for secret in self.expect()["redacted"].as_array().into_iter().flatten() {
+            let secret = secret.as_str().unwrap();
+            ensure!(!text.contains(secret), "{secret} reached a public value");
+            ensure!(!stderr.contains(secret), "{secret} reached core stderr");
+        }
+        Ok(())
+    }
+
+    fn observed(&self, workspace: &Path) -> Outcome {
+        let expect = self.expect();
+        let mut sources = Vec::new();
+        for provider in PROVIDERS {
+            sources.push((
+                format!("{provider}.observations.jsonl"),
+                self.case["fake"]
+                    .get(provider)
+                    .cloned()
+                    .unwrap_or(json!({})),
+                expect["observed"].get(provider).cloned(),
+            ));
+        }
+        let entries = self.setup()["path_executables"]["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for (index, entry) in entries.iter().enumerate() {
+            sources.push((
+                format!("path-{index}/observations.jsonl"),
+                entry.get("scenario").cloned().unwrap_or(json!({})),
+                expect["observed_path"].get(index).cloned(),
+            ));
+        }
+        for (relative, scenario, spec) in sources {
+            let entries = observations(&self.root.path.join(&relative))?;
+            if let Some(spec) = spec {
+                check_source(&relative, &entries, &scenario, &spec, workspace)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn inventory(&self) -> Outcome {
+        let request = &self.case["request"];
+        let frame = json!({
+            "type": "list_providers",
+            "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_INVENTORY_DEADLINE)),
+            "executables": self.executables(),
+        });
+        let mut core = self.start_core();
+        core.send(&frame);
+        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + SLACK;
+        let finished = match core.next_line(limit) {
+            Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
+            other => return Err(format!("expected finished, got {other:?}")),
+        };
+        self.finish_core(&mut core)?;
+        self.observed(&self.root.path)?;
+        let fake = fake_cli().to_string_lossy().into_owned();
+        let mut views = Vec::new();
+        for (entry, expected) in finished["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(self.expect()["providers"].as_array().unwrap())
+        {
+            let mut view = entry.clone();
+            if view["executable"] == json!(fake) {
+                view["executable"] = json!("fake");
+            } else if let Some(entry) = view["executable"]
+                .as_str()
+                .and_then(|path| Path::new(path).parent())
+                .filter(|entry| entry.parent() == Some(&self.root.path))
+                .and_then(Path::file_name)
+            {
+                view["executable"] = json!(entry.to_string_lossy());
+            }
+            for (key, value) in expected.as_object().unwrap() {
+                if key == "error" {
+                    check_error(&view["error"], value, view["provider"].as_str().unwrap())?;
+                } else {
+                    ensure_eq(&view[key], value, &format!("{} {key}", view["provider"]))?;
+                }
+            }
+            views.push(view);
+        }
+        let providers: Vec<&Value> = views.iter().map(|view| &view["provider"]).collect();
+        ensure_eq(&json!(providers), &json!(PROVIDERS), "provider order")?;
+        self.check_redacted(&json!(views), &core.stderr_text())
+    }
+}
+
+fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
+    if expected.is_null() {
+        ensure!(
+            actual.is_null(),
+            "{context}: expected no error, got {actual}"
+        );
+        return Ok(());
+    }
+    ensure_eq(
+        &actual["code"],
+        &expected["code"],
+        &format!("{context} error code ({actual})"),
+    )?;
+    if let Some(fragment) = expected["message_contains"].as_str() {
+        ensure!(
+            actual["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(fragment),
+            "{context}: message {} lacks {fragment}",
+            actual["message"]
+        );
+    }
+    Ok(())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn check_source(
+    name: &str,
+    entries: &[Value],
+    scenario: &Value,
+    spec: &Value,
+    workspace: &Path,
+) -> Outcome {
+    let launches: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.get("argv").is_some())
+        .collect();
+    if let Some(invocations) = spec.get("invocations") {
+        let kinds: Vec<&Value> = launches.iter().map(|entry| &entry["kind"]).collect();
+        ensure_eq(&json!(kinds), invocations, &format!("{name} invocations"))?;
+    }
+    for (key, value) in spec["env"].as_object().into_iter().flatten() {
+        let declared = scenario["record_env"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == key));
+        ensure!(declared, "declare {key} in record_env");
+        for entry in &launches {
+            ensure_eq(&entry["env"][key], value, &format!("{name} {key}"))?;
+        }
+    }
+    let runs: Vec<&&Value> = launches
+        .iter()
+        .filter(|entry| entry["kind"] == "run")
+        .collect();
+    if spec.get("run_cwd").is_some() {
+        ensure!(runs.len() == 1, "{name}: expected one run");
+        let cwd = PathBuf::from(runs[0]["cwd"].as_str().unwrap_or_default());
+        ensure!(
+            same_file(&cwd, workspace),
+            "{name}: run cwd {}",
+            cwd.display()
+        );
+    }
+    if let Some(stdin) = spec.get("run_stdin") {
+        let seen: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry["kind"] == "run" && entry.get("stdin").is_some())
+            .map(|entry| &entry["stdin"])
+            .collect();
+        ensure_eq(&json!(seen), &json!([stdin]), &format!("{name} stdin"))?;
+    }
+    for flag in ["usage_requested", "control_eof"] {
+        if let Some(expected) = spec.get(flag) {
+            let seen = entries.iter().any(|entry| entry[flag] == true);
+            ensure_eq(&json!(seen), expected, &format!("{name} {flag}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, path: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, path).map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn symlink(target: &Path, path: &Path) -> Result<(), String> {
+    Err(format!(
+        "symlinks need a POSIX host: {} -> {}",
+        path.display(),
+        target.display()
+    ))
+}
+
+/// Split a `/`-separated case path into components below `root`.
+fn below(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+fn discover(case: &Value) -> Outcome {
+    let root = TempDir::new("discovery");
+    let root = &root.path;
+    let request = &case["request"];
+    let expand = |value: &str| value.replace("{root}", &root.to_string_lossy());
+    for directory in request["directories"].as_array().into_iter().flatten() {
+        fs::create_dir_all(below(root, directory.as_str().unwrap())).unwrap();
+    }
+    for name in request["files"].as_array().into_iter().flatten() {
+        let path = below(root, name.as_str().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        executable::write(&path, b"fixture").unwrap();
+    }
+    for link in request["symlinks"].as_array().into_iter().flatten() {
+        let path = below(root, link["path"].as_str().unwrap());
+        let target = below(root, link["target"].as_str().unwrap());
+        symlink(&target, &path)?;
+    }
+    let mut env = Environment::new();
+    for (key, value) in request["env"].as_object().into_iter().flatten() {
+        let value = match value {
+            Value::Array(items) => {
+                std::env::join_paths(items.iter().map(|item| expand(item.as_str().unwrap())))
+                    .map_err(|error| error.to_string())?
+            }
+            other => expand(other.as_str().unwrap()).into(),
+        };
+        env.insert(key.into(), value);
+    }
+    let host = Host {
+        platform: Platform::parse(request["platform"].as_str().unwrap()).unwrap(),
+        machine: request["machine"].as_str().unwrap_or("x64").to_owned(),
+        system_bin_dirs: request["system_bin_dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|dir| PathBuf::from(expand(dir.as_str().unwrap())))
+            .collect(),
+        mac_applications: root.join("Applications"),
+    };
+    let provider = Provider::parse(request["provider"].as_str().unwrap()).unwrap();
+    let found = discovery::candidates(provider, &env, &host);
+    let expected: Vec<PathBuf> = case["expect"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| below(root, name.as_str().unwrap()))
+        .collect();
+    ensure!(
+        found == expected,
+        "candidates {found:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+enum Verdict {
+    Pass,
+    Skip(String),
+    Fail(String),
+}
+
+/// Why a case may be skipped here: a host exclusion, then the release rule.
+/// Any other skip is a defect, never a pass.
+fn expected_skip(case: &Value, release: bool) -> Option<String> {
+    let excluded = excluded_tags(case);
+    if !excluded.is_empty() {
+        return Some(format!("not for this host ({})", excluded.join(", ")));
+    }
+    (release && needs_debug_core(case)).then(|| NEEDS_DEBUG_CORE.to_owned())
+}
+
+/// Compare every observed skip and its reason with the expected ones.
+fn check_skips(observed: &[(String, String)], expected: &[(String, String)]) -> Result<(), String> {
+    let unexpected: Vec<_> = observed
+        .iter()
+        .filter(|skip| !expected.contains(skip))
+        .collect();
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|skip| !observed.contains(skip))
+        .collect();
+    if unexpected.is_empty() && missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "skips differ from the host and release exclusions: unexpected {unexpected:?}, missing {missing:?}"
+    ))
+}
+
+fn run_case(case: &Value, release: bool) -> Verdict {
+    if let Some(reason) = expected_skip(case, release) {
+        return Verdict::Skip(reason);
+    }
+    let outcome = match case["operation"].as_str() {
+        Some("discover") => discover(case),
+        Some(operation) => {
+            let case = Case {
+                case,
+                root: TempDir::new("case"),
+            };
+            if operation == "run" {
+                case.run()
+            } else {
+                case.inventory()
+            }
+        }
+        None => Err("case without operation".to_owned()),
+    };
+    match outcome {
+        Ok(()) => Verdict::Pass,
+        Err(message) => Verdict::Fail(message),
+    }
+}
+
+#[test]
+fn conformance_cases() {
+    // Build the fake once before the workers start.
+    fake_cli();
+    let filter = std::env::var("CONFORMANCE_FILTER").unwrap_or_default();
+    let cases: Vec<(String, Value)> = load_cases()
+        .into_iter()
+        .filter(|(name, _)| name.contains(&filter))
+        .collect();
+    assert!(!cases.is_empty(), "no conformance cases matched");
+    let release = hooks_ignored();
+    // Every skip this host and build may have, from the case data alone.
+    let expected: Vec<(String, String)> = cases
+        .iter()
+        .filter_map(|(name, case)| Some((name.clone(), expected_skip(case, release)?)))
+        .collect();
+    let pending = Mutex::new(cases.into_iter());
+    let verdicts = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(4, |count| count.get().clamp(2, 8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let Some((name, case)) = pending.lock().unwrap().next() else {
+                        return;
+                    };
+                    let verdict = run_case(&case, release);
+                    verdicts.lock().unwrap().push((name, verdict));
+                }
+            });
+        }
+    });
+    let mut verdicts = verdicts.into_inner().unwrap();
+    verdicts.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut passed, mut skipped, mut failures) = (0, 0, Vec::new());
+    for (name, verdict) in &verdicts {
+        match verdict {
+            Verdict::Pass => passed += 1,
+            Verdict::Skip(reason) => {
+                skipped += 1;
+                println!("skip {name}: {reason}");
+            }
+            Verdict::Fail(message) => failures.push(format!("{name}: {message}")),
+        }
+    }
+    println!(
+        "conformance: {passed} passed, {skipped} skipped, {} failed",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "failed cases:\n{}",
+        failures.join("\n")
+    );
+    let observed: Vec<(String, String)> = verdicts
+        .iter()
+        .filter_map(|(name, verdict)| match verdict {
+            Verdict::Skip(reason) => Some((name.clone(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    check_skips(&observed, &expected).unwrap_or_else(|problem| panic!("{problem}"));
+    if release {
+        let left_out: Vec<String> = observed
+            .iter()
+            .filter(|(_, reason)| reason == NEEDS_DEBUG_CORE)
+            .map(|(name, _)| name.clone())
+            .collect();
+        compare_skip_sets(&left_out);
+    }
+}
+
+/// Log the release skip set, record it, or check it against a recorded one,
+/// so the `cargo test --release` run and the packaged smoke prove one set.
+fn compare_skip_sets(skipped: &[String]) {
+    println!(
+        "release skip set ({}): {}",
+        skipped.len(),
+        skipped.join(" ")
+    );
+    let listed: String = skipped.iter().map(|name| format!("{name}\n")).collect();
+    if let Some(path) = std::env::var_os(SKIP_RECORD) {
+        fs::write(&path, &listed).expect("record the release skip set");
+    }
+    if let Some(path) = std::env::var_os(SKIP_EXPECT) {
+        check_skip_set(&listed, Path::new(&path)).unwrap_or_else(|problem| panic!("{problem}"));
+    }
+}
+
+/// Compare a listed skip set with the record at `path`; a missing or
+/// unreadable record is a failure, never a pass.
+fn check_skip_set(listed: &str, path: &Path) -> Result<(), String> {
+    let recorded = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "read the recorded release skip set {}: {error}",
+            path.display()
+        )
+    })?;
+    if listed != recorded {
+        return Err(format!(
+            "this release skip set differs from the recorded one:\n{listed}recorded:\n{recorded}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_skip_for_any_other_reason_fails() {
+    let skip = |name: &str, reason: &str| (name.to_owned(), reason.to_owned());
+    let expected = [
+        skip("a", NEEDS_DEBUG_CORE),
+        skip("b", "not for this host (windows)"),
+    ];
+    assert!(check_skips(&expected, &expected).is_ok());
+    let unexpected = [
+        expected[0].clone(),
+        expected[1].clone(),
+        skip("c", "setup failed"),
+    ];
+    assert!(
+        check_skips(&unexpected, &expected).is_err(),
+        "an unexpected skip passed"
+    );
+    let reason = [skip("a", "setup failed"), expected[1].clone()];
+    assert!(
+        check_skips(&reason, &expected).is_err(),
+        "a skip with another reason passed"
+    );
+    assert!(
+        check_skips(&expected[..1], &expected).is_err(),
+        "a missing skip passed"
+    );
+}
+
+#[test]
+fn a_release_skip_set_must_match_an_existing_record() {
+    let directory = TempDir::new("skip-record");
+    let record = directory.path.join("release-skips.txt");
+    let missing = check_skip_set("a\n", &record);
+    assert!(missing.is_err(), "a missing record passed");
+    fs::write(&record, "a\nb\n").expect("write the record");
+    assert!(check_skip_set("a\nb\n", &record).is_ok());
+    let smaller = check_skip_set("a\n", &record);
+    assert!(smaller.is_err(), "a smaller set passed");
+    let larger = check_skip_set("a\nb\nc\n", &record);
+    assert!(larger.is_err(), "a larger set passed");
+}
+
+/// Whether an environment variable name is one that confines discovery.
+/// Windows treats names case-insensitively, so `Path` or `LocalAppData` would
+/// replace the confined value there. The fold is the core's own
+/// (`platform::environment` upper-cases with Unicode rules), so `ſ` reads as `S`.
+fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
+    let key = if case_insensitive {
+        key.to_uppercase()
+    } else {
+        key.to_owned()
+    };
+    ["PATH"]
+        .iter()
+        .chain(DISCOVERY_ROOTS.iter())
+        .any(|reserved| key == *reserved)
+}
+
+#[test]
+fn reserved_environment_names_match_case_insensitively_on_windows() {
+    for name in [
+        "PATH",
+        "Path",
+        "path",
+        "LocalAppData",
+        "userprofile",
+        "Home",
+        "CODEX_INſTALL_DIR",
+    ] {
+        assert!(
+            confines_discovery(name, true),
+            "{name} is reserved on Windows"
+        );
+    }
+    // On a case-sensitive host only the exact names are the confined ones.
+    assert!(confines_discovery("PATH", false));
+    assert!(confines_discovery("LOCALAPPDATA", false));
+    assert!(!confines_discovery("Path", false));
+    assert!(!confines_discovery("UNRELATED", true));
+}
+
+/// The `sdk` area is for the SDK runners: nothing under it may reach `run_case`.
+#[test]
+fn sdk_cases_are_never_wire_cases() {
+    let sdk = repository().join("protocol/conformance/sdk");
+    assert!(
+        fs::read_dir(&sdk).expect("the sdk area").next().is_some(),
+        "the sdk area is empty, so this check proves nothing"
+    );
+    let routed = case_files();
+    assert!(!routed.is_empty());
+    for (name, path) in routed {
+        assert!(!path.starts_with(&sdk), "{name} is read from the sdk area");
+        assert!(
+            path.starts_with(repository().join("protocol/conformance/cases")),
+            "{name} is read from outside the cases area"
+        );
+    }
+}
+
+/// A release core ignores every test hook. Runs only against the prebuilt
+/// core named by `AGENT_SUBPROCESS_RELEASE_CORE`, because a debug core
+/// honors the hooks. The hooks set here would panic the run, fail the
+/// Windows job and redirect discovery if the core read them.
+#[test]
+fn release_core_ignores_test_hooks() {
+    if !hooks_ignored() {
+        println!("skip: set {} to test a release core", common::RELEASE_CORE);
+        return;
+    }
+    let root = TempDir::new("hooks");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut env = confined_env(&root.path, None, &[]);
+    for hook in [
+        hooks::PANIC_ON_ACTIVITY,
+        hooks::FAIL_JOB,
+        hooks::FAIL_ASSIGN,
+    ] {
+        env.push((hook.to_owned(), "1".to_owned()));
+    }
+    let mut core = Core::start(Launch {
+        env,
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let scenario = json!({
+        "version": "codex-cli 0.174.0",
+        "account": { "result": {
+            "account": { "type": "chatgpt", "planType": "prolite" },
+            "requiresOpenaiAuth": true
+        } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            { "emit": { "type": "thread.started", "thread_id": "hook-thread" } },
+            { "emit": { "type": "turn.started" } },
+            { "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } },
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } }
+        ] }
+    });
+    core.send(&json!({
+        "type": "run",
+        "run_id": run_id(),
+        "provider": "codex",
+        "cwd": workspace.to_string_lossy(),
+        "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only",
+        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "executable": fake_override(&root.path, "codex", &scenario),
+    }));
+    let (mut activity, mut result) = (false, None);
+    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
+        activity |= frame["kind"] == "activity";
+        if frame["type"] == "finished" {
+            result = Some(frame["result"].clone());
+            break;
+        }
+    }
+    let result = result.expect("the release core sent finished");
+    assert!(activity, "the run produced no activity event");
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["text"], "Ready.");
+    let status = core
+        .wait_exit(Duration::from_secs(10))
+        .expect("the core exits after finished");
+    assert!(status.success(), "the core exited with {status}");
+}
+
+/// How the fake records an environment value: text, or hex bytes.
+#[cfg(unix)]
+fn recorded(value: &std::ffi::OsStr) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    value.to_str().map_or_else(
+        || {
+            let hex: String = value
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            json!({ "hex": hex })
+        },
+        |text| json!(text),
+    )
+}
+
+/// Native bytes survive end to end: the core discovers the fake in a PATH
+/// entry that is not Unicode, where the file system allows one, and the fake
+/// receives that PATH and an allowlisted value that is not Unicode byte for
+/// byte.
+#[cfg(unix)]
+#[test]
+fn native_path_entries_and_values_reach_the_provider() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if hooks_ignored() {
+        // Without the confinement hooks, discovery could start a real CLI.
+        println!("skip: {NEEDS_DEBUG_CORE}");
+        return;
+    }
+    let root = TempDir::new("native");
+    // APFS refuses names that are not UTF-8; there only the value is native.
+    let directory = [OsStr::from_bytes(b"bin-\xe9"), OsStr::new("bin")]
+        .into_iter()
+        .map(|name| root.path.join(name))
+        .find(|directory| fs::create_dir(directory).is_ok())
+        .unwrap();
+    let binary = directory.join("codex");
+    executable::copy(fake_cli(), &binary).unwrap();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "record_env": ["LC_ALL", "PATH"] });
+    let sidecar = directory.join("codex.scenario.json");
+    write_scenario(&sidecar, &scenario, "observations.jsonl");
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![
+            ("PATH".into(), directory.clone().into_os_string()),
+            ("LC_ALL".into(), OsStr::from_bytes(b"caf\xe9").to_owned()),
+        ],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "executables": {},
+    }));
+    let finished = match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    let codex = &finished["providers"][0];
+    assert_eq!(
+        codex["executable"],
+        json!(binary.to_string_lossy()),
+        "{codex}"
+    );
+    let entries = observations(&directory.join("observations.jsonl")).unwrap();
+    assert!(!entries.is_empty(), "the fake was not started");
+    for entry in entries {
+        assert_eq!(entry["env"]["LC_ALL"], json!({ "hex": "636166e9" }));
+        assert_eq!(entry["env"]["PATH"], recorded(directory.as_os_str()));
+    }
+}
+
+/// Only Codex needs a Unicode probe directory: with a temporary base that is
+/// not Unicode first, Claude's probes run there and Codex's fall back.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_codex_probes_fall_back_from_a_native_temp_base() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = TempDir::new("native-temp");
+    let native = root.path.join(OsStr::from_bytes(b"tmp-\xe9"));
+    let text = root.path.join("tmp-text");
+    fs::create_dir(&native).unwrap();
+    fs::create_dir(&text).unwrap();
+    let codex = json!({
+        "version": "codex-cli 0.174.0",
+        "account": { "result": {
+            "account": { "type": "chatgpt", "planType": "prolite" },
+            "requiresOpenaiAuth": true
+        } },
+    });
+    let claude = json!({
+        "version": "2.1.330 (Claude Code)",
+        "account": { "result": {
+            "loggedIn": true, "authMethod": "claude.ai",
+            "apiProvider": "firstParty", "subscriptionType": "max"
+        } },
+    });
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![
+            ("TMPDIR".into(), native.clone().into_os_string()),
+            ("TEMP".into(), text.clone().into_os_string()),
+        ],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "executables": {
+            "codex": fake_override(&root.path, "codex", &codex),
+            "claude": fake_override(&root.path, "claude", &claude),
+        },
+    }));
+    match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) if frame["type"] == "finished" => {}
+        other => panic!("expected finished, got {other:?}"),
+    }
+    for (provider, base) in [("codex", &text), ("claude", &native)] {
+        let path = root.path.join(format!("{provider}.observations.jsonl"));
+        let accounts: Vec<Value> = observations(&path)
+            .unwrap()
+            .into_iter()
+            // Invocation entries carry argv and cwd; later entries of the same
+            // probe (such as control_eof) do not.
+            .filter(|entry| entry["kind"] == "account" && entry.get("argv").is_some())
+            .collect();
+        assert!(!accounts.is_empty(), "{provider} had no account probe");
+        let base = base.to_string_lossy();
+        for entry in accounts {
+            let cwd = entry["cwd"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{provider} probe without a cwd: {entry}"));
+            assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
+        }
+    }
+}

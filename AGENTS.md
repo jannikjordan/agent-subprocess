@@ -1,5 +1,27 @@
 # Maintaining agent-subprocess
 
+## Agent framework (Orchestrator)
+
+The maintainer may run a local Orchestrator kit in `.orchestrator/` (not in
+Git). Most checkouts do not have it; then follow the rest of this file.
+
+- **Orchestrator**: only when the owner starts you as one. Read the kit's
+  `README.md` (in `.orchestrator/`, or at the path your start prompt gives) and
+  follow it.
+- **Child session or subagent** (coder, planner, reviewer, researcher): only
+  when your brief names an Orchestrator. Read your brief, the kit's `rules.md`
+  and your role file in its `briefs/`, at the paths the brief gives. Ask that
+  Orchestrator instead of the owner. The owner decisions listed under "Work and
+  review" below still need the owner.
+- The kit's `rules.md` adds owner rules on top of this file; quality and review
+  criteria live in its `quality/`.
+
+## Project
+
+- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture.md](docs/architecture.md).
+- Repos or folders: this repository only (`sdks/`, `core/`, `protocol/`, `docs/`, `tests/`). The `.orchestrator/` memory stays local and is not committed.
+- Integration branch: `dev`. Release branch: `main` (owner only).
+
 Read this file and [VISION.md](VISION.md) before changing the repository.
 These rules govern repository maintenance. Applications that import the
 library supply their own prompts, roles and operating policy.
@@ -39,7 +61,14 @@ and reviews.
    Verify relevant failure cases alongside the success path. Report any
    unrun live checks and keep credentials and transcripts out of Git.
    Use only Haiku for live Claude Code tests. Select it explicitly.
-3. Get independent diff review before integration. Record the verdict and
+3. Get independent diff review before integration. Use at most three
+   review rounds per plan or diff. The first round is a full sweep that
+   reports every finding at once. Later rounds verify the fixes and report
+   only problems the fixes introduced. The author fixes all findings of a
+   round together and self-reviews the whole diff before handing it back.
+   Findings still open after round three become issues or owner decisions
+   and do not block integration unless they are security or data-loss
+   risks, which go to the owner. Record the verdict and
    reviewed revision on the PR, or in the task handoff for local work. Fix
    blocking findings and have the Reviewer verify the final revision. Run
    required checks on the final, up-to-date candidate. The author supplies
@@ -82,6 +111,6 @@ before adding them.
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.
 - Update [CHANGELOG.md](CHANGELOG.md) for public changes. Follow
   [versioning and releases](docs/versioning.md) when preparing a release PR.
-- Any GitHub remote created for this project is private. Use English in
-  repository text. Keep rules in one place and update the affected docs
+- The GitHub repository is public. Keep credentials, personal data and
+  transcripts out of it. Use English in repository text. Keep rules in one place and update the affected docs
   when behavior changes.

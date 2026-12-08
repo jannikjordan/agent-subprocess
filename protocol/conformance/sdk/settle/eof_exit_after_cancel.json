@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Stdout EOF and a core exit without finished after a caller cancel settle as cancelled.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
+        {"touch": "ready"},
+        {"read_stdin": {"lines": 2}}
+      ]
+    }
+  },
+  "control": {"cancel": {"after_file": "ready"}},
+  "expect": {"result": {"status": "cancelled", "error": {"code": "cancelled"}, "text": null}, "settle": {"armed_by": "cancel", "at": "eof_and_exit"}}
+}

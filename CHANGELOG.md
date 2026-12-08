@@ -1,5 +1,155 @@
 # Changelog
 
+## 0.4.0
+
+The Rust core now runs every operation. Consuming projects have to adapt:
+
+- Install the release wheel for your platform. It bundles the core.
+- A source, Git or sdist install has no core. Operations return `core_error`
+  until `AGENT_SUBPROCESS_CORE_PATH` names a built one.
+- Handle the `core_error` code.
+- To roll back, pin `v0.3.0`, the last pure Python release.
+
+### Changed
+
+- Run every Python operation on the bundled `agent-subprocess-core`
+  through protocol version 1. The pure Python provider runtime is
+  removed; the public API is unchanged. Results now report `core_error`
+  when the core is missing, breaks the protocol or misses the 30 s
+  watchdog. `AGENT_SUBPROCESS_CORE_PATH` names a built core instead of
+  the bundled one; an empty or relative value raises `ValueError`. A
+  relative or empty `cwd` resolves against the host's working directory.
+  The core process has one owner from launch until it is reaped and its
+  pipes are closed, an SDK thread that reaps it whether or not the event
+  loop still runs and closes the pipes of a loop the caller closed. After a
+  watchdog expiry on POSIX, cleanup stays with the core and is not
+  awaited, and no operation state stays alive. On Windows the SDK kills
+  the core at expiry and waits for the exit; a core the OS refuses to
+  kill is left to its owner thread as on POSIX. Requests the wire
+  cannot carry settle before the core starts; an unknown provider and a
+  permission profile that is not text stay `unsupported_setting`, and a
+  directly built `Session` still resolves a relative program against the
+  host's working directory when its operation is prepared. A valid
+  `finished` returns while the core may
+  still be exiting. A shut-down event loop counts as a cancel: the SDK
+  serves the core until it exits or the watchdog expires, and a session
+  nobody awaited still publishes its result. The SDK sends the budget left at
+  its write, and the core counts it from the receipt of the complete
+  request frame, so only pipe transit goes uncounted. A request still
+  being written at the deadline is aborted, and a request whose budget ran
+  out in transit times out before any setting is checked. A run whose CLI
+  exited and sent its terminal record within the budget succeeds even when
+  its cleanup ends past the deadline.
+  The core's own output cap can give
+  `stream_truncated` while the SDK queue has room.
+- Move the Python package to `sdks/python`. Git installs of revisions
+  that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
+  in the URL.
+- Install from a release wheel to get the core. Download the wheel for your
+  platform, check it against `SHA256SUMS` and install the file, for example
+  on macOS arm64:
+  `python -m pip install ./agent_subprocess-0.4.0-py3-none-macosx_11_0_arm64.whl`.
+  A source, Git or sdist install has no core: operations that need it return
+  `core_error` until `AGENT_SUBPROCESS_CORE_PATH` names a built one, and
+  invalid requests keep their documented errors. `v0.3.0` is the pure Python
+  rollback pin.
+- A terminal Ctrl-C reaches only the host process, whose cancellation closes
+  the run. When the host process dies, the core stops the provider processes.
+  On macOS and Linux, killing the core itself can leave some of them running;
+  see `docs/providers.md`.
+- Move the offline example to `examples/python/analysis_job` and add a
+  streaming example in `examples/python/stream_run`.
+- Accept any installed Codex and Claude Code version. Exact version checks are
+  replaced by a check that each CLI's help declares the options the operation
+  passes. A CLI without them reports `unsupported_setting` with their names.
+  See `docs/providers.md` for what this check does not detect.
+- Run `codex exec` with `--strict-config`.
+- Pass Codex settings with `--config` instead of `-c`.
+- Report `permission_denied`, not `cli_missing`, when discovery finds only a
+  CLI the host refuses to launch, also behind the Windows bootstrap, and
+  prefer that denial over other launch errors.
+- Read `--version` only for the provider inventory, after the other checks and
+  for at most 5 seconds. Runs no longer probe it.
+- Deny the temporary directories in the Codex `workspace_read` profile, except
+  for a workspace inside them.
+- Remove `cli_versions` from the protocol's `hello` message. This is a change
+  before the first release of protocol version 1.
+
+### Added
+
+- Specify version 1 of the core wire protocol in `docs/protocol.md`, with
+  JSON Schemas for every message in `protocol/schema`. The protocol adds
+  the `core_error` code.
+- Add a shared conformance suite in `protocol/conformance` and a Rust fake
+  CLI in `core/crates/fake-cli`. The Python test suite runs the cases that
+  apply to its host against the current package; the process cases need
+  the fake CLI, built with cargo or named by `AGENT_SUBPROCESS_FAKE_CLI`,
+  and are skipped without it. Release checks now run the core tests and
+  the conformance cases on pull requests into `dev` and `main`.
+- Add the `agent-subprocess-core` binary in `core/crates/core`. It speaks
+  protocol version 1 and matches the Python package's adapters, discovery,
+  subscription checks and process cleanup. Its tests
+  run the conformance cases and fault tests on Linux, macOS and Windows.
+  The fake CLI can run `before` steps in account probes.
+- Build release assets for six targets: macOS arm64 and x64, Linux x64 and
+  arm64 (static musl) and Windows x64 and arm64. Each Python wheel bundles
+  the core at `agent_subprocess/_core/`. Smoke tests install each wheel on a clean runner of
+  its platform and run the conformance cases against the bundled core.
+  Releases attach the wheels, the sdist, the cores and `SHA256SUMS`, and
+  become public only after every uploaded file matches by SHA-256. The
+  sdist leaves out the repository tests. A
+  manual run of the release workflow is a dry run.
+
+### Fixed
+
+- Pass `--ignore-rules` to every `codex exec` launch. With only
+  `--ignore-user-config`, Codex still loaded user and project execpolicy
+  `.rules` files, whose allow rules could run a command outside the sandbox
+  without approval. A Codex CLI without the option is refused as
+  `unsupported_setting`.
+- Pin `chatgpt_base_url` and `openai_base_url` on every Codex launch, and
+  turn off API-key model discovery in the account probe. The probe reads
+  the user's Codex home, whose configuration could otherwise send the
+  account's credentials to another endpoint.
+- Accept a run's output only until its deadline, checked by the clock.
+  When a descendant held the CLI's output open after the CLI exited, the
+  core kept decoding during cleanup, so a terminal record sent after the
+  deadline could turn the run into a success. A terminal result completed
+  in time now stands when the drain reaches the deadline or the stream is
+  left open. The Python package reported `timeout` when the deadline came
+  first and `protocol_error` when both grace periods ran out first.
+- Report the real outcome when a CLI exits at once after an answer overflow.
+  On macOS, stopping the exited process group raised a permission error that
+  surfaced as `permission_denied`. The core owns the provider process group:
+  it reaps the group leader only after cleanup, so the group ID cannot be
+  reused while it is signalled, and it retries a forced stop until the group
+  is confirmed gone. A host whose process table it cannot read fails with
+  `provider_error` before any CLI starts.
+- Count an exit status above 255 by its low byte on macOS, as `waitpid` and Linux report it.
+- Match the Python runtime in the core where it differed:
+  - Environment values that are not UTF-8 are kept for discovery and the
+    CLI's environment. One such entry no longer drops the whole `PATH`.
+  - Without `HOME`, the Codex project-config check finds the home
+    directory in the user database.
+  - A stale temporary-directory variable no longer blocks every run and
+    inventory. The probe directory goes to the first of `TMPDIR`, `TEMP`,
+    `TMP`, the platform defaults and the current directory that can hold
+    files, as with Python's `tempfile`. It is private to the user, also on
+    Windows, and cleanup removes only the directory the core created. Codex
+    probes skip a directory whose path is not valid Unicode.
+  - Claude reset times with ISO week dates or fractional UTC offsets keep
+    their `resets_at`.
+  - Deeply nested members that the core ignores in native events and in
+    account and usage replies no longer fail a run or a probe.
+  - A usage count that is not a whole number drops only that count; `-0`
+    counts as 0.
+  - Accepted difference: the core leaves usage counts above 2^64-1 out of
+    `usage`, as the protocol's count limit requires. The Python runtime
+    reported them.
+  - Accepted difference: Codex runs in a workspace whose path is not valid
+    Unicode fail with `unsupported_setting`, since Codex settings cannot
+    name it. The Python runtime passed a changed path.
+
 ## 0.3.0
 
 - Rename the Python distribution to `agent-subprocess` and the import to

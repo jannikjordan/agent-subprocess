@@ -1,0 +1,87 @@
+# Stream one run
+
+[stream.py](stream.py) sends one prompt through the library, prints each
+event as it arrives and then prints the typed result. By default it talks to
+the fake CLI of the [ticket-count example](../analysis_job/README.md), so it
+runs without a provider account or inference.
+
+## Set up
+
+Create a virtual environment and install a
+[release wheel](../../../docs/versioning.md#install-a-release-wheel), which
+includes the core, with that environment's Python. Use the file name of the
+wheel you downloaded. On macOS or Linux:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+```
+
+In Windows PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .\agent_subprocess-X.Y.Z-py3-none-win_amd64.whl
+```
+
+To work from a checkout instead, follow
+[set up a checkout](../analysis_job/README.md#set-up-a-checkout), which builds
+the core and sets `AGENT_SUBPROCESS_CORE_PATH`.
+
+## Run it
+
+From the repository root on macOS or Linux, with the virtual environment
+active:
+
+```sh
+python examples/python/stream_run/stream.py
+```
+
+In Windows PowerShell, use the virtual environment's Python directly.
+
+```powershell
+.\.venv\Scripts\python.exe examples/python/stream_run/stream.py
+```
+
+The output lists the events in order, ending with `finished`, and then the
+result.
+
+```text
+status: succeeded
+text: 18 tickets closed. Wednesday had the highest count with 9.
+```
+
+Press Ctrl-C during a run to stop it. The library cancels the run, the
+script prints the result and exits with code 130. Normally that is
+`status: cancelled`, after the provider processes were cleaned up. If the core
+does not answer in time, the result is `core_error` and cleanup may still be
+running; see the
+[watchdog behavior](../../../docs/session-contract.md#run-and-cancellation).
+
+## Use an installed provider
+
+With the official CLI installed and signed in on a trusted host, `--live`
+sends the prompt to that provider under its existing account. See
+[personal use](../../../README.md#personal-use). Use Haiku for live Claude
+tests.
+
+```sh
+python examples/python/stream_run/stream.py --live --model haiku
+```
+
+```powershell
+.\.venv\Scripts\python.exe examples/python/stream_run/stream.py --live --model haiku
+```
+
+## Test
+
+```sh
+python -m unittest discover -s examples/python/stream_run
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s examples/python/stream_run
+```
+
+Windows runs the streaming tests and skips the console interrupt test.

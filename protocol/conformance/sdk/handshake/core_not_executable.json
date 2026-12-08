@@ -1,0 +1,10 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A core path that is a regular file that cannot be executed fails with core_error and starts no provider.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {"not_executable": true},
+  "fake": {"codex": {"version": "codex-cli 0.171.0"}},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "provider_launched": false}
+}

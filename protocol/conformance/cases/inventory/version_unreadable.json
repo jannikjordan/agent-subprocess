@@ -1,0 +1,84 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Inventory reports a compatible CLI with a null version when the banner is absent or unrecognized.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": false,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex 99 nightly",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite",
+            "email": "private-user@example.com"
+          },
+          "requiresOpenaiAuth": true
+        }
+      }
+    },
+    "claude": {
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "prolite",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "max",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      }
+    ],
+    "redacted": [
+      "private-user"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "version"
+        ],
+        "usage_requested": false,
+        "control_eof": true
+      },
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "version"
+        ]
+      }
+    }
+  }
+}

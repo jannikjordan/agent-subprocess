@@ -1,0 +1,37 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "When the only candidate finds nothing to launch, a run reports cli_missing with one terminal event.",
+  "operation": "run",
+  "setup": {
+    "path_executables": {
+      "provider": "codex",
+      "entries": [
+        {
+          "launch_error": "cli_missing"
+        }
+      ]
+    }
+  },
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "cli_missing"
+      }
+    }
+  },
+  "tags": [
+    "posix_only"
+  ]
+}

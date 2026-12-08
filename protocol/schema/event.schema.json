@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/event.schema.json",
+  "title": "event",
+  "description": "Core to SDK. One live update from a run. The SDK assigns public sequence numbers.",
+  "type": "object",
+  "required": [
+    "type",
+    "run_id",
+    "provider",
+    "sequence",
+    "kind"
+  ],
+  "properties": {
+    "type": {
+      "const": "event"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "sequence": {
+      "description": "Position among the event frames this core wrote, starting at 1 with no gaps.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "kind": {
+      "$ref": "common.schema.json#/$defs/event_kind"
+    },
+    "text": {
+      "$ref": "common.schema.json#/$defs/optional_string"
+    },
+    "activity": {
+      "description": "Names the work status. Never stream_truncated, which only the SDK emits.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "$ref": "common.schema.json#/$defs/sdk_activity"
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "answer_delta",
+              "answer_snapshot"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "activity"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "activity"
+        ],
+        "properties": {
+          "activity": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ]
+}

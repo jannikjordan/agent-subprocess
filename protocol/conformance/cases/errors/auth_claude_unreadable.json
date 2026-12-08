@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An account that cannot run subscription inference stops the run before the prompt is sent.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "raw": "invalid private-status"
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "auth_check_failed"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-status"
+    ],
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account"
+        ]
+      }
+    }
+  }
+}

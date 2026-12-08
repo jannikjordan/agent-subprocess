@@ -1,0 +1,64 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Codex CLI without an option the run needs stops before any account probe or prompt.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.170.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      },
+      "help": {
+        "omit": [
+          "--strict-config"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting",
+        "message_contains": "The CLI lacks required options: --strict-config."
+      },
+      "text": null
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude receives a prompt file's exact bytes, the restricted print-mode flags with no tools, the model and effort, and streams a delta before the final snapshot. Thinking and subagent text stay hidden.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "file": "Instructions from a file.\r\n"
+    },
+    "model": "haiku",
+    "effort": "low"
+  },
+  "fake": {
+    "claude": {
+      "record_env": [
+        "DO_NOT_TRACK",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
+      ],
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        },
+        "expect_argv": {
+          "equals": [
+            "--safe-mode",
+            "--restricted",
+            "auth",
+            "status",
+            "--json"
+          ]
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "prefix": [
+            "--print"
+          ],
+          "contains": [
+            "--safe-mode",
+            "--restricted",
+            "--verbose",
+            "--include-partial-messages",
+            "--no-session-persistence",
+            "--no-chrome",
+            "--disable-slash-commands",
+            "--strict-mcp-config"
+          ],
+          "absent": [
+            "--allowedTools"
+          ],
+          "options": {
+            "--input-format": "text",
+            "--output-format": "stream-json",
+            "--mcp-config": "{\"mcpServers\":{}}",
+            "--permission-prompts": "none",
+            "--permission-mode": "dontAsk",
+            "--tools": "",
+            "--model": "haiku",
+            "--effort": "low"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Instructions from a file.\r\n"
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "thinking_delta",
+                  "thinking": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "parent_tool_use_id": "sub",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "Read"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready.",
+              "usage": {
+                "output_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_delta",
+        "answer_snapshot",
+        "finished"
+      ],
+      "texts": [
+        "Read",
+        "Ready."
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "test-session",
+      "actual_model": "test-model",
+      "usage": {
+        "output_tokens": 2
+      }
+    },
+    "redacted": [
+      "hidden"
+    ],
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ],
+        "env": {
+          "DO_NOT_TRACK": "1",
+          "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+          "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED": "1"
+        },
+        "run_cwd": "workspace",
+        "run_stdin": "Instructions from a file.\r\n"
+      }
+    }
+  }
+}

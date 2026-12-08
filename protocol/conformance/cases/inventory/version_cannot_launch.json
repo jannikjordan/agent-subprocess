@@ -1,0 +1,90 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A version probe that cannot launch leaves a null version and keeps the account result.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": false,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "claude": {
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "path-0",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "prolite",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": null,
+        "compatible": true,
+        "auth_status": "signed_in",
+        "plan": "max",
+        "limits": [],
+        "usage_status": "not_requested",
+        "error": null
+      }
+    ],
+    "redacted": [
+      "private-user"
+    ],
+    "observed_path": [
+      {
+        "invocations": [
+          "help",
+          "help",
+          "account"
+        ]
+      }
+    ]
+  },
+  "setup": {
+    "path_executables": {
+      "provider": "codex",
+      "entries": [
+        {
+          "scenario": {
+            "version": "codex-cli 1.0.0",
+            "account": {
+              "result": {
+                "account": {
+                  "type": "chatgpt",
+                  "planType": "prolite",
+                  "email": "private-user@example.com"
+                },
+                "requiresOpenaiAuth": true
+              },
+              "before": [
+                {
+                  "remove_executable": true
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "tags": [
+    "posix_only"
+  ]
+}

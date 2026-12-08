@@ -1,0 +1,104 @@
+"""Fake CLI scenarios, sidecar installs and observations shared by the runners."""
+
+import asyncio
+import json
+import shutil
+import time
+from pathlib import Path
+
+from _binaries import fake_cli, real_core
+
+CODEX_VERSION = "codex-cli 0.171.0"
+CODEX_ACCOUNT = {
+    "account": {"type": "chatgpt", "planType": "prolite"},
+    "requiresOpenaiAuth": True,
+}
+READ_PROMPT = {"read_stdin": {}}
+ANSWER = [
+    {"emit": {"type": "thread.started", "thread_id": "test-thread"}},
+    {"emit": {"type": "turn.started"}},
+    {
+        "emit": {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "Ready."},
+        }
+    },
+    {"emit": {"type": "turn.completed", "usage": {"input_tokens": 2}}},
+]
+
+
+def write_scenario(path: Path, scenario: dict, observe: str) -> None:
+    """Write a fake CLI scenario whose observations land at `observe`, relative to it."""
+    path.write_text(json.dumps({**scenario, "observe": observe}), "utf-8")
+
+
+def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> None:
+    """Copy the fake to `binary`, where it reads the sidecar scenario next to it."""
+    shutil.copy2(fake, binary)
+    write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
+
+
+def read_observations(path: Path) -> list[dict]:
+    """What a fake recorded at `path`, empty when it never ran.
+
+    A failed assertion of the fake fails the test, whoever reads the file.
+    """
+    if not path.exists():
+        return []
+    entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    for entry in entries:
+        if "assertion_failed" in entry:
+            raise AssertionError(f"fake {path.name} {entry['kind']}: {entry['assertion_failed']}")
+    return entries
+
+
+def codex_scenario(*steps: dict) -> dict:
+    """A signed-in Codex whose run executes `steps`."""
+    return {
+        "version": CODEX_VERSION,
+        "account": {"result": CODEX_ACCOUNT},
+        "run": {"steps": list(steps)},
+    }
+
+
+def install_fake(root: Path, provider: str, scenario: dict) -> tuple[str, str]:
+    """Write the scenario under `root` and return the executable override that uses it.
+
+    The override runs under the real core, which this requires on its own
+    (`real_core`), so a staged fake CLI never stands in for the core's setup.
+    """
+    real_core()
+    path = root / f"{provider}.scenario.json"
+    write_scenario(path, scenario, f"{provider}.observations.jsonl")
+    return str(fake_cli()), str(path)
+
+
+def observations(root: Path, provider: str = "codex") -> list[dict]:
+    """What the fake `provider` recorded under `root`."""
+    return read_observations(root / f"{provider}.observations.jsonl")
+
+
+def launches(root: Path, provider: str = "codex") -> list[dict]:
+    """The fake's recorded invocations, without its progress entries."""
+    return [entry for entry in observations(root, provider) if "argv" in entry]
+
+
+def with_run_id(value, run_id: str):
+    """The scenario with every `{run_id}` replaced, so the core can echo the SDK's ID."""
+    if isinstance(value, str):
+        return value.replace("{run_id}", run_id)
+    if isinstance(value, list):
+        return [with_run_id(item, run_id) for item in value]
+    if isinstance(value, dict):
+        return {key: with_run_id(item, run_id) for key, item in value.items()}
+    return value
+
+
+async def wait_for_path(path: Path, bound: float) -> bool:
+    """Wait until `path` exists; False once `bound` seconds passed."""
+    give_up = time.monotonic() + bound
+    while not path.exists():
+        if time.monotonic() > give_up:
+            return False
+        await asyncio.sleep(0.01)
+    return True

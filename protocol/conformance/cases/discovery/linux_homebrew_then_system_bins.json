@@ -1,0 +1,29 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "On Linux, the user Linuxbrew directory precedes the system directories.",
+  "operation": "discover",
+  "request": {
+    "provider": "claude",
+    "platform": "linux",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files"
+    },
+    "files": [
+      "home/.linuxbrew/bin/claude",
+      "system/bin/claude"
+    ],
+    "system_bin_dirs": [
+      "{root}/system/bin"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "home/.linuxbrew/bin/claude",
+      "system/bin/claude"
+    ]
+  }
+}

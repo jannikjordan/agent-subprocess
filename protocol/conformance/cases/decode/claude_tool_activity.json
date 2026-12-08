@@ -1,0 +1,122 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "workspace_read reports Claude tool use and tool results as activity.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [
+                "Read",
+                "Glob",
+                "Grep"
+              ],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "message": {
+                "content": [
+                  {
+                    "type": "tool_use",
+                    "name": "Read",
+                    "input": {
+                      "file_path": "fixture-only"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "user",
+              "message": {
+                "content": [
+                  {
+                    "type": "tool_result",
+                    "content": "fixture-only"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready.",
+              "usage": {
+                "output_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "head": [
+        {
+          "kind": "started"
+        },
+        {
+          "kind": "activity",
+          "activity": "turn_started"
+        },
+        {
+          "kind": "activity",
+          "activity": "tool_started"
+        },
+        {
+          "kind": "activity",
+          "activity": "tool_completed"
+        }
+      ],
+      "texts": [
+        "Ready."
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    },
+    "redacted": [
+      "fixture-only"
+    ]
+  }
+}

@@ -1,0 +1,404 @@
+//! CLI discovery: absolute PATH entries first, then known install layouts.
+//!
+//! Discovery reads a trusted environment (PATH, HOME and install roots) that
+//! stays separate from the sanitized environment every probe and run gets.
+//! The search is a pure function of that environment and a [`Host`], so the
+//! conformance suite can simulate any platform layout.
+
+use crate::hooks;
+use crate::platform::{self, Environment, Platform};
+use crate::providers::Provider;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+const MAX_WINGET_PACKAGES: usize = 16;
+const MAC_BUNDLE_ENTRIES: [&str; 3] = [
+    "codex-cli/bin/codex",
+    "codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "codex",
+];
+
+/// The host facts discovery depends on.
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub platform: Platform,
+    /// `x64` or `arm64`; other machines have no npm payload.
+    pub machine: String,
+    /// Fixed system binary directories searched after the user locations.
+    pub system_bin_dirs: Vec<PathBuf>,
+    /// The macOS system applications directory.
+    pub mac_applications: PathBuf,
+}
+
+impl Host {
+    /// The running host. Test builds can redirect the fixed roots.
+    pub fn current(platform: Platform) -> Self {
+        let defaults: &[&str] = match platform {
+            Platform::Darwin => &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"],
+            Platform::Linux => &[
+                "/home/linuxbrew/.linuxbrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+            ],
+            Platform::Win32 => &[],
+        };
+        let system_bin_dirs = match hooks::get(hooks::SYSTEM_BIN_DIRS) {
+            Some(value) => std::env::split_paths(&value)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect(),
+            None => defaults.iter().map(PathBuf::from).collect(),
+        };
+        let mac_applications = hooks::get(hooks::APPLICATIONS)
+            .map_or_else(|| PathBuf::from("/Applications"), PathBuf::from);
+        Self {
+            platform,
+            machine: platform::machine().to_owned(),
+            system_bin_dirs,
+            mac_applications,
+        }
+    }
+
+    fn npm_target(&self) -> Option<&'static str> {
+        Some(match (self.platform, self.machine.as_str()) {
+            (Platform::Darwin, "x64") => "x86_64-apple-darwin",
+            (Platform::Darwin, "arm64") => "aarch64-apple-darwin",
+            (Platform::Linux, "x64") => "x86_64-unknown-linux-musl",
+            (Platform::Linux, "arm64") => "aarch64-unknown-linux-musl",
+            (Platform::Win32, "x64") => "x86_64-pc-windows-msvc",
+            (Platform::Win32, "arm64") => "aarch64-pc-windows-msvc",
+            _ => return None,
+        })
+    }
+}
+
+fn absolute_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    let value = value.filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+/// Keep the first occurrence of each path.
+fn unique(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+struct Search<'a> {
+    provider: Provider,
+    host: &'a Host,
+    target: Option<&'static str>,
+    names: Vec<String>,
+    out: Vec<PathBuf>,
+}
+
+impl Search<'_> {
+    fn binary_names(provider: Provider, host: &Host, target: Option<&str>) -> Vec<String> {
+        let suffix = if host.platform == Platform::Win32 {
+            ".exe"
+        } else {
+            ""
+        };
+        let name = format!("{}{suffix}", provider.name());
+        match (provider, target) {
+            (Provider::Codex, Some(target)) => vec![name, format!("codex-{target}{suffix}")],
+            _ => vec![name],
+        }
+    }
+
+    fn names_in(&mut self, directory: &Path) {
+        for name in &self.names {
+            self.out.push(directory.join(name));
+        }
+    }
+
+    fn winget(&mut self, root: &Path) {
+        self.out.push(root.join("Links").join(&self.names[0]));
+        let package = match self.provider {
+            Provider::Codex => "OpenAI.Codex_",
+            Provider::Claude => "Anthropic.ClaudeCode_",
+        };
+        // A machine-wide package directory can be inaccessible to this worker.
+        let Ok(entries) = std::fs::read_dir(root.join("Packages")) else {
+            return;
+        };
+        let mut matches: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(package))
+            .map(|entry| entry.path())
+            .take(MAX_WINGET_PACKAGES)
+            .collect();
+        matches.sort();
+        for directory in matches {
+            self.names_in(&directory);
+        }
+    }
+
+    fn npm(&mut self, modules: &Path) {
+        match self.provider {
+            // The npm installer uses this filename on POSIX as well as Windows.
+            Provider::Claude => self.out.push(
+                modules
+                    .join("@anthropic-ai")
+                    .join("claude-code")
+                    .join("bin")
+                    .join("claude.exe"),
+            ),
+            Provider::Codex => {
+                let Some(target) = self.target else { return };
+                let scope = modules.join("@openai");
+                let package = scope.join("codex");
+                let payload = format!("codex-{}-{}", self.host.platform.name(), self.host.machine);
+                for directory in [
+                    package.join("node_modules").join("@openai").join(&payload),
+                    scope.join(&payload),
+                    package,
+                ] {
+                    self.out.push(
+                        directory
+                            .join("vendor")
+                            .join(target)
+                            .join("bin")
+                            .join(&self.names[0]),
+                    );
+                }
+            }
+        }
+    }
+
+    fn npm_modules(&self, bin_dir: &Path) -> PathBuf {
+        if self.host.platform == Platform::Win32 {
+            bin_dir.join("node_modules")
+        } else {
+            bin_dir
+                .parent()
+                .unwrap_or(bin_dir)
+                .join("lib")
+                .join("node_modules")
+        }
+    }
+}
+
+/// Candidate paths in search order, before resolution.
+fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
+    let windows = host.platform == Platform::Win32;
+    let target = host.npm_target();
+    let mut search = Search {
+        provider,
+        host,
+        target,
+        names: Search::binary_names(provider, host, target),
+        out: Vec::new(),
+    };
+    let get = |key: &str| env.get(OsStr::new(key)).map(OsString::as_os_str);
+    let home = absolute_path(get(if windows { "USERPROFILE" } else { "HOME" }));
+    let path_dirs = unique(
+        get("PATH")
+            .into_iter()
+            .flat_map(platform::split_list)
+            .filter_map(|entry| {
+                absolute_path(Some(if windows {
+                    platform::trim_quotes(entry)
+                } else {
+                    entry
+                }))
+            }),
+    );
+    for directory in &path_dirs {
+        search.names_in(directory);
+    }
+    for directory in &path_dirs {
+        let modules = search.npm_modules(directory);
+        search.npm(&modules);
+    }
+
+    let mut bin_dirs = Vec::new();
+    if let Some(home) = &home {
+        bin_dirs.extend([home.join(".local").join("bin"), home.join("bin")]);
+    }
+    if provider == Provider::Codex
+        && let Some(install) = absolute_path(get("CODEX_INSTALL_DIR"))
+    {
+        bin_dirs.push(install);
+    }
+    if !windows {
+        if let Some(brew) = absolute_path(get("HOMEBREW_PREFIX")) {
+            bin_dirs.push(brew.join("bin"));
+        }
+        if host.platform == Platform::Linux
+            && let Some(home) = &home
+        {
+            bin_dirs.push(home.join(".linuxbrew").join("bin"));
+        }
+        bin_dirs.extend(host.system_bin_dirs.iter().cloned());
+    } else if provider == Provider::Codex
+        && let Some(local) = absolute_path(get("LOCALAPPDATA"))
+    {
+        bin_dirs.push(
+            local
+                .join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin"),
+        );
+    }
+    let bin_dirs = unique(bin_dirs);
+    for directory in &bin_dirs {
+        search.names_in(directory);
+    }
+
+    if provider == Provider::Codex
+        && let Some(home) = &home
+    {
+        let standalone = home
+            .join(".codex")
+            .join("packages")
+            .join("standalone")
+            .join("current");
+        search
+            .out
+            .push(standalone.join("bin").join(&search.names[0]));
+        search.out.push(standalone.join(&search.names[0]));
+    }
+
+    if windows {
+        if let Some(local) = absolute_path(get("LOCALAPPDATA")) {
+            search.winget(&local.join("Microsoft").join("WinGet"));
+        }
+        for key in ["PROGRAMFILES", "PROGRAMW6432"] {
+            if let Some(program_files) = absolute_path(get(key)) {
+                search.winget(&program_files.join("WinGet"));
+            }
+        }
+    }
+
+    if host.platform == Platform::Darwin && provider == Provider::Codex {
+        let mut applications = vec![host.mac_applications.clone()];
+        if let Some(home) = &home {
+            applications.push(home.join("Applications"));
+        }
+        for directory in applications {
+            for app in ["ChatGPT.app", "Codex.app"] {
+                for entry in MAC_BUNDLE_ENTRIES {
+                    search.out.push(
+                        directory
+                            .join(app)
+                            .join("Contents")
+                            .join("Resources")
+                            .join(entry),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut modules_dirs: Vec<PathBuf> = bin_dirs
+        .iter()
+        .map(|directory| search.npm_modules(directory))
+        .collect();
+    if let Some(prefix) = absolute_path(get("NPM_CONFIG_PREFIX")) {
+        modules_dirs.push(if windows {
+            prefix.join("node_modules")
+        } else {
+            prefix.join("lib").join("node_modules")
+        });
+    }
+    if windows && let Some(app_data) = absolute_path(get("APPDATA")) {
+        modules_dirs.push(app_data.join("npm").join("node_modules"));
+    }
+    for modules in unique(modules_dirs) {
+        search.npm(&modules);
+    }
+    search.out
+}
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: access reads a NUL-terminated path and has no other effects.
+    unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn executable(_path: &Path) -> bool {
+    true
+}
+
+/// Resolved, existing launchers in search order, without duplicates.
+pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for path in candidate_paths(provider, env, host) {
+        let Ok(binary) = platform::resolve(&path) else {
+            continue;
+        };
+        if seen.contains(&binary) || !binary.is_file() {
+            continue;
+        }
+        let usable = if host.platform == Platform::Win32 {
+            binary
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        } else {
+            executable(&binary)
+        };
+        if !usable {
+            continue;
+        }
+        seen.insert(binary.clone());
+        found.push(binary);
+    }
+    found
+}
+
+/// Discovery on the running host with the core's own trusted environment.
+pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
+    let env = platform::environment();
+    let found = candidates(provider, &env, &Host::current(platform));
+    match hooks::get(hooks::CONFINE) {
+        Some(root) => {
+            let root = PathBuf::from(root);
+            found
+                .into_iter()
+                .filter(|candidate| {
+                    let inside = candidate.starts_with(&root);
+                    if !inside {
+                        eprintln!("{}", hooks::ESCAPE_MARKER);
+                    }
+                    inside
+                })
+                .collect()
+        }
+        None => found,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_entries_that_are_not_utf8_are_searched() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
+        let mut path = odd.to_os_string();
+        path.push(":/usr/bin");
+        let env: Environment = [("PATH".into(), path)].into();
+        let host = Host {
+            platform: Platform::Linux,
+            machine: "x64".to_owned(),
+            system_bin_dirs: Vec::new(),
+            mac_applications: PathBuf::from("/Applications"),
+        };
+        let found = candidate_paths(Provider::Claude, &env, &host);
+        let expected = [Path::new(odd).join("claude"), "/usr/bin/claude".into()];
+        assert_eq!(found[..2], expected);
+    }
+}

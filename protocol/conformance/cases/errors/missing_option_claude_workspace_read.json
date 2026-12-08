@@ -1,0 +1,63 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Claude CLI without an option the profile needs stops before any account probe or prompt, even when descriptions name it.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.329 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      },
+      "help": {
+        "omit": [
+          "--allowedTools"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting",
+        "message_contains": "The CLI lacks required options: --allowedTools."
+      },
+      "text": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help",
+          "help"
+        ]
+      }
+    }
+  }
+}

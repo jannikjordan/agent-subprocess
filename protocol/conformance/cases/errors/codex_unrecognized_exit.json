@@ -1,0 +1,50 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A nonzero exit without a terminal event or a recognized diagnostic is a protocol error.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "stderr": "private-diagnostic"
+          },
+          {
+            "exit": 2
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "protocol_error"
+      },
+      "text": null
+    },
+    "redacted": [
+      "private-diagnostic"
+    ]
+  }
+}

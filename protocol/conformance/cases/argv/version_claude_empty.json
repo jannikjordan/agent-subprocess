@@ -1,0 +1,106 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A missing version banner does not decide compatibility.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "test-session",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "thinking_delta",
+                  "thinking": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "parent_tool_use_id": "sub",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "hidden"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_delta",
+                "delta": {
+                  "type": "text_delta",
+                  "text": "Read"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready.",
+              "usage": {
+                "output_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The native Claude payload under the global npm prefix is found.",
+  "operation": "discover",
+  "request": {
+    "provider": "claude",
+    "platform": "win32",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files"
+    },
+    "files": [
+      "Roaming AppData/npm/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+      "Roaming AppData/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "Roaming AppData/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    ]
+  }
+}

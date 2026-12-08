@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -17,6 +18,8 @@ SPEC.loader.exec_module(release)
 
 BEFORE = "a" * 40
 AFTER = "b" * 40
+NEW_METADATA = "sdks/python/pyproject.toml"
+OLD_METADATA = "pyproject.toml"
 TAG = "v0.2.1"
 REPO = "example/agent-subprocess"
 NOTES = "### Added\n\n- Café release notes.\n"
@@ -31,6 +34,13 @@ class ReleaseTest(unittest.TestCase):
         self.event_path = root / "push.json"
         self.plan = root / "plan.json"
         self.output = root / "output"
+        self.assets = root / "assets"
+        self.assets.mkdir()
+        self.names = sorted(release.asset_names("0.2.1"))
+        for name in self.names:
+            (self.assets / name).write_bytes(name.encode())
+        self.write_sums(self.names)
+        self.sdist = self.assets / "agent_subprocess-0.2.1.tar.gz"
         self.event = {
             "ref": "refs/heads/main",
             "created": False,
@@ -51,19 +61,89 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("merge-base", "--is-ancestor", BEFORE, AFTER): "",
-            ("show", f"{BEFORE}:pyproject.toml"): '[project]\nversion="0.2.0"',
-            ("show", f"{AFTER}:pyproject.toml"): '[project]\nversion="0.2.1"',
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
         }
+        # The push that moves the package: the old layout before, the new one after.
+        self.set_version(BEFORE, "0.2.0", OLD_METADATA)
+        self.set_version(AFTER, "0.2.1")
         self.git = self.enterContext(patch.object(release, "git", self.read_git))
         self.target = None
-        self.existing_release = ""
+        # The fake repository: its releases and their assets by name.
+        self.releases = []
+        self.attached = {}
+        self.upload_limit = None
         self.github = self.enterContext(
             patch.object(release, "github", side_effect=self.gh)
         )
 
+    def write_sums(self, names):
+        sums = "".join(
+            f"{hashlib.sha256((self.assets / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in names
+        )
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+
+    def attach(self, name, data=None, state="uploaded"):
+        """Put an asset on the fake release, by default the local bytes."""
+        if data is None:
+            data = (self.assets / name).read_bytes()
+        self.attached[name] = {
+            "id": len(self.attached) + 100,
+            "name": name,
+            "state": state,
+            "digest": None
+            if state != "uploaded"
+            else "sha256:" + hashlib.sha256(data).hexdigest(),
+        }
+
+    def existing(self, draft, **changes):
+        """Add a release as the workflow would have left it."""
+        self.target = {"type": "commit", "sha": AFTER}
+        entry = {
+            "id": 7,
+            "draft": draft,
+            "name": TAG,
+            "body": release.draft_body(NOTES, AFTER),
+            "author": "github-actions[bot]",
+            **changes,
+        }
+        self.releases.append(entry)
+        return entry
+
+    def publish(self):
+        release.prepare(self.plan, self.output)
+        with redirect_stdout(io.StringIO()):
+            release.publish(self.plan, self.assets)
+
+    def commands(self):
+        """The writing GitHub calls, in order."""
+        found = []
+        for args, _ in self.github.call_args_list:
+            if args[:2] == ("release", "upload"):
+                found.append("upload")
+            elif args[:2] == ("api", "--method"):
+                found.append(f"{args[2]} {args[3].removeprefix(f'repos/{REPO}/')}")
+        return found
+
+    def assert_complete_and_public(self):
+        self.assertEqual([entry["draft"] for entry in self.releases], [False])
+        self.assertEqual(set(self.attached), {*self.names, "SHA256SUMS"})
+        for name, asset in self.attached.items():
+            data = (self.assets / name).read_bytes()
+            self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
+
     def save_event(self):
         self.event_path.write_text(json.dumps(self.event), encoding="utf-8")
+
+    def set_version(self, revision, version, path=NEW_METADATA, metadata=None):
+        """Lay out the package metadata of `revision` at `path` only."""
+        for candidate in (NEW_METADATA, OLD_METADATA):
+            self.git_output["ls-tree", "--full-tree", "--name-only", revision, "--", candidate] = (
+                candidate if candidate == path else ""
+            )
+        self.git_output["show", f"{revision}:{path}"] = (
+            metadata or f'[project]\nversion="{version}"'
+        )
 
     def read_git(self, *args):
         if args not in self.git_output:
@@ -84,31 +164,51 @@ class ReleaseTest(unittest.TestCase):
         if args == ("api", f"repos/{REPO}/git/tags/{BEFORE}"):
             return json.dumps({"object": {"type": "commit", "sha": AFTER}})
         if args[:3] == ("api", f"repos/{REPO}/releases?per_page=100", "--paginate"):
-            self.assertEqual(args[3], "--jq")
             self.assertIn(f'.tag_name == "{TAG}"', args[4])
-            return self.existing_release
+            # Like gh, keep non-ASCII separators literal in the JSON.
+            return "\n".join(
+                json.dumps(entry, ensure_ascii=False) for entry in self.releases
+            )
         if args[:5] == ("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f"):
             self.assertEqual(args[5:], (f"ref=refs/tags/{TAG}", "-f", f"sha={AFTER}"))
             self.assertIsNone(self.target)
             self.target = {"type": "commit", "sha": AFTER}
             return ""
-        if args[:2] == ("release", "create"):
+        if args[:4] == ("api", "--method", "POST", f"repos/{REPO}/releases"):
+            fields = json.loads(stdin)
             self.assertEqual(
-                args[2:],
-                (
-                    TAG,
-                    "--repo",
-                    REPO,
-                    "--verify-tag",
-                    "--title",
-                    TAG,
-                    "--notes-file",
-                    "-",
-                ),
+                fields,
+                {
+                    "tag_name": TAG,
+                    "name": TAG,
+                    "body": release.draft_body(NOTES, AFTER),
+                    "draft": True,
+                },
             )
-            self.assertEqual(stdin, NOTES)
             self.assertEqual(self.target["sha"], AFTER)
-            return "https://example.com/release"
+            return json.dumps(self.existing(draft=True))
+        if args[:4] == ("api", "--method", "PATCH", f"repos/{REPO}/releases/7"):
+            fields = {"tag_name": TAG, "body": NOTES, "draft": False}
+            self.assertEqual(json.loads(stdin), fields)
+            self.releases[0].update(fields)
+            return json.dumps({"html_url": "https://example.com/release"})
+        if args[:3] == ("api", "--method", "DELETE"):
+            asset_id = int(args[3].removeprefix(f"repos/{REPO}/releases/assets/"))
+            (name,) = [n for n, a in self.attached.items() if a["id"] == asset_id]
+            del self.attached[name]
+            return ""
+        if args[:2] == ("api", f"repos/{REPO}/releases/7/assets?per_page=100"):
+            return "\n".join(map(json.dumps, self.attached.values()))
+        if args[:5] == ("release", "upload", TAG, "--repo", REPO):
+            for index, path in enumerate(map(Path, args[5:])):
+                self.assertNotIn(path.name, self.attached, "assets are never replaced")
+                if index == self.upload_limit:
+                    # The runner dies mid-upload and leaves an empty asset.
+                    self.upload_limit = None
+                    self.attach(path.name, state="starter")
+                    raise subprocess.CalledProcessError(1, ["gh", *args])
+                self.attach(path.name)
+            return ""
         self.fail(f"Unexpected GitHub command: {args}")
 
     def test_entrypoint_prepares_the_exact_tag_and_notes(self):
@@ -130,21 +230,38 @@ class ReleaseTest(unittest.TestCase):
         self.github.assert_not_called()
 
     def test_unchanged_versions_skip_the_changelog(self):
-        self.git_output["show", f"{AFTER}:pyproject.toml"] = (
-            '[project]\nversion="0.2.0"'
-        )
+        self.set_version(AFTER, "0.2.0")
         del self.git_output["show", f"{AFTER}:CHANGELOG.md"]
         release.prepare(self.plan, self.output)
         self.assertFalse(self.plan.exists())
         self.assertEqual(self.output.read_text(encoding="utf-8"), "publish=false\n")
         self.github.assert_not_called()
 
+    def test_the_old_layout_still_releases_before_the_move(self):
+        self.set_version(AFTER, "0.2.1", OLD_METADATA)
+        metadata = release.release_metadata()
+        self.assertEqual(metadata["tag"], TAG)
+
+    def test_missing_metadata_fails(self):
+        for candidate in (NEW_METADATA, OLD_METADATA):
+            self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", candidate] = ""
+        with self.assertRaisesRegex(ValueError, "no package metadata"):
+            release.prepare(self.plan, self.output)
+        self.github.assert_not_called()
+
+    def test_malformed_new_metadata_does_not_fall_back(self):
+        self.set_version(AFTER, "", metadata="[project\nversion=")
+        # A valid root file at the same revision must stay unread.
+        self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", OLD_METADATA] = OLD_METADATA
+        self.git_output["show", f"{AFTER}:{OLD_METADATA}"] = '[project]\nversion="0.2.1"'
+        with self.assertRaises(ValueError):
+            release.prepare(self.plan, self.output)
+        self.assertFalse(self.plan.exists())
+
     def test_invalid_or_backward_versions_fail(self):
         for version in ("0.1.9", "0.2.1-rc1", "00.2.1"):
             with self.subTest(version=version):
-                self.git_output["show", f"{AFTER}:pyproject.toml"] = (
-                    f'[project]\nversion="{version}"'
-                )
+                self.set_version(AFTER, version)
                 with self.assertRaisesRegex(ValueError, "version"):
                     release.prepare(self.plan, self.output)
         self.assertFalse(self.plan.exists())
@@ -193,63 +310,231 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse(self.plan.exists())
         self.github.assert_not_called()
 
-    def test_publish_creates_the_tag_then_the_source_release(self):
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
-        kind = [args[0][:2] for args in self.github.call_args_list]
+    def test_publish_uploads_to_a_draft_before_it_goes_public(self):
+        self.publish()
         self.assertEqual(
-            kind,
-            [
-                ("api", f"repos/{REPO}/git/matching-refs/tags/{TAG}"),
-                ("api", f"repos/{REPO}/releases?per_page=100"),
-                ("api", "--method"),
-                ("api", f"repos/{REPO}/git/matching-refs/tags/{TAG}"),
-                ("release", "create"),
-            ],
+            self.commands(),
+            ["POST git/refs", "POST releases", "upload", "PATCH releases/7"],
         )
+        self.assert_complete_and_public()
 
     def test_publish_reuses_a_matching_tag(self):
         self.target = {"type": "commit", "sha": AFTER}
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
-        self.assertEqual(self.github.call_args.args[:2], ("release", "create"))
-        self.assertEqual(self.github.call_count, 4)
-
-    def test_published_release_with_matching_annotated_tag_is_a_no_op(self):
-        self.target = {"type": "tag", "sha": BEFORE}
-        self.existing_release = "published"
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan)
-        self.assertEqual(self.github.call_count, 3)
+        self.publish()
         self.assertEqual(
-            self.github.call_args_list[1],
-            call("api", f"repos/{REPO}/git/tags/{BEFORE}"),
+            self.commands(), ["POST releases", "upload", "PATCH releases/7"]
         )
 
-    def test_publish_rejects_conflicting_tags_and_drafts(self):
-        release.prepare(self.plan, self.output)
+    def test_complete_published_release_with_annotated_tag_is_a_no_op(self):
+        self.existing(draft=False)
+        self.target = {"type": "tag", "sha": BEFORE}
+        for name in (*self.names, "SHA256SUMS"):
+            self.attach(name)
+        self.publish()
+        self.assertEqual(self.commands(), [])
+        self.assertIn(
+            call("api", f"repos/{REPO}/git/tags/{BEFORE}"), self.github.call_args_list
+        )
+
+    def test_publish_rejects_conflicting_and_foreign_releases(self):
         self.target = {"type": "commit", "sha": BEFORE}
         with self.assertRaisesRegex(ValueError, "different commit"):
-            release.publish(self.plan)
-        self.assertEqual(self.github.call_count, 1)
-        self.github.reset_mock()
+            self.publish()
+        for changes in (
+            {"author": "someone"},
+            {"name": "other"},
+            {"body": "Other notes"},
+        ):
+            with self.subTest(changes=changes):
+                self.releases.clear()
+                self.existing(draft=True, **changes)
+                with self.assertRaisesRegex(ValueError, "not created by this workflow"):
+                    self.publish()
+        self.releases.clear()
+        self.existing(draft=True)
+        self.existing(draft=True)
+        with self.assertRaisesRegex(ValueError, "Several releases"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_a_draft_of_another_commit_triggers_no_writes(self):
+        for target in (None, {"type": "commit", "sha": AFTER}):
+            with self.subTest(target=target):
+                self.releases.clear()
+                self.existing(draft=True, body=release.draft_body(NOTES, BEFORE))
+                self.target = target
+                with self.assertRaisesRegex(ValueError, "Recover a failed release"):
+                    self.publish()
+                self.assertEqual(self.commands(), [])
+        # Even this commit's draft is not resumed once its tag is gone.
+        self.releases.clear()
+        self.existing(draft=True)
         self.target = None
-        self.existing_release = "draft"
-        with self.assertRaisesRegex(ValueError, "draft"):
-            release.publish(self.plan)
-        self.assertEqual(self.github.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "without its tag"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_json_lines_split_only_on_newlines(self):
+        records = [{"body": "a\x85b\u2028c"}, {"body": "d"}]
+        output = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
+        self.assertEqual(release.json_lines(output), records)
+        self.assertEqual(release.json_lines(""), [])
+
+    def test_interrupted_upload_is_resumed_from_its_draft(self):
+        self.upload_limit = 3
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual([entry["draft"] for entry in self.releases], [True])
+        self.assertEqual(len(self.attached), 4)
+        self.github.reset_mock()
+        self.publish()
+        unfinished = [c for c in self.commands() if c.startswith("DELETE")]
+        self.assertEqual(len(unfinished), 1)
+        self.assertEqual(self.commands()[1:], ["upload", "PATCH releases/7"])
+        self.assert_complete_and_public()
+
+    def test_conflicting_bytes_stop_before_any_write(self):
+        for draft in (True, False):
+            with self.subTest(draft=draft):
+                self.releases.clear()
+                self.attached.clear()
+                self.existing(draft=draft)
+                self.attach(self.names[0])
+                self.attach("SHA256SUMS", data=b"sums of another build")
+                with self.assertRaisesRegex(ValueError, "differs from this build"):
+                    self.publish()
+        self.attached.clear()
+        self.attach("stray.whl", data=b"stray")
+        with self.assertRaisesRegex(ValueError, "unexpected asset"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_published_release_with_an_unfinished_upload_is_left_alone(self):
+        self.existing(draft=False)
+        self.attach(self.names[0], state="starter")
+        with self.assertRaisesRegex(ValueError, "unfinished uploads"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_release_stays_a_draft_when_the_remote_set_is_incomplete(self):
+        fake = self.gh
+
+        def lose_uploads(*args, stdin=None):
+            if args[:2] == ("release", "upload"):
+                return ""
+            return fake(*args, stdin=stdin)
+
+        self.github.side_effect = lose_uploads
+        with self.assertRaisesRegex(ValueError, "still incomplete"):
+            self.publish()
+        self.assertNotIn("PATCH releases/7", self.commands())
 
     def test_publish_rejects_a_changed_plan_and_dry_run_uses_no_credentials(self):
         release.prepare(self.plan, self.output)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, dry_run=True)
+            release.publish(self.plan, self.assets, dry_run=True)
         self.plan.write_text(
             json.dumps({"tag": TAG, "commit": AFTER, "notes": "Other notes"}),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(ValueError, "pushed metadata"):
-            release.publish(self.plan)
+            release.publish(self.plan, self.assets)
         self.github.assert_not_called()
+
+    def test_rerun_uploads_only_the_missing_assets(self):
+        self.existing(draft=False)
+        self.attach("SHA256SUMS")
+        self.publish()
+        self.assertEqual(self.commands(), ["upload"])
+        self.assert_complete_and_public()
+
+    def test_assets_must_match_their_checksums(self):
+        release.prepare(self.plan, self.output)
+        self.sdist.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            release.publish(self.plan, self.assets)
+        (self.assets / "extra.whl").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "release set"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_a_consistent_but_incomplete_asset_set_is_rejected(self):
+        release.prepare(self.plan, self.output)
+        for name in self.names:
+            if name != self.sdist.name:
+                (self.assets / name).unlink()
+        self.write_sums([self.sdist.name])
+        with self.assertRaisesRegex(ValueError, "release set"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_manual_runs_rehearse_the_checkout_without_credentials(self):
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.set_version("HEAD", "0.2.1")
+        self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG
+        with self.assertRaisesRegex(ValueError, "dry runs"):
+            release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, dry_run=True)
+        self.assertEqual(
+            json.loads(self.plan.read_text(encoding="utf-8")),
+            {"tag": TAG, "commit": AFTER, "notes": NOTES},
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            release.publish(self.plan, self.assets, dry_run=True)
+        self.assertIn("SHA256SUMS", output.getvalue())
+        with self.assertRaisesRegex(ValueError, "dry runs"):
+            release.publish(self.plan, self.assets)
+        self.github.assert_not_called()
+
+    def test_rehearsal_falls_back_to_unreleased_notes(self):
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.set_version("HEAD", "0.2.2")
+        self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG.replace(
+            "## 0.2.10", "## Unreleased\n\n- Next.\n\n## 0.2.10"
+        )
+        release.prepare(self.plan, self.output, dry_run=True)
+        plan = json.loads(self.plan.read_text(encoding="utf-8"))
+        self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
+
+
+# Host Git settings such as commit signing or hooks must not reach the fixture.
+ISOLATED_GIT = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+class RevisionVersionTest(unittest.TestCase):
+    def test_reads_both_layouts_from_a_subdirectory(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, ISOLATED_GIT
+        ):
+            root = Path(directory)
+            (root / "core").mkdir()
+
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                    cwd=root,
+                    check=True,
+                )
+
+            def commit(path, version):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(f'[project]\nversion="{version}"\n', "utf-8")
+                git("add", "-A")
+                git("commit", "-q", "-m", version)
+
+            git("init", "-q", "--template=")
+            commit(OLD_METADATA, "0.2.0")
+            (root / OLD_METADATA).unlink()
+            commit(NEW_METADATA, "0.2.1")
+            # Git resolves pathspecs from the working directory unless told otherwise.
+            previous = os.getcwd()
+            os.chdir(root / "core")
+            try:
+                self.assertEqual(release.revision_version("HEAD"), "0.2.1")
+                self.assertEqual(release.revision_version("HEAD~1"), "0.2.0")
+            finally:
+                os.chdir(previous)
