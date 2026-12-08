@@ -37,6 +37,20 @@
 - Move the Python package to `sdks/python`. Git installs of revisions
   that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
   in the URL.
+- Install from a release wheel to get the core. Download the wheel for your
+  platform, check it against `SHA256SUMS` and install the file, for example
+  on macOS arm64:
+  `python -m pip install ./agent_subprocess-0.4.0-py3-none-macosx_11_0_arm64.whl`.
+  A source, Git or sdist install has no core: operations that need it return
+  `core_error` until `AGENT_SUBPROCESS_CORE_PATH` names a built one, and
+  invalid requests keep their documented errors. `v0.3.0` is the pure Python
+  rollback pin.
+- A terminal Ctrl-C reaches only the host process, whose cancellation closes
+  the run. When the host process dies, the core stops the provider processes.
+  On macOS and Linux, killing the core itself can leave some of them running;
+  see `docs/providers.md`.
+- Move the offline example to `examples/python/analysis_job` and add a
+  streaming example in `examples/python/stream_run`.
 - Accept any installed Codex and Claude Code version. Exact version checks are
   replaced by a check that each CLI's help declares the options the operation
   passes. A CLI without them reports `unsupported_setting` with their names.
@@ -98,19 +112,12 @@
   first and `protocol_error` when both grace periods ran out first.
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
-  surfaced as `permission_denied`. The Python package now owns the provider
-  process group as the Rust core does: it observes the group leader's exit
-  without reaping it, reads the remaining members from the process table
-  instead of trusting `killpg`, and reaps the leader only after cleanup, so
-  the group ID cannot be reused while it is signalled. Cleanup now retries
-  a forced stop until the group is confirmed gone, so a refused signal no
-  longer replaces the run's outcome with `permission_denied`. A host whose
-  process table the package cannot read (on Linux, a `/proc` from another
-  PID namespace) fails with `provider_error` before any CLI starts. Process
-  ownership is supported on Linux, macOS and Windows only; other POSIX
-  systems fail the same way.
-- Count an exit status above 255 by its low byte on macOS in the Python
-  package and the core, as `waitpid` and Linux report it.
+  surfaced as `permission_denied`. The core owns the provider process group:
+  it reaps the group leader only after cleanup, so the group ID cannot be
+  reused while it is signalled, and it retries a forced stop until the group
+  is confirmed gone. A host whose process table it cannot read fails with
+  `provider_error` before any CLI starts.
+- Count an exit status above 255 by its low byte on macOS, as `waitpid` and Linux report it.
 - Match the Python runtime in the core where it differed:
   - Environment values that are not UTF-8 are kept for discovery and the
     CLI's environment. One such entry no longer drops the whole `PATH`.
