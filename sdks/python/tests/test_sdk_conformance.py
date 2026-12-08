@@ -44,7 +44,7 @@ KILLED = 1 if os.name == "nt" else -signal.SIGKILL
 CORE_OBSERVATIONS = "core.observations.jsonl"
 KNOWN = {
     "transport": {
-            "control": {
+        "control": {
             "cancel", "touch_after_result", "watchdog_seconds", "touch_on_sdk_write",
             "touch_on_sdk_abort", "hold_frame_until_exit",
         },
