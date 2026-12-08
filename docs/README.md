@@ -12,6 +12,7 @@ your Python setup before signing in to a provider.
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Follow the move to a Rust core with Python, Node.js and C# SDKs | [Architecture plan](architecture.md) |
+| Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
 
 ## For integration agents
 

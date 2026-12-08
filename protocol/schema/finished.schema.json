@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/finished.schema.json",
+  "title": "finished",
+  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed.",
+  "oneOf": [
+    {
+      "title": "Run finished",
+      "type": "object",
+      "required": ["type", "result"],
+      "properties": {
+        "type": {
+          "const": "finished"
+        },
+        "result": {
+          "$ref": "common.schema.json#/$defs/run_result"
+        },
+        "truncated": {
+          "description": "True when the core's writer queue dropped live event frames. Absent means false.",
+          "type": "boolean"
+        }
+      },
+      "not": {
+        "required": ["providers"]
+      }
+    },
+    {
+      "title": "Inventory finished",
+      "type": "object",
+      "required": ["type", "providers"],
+      "properties": {
+        "type": {
+          "const": "finished"
+        },
+        "providers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "$ref": "common.schema.json#/$defs/provider_info",
+              "properties": {
+                "provider": {
+                  "const": "codex"
+                }
+              }
+            },
+            {
+              "$ref": "common.schema.json#/$defs/provider_info",
+              "properties": {
+                "provider": {
+                  "const": "claude"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "not": {
+        "required": ["result"]
+      }
+    }
+  ]
+}

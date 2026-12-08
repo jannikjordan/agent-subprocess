@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/hello.schema.json",
+  "title": "hello",
+  "description": "Core to SDK, always the first line. The SDK sends nothing before it has checked this frame.",
+  "type": "object",
+  "required": ["type", "protocol", "core_version", "cli_versions"],
+  "properties": {
+    "type": {
+      "const": "hello"
+    },
+    "protocol": {
+      "description": "Protocol major version. This schema describes major version 1.",
+      "const": 1
+    },
+    "core_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$"
+    },
+    "cli_versions": {
+      "description": "The exact provider CLI version output the core supports.",
+      "type": "object",
+      "required": ["codex", "claude"],
+      "properties": {
+        "codex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "claude": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/run.schema.json",
+  "title": "run",
+  "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
+  "type": "object",
+  "required": ["type", "run_id", "provider", "cwd", "prompt", "permissions", "deadline_seconds"],
+  "properties": {
+    "type": {
+      "const": "run"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "cwd": {
+      "description": "The caller's working directory. The core checks that it exists.",
+      "type": "string"
+    },
+    "prompt": {
+      "description": "Prompt text, at most 1 MiB as UTF-8. The SDK reads prompt files; the core never opens them.",
+      "type": "string"
+    },
+    "model": {
+      "$ref": "common.schema.json#/$defs/optional_string"
+    },
+    "effort": {
+      "$ref": "common.schema.json#/$defs/optional_string"
+    },
+    "permissions": {
+      "type": "string"
+    },
+    "deadline_seconds": {
+      "$ref": "common.schema.json#/$defs/deadline_seconds"
+    },
+    "executable": {
+      "$ref": "common.schema.json#/$defs/executable"
+    }
+  }
+}

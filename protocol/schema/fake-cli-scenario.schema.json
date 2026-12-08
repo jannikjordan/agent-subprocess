@@ -1,0 +1,316 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/fake-cli-scenario.schema.json",
+  "title": "fake-cli scenario",
+  "description": "Script for one provider's fake CLI. The fake classifies each invocation (version, account, usage or run) from its arguments and answers from the matching section. Relative paths resolve against the scenario file's directory.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "observe": {
+      "description": "JSON-lines file that receives observations. Defaults to observations.jsonl.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "Printed as one line for --version. Absent means the probe exits with code 3 and no output.",
+      "type": "string"
+    },
+    "account": {
+      "description": "Answer to the Codex App Server account/read request, or to claude auth status --json.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "result": {
+          "description": "The JSON result to return."
+        },
+        "raw": {
+          "description": "A literal stdout line to return instead of a JSON result.",
+          "type": "string"
+        },
+        "exit_code": {
+          "description": "Defaults to 0, or to 1 for a Claude result with loggedIn false.",
+          "type": "integer"
+        },
+        "expect_argv": {
+          "$ref": "#/$defs/expect_argv"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["result"]
+        },
+        {
+          "required": ["raw"]
+        }
+      ]
+    },
+    "usage": {
+      "description": "Answer to the Codex account/rateLimits/read request or the Claude get_usage control request. Absent means an error answer.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "result": {},
+        "error": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "expect_argv": {
+          "$ref": "#/$defs/expect_argv"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["result"]
+        },
+        {
+          "required": ["error"]
+        }
+      ]
+    },
+    "run": {
+      "description": "The inference invocation. Absent means the run exits with code 3 and no output.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "expect_argv": {
+          "$ref": "#/$defs/expect_argv"
+        },
+        "steps": {
+          "$ref": "#/$defs/steps"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "strings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "expect_argv": {
+      "description": "Assertions on the provider arguments. A failure is recorded and the fake exits with code 99.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "equals": {
+          "$ref": "#/$defs/strings"
+        },
+        "prefix": {
+          "$ref": "#/$defs/strings"
+        },
+        "suffix": {
+          "$ref": "#/$defs/strings"
+        },
+        "contains": {
+          "$ref": "#/$defs/strings"
+        },
+        "absent": {
+          "$ref": "#/$defs/strings"
+        },
+        "contains_substring": {
+          "$ref": "#/$defs/strings"
+        },
+        "absent_substring": {
+          "$ref": "#/$defs/strings"
+        },
+        "options": {
+          "description": "Each flag's first occurrence must be followed by this value.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    },
+    "repeat": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "chunk_bytes": {
+      "description": "Write in chunks of this many bytes, flushing after each one.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "step": {
+      "oneOf": [
+        {
+          "description": "Write one compact JSON line. {\"$repeat\": text, \"count\": n} objects inside expand to repeated text.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["emit"],
+          "properties": {
+            "emit": {},
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            },
+            "chunk_bytes": {
+              "$ref": "#/$defs/chunk_bytes"
+            }
+          }
+        },
+        {
+          "description": "Write raw text to stdout, repeated as one write.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stdout"],
+          "properties": {
+            "stdout": {
+              "type": "string"
+            },
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            },
+            "chunk_bytes": {
+              "$ref": "#/$defs/chunk_bytes"
+            }
+          }
+        },
+        {
+          "description": "Write raw text to stderr, repeated as one write.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stderr"],
+          "properties": {
+            "stderr": {
+              "type": "string"
+            },
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            },
+            "chunk_bytes": {
+              "$ref": "#/$defs/chunk_bytes"
+            }
+          }
+        },
+        {
+          "description": "Read stdin to EOF, record it and optionally compare it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["read_stdin"],
+          "properties": {
+            "read_stdin": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "expect": {
+                  "type": "string"
+                },
+                "expect_prefix": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sleep_ms"],
+          "properties": {
+            "sleep_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "description": "Ignore SIGTERM on POSIX. No effect on Windows.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ignore_sigterm"],
+          "properties": {
+            "ignore_sigterm": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Close stdin, stdout and stderr while the process keeps running.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["close_stdio"],
+          "properties": {
+            "close_stdio": {
+              "const": true
+            }
+          }
+        },
+        {
+          "description": "Take an exclusive lock on a file for the rest of the process lifetime.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hold_lock"],
+          "properties": {
+            "hold_lock": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["touch"],
+          "properties": {
+            "touch": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wait_for_file"],
+          "properties": {
+            "wait_for_file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "description": "Start a grandchild that shares stdout and stderr and runs these steps.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["spawn"],
+          "properties": {
+            "spawn": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["steps"],
+              "properties": {
+                "steps": {
+                  "$ref": "#/$defs/steps"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["exit"],
+          "properties": {
+            "exit": {
+              "type": "integer"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
