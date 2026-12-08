@@ -700,6 +700,26 @@ for _ in range(10):
         self.assertEqual(result.error.code, "protocol_error")
         self.assertIn("answer limit", result.error.message)
 
+    async def test_answer_limit_survives_immediate_exit(self):
+        # The fake exits right after the overflow. On macOS, killpg then raises
+        # EPERM for the exited, unreaped leader and masked the real outcome.
+        binary = self.fake(
+            CLAUDE_INIT
+            + """
+line = json.dumps({'type': 'stream_event', 'event': {
+    'type': 'content_block_delta',
+    'delta': {'type': 'text_delta', 'text': 'a' * 500_000}}}) + '\\n'
+os.write(1, (line * 10).encode())
+os._exit(0)
+""",
+            provider="claude",
+        )
+        for _ in range(10):
+            result = await Client(executables={"claude": binary}).run(
+                self.request("claude")
+            )
+            self.assertEqual(result.error.code, "protocol_error")
+
     def test_prompt_file_size_and_encoding(self):
         path = self.root / "prompt.txt"
         path.write_bytes(b"a" * 1_048_577)

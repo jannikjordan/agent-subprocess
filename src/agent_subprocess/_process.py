@@ -4,6 +4,7 @@ import asyncio
 import os
 import signal
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -67,7 +68,31 @@ def _stop_tree(protocol: _ProcessProtocol, *, force: bool = False) -> bool:
         )
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # macOS answers EPERM, not ESRCH, for a group whose leader is exiting
+        # or exited but not yet reaped. A leader that stays alive means a real
+        # denial (for example a sandbox), which must stay visible.
+        if _leader_alive(protocol.process.get_pid()):
+            raise
+        return False
     return True
+
+
+def _leader_alive(pid: int, *, settle: float = 0.1) -> bool:
+    """Report whether the child still runs after a short settle time.
+
+    Uses a non-reaping wait so asyncio keeps ownership of the exit status.
+    """
+    deadline = time.monotonic() + settle
+    while True:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return False
+        except ChildProcessError:
+            return False  # asyncio already reaped it.
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.005)
 
 
 async def _write_input(
