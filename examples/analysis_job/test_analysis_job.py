@@ -1,5 +1,6 @@
 """Smoke-test the public Python API from the example application."""
 
+import os
 import subprocess
 import sys
 import unittest
@@ -10,16 +11,26 @@ import agent_subprocess
 from analyze import workspace_prompt
 
 
-def setUpModule() -> None:
-    """Run only where the library has a core: a platform wheel or the override."""
-    if agent_subprocess._core_path() is None:
-        raise unittest.SkipTest(
-            "No core: install a platform wheel or set AGENT_SUBPROCESS_CORE_PATH to a built core."
-        )
+# CI and the release smoke set these: there a missing core fails the run.
+CORE_REQUIRED = any(
+    os.environ.get(name) == "1"
+    for name in ("AGENT_SUBPROCESS_REQUIRE_CASES", "AGENT_SUBPROCESS_EXPECT_CORE")
+)
+NO_CORE = "No core: install a platform wheel or set AGENT_SUBPROCESS_CORE_PATH to a built core."
 
 
 class AnalysisJobTest(unittest.TestCase):
-    """Exercise both providers through the example's normal commands."""
+    """Exercise both providers through the example's normal commands.
+
+    These start the core, so they need a platform wheel or the override.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if agent_subprocess._core_path() is None:
+            if CORE_REQUIRED:
+                raise RuntimeError(NO_CORE)
+            raise unittest.SkipTest(NO_CORE)
 
     def test_minimal_example_runs_outside_the_checkout(self) -> None:
         """The minimal script finds its fixture and prompt beside the script."""
@@ -62,6 +73,11 @@ class AnalysisJobTest(unittest.TestCase):
                         self.assertIn(update, result.stderr)
                     else:
                         self.assertEqual(result.stderr, "")
+
+
+
+class ArgumentTest(unittest.TestCase):
+    """Argument and path checks that end before any core starts, so they always run."""
 
     def test_provider_side_read_requires_live_opt_in(self) -> None:
         """Require explicit approval before choosing provider-side file reads."""

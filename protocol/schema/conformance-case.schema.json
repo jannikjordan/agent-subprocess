@@ -192,7 +192,7 @@
           }
         },
         "path_executables": {
-          "description": "Run without an executable override. Each entry becomes one directory on PATH, in order, holding the provider binary: a copy of the fake CLI with a sidecar scenario, or an unusable file. HOME and the install roots point into the case directory.",
+          "description": "Run without an executable override. Each entry becomes one directory on PATH, in order, holding the provider binary: a copy of the fake CLI with a sidecar scenario, an unusable file, or (batch_shim) only a Windows batch file named after the provider. HOME and the install roots point into the case directory.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -221,6 +221,19 @@
                           "permission_denied",
                           "cli_missing"
                         ]
+                      }
+                    }
+                  },
+                  {
+                    "description": "Only <provider>.cmd, a batch file that would leave the shell marker if anything ran it. Discovery launches native programs only, so the entry offers no candidate.",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "batch_shim"
+                    ],
+                    "properties": {
+                      "batch_shim": {
+                        "const": true
                       }
                     }
                   },

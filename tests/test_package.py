@@ -282,13 +282,15 @@ class PackageTest(unittest.TestCase):
         launch.assert_not_called()
         run.assert_not_called()
 
-    def smoke_deselecting(self, harness, *names):
-        """Run the smoke with test runs that deselect `names`, as the Python runner records them."""
+    def smoke_reporting(self, harness, *paths, report=True):
+        """Run the smoke with test runs whose conformance runner did not pass `paths`."""
 
         def run(command, env, **options):
-            if "unittest" in command:
-                with open(env["AGENT_SUBPROCESS_DESELECTED"], "a", encoding="utf-8") as listed:
-                    listed.write("".join(f"{name}\n" for name in names))
+            self.assertNotIn(package.CORE_PATH_VARIABLE, env)
+            if "unittest" in command and report:
+                Path(env["AGENT_SUBPROCESS_UNPASSED_CASES"]).write_text(
+                    "".join(f"{path}\n" for path in paths), "utf-8"
+                )
 
         with (
             patch.object(package, "launch", return_value=Path("core")),
@@ -300,16 +302,34 @@ class PackageTest(unittest.TestCase):
 
     def test_smoke_compares_the_release_skip_record(self):
         harness = self.harness(record=True)
-        runs = self.smoke_deselecting(harness, "test_conformance.ProcessConformanceTest.test_a")
+        runs = self.smoke_reporting(harness, "a")
         env = runs.call_args.kwargs["env"]
         record = (harness / package.RELEASE_SKIPS).resolve()
         self.assertEqual(env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"], str(record))
 
     def test_smoke_refuses_a_python_skip_set_that_differs_from_the_record(self):
         harness = self.harness(record=True)
-        for names in ((), ("test_conformance.ProcessConformanceTest.test_b",)):
-            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "skip set differs"):
-                self.smoke_deselecting(harness, *names)
+        for paths in ((), ("b",), ("a", "b")):
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "skip set differs"):
+                self.smoke_reporting(harness, *paths)
+
+    def test_smoke_refuses_a_run_without_python_outcomes(self):
+        harness = self.harness(record=True)
+        with self.assertRaisesRegex(ValueError, "no outcomes"):
+            self.smoke_reporting(harness, report=False)
+
+    def test_smoke_refuses_a_core_override(self):
+        harness = self.harness(record=True)
+        override = {package.CORE_PATH_VARIABLE: str(self.root / "other-core")}
+        with (
+            patch.dict(package.os.environ, override),
+            patch.object(package, "launch") as launch,
+            patch.object(package.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(ValueError, package.CORE_PATH_VARIABLE):
+                package.smoke(harness)
+        launch.assert_not_called()
+        run.assert_not_called()
 
     def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
         hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'

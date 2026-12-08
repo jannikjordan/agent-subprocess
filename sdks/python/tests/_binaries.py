@@ -1,5 +1,15 @@
-"""Locate the built test binaries once per test process, so no test builds its own."""
+"""Locate the built test binaries once per test process, so no test builds its own.
 
+Usage:
+  python sdks/python/tests/_binaries.py debug-core [--github-env]
+
+debug-core prints the debug core's path, building it with cargo unless
+AGENT_SUBPROCESS_CORE_PATH names one. --github-env also exports that path
+as AGENT_SUBPROCESS_CORE_PATH to later GitHub Actions steps, so the SDK and
+example tests in CI start the core the tests resolve.
+"""
+
+import argparse
 import json
 import os
 import shutil
@@ -106,3 +116,28 @@ def _build(cargo: str) -> None:
     # core through the deployment override, so a checkout without a bundled
     # core runs the debug core it just built.
     os.environ.setdefault(DEBUG_CORE_VARIABLE, str(_built["agent-subprocess-core"]))
+
+
+def main() -> int:
+    """Run the command line; see the module docstring."""
+    class Parser(argparse.ArgumentParser):
+        def format_help(self) -> str:
+            # The scripts' shared header: summary, then Usage.
+            summary = __doc__.split("\n\n", 1)[0]
+            return f"{summary}\n\nUsage:{super().format_help().removeprefix('usage:')}"
+
+    parser = Parser(prog="_binaries.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("debug-core", help="print the debug core's path, building it if needed")
+    command.add_argument("--github-env", action="store_true", help="also export it to later workflow steps")
+    args = parser.parse_args()
+    core = debug_core()
+    if args.github_env:
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as exports:
+            exports.write(f"{DEBUG_CORE_VARIABLE}={core}\n")
+    print(core)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
