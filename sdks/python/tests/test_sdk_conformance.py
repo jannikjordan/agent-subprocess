@@ -684,6 +684,8 @@ class PublicWorker:
         self.cores: list[ProcessHandle] = []
         self.problems: list[str] = []
         self._sending = threading.Lock()
+        self._adopting = threading.Lock()
+        self._cores_taken = False
         self._inbox: queue.Queue[tuple[str, object]] = queue.Queue()
         self._messages: dict[str, object] = {}
         self._ended: tuple[list[str], str | None] | None = None
@@ -720,12 +722,7 @@ class PublicWorker:
                 self._inbox.put(("gone", None))
                 return
             if kind == "core":
-                try:
-                    self.cores.append(self._hold(value))
-                    answer = "held"
-                except OSError as error:
-                    self.problems.append(f"the test could not hold core {value}: {error!r}")
-                    answer = "refused"
+                answer = self._adopt(value)
                 try:
                     self._send(answer, value)
                 except OSError:
@@ -733,6 +730,27 @@ class PublicWorker:
             elif kind == "unheld":
                 self.problems.append(f"the worker gave up waiting for the test to hold core {value}")
             self._inbox.put((kind, value))
+
+    def _adopt(self, pid: int) -> str:
+        """Hold core `pid` for the teardown; the answer for the worker.
+
+        A handle opened after `end` took the cores is closed at once, so a
+        reader that outlived its bound leaks nothing.
+        """
+        try:
+            core = self._hold(pid)
+        except OSError as error:
+            self.problems.append(f"the test could not hold core {pid}: {error!r}")
+            return "refused"
+        with self._adopting:
+            if not self._cores_taken:
+                self.cores.append(core)
+                return "held"
+        try:
+            core.close()
+        except OSError:
+            pass  # the teardown already reported the reader that never ended
+        return "refused"
 
     async def receive(self, *kinds: str, bound: float) -> tuple[str, object]:
         """The first of `kinds` the worker reports within `bound`; TimeoutError otherwise."""
@@ -770,11 +788,19 @@ class PublicWorker:
         problems = self.problems
         error = None
 
-        async def settled(condition, failure: str) -> bool:
+        def holds(condition, failure: str) -> bool:
+            try:
+                return condition()
+            except (OSError, ValueError) as refused:
+                problems.append(f"{failure}: {refused!r}")
+                return False
+
+        async def settled(condition, failure: str, report: bool = True) -> bool:
             try:
                 if await wait_until(condition, bound):
                     return True
-                problems.append(failure)
+                if report:
+                    problems.append(failure)
             except (OSError, ValueError) as refused:
                 problems.append(f"{failure}: {refused!r}")
             return False
@@ -782,7 +808,7 @@ class PublicWorker:
         if self._started():
             try:
                 self._send("stop")
-            except OSError:
+            except (OSError, ValueError):
                 pass  # the worker is gone already
             try:
                 _, error = await self.receive("closed", bound=bound)
@@ -790,38 +816,40 @@ class PublicWorker:
                 problems.append("the public case's task absorbed every cancellation")
             except AssertionError as gone:
                 problems.append(str(gone))
-            if not await wait_until(lambda: not self.alive(), bound):
+            if not await settled(lambda: not self.alive(), "the public worker did not stop", report=False):
                 try:
                     self._process.kill()
                 except (OSError, ValueError) as refused:
                     problems.append(f"killing the public worker failed: {refused!r}")
-                await settled(lambda: not self.alive(), "the public worker survived its kill")
+        # Without the commands the worker kills its cores and exits on its
+        # own (EOF), which also covers a kill the OS refused.
+        self._close("commands", self._commands.close)
+        if self._started():
+            await settled(lambda: not self.alive(), "the public worker survived its kill")
         # The reader adds a handle for each core it hears of, so it ends
         # before the cores are checked. A killed worker closes the core's
         # stdin, so the core ends on its own.
         await settled(lambda: not self._reader.is_alive(), "the worker's reports never ended")
+        with self._adopting:
+            self._cores_taken = True
         await settled(lambda: not self.core_alive(), "the public case's core outlived its teardown")
         # Only what is confirmed ended is closed; anything else is reported above.
-        closes = []
         for core in self.cores:
-            try:
-                if core.exited():
-                    closes.append((f"core {core.pid}", core.close))
-            except OSError:
-                pass  # reported above as outliving its teardown
-        if self._started() and not self.alive():
-            closes.append(("worker", self._process.close))
+            if holds(core.exited, f"checking core {core.pid}"):
+                self._close(f"core {core.pid}", core.close)
+        if self._started() and holds(lambda: not self.alive(), "checking the public worker"):
+            self._close("worker", self._process.close)
             self._closed = True
-        closes.append(("commands", self._commands.close))
-        if not self._reader.is_alive():
-            closes.append(("reports", self._reports.close))
-        for name, close in closes:
-            try:
-                close()
-            except (OSError, ValueError) as failure:
-                problems.append(f"closing the {name} handle failed: {failure!r}")
+        if holds(lambda: not self._reader.is_alive(), "checking the reader"):
+            self._close("reports", self._reports.close)
         self._ended = problems, error
         return self._ended
+
+    def _close(self, name: str, close) -> None:
+        try:
+            close()
+        except (OSError, ValueError) as failure:
+            self.problems.append(f"closing the {name} handle failed: {failure!r}")
 
 
 class _PublicCase(_CoreCase):
@@ -967,13 +995,35 @@ class PublicFixtureTest(_PublicCase):
 
     async def test_a_launch_held_under_another_pid_fails_and_its_core_is_killed(self):
         class WrongPid(PublicWorker):
+            reserved = None
+
             def _send(self, kind, value=None):
-                super()._send(kind, value + 1 if kind == "held" else value)
+                if kind != "held":
+                    return super()._send(kind, value)
+                super()._send(kind, value + 1)
+                threading.Thread(target=self._answer_late, args=(value,), daemon=True).start()
+
+            def _answer_late(self, pid):
+                # Once the worker gave up and killed the core, its PID must
+                # stay reserved (unreaped) until this answer arrives.
+                gave_up = f"the worker gave up waiting for the test to hold core {pid}"
+                deadline = time.monotonic() + CLOSE_BOUND
+                while time.monotonic() < deadline and not (gave_up in self.problems and self.cores[0].exited()):
+                    time.sleep(0.01)
+                if os.name != "nt":
+                    try:
+                        os.kill(pid, 0)  # succeeds for an unreaped child only
+                        self.reserved = True
+                    except ProcessLookupError:
+                        self.reserved = False
+                super()._send("held", pid)
 
         _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=WrongPid, hold_bound=0.5)
         self.assert_failed_launch(result)
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(await wait_until(lambda: not self.worker.core_alive(), CLOSE_BOUND), "the core outlived its launch")
+        if os.name != "nt":
+            self.assertTrue(self.worker.reserved, "the worker reaped the core before the test answered")
         problems, error = await self.worker.end(CLOSE_BOUND)
         pid = self.worker.cores[0].pid
         self.assertEqual(problems, [f"the worker gave up waiting for the test to hold core {pid}"])
@@ -982,13 +1032,16 @@ class PublicFixtureTest(_PublicCase):
 
     async def test_a_core_the_test_cannot_hold_fails_its_launch_at_once(self):
         class Refusing(PublicWorker):
+            refused_at = None
+
             def _hold(self, pid):  # as macOS answers for an exited, unreaped child
+                self.refused_at = time.monotonic()
                 raise ProcessLookupError(errno.ESRCH, "No such process")
 
-        started = time.monotonic()
         _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=Refusing)
         self.assert_failed_launch(result)
-        self.assertLess(time.monotonic() - started, _public_worker.HOLD_BOUND, "the launch waited for its bound")
+        self.assertIsNotNone(self.worker.refused_at, "no core was reported")
+        self.assertLess(time.monotonic() - self.worker.refused_at, _public_worker.HOLD_BOUND, "the launch waited for its bound")
         problems, error = await self.worker.end(CLOSE_BOUND)
         self.assertEqual(len(problems), 1, problems)
         self.assertRegex(problems[0], r"^the test could not hold core \d+: ")
@@ -1014,19 +1067,56 @@ class PublicFixtureTest(_PublicCase):
         self.assertIsNone(error)
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
+    async def test_a_worker_reaping_a_refused_core_still_exits_when_it_loses_the_test(self):
+        class RefusingThenLost(PublicWorker):
+            def _hold(self, pid):
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+
+            def _read(self):
+                while True:
+                    try:
+                        kind, value = self._reports.recv()
+                    except (EOFError, OSError):
+                        break
+                    if kind == "core":
+                        self._send(self._adopt(value), value)
+                    elif kind == "reaping":
+                        self._commands.close()  # while the worker reaps the core it refused
+                    self._inbox.put((kind, value))
+                self._inbox.put(("gone", None))
+
+        with self.assertRaises(AssertionError):  # the worker ended
+            await self.run_public(
+                self.request(), self.SCENARIO, {}, 5.0, fault="slow_reap", worker_type=RefusingThenLost
+            )
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertRegex(problems[0], r"^the test could not hold core \d+: ")
+        self.assertEqual(problems[1].split(" with exit code")[0], "the public worker ended")
+        self.assertIsNone(error)
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
     async def test_a_core_reported_while_the_worker_ends_is_checked(self):
         late = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(late.wait)
         self.addCleanup(late.kill)
+        checked = threading.Event()
 
         class LateReport(PublicWorker):
             def _read(self):
                 super()._read()
-                time.sleep(0.3)  # the reader still adds a handle after the worker ended
+                # The reader adds a handle only once the cores were checked,
+                # or after a second if the teardown waits for the reader.
+                checked.wait(1.0)
                 self.cores.append(ProcessHandle(late.pid))
 
+            def core_alive(self):
+                checked.set()
+                return super().core_alive()
+
         await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=LateReport)
-        problems, error = await self.worker.end(1.0)
+        problems, error = await self.worker.end(3.0)
         self.assertEqual(problems, ["the public case's core outlived its teardown"])
         self.assertIsNone(error)
         late.kill()
@@ -1035,27 +1125,79 @@ class PublicFixtureTest(_PublicCase):
         self.worker.cores[-1].close()
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
-    async def test_a_worker_kill_the_os_refuses_still_closes_the_connections(self):
+    async def test_a_worker_kill_the_os_refuses_ends_by_eof_and_closes_the_connections(self):
         await self.fail_within(3.0, "absorb_cancel", {})
         refused = OSError(errno.EPERM, "Operation not permitted")
         with patch.object(self.worker._process, "kill", side_effect=refused):
             problems, error = await self.worker.end(1.0)
         self.assertEqual(
-            problems[:3],
+            problems,
+            ["the public case's task absorbed every cancellation", f"killing the public worker failed: {refused!r}"],
+        )
+        self.assertIsNone(error)
+        self.assertFalse(self.worker.alive(), "the worker outlived the end of its commands")
+        self.assertFalse(self.worker.core_alive(), "the core outlived its worker")
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_teardown_probes_the_os_refuses_still_close_everything(self):
+        await self.run_public(self.request(), self.SCENARIO, {}, 5.0)
+        worker, core = self.worker, self.worker.cores[0]
+        probe_failure, check_failure = OSError(errno.EIO, "probe failed"), ValueError("handle is closed")
+        alive, exited = worker.alive, core.exited
+        failing = {"alive": True, "exited": True}
+
+        def first_fails(name, real, failure):
+            def probe():
+                if failing[name]:
+                    failing[name] = False
+                    raise failure
+                return real()
+
+            return probe
+
+        with (
+            patch.object(worker, "alive", first_fails("alive", alive, probe_failure)),
+            patch.object(core, "exited", first_fails("exited", exited, check_failure)),
+        ):
+            problems, error = await worker.end(CLOSE_BOUND)
+        self.assertEqual(
+            problems,
             [
-                "the public case's task absorbed every cancellation",
-                f"killing the public worker failed: {refused!r}",
-                "the public worker survived its kill",
+                f"the public worker did not stop: {probe_failure!r}",
+                f"the public case's core outlived its teardown: {check_failure!r}",
             ],
         )
         self.assertIsNone(error)
-        self.assertTrue(self.worker._commands.closed, "the command connection stayed open")
-        # End it for real; the reports and the core close with it.
-        self.worker._process.kill()
-        self.worker._ended, self.worker.problems = None, []
-        problems, error = await self.worker.end(CLOSE_BOUND)
-        self.assertEqual([problem.split(" with exit code")[0] for problem in problems], ["the public worker ended"])
-        self.assertTrue(self.worker._reports.closed, "the report connection stayed open")
+        self.assertTrue(worker._closed, "the worker handle stayed open")
+        self.assertTrue(worker._commands.closed and worker._reports.closed, "a connection stayed open")
+        worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_handle_the_reader_opens_after_teardown_is_closed(self):
+        late = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(late.wait)
+        self.addCleanup(late.kill)
+        release, closed = threading.Event(), threading.Event()
+
+        class Recorded(ProcessHandle):
+            def close(self):
+                super().close()
+                closed.set()
+
+        class Stalled(PublicWorker):
+            def _hold(self, pid):  # a reader that misses its bound, then opens a handle
+                release.wait(CLOSE_BOUND)
+                return Recorded(late.pid)
+
+        with self.assertRaises(TimeoutError):
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, worker_type=Stalled)
+        problems, error = await self.worker.end(1.0)
+        self.assertIn("the worker's reports never ended", problems)
+        release.set()
+        self.assertTrue(await wait_until(closed.is_set, CLOSE_BOUND), "the late handle was never closed")
+        self.assertEqual(self.worker.cores, [])
+        self.assertTrue(await wait_until(lambda: not self.worker._reader.is_alive(), CLOSE_BOUND))
+        self.worker._reports.close()
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
     async def test_a_worker_whose_start_fails_is_still_torn_down(self):
