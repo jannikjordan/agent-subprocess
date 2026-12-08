@@ -2,8 +2,11 @@
 
 from pathlib import Path
 
-# sdks/python/tests/_repository.py -> the repository root.
-REPOSITORY = Path(__file__).resolve().parents[3]
+# The nearest ancestor with the shared protocol directory, so moving the tests
+# deeper or shallower needs no edit here.
+REPOSITORY = next(
+    path for path in Path(__file__).resolve().parents if (path / "protocol").is_dir()
+)
 HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"
