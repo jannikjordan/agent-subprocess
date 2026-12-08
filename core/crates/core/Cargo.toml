@@ -38,6 +38,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# Test helpers shared with the fake binaries' own suite.
+fake-cli = { path = "../fake-cli" }
 jsonschema.workspace = true
 serde_json.workspace = true
 

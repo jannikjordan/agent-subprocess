@@ -224,7 +224,7 @@ fn only_declared_environment_is_recorded() {
 fn sidecar_scenario_takes_every_argument_as_provider_argument() {
     let directory = private_directory();
     let binary = directory.join(Path::new(FAKE).file_name().unwrap());
-    fs::copy(FAKE, &binary).unwrap();
+    fake_cli::executable::copy(Path::new(FAKE), &binary).unwrap();
     let mut sidecar = binary.file_name().unwrap().to_os_string();
     sidecar.push(".scenario.json");
     let scenario = json!({ "version": "2.1.330 (Claude Code)" });

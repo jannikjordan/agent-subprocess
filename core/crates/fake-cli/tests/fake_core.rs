@@ -679,11 +679,97 @@ fn a_stdin_read_error_fails_the_run_instead_of_looking_like_the_end_of_input() {
     assert!(core.stderr().contains(" stdin: "));
 }
 
+/// A console stdin, where a read waits for Enter, neither blocks an
+/// output-only run nor lets a read step wait: the read fails at once.
+/// The test needs a console of its own, so it reruns itself in a child
+/// process that gets a new one without a window.
+#[cfg(windows)]
+#[test]
+fn a_console_stdin_is_never_read() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    const CHILD: &str = "FAKE_CORE_CONSOLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
+            .env(CHILD, "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        // The child bounds each of its own waits by PATIENCE; this bounds
+        // the child as a whole.
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > 3 * PATIENCE {
+                let _ = child.kill();
+                panic!("the console check did not finish");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "the console check failed");
+        return;
+    }
+    let console = || {
+        let input = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .unwrap();
+        Stdio::from(input)
+    };
+    unsupported_stdin_is_never_read(console);
+}
+
+/// A socket stdin cannot be waited on either, and is never duplicated, which
+/// some Winsock providers refuse.
+#[cfg(windows)]
+#[test]
+fn a_socket_stdin_is_never_read() {
+    use std::os::windows::io::{AsRawSocket, BorrowedHandle};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // Both ends stay with Winsock, which closes them with closesocket. The
+    // fake gets a handle duplicate, as std makes for any inherited stdin,
+    // so it never sees an end.
+    let sockets = Mutex::new(Vec::new());
+    unsupported_stdin_is_never_read(|| {
+        // The connection waits in the backlog, so accept returns at once.
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        // SAFETY: the socket stays open in `sockets` while the handle is used.
+        let handle = unsafe { BorrowedHandle::borrow_raw(socket.as_raw_socket() as _) };
+        let stdin = Stdio::from(handle.try_clone_to_owned().unwrap());
+        let mut sockets = sockets.lock().unwrap();
+        sockets.push(listener.accept().unwrap().0);
+        sockets.push(socket);
+        stdin
+    });
+}
+
+/// With stdin from `stdin`, an output-only run ends normally once the reader
+/// has decided against reading, and a read step fails at once. The run may
+/// end only after that decision, so shutdown never races ahead of it.
+#[cfg(windows)]
+fn unsupported_stdin_is_never_read(stdin: impl Fn() -> Stdio) {
+    let output_only = json!({ "steps": [{ "emit": hello() }, { "wait_for_file": "go" }] });
+    let mut core = Core::run(scratch(&output_only, true), stdin());
+    assert_eq!(core.stdout().frame(), hello());
+    core.wait_for_record("stdin_unsupported");
+    core.create("go");
+    assert_eq!(core.exit_code(), Some(0));
+    let reads = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
+    let mut core = Core::run(scratch(&reads, true), stdin());
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("read_stdin needs a pipe"));
+}
+
 #[test]
 fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
     let directory = private_directory();
     let binary = directory.join(Path::new(FAKE).file_name().unwrap());
-    fs::copy(FAKE, &binary).unwrap();
+    fake_cli::executable::copy(Path::new(FAKE), &binary).unwrap();
     let mut sidecar = binary.file_name().unwrap().to_os_string();
     sidecar.push(".scenario.json");
     fs::write(
