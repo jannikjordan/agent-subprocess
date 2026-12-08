@@ -1,11 +1,12 @@
-"""Run the `transport` cases of protocol/conformance/sdk through `_core`.
+"""Run the cases of protocol/conformance/sdk: `transport` through `_core`, `public` through `Client`.
 
-Each case starts fake-core (core/crates/fake-cli) as the core and drives one
-`CoreTransport`. The runner asserts every obligation the case declares, as
-docs/protocol.md "SDK cases" defines them, from the transport's private trace,
-the stdin pipe's own `write` and `abort` calls, the sink's values and
-fake-core's observations, and fails on an obligation it does not know.
-`public` cases need the public queue and run through `Client` instead.
+Each case starts fake-core (core/crates/fake-cli) as the core. A `transport`
+case drives one `CoreTransport`; a `public` case runs through `Client` with
+fake-core as the deployment's core. The runner asserts every obligation the
+case declares, as docs/protocol.md "SDK cases" defines them, from the
+transport's private trace, the stdin pipe's own `write` and `abort` calls,
+the sink's values, the public events and fake-core's observations, and fails
+on an obligation it does not know.
 """
 
 import asyncio
@@ -23,11 +24,10 @@ from unittest.mock import patch
 from _binaries import fake_core
 from _repository import SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations
-from agent_subprocess import Prompt, RunEvent, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, _core
 from agent_subprocess._wire import CANCEL_FRAME, Finished
 from test_conformance import PROVIDERS, _CaseMixin, provider_view, result_view
 
-SCOPE = "transport"
 RUN_DEADLINE = 10
 INVENTORY_DEADLINE = 15
 # How late a result may arrive after its watchdog period, for scheduling.
@@ -43,24 +43,30 @@ CLOSE_BOUND = 20.0
 KILLED = 1 if os.name == "nt" else -signal.SIGKILL
 CORE_OBSERVATIONS = "core.observations.jsonl"
 KNOWN = {
-    "control": {
-        "cancel", "touch_after_result", "watchdog_seconds", "touch_on_sdk_write",
-        "touch_on_sdk_abort", "hold_frame_until_exit",
+    "transport": {
+            "control": {
+            "cancel", "touch_after_result", "watchdog_seconds", "touch_on_sdk_write",
+            "touch_on_sdk_abort", "hold_frame_until_exit",
+        },
+        "expect": {
+            "result", "providers", "core", "sdk_first_write", "provider_launched", "settle",
+            "sdk_frame", "transport_events",
+        },
+        "core": {"stdin", "stdin_closed", "flood", "reaped_by_sdk"},
+        "settle": {
+            "armed_by", "at", "core_alive", "stdout_closed", "once", "within_watchdog", "late_reply",
+        },
     },
-    "expect": {
-        "result", "providers", "core", "sdk_first_write", "provider_launched", "settle",
-        "sdk_frame", "transport_events",
-    },
-    "core": {"stdin", "stdin_closed", "flood", "reaped_by_sdk"},
-    "settle": {
-        "armed_by", "at", "core_alive", "stdout_closed", "once", "within_watchdog", "late_reply",
+    "public": {
+        "control": {"cancel", "consume"},
+        "expect": {"result", "events", "truncation"},
     },
 }  # fmt: skip
 # The trace record each watchdog trigger is checked against.
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 # A `terminate` arm stands for the handshake cause the transport names.
 CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
-RAN: set[str] = set()
+RAN: dict[str, set[str]] = {"transport": set(), "public": set()}
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
@@ -78,12 +84,12 @@ def load_cases(scope: str) -> list[tuple[str, dict]]:
 
 
 def unknown_obligations(case: dict) -> list[str]:
-    """What the case asks for that this runner cannot check."""
-    expect = case["expect"]
-    found = [f"control.{key}" for key in case.get("control", {}) if key not in KNOWN["control"]]
-    found += [f"expect.{key}" for key in expect if key not in KNOWN["expect"]]
+    """What the case asks for that the runner of its scope cannot check."""
+    known, expect = KNOWN[case["scope"]], case["expect"]
+    found = [f"control.{key}" for key in case.get("control", {}) if key not in known["control"]]
+    found += [f"expect.{key}" for key in expect if key not in known["expect"]]
     for group in ("core", "settle"):
-        found += [f"{group}.{key}" for key in expect.get(group, {}) if key not in KNOWN[group]]
+        found += [f"{group}.{key}" for key in expect.get(group, {}) if key not in known.get(group, ())]
     return found
 
 
@@ -275,6 +281,17 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if spawned and self.image_locked_while_running:
             await unlink_when_released(self._binary, CLOSE_BOUND)
 
+    async def wait_for_cancel_file(self, cancel: dict) -> None:
+        """Wait until the core created `control.cancel.after_file`, if the case names one."""
+        if "after_file" in cancel:
+            while not (self.root / cancel["after_file"]).exists():
+                await asyncio.sleep(0.01)
+
+    @staticmethod
+    async def join(task: asyncio.Task) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     def fake_records(self) -> list[dict]:
         path = self.root / CORE_OBSERVATIONS
         return read_observations(path) if path.exists() else []
@@ -288,7 +305,7 @@ class TransportConformanceTest(_CoreCase):
     """Every transport case through `_core.CoreTransport` and fake-core."""
 
     async def check(self, name: str, case: dict) -> None:
-        RAN.add(name)
+        RAN["transport"].add(name)
         self.assertEqual(unknown_obligations(case), [], "the runner does not know these")
         control = case.get("control", {})
         expect = case["expect"]
@@ -384,16 +401,9 @@ class TransportConformanceTest(_CoreCase):
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
         if cancel is None:
             return
-        if "after_file" in cancel:
-            while not (self.root / cancel["after_file"]).exists():
-                await asyncio.sleep(0.01)
-            trace.record("cancel_file_seen")
+        await self.wait_for_cancel_file(cancel)
+        trace.record("cancel_file_seen")
         transport.cancel()
-
-    @staticmethod
-    async def join(task: asyncio.Task) -> None:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
 
     def assert_fake_exit(self, trace: RunnerTrace, observed: list[dict]) -> None:
         """The core's exit status matches fake-core's own exit record.
@@ -553,6 +563,49 @@ class TransportConformanceTest(_CoreCase):
         for key, value in expect["fields"].items():
             self.assertIn(key, frame)
             self.assertEqual(frame[key], value, key)
+
+
+class PublicConformanceTest(_CoreCase):
+    """Every public case through `Client`, with fake-core as the deployment's core."""
+
+    async def check(self, name: str, case: dict) -> None:
+        RAN["public"].add(name)
+        self.assertEqual(unknown_obligations(case), [], "the runner does not know these")
+        control, expect, spec = case.get("control", {}), case["expect"], case["request"]
+        core = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
+        request = RunRequest(
+            spec["provider"],
+            self.root,
+            Prompt.text(spec["prompt"]["text"]),
+            deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
+        )
+        executable = str(self.root / f"missing-{spec['provider']}")
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(core)}):
+            client = Client(executables={spec["provider"]: executable})
+            async with client.start(request) as session:
+                # The core starts once the loop runs the session's task, so
+                # the scenario can still take the run ID the SDK just chose.
+                self.install_scenario(with_run_id(case["core"]["scenario"], session.run_id))
+                self.addAsyncCleanup(self.stop, session._transport, ())
+                if "cancel" in control:
+                    await self.wait_for_cancel_file(control["cancel"])
+                    await session.cancel()
+                if control.get("consume") == "after_result":
+                    await session.wait()
+                events = [event async for event in session.events()]
+        result = await session.wait()
+        self.observed()
+        self.assert_stream(session, request, events, result)
+        self.assert_result(expect["result"], result)
+        self.assert_events(expect["events"], events)
+        if "truncation" in expect:
+            self.assert_truncation(expect["truncation"], events)
+
+    def assert_truncation(self, expect: dict, events: list[RunEvent]) -> None:
+        """One `stream_truncated`, right before `finished`, after the retained live events."""
+        markers = [index for index, event in enumerate(events) if event.activity == "stream_truncated"]
+        self.assertEqual(markers, [len(events) - 2], "one marker, right before finished")
+        self.assertEqual(markers[0], expect["live_events"], "live events before the marker")
 
 
 class CoreTransportTest(_CoreCase):
@@ -1223,18 +1276,24 @@ class UnlinkWhenReleasedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts.call_count, first, "the cleanup spent a second bound")
 
 
+RUNNERS = {"transport": TransportConformanceTest, "public": PublicConformanceTest}
+
+
 class CaseCoverageTest(unittest.TestCase):
-    def test_every_transport_case_has_a_test(self):
-        names = {name for name, _ in load_cases(SCOPE)}
-        self.assertTrue(names)
-        self.assertEqual({name for name in vars(TransportConformanceTest) if name.startswith("test_")}, names)
+    def test_every_case_has_a_test_in_the_runner_of_its_scope(self):
+        for scope, runner in RUNNERS.items():
+            with self.subTest(scope=scope):
+                names = {name for name, _ in load_cases(scope)}
+                self.assertTrue(names)
+                self.assertEqual({name for name in vars(runner) if name.startswith("test_")}, names)
 
 
 def tearDownModule():
-    """A run that started the transport cases must have run all of them."""
-    expected = {name for name, _ in load_cases(SCOPE)}
-    if RAN and RAN != expected:
-        raise AssertionError(f"transport cases that did not run: {sorted(expected - RAN)}")
+    """A run that started the cases of a scope must have run all of them."""
+    for scope, ran in RAN.items():
+        expected = {name for name, _ in load_cases(scope)}
+        if ran and ran != expected:
+            raise AssertionError(f"{scope} cases that did not run: {sorted(expected - ran)}")
 
 
 def _case_test(name: str, case: dict):
@@ -1245,6 +1304,7 @@ def _case_test(name: str, case: dict):
     return test
 
 
-for _name, _case in load_cases(SCOPE):
-    setattr(TransportConformanceTest, _name, _case_test(_name, _case))
-del _name, _case
+for _scope, _runner in RUNNERS.items():
+    for _name, _case in load_cases(_scope):
+        setattr(_runner, _name, _case_test(_name, _case))
+del _scope, _runner, _name, _case

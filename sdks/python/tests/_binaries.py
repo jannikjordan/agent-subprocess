@@ -34,6 +34,8 @@ def fake_core() -> Path:
 def debug_core() -> Path:
     """The debug core with its test hooks: AGENT_SUBPROCESS_CORE_PATH, else cargo, else skipped.
 
+    Building it also sets AGENT_SUBPROCESS_CORE_PATH, so `Client` runs it.
+
     Only tests marked `needs_debug_core` call it, so the release smoke never
     reaches it and never falls back to the release core.
     """
@@ -100,3 +102,7 @@ def _build(cargo: str) -> None:
         message = json.loads(line)
         if message.get("reason") == "compiler-artifact" and message.get("executable"):
             _built.setdefault(message["target"]["name"], Path(message["executable"]).resolve())
+    # The SDK under test, and every host process a test starts, resolve the
+    # core through the deployment override, so a checkout without a bundled
+    # core runs the debug core it just built.
+    os.environ.setdefault(DEBUG_CORE_VARIABLE, str(_built["agent-subprocess-core"]))
