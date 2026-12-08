@@ -1,0 +1,42 @@
+"""An application that runs one session under asyncio.run, for the Ctrl-C test.
+
+Usage: _sigint_host.py FAKE_CLI SCENARIO WORKSPACE
+
+Prints one JSON line when the interrupt arrives: the session's settled result
+and whether the SDK left the SIGINT handler alone.
+"""
+
+import asyncio
+import json
+import signal
+import sys
+
+from agent_subprocess import Client, Prompt, RunRequest
+
+report = {}
+
+
+async def main(fake: str, scenario: str, workspace: str) -> None:
+    client = Client(executables={"codex": (fake, scenario)})
+    request = RunRequest("codex", workspace, Prompt.text("Hold."), deadline_seconds=60)
+    before = signal.getsignal(signal.SIGINT)
+    async with client.start(request) as session:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            # asyncio.run cancels the main task on Ctrl-C; settle the session
+            # while the interrupt is still being handled.
+            result = await session.cancel()
+            report["status"] = result.status
+            report["error_code"] = result.error.code
+            report["handler_unchanged"] = signal.getsignal(signal.SIGINT) is before
+            raise
+
+
+handler = signal.getsignal(signal.SIGINT)
+try:
+    asyncio.run(main(*sys.argv[1:]))
+except KeyboardInterrupt:
+    report["keyboard_interrupt"] = True
+report["handler_restored"] = signal.getsignal(signal.SIGINT) is handler
+print(json.dumps(report), flush=True)
