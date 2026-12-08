@@ -1,5 +1,17 @@
 # Maintaining agent-subprocess
 
+## Agent framework (Orchestrator)
+
+- If you are the **Orchestrator**: read `.orchestrator/README.md` and follow it.
+- If you are a **child session or subagent** (coder, planner, reviewer, researcher): read your brief, `.orchestrator/rules.md` and your role file in `.orchestrator/briefs/`. Ask the Orchestrator named in your brief, never the owner.
+- Owner rules in `.orchestrator/rules.md` win over defaults. Quality and review criteria: `.orchestrator/quality/`.
+
+## Project
+
+- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture.md](docs/architecture.md).
+- Repos or folders: this repository only (`src/`, `core/`, `protocol/`, `docs/`, `tests/`). The `.orchestrator/` memory stays local and is not committed.
+- Integration branch: `dev`. Release branch: `main` (owner only).
+
 Read this file and [VISION.md](VISION.md) before changing the repository.
 These rules govern repository maintenance. Applications that import the
 library supply their own prompts, roles and operating policy.

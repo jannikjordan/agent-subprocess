@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.orchestrator/hooks/post-edit.sh\"; [ -x \"$f\" ] && \"$f\" || true"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.orchestrator/bin/orch\"; [ -x \"$f\" ] && \"$f\" status || true"
+          }
+        ]
+      }
+    ]
+  }
+}
