@@ -281,6 +281,9 @@ Every SDK and the core must pass them. Areas:
 | `lifecycle` | Cancellation, deadlines, process cleanup, queue overflow, record and answer caps |
 | `discovery` | CLI search order on a simulated host layout, and a run that falls back past unusable and incompatible CLIs without an override |
 
+A second area, `sdk`, lives next to `cases/` and is described under
+[SDK cases](#sdk-cases).
+
 A case names an `operation`, an optional `setup`, the `request`, an
 optional `control` for how the runner consumes a run, one fake CLI
 scenario per provider in `fake`, and the `expect`ed events, result,
@@ -441,15 +444,88 @@ system, and it does not re-check a path between validation and use.
   the result settles.
 - Discovery cases describe files, environment and platform. They run
   through a test hook into discovery rather than the wire protocol. The
-  Python runner patches the platform the way `tests/test_discovery.py`
-  does.
-- The Python runner is `tests/test_conformance.py`. It builds the fake with
-  cargo, or uses the binary named by `AGENT_SUBPROCESS_FAKE_CLI`, and skips
-  the process cases when neither is available.
+  Python runner patches the platform the way
+  `sdks/python/tests/test_discovery.py` does.
+- A release core honors no test hook, so a harness that runs against one
+  (`AGENT_SUBPROCESS_RELEASE_CORE`) applies one eligibility rule: a wire
+  case (`run` or `list_providers`) is eligible when it has no
+  `setup.path_executables`. Every provider of an eligible case gets an
+  explicit absolute override, the fake or a missing path, and `PATH` and
+  every discovery root point to an empty directory of the case, so no
+  installed CLI can be reached. The other wire cases need the debug core
+  and are skipped and listed; the Rust harness asserts that the skipped set
+  equals the rule's set. Discovery cases call discovery in process with a
+  simulated host and start no core, so the Rust harness runs them in every
+  build. A runner that cannot drive that hook skips them and says why.
+- The Python runner is `sdks/python/tests/test_conformance.py`. It builds
+  the fake with cargo, or uses the binary named by
+  `AGENT_SUBPROCESS_FAKE_CLI`, and skips the process cases when neither is
+  available.
 
 `cargo test` in `core/` validates every schema against JSON Schema 2020-12,
-every case file against the case schema and every frame in the `jsonl`
-samples on this page against the message schema.
+every case file against its case schema (`cases/` and `sdk/`) and every
+frame in the `jsonl` samples on this page against the message schema. It
+also asserts that no `sdk` case is read as a wire case.
 
-Handshake, frame cap, writer overflow and watchdog cases need the core and
-arrive with it in phase 2.
+### SDK cases
+
+`protocol/conformance/sdk/<area>/<name>.json` follow
+[`sdk-case.schema.json`](../protocol/schema/sdk-case.schema.json). They test
+an SDK's side of protocol 1 against [fake core](#fake-core), so no real
+core and no provider takes part. They sit outside `cases/`, which the wire
+harnesses and the Python runner read, and none of those loads them. The
+areas are `handshake` (the `hello` frame and the order of writes), `frames`
+(frame errors and ordering after `hello`), `settle` (EOF, exit, watchdog
+and cancellation) and `public` (what the public events show).
+
+A case names the `operation`, its `request` and the `core` the SDK starts:
+a fake-core `scenario`, a path with nothing behind it (`missing`), or a
+file that cannot be executed (`not_executable`). `fake` adds one fake CLI
+scenario per provider as that provider's override, `control` says what the
+runner does besides starting the operation, and `expect` lists what is
+checked. A runner puts the SDK's own run ID where a scenario says
+`{run_id}`, so the scenario can echo it. Scenarios start with `stdin:
+on_demand`, `hello` and `read_stdin` for one byte, which waits until the SDK
+wrote its request, so a frame the core sends is always a reply to it.
+
+`scope` says what a runner needs. A `transport` case needs only the SDK's
+core process layer and is judged by the settled `result` and what fake-core
+saw. A `public` case needs the public queue and models and also judges the
+`events`; the runner checks that their sequence numbers run from 1 without
+gaps. Each runner asserts that it ran every case of its scope.
+
+Checks beyond the result and the events:
+
+- `core.stdin` is `untouched` when the SDK wrote no byte, so no operation
+  frame, and `request_prefix` when everything the core read, to EOF, is a
+  nonempty strict prefix of the operation frame with no `cancel` frame.
+  `core.stdin_closed` and `core.flood` (a `flood` step finished, so the SDK
+  kept draining) read the fake-core records `eof` and `flood_done`.
+- `sdk_first_write` is the runner's own record of the SDK's first stdin
+  write: `after_hello` (the complete `hello` had been received) or `none`.
+  The fake core's `checkpoint` and `first_output` stay diagnostics.
+- `provider_launched: false` needs a `fake` scenario and means no fake CLI
+  recorded an invocation. Every handshake failure case checks it and
+  `core.stdin: untouched`.
+
+`control.cancel` cancels at the start or once the core created a file,
+`touch_after_result` creates a file once the operation settled so the core
+can act after the result, `watchdog_seconds` shortens the 30 second
+watchdog, and `consume` is the one of the other cases.
+
+The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
+without or with an ill-typed `core_version`, for another protocol, not UTF-8,
+not an object, unterminated, at exactly 32 MiB including the line feed
+(accepted) and one byte over (rejected), and after another frame; a reply
+sent right after `hello` and a `hello` withheld until the SDK writes; a
+missing and a non-executable core; frames with the wrong `run_id` or
+`provider`, a gap in `sequence`, `stream_truncated` activity from the core,
+an event after `finished`, a `finished` of the wrong shape for the
+operation, reversed or missing inventory entries, invalid frames, a
+`finished` frame buffered before the exit and an invalid frame followed by
+a flood; stdout EOF with a live core, an exit with stdout held by a child,
+`finished` followed by a hung exit, a `finished` after the watchdog, an
+exit without `finished` with no cancel, after a cancel and after the
+deadline (also with partial answer text), a cancel while the request is
+only partly written to a core that does not read, and a core `truncated`
+flag merged with the SDK's queue overflow into one `stream_truncated`.
