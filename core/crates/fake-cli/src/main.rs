@@ -200,13 +200,17 @@ fn version(scenario: &Value) -> Outcome {
 /// Print the probed subcommand's synthetic help, as the scenario's `help`
 /// section changes it. An unknown subcommand fails like a real CLI.
 fn help(scenario: &Value, args: &[String]) -> Outcome {
-    let scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    let spec = section(scenario, "help");
+    let field = |name: &str| spec.and_then(|spec| spec.get(name));
+    let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    if field("parent_for_nested") == Some(&Value::Bool(true)) && scope.len() > 1 {
+        // Like a CLI that ignores an unknown word after a subcommand.
+        scope.pop();
+    }
     let Some((_, default)) = HELP.iter().find(|(known, _)| *known == scope) else {
         eprintln!("fake-cli: no help for {scope:?}");
         return Ok(UNCONFIGURED_EXIT);
     };
-    let spec = section(scenario, "help");
-    let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let omitted: Vec<&str> = field("omit")
         .and_then(Value::as_array)
         .into_iter()
@@ -606,8 +610,16 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
             .unwrap_or_default()
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if spec.get("equals").is_some() && args != strings("equals") {
-        return Err(format!("argv {args:?} differs from the expected list"));
+    if spec.get("equals").is_some() {
+        let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        let cwd = cwd.to_string_lossy();
+        let expected: Vec<String> = strings("equals")
+            .into_iter()
+            .map(|item| item.replace("{cwd}", &cwd))
+            .collect();
+        if args != expected {
+            return Err(format!("argv {args:?} differs from the expected list"));
+        }
     }
     if !args.starts_with(&strings("prefix")) {
         return Err(format!("argv {args:?} lacks the expected prefix"));
@@ -638,19 +650,6 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     for item in strings("absent_substring") {
         if args.iter().any(|arg| arg.contains(item)) {
             return Err(format!("an argument contains {item:?}"));
-        }
-    }
-    if let Some(flag) = spec.get("cwd_option").and_then(Value::as_str) {
-        let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
-        let actual = args
-            .iter()
-            .position(|arg| *arg == flag)
-            .and_then(|index| args.get(index + 1));
-        if actual.map(Path::new) != Some(cwd.as_path()) {
-            return Err(format!(
-                "option {flag} was {actual:?}, expected {}",
-                cwd.display()
-            ));
         }
     }
     if let Some(options) = spec.get("options").and_then(Value::as_object) {

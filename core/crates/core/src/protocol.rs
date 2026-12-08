@@ -82,6 +82,16 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
+/// A member that, when present, must be a string: unlike `model`, null is
+/// not absence.
+fn string_if_present(frame: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+    match frame.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(()),
+    }
+}
+
 fn persistent(frame: &Map<String, Value>) -> Result<bool, ()> {
     match frame.get("session").map(Value::as_str) {
         None | Some(Some("ephemeral")) => Ok(false),
@@ -146,7 +156,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             deadline_seconds: deadline(frame)?,
             executable: executable(frame.get("executable"))?,
             persistent: persistent(frame)?,
-            resume_session_id: optional_string(frame, "resume_session_id")?,
+            resume_session_id: string_if_present(frame, "resume_session_id")?,
         })
     })();
     match parsed {

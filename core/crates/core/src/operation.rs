@@ -334,7 +334,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
     };
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
-            .resuming(request.resume_session_id.is_some()),
+            .persistent(request.persistent, request.resume_session_id.as_deref()),
         answer_bytes: 0,
         writer,
     };

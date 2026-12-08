@@ -1,0 +1,69 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The not-found text after the resumed session started is an ordinary provider error.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "error_during_execution",
+              "is_error": true,
+              "errors": [
+                "No conversation found with session ID: 0f8fad5b-d9cb-469f-a165-70867728950e"
+              ]
+            }
+          },
+          {
+            "exit": 1
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "provider_error"
+      },
+      "text": null,
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  }
+}

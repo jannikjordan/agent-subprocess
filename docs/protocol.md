@@ -155,10 +155,18 @@ after the ID was observed. Claude persistent runs also send
 lowercase canonical UUID, otherwise `invalid_request` before any launch.
 Claude gets `--resume <id>`; Codex gets every option of a fresh run, then
 `-C <cwd>`, then `resume <id> -`, and each side is checked against its own
-help (`codex exec`, `codex exec resume`). A resumed run is held to its
-permission profile exactly like a fresh one. When the CLI does not find
-the session, the run ends `failed` with `session_not_found`; nothing proves
-where an ID came from, so an ID from the other provider ends the same way.
+help (`codex exec`, `codex exec resume`, whose usage line must name that
+subcommand and its `SESSION_ID`). A resumed run is held to its
+permission profile exactly like a fresh one. The CLI looks the ID up in
+the selected provider's own session store. When it reports at startup that
+it found no session with that ID, the run ends `failed` with
+`session_not_found`; the same text later in a run, or naming another ID,
+is an ordinary failure. A UUID can exist in more than one store, so the
+core cannot tell whose ID it is: callers bind each stored ID to the
+provider, account and workspace that created it and resume only there.
+A request that carries `resume_session_id` must send a string; `null` is
+`invalid_request`. A persistent Claude run reports the session ID from its
+first record, so a run refused for its tools still returns it.
 A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
@@ -421,8 +429,8 @@ stdio, hold a file lock, write its PID to a file, start a new session, end its m
 another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
-`expect_argv` checks the received arguments; `cwd_option` names a flag
-whose value must be the fake's working directory. `run.record_file_arg` names
+`expect_argv` checks the received arguments; in `equals`, `{cwd}` stands
+for the fake's working directory. `run.record_file_arg` names
 an option whose next argument is a file; the fake records that path and
 the file's text at launch, and a case's `observed.<provider>.recorded_file`
 compares the text as JSON (`json`) and checks that the path is gone once

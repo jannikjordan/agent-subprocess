@@ -463,8 +463,11 @@
           ]
         },
         "resume_session_id": {
-          "description": "Opt-in session: the provider session to resume.",
-          "type": "string"
+          "description": "Opt-in session: the provider session to resume. null is sent as is, to test its refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reports": {
           "description": "Opt-in reports: the report types the run may send.",

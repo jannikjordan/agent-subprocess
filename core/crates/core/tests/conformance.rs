@@ -1175,7 +1175,8 @@ fn sdk_cases_are_never_wire_cases() {
 /// A release core ignores every test hook. Runs only against the prebuilt
 /// core named by `AGENT_SUBPROCESS_RELEASE_CORE`, because a debug core
 /// honors the hooks. The hooks set here would panic the run, fail the
-/// Windows job and redirect discovery if the core read them.
+/// Windows job, refuse the persistent session and redirect discovery if the
+/// core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
     if !hooks_ignored() {
@@ -1193,6 +1194,7 @@ fn release_core_ignores_test_hooks() {
     ] {
         env.push((hook.to_owned(), "1".to_owned()));
     }
+    env.push((hooks::EVIDENCE_OFF.to_owned(), "codex:session".to_owned()));
     let mut core = Core::start(Launch {
         env,
         native_env: Vec::new(),
@@ -1221,6 +1223,7 @@ fn release_core_ignores_test_hooks() {
         "cwd": workspace.to_string_lossy(),
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
+        "session": "persistent",
         "deadline_seconds": DEFAULT_RUN_DEADLINE,
         "executable": fake_override(&root.path, "codex", &scenario),
     }));

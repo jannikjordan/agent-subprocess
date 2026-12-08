@@ -53,6 +53,10 @@
             "pattern": "^-"
           }
         },
+        "parent_for_nested": {
+          "description": "Answer a nested subcommand's help (exec resume) with its parent's help, as a CLI that ignores an unknown word does.",
+          "type": "boolean"
+        },
         "raw": {
           "description": "Literal stdout instead of the synthetic help.",
           "type": "string"
@@ -177,6 +181,7 @@
       "additionalProperties": false,
       "properties": {
         "equals": {
+          "description": "The complete argument list. {cwd} in an item stands for the fake's working directory.",
           "$ref": "#/$defs/strings"
         },
         "prefix": {
@@ -200,11 +205,6 @@
         "absent_prefix": {
           "description": "No argument starts with any of these, which also catches an option with an attached value (--flag=value, -fvalue).",
           "$ref": "#/$defs/strings"
-        },
-        "cwd_option": {
-          "description": "This flag's first occurrence must be followed by the process's working directory.",
-          "type": "string",
-          "pattern": "^-"
         },
         "options": {
           "description": "Each flag's first occurrence must be followed by this value.",

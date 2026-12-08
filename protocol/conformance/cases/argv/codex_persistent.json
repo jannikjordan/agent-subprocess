@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A persistent Codex run drops only --ephemeral and keeps the prompt on stdin.",
+  "description": "A persistent Codex run sends the complete fresh restricted argv without --ephemeral and keeps the prompt on stdin.",
   "requires": [
     "session"
   ],
@@ -26,25 +26,72 @@
       },
       "run": {
         "expect_argv": {
-          "prefix": [
+          "equals": [
             "exec",
-            "--json"
-          ],
-          "contains": [
+            "--json",
             "--ignore-user-config",
             "--strict-config",
             "--skip-git-repo-check",
-            "features.shell_tool=false"
-          ],
-          "absent": [
-            "--ephemeral",
-            "resume",
-            "-C"
-          ],
-          "options": {
-            "--sandbox": "read-only"
-          },
-          "suffix": [
+            "--color",
+            "never",
+            "--sandbox",
+            "read-only",
+            "--config",
+            "approval_policy='never'",
+            "--config",
+            "model_provider='openai'",
+            "--config",
+            "cli_auth_credentials_store='auto'",
+            "--config",
+            "check_for_update_on_startup=false",
+            "--config",
+            "analytics.enabled=false",
+            "--config",
+            "feedback.enabled=false",
+            "--config",
+            "otel.exporter='none'",
+            "--config",
+            "otel.trace_exporter='none'",
+            "--config",
+            "otel.metrics_exporter='none'",
+            "--config",
+            "web_search='disabled'",
+            "--config",
+            "project_doc_max_bytes=0",
+            "--config",
+            "project_root_markers=[]",
+            "--config",
+            "features.apps=false",
+            "--config",
+            "features.apply_patch_freeform=false",
+            "--config",
+            "features.browser_use=false",
+            "--config",
+            "features.code_mode=false",
+            "--config",
+            "features.computer_use=false",
+            "--config",
+            "features.fast_mode=false",
+            "--config",
+            "features.goals=false",
+            "--config",
+            "features.hooks=false",
+            "--config",
+            "features.memories=false",
+            "--config",
+            "features.multi_agent=false",
+            "--config",
+            "features.remote_control=false",
+            "--config",
+            "features.shell_snapshot=false",
+            "--config",
+            "features.ultrafast_mode=false",
+            "--config",
+            "features.view_image=false",
+            "--config",
+            "projects={\"{cwd}\"={trust_level='untrusted'}}",
+            "--config",
+            "features.shell_tool=false",
             "-"
           ]
         },

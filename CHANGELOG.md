@@ -69,8 +69,9 @@
   `hello.features`. `run.session` is `ephemeral` (the default, unchanged
   provider arguments) or `persistent`, which lets the CLI keep the session;
   `run.resume_session_id` continues one by its lowercase UUID, with the
-  same restrictions as a fresh run. An unknown session ends `failed` with
-  the new `session_not_found` code. Each provider is enabled by a recorded
+  same restrictions as a fresh run. When the provider reports at startup
+  that it has no session with that ID, the run ends `failed` with the new
+  `session_not_found` code. Each provider is enabled by a recorded
   live check. The Python SDK does not send these fields yet.
 
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
