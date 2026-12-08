@@ -12,13 +12,13 @@ underlying exception, so no traceback or exception chain carries them.
 """
 
 import json
-import math
 import os
 import re
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,7 @@ _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
-    r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 _ERROR_CODES = frozenset(
     {
@@ -97,7 +97,7 @@ def _deadline(seconds: object) -> float:
 def _path_text(value: object, what: str) -> str:
     try:
         text = os.fspath(value)  # type: ignore[call-overload]
-    except TypeError:
+    except Exception:  # __fspath__ is the caller's code, so anything can fail
         text = None
     if not isinstance(text, str):
         raise _bad_request(f"The {what} must be a path.")
@@ -190,6 +190,8 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if executables is not None and not isinstance(executables, Mapping):
+        raise _bad_request("The executable overrides must map providers to paths.")
     if executables:
         frame["executables"] = {
             _provider(provider): _argv(argv) for provider, argv in executables.items()
@@ -232,9 +234,14 @@ class LineReader:
             self._buffer += view[start:stop]
             if end < 0:
                 return
-            line, self._buffer = self._buffer, bytearray()
             start = end + 1
-            yield line
+            # No local holds the line, so the next one buffers only after the
+            # caller has let go of this one.
+            yield self._release()
+
+    def _release(self) -> bytearray:
+        line, self._buffer = self._buffer, bytearray()
+        return line
 
     def finish(self) -> None:
         """Check the stream at EOF: a final frame must end with a newline."""
@@ -252,9 +259,9 @@ class LineReader:
 # JSON syntax ---------------------------------------------------------------
 #
 # A frame's known members are decoded into Python values. Every other member
-# is checked for JSON syntax only, without building it, so an unknown field
-# with deep nesting or an out-of-range number cannot fail a frame. This
-# matches the Rust codec (`core/crates/core/src/protocol.rs`).
+# is checked for JSON syntax only, in the same single pass and without building
+# it, so an unknown field with deep nesting or an out-of-range number cannot
+# fail a frame. This matches the Rust codec (`core/crates/core/src/protocol.rs`).
 
 
 class _Syntax(Exception):
@@ -263,8 +270,11 @@ class _Syntax(Exception):
 
 _STRING = r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"'
 _NUMBER = r"-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?"
+# Runs of array brackets are one token, so a deeply nested extension costs
+# one match per run instead of one per level.
 _TOKEN = re.compile(
-    rf"[ \t\n\r]*(?:({_STRING})|({_NUMBER}|true|false|null)|([\[\]{{}},:]))"
+    rf"[ \t\n\r]*(?:({_STRING})|({_NUMBER}|true|false|null)"
+    r"|(\[(?:[ \t\n\r]*\[)*+)|(\](?:[ \t\n\r]*\])*+)|([{},:]))"
 )
 _WHITESPACE = re.compile(r"[ \t\n\r]*")
 
@@ -273,40 +283,47 @@ def _skip_space(text: str, pos: int) -> int:
     return _WHITESPACE.match(text, pos).end()  # type: ignore[union-attr]
 
 
-def _reject_constant(name: str) -> None:
-    raise ValueError(f"{name} is not JSON")
-
-
-_DECODER = json.JSONDecoder(parse_constant=_reject_constant)
-
-
 def _skip_value(text: str, pos: int) -> int:
     """Return the end of the JSON value at `pos` after checking its syntax."""
-    stack: list[str] = []  # the open containers, "{" or "["
+    stack = bytearray()  # the open containers, one byte each: "[" or "{"
     state = "value"
     while True:
         match = _TOKEN.match(text, pos)
         if match is None:
             raise _Syntax
         pos = match.end()
-        kind = match.lastindex  # 1 string, 2 number or literal, 3 punctuation
-        punct = match.group(3) or ""
+        kind = match.lastindex  # string, scalar, "[" run, "]" run, other
+        token = match.group(kind)
+        opening = state in ("value", "array_start")
         if state == "colon":
-            if punct != ":":
+            if token != ":":
                 raise _Syntax
             state = "value"
         elif state in ("key", "object_start") and kind == 1:
             state = "colon"
-        elif state == "after" and punct == ",":
-            state = "key" if stack[-1] == "{" else "value"
-        elif state in ("value", "array_start") and punct in ("[", "{"):
-            stack.append(punct)
-            state = "array_start" if punct == "[" else "object_start"
-        elif state in ("value", "array_start") and kind in (1, 2):
+        elif state == "after" and token == ",":
+            state = "key" if stack.endswith(b"{") else "value"
+        elif opening and kind == 3:
+            stack += b"[" * token.count("[")
+            state = "array_start"
+        elif opening and token == "{":
+            stack += b"{"
+            state = "object_start"
+        elif opening and kind in (1, 2):
             if not stack:
                 return pos
             state = "after"
-        elif _closes(punct, state, stack):
+        elif kind == 4 and state in ("array_start", "after"):
+            count = token.count("]")
+            if not stack.endswith(b"[" * count):
+                raise _Syntax
+            del stack[-count:]
+            if not stack:
+                return pos
+            state = "after"
+        elif (
+            token == "}" and state in ("object_start", "after") and stack.endswith(b"{")
+        ):
             stack.pop()
             if not stack:
                 return pos
@@ -315,13 +332,20 @@ def _skip_value(text: str, pos: int) -> int:
             raise _Syntax
 
 
-def _closes(punct: str, state: str, stack: list[str]) -> bool:
-    """Whether `punct` closes the open container in this state."""
-    if punct == "]":
-        return state in ("array_start", "after") and stack[-1] == "["
-    if punct == "}":
-        return state in ("object_start", "after") and stack[-1] == "{"
-    return False
+def _parse_int(token: str) -> int | Decimal:
+    # Python caps int(str) at 4300 digits. A longer integer stays exact as a
+    # Decimal, which the field checks then reject by range.
+    return int(token) if len(token) <= 18 else Decimal(token)
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
+# Decimals keep every number exact, so no check runs after a lossy float.
+_DECODER = json.JSONDecoder(
+    parse_constant=_reject_constant, parse_int=_parse_int, parse_float=Decimal
+)
 
 
 def _check_text(value: Any) -> None:
@@ -332,22 +356,40 @@ def _check_text(value: Any) -> None:
         for key, item in value.items():
             _check_text(key)
             _check_text(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_text(item)
 
 
-# A member spec: None decodes the value as it is, a dict names the known
-# members of an object, a one-item list does so for each item of an array.
-Spec = dict[str, Any] | list[Any] | None
+Check = Callable[[object], bool]
+# What a known member holds: an object with known members, or an array of such.
+Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"]]
 
 
-def _value(text: str, pos: int, spec: Spec) -> tuple[Any, int]:
+@dataclass(frozen=True, slots=True)
+class Field:
+    """One known frame member: how to check it and which parts to decode.
+
+    The same table drives decoding (`inner` names the known members of an
+    object or of each array item) and validation (`check`, `required`).
+    """
+
+    check: Check
+    required: bool = True
+    inner: Inner | None = None
+
+
+# The value of a member that is a container where the frame expects a scalar.
+# No check accepts it, and it is never built.
+_OPAQUE = object()
+
+
+def _value(text: str, pos: int, field: Field) -> tuple[Any, int]:
     pos = _skip_space(text, pos)
-    if isinstance(spec, dict) and text.startswith("{", pos):
-        return _members(text, pos, spec)
-    if isinstance(spec, list) and text.startswith("[", pos):
-        return _items(text, pos, spec[0])
+    inner = field.inner
+    if isinstance(inner, Mapping) and text.startswith("{", pos):
+        return _members(text, pos, inner)
+    if isinstance(inner, tuple) and text.startswith("[", pos):
+        return _items(text, pos, inner[0])
+    if text.startswith(("{", "["), pos):
+        return _OPAQUE, _skip_value(text, pos)
     value, end = _DECODER.raw_decode(text, pos)
     _check_text(value)
     return value, end
@@ -362,7 +404,11 @@ def _expect(text: str, pos: int, *tokens: str) -> tuple[str, int]:
     raise _Syntax
 
 
-def _members(text: str, pos: int, fields: dict[str, Spec]) -> tuple[dict, int]:
+def _at(text: str, pos: int, token: str) -> bool:
+    return text.startswith(token, _skip_space(text, pos))
+
+
+def _members(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[dict, int]:
     members: dict[str, Any] = {}
     _, pos = _expect(text, pos, "{")
     if _at(text, pos, "}"):
@@ -373,33 +419,35 @@ def _members(text: str, pos: int, fields: dict[str, Spec]) -> tuple[dict, int]:
             raise _Syntax
         key, pos = _DECODER.raw_decode(text, pos)
         _, pos = _expect(text, pos, ":")
-        if key in fields:
-            members[key], pos = _value(text, pos, fields[key])
+        field = fields.get(key)
+        if field is None:
+            pos = _skip_value(text, _skip_space(text, pos))
         else:
-            pos = _skip_value(text, pos)
+            _check_text(key)
+            members[key], pos = _value(text, pos, field)
         token, pos = _expect(text, pos, ",", "}")
         if token == "}":
             return members, pos
 
 
-def _items(text: str, pos: int, spec: Spec) -> tuple[list, int]:
+def _items(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[list, int]:
     items: list[Any] = []
     _, pos = _expect(text, pos, "[")
     if _at(text, pos, "]"):
         return items, _expect(text, pos, "]")[1]
     while True:
-        item, pos = _value(text, pos, spec)
+        pos = _skip_space(text, pos)
+        if text.startswith("{", pos):
+            item, pos = _members(text, pos, fields)
+        else:  # not an object: the checks reject it, so only its syntax matters
+            item, pos = _OPAQUE, _skip_value(text, pos)
         items.append(item)
         token, pos = _expect(text, pos, ",", "]")
         if token == "]":
             return items, pos
 
 
-def _at(text: str, pos: int, token: str) -> bool:
-    return text.startswith(token, _skip_space(text, pos))
-
-
-def _read(text: str, fields: dict[str, Spec]) -> dict[str, Any] | None:
+def _read(text: str, fields: Mapping[str, Field]) -> dict[str, Any] | None:
     """Decode the known members of the JSON object in `text`, or None."""
     try:
         members, end = _members(text, _skip_space(text, 0), fields)
@@ -410,68 +458,15 @@ def _read(text: str, fields: dict[str, Spec]) -> dict[str, Any] | None:
     return members
 
 
-_ERROR: Spec = {"code": None, "message": None}
-_FRAMES: dict[str, dict[str, Spec]] = {
-    "hello": {"type": None, "protocol": None, "core_version": None},
-    "event": dict.fromkeys(
-        ("type", "run_id", "provider", "sequence", "kind", "text", "activity")
-    ),
-    "finished": {
-        "type": None,
-        "truncated": None,
-        "result": {
-            **dict.fromkeys(
-                (
-                    "run_id", "provider", "status", "text", "native_session_id",
-                    "actual_model", "usage",
-                )
-            ),
-            "error": _ERROR,
-        },
-        "providers": [
-            {
-                **dict.fromkeys(
-                    (
-                        "provider", "executable", "version", "compatible",
-                        "auth_status", "plan", "usage_status",
-                    )
-                ),
-                "error": _ERROR,
-                "limits": [
-                    dict.fromkeys(
-                        ("kind", "used_percent", "resets_at", "window_minutes")
-                    )
-                ],
-            }
-        ],
-    },
-}  # fmt: skip
-
-
-def parse_frame(line: bytes | bytearray) -> dict[str, Any]:
-    """Decode one line: strict UTF-8 JSON object with a string `type`.
-
-    The result holds the members the frame's type knows. A type this SDK
-    does not receive comes back with its `type` alone, for the caller to
-    reject as out of order.
-    """
-    try:
-        text: str | None = line.decode("utf-8")
-    except UnicodeDecodeError:
-        text = None
-    header = None if text is None else _read(text, {"type": None})
-    if header is None or not isinstance(header.get("type"), str):
-        raise _bad_frame("The core sent a frame that is not a typed UTF-8 JSON object.")
-    fields = _FRAMES.get(header["type"])
-    frame = header if fields is None else _read(text, fields)  # type: ignore[arg-type]
-    if frame is None:
-        raise _bad_frame("The core sent a frame that is not a typed UTF-8 JSON object.")
-    return frame
-
-
 # Field checks --------------------------------------------------------------
 
-Check = Callable[[object], bool]
+
+def _is_str(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and value != ""
 
 
 def _is_optional_str(value: object) -> bool:
@@ -482,6 +477,22 @@ def _is_bool(value: object) -> bool:
     return isinstance(value, bool)
 
 
+def _is_object(value: object) -> bool:
+    return isinstance(value, dict)
+
+
+def _is_optional_object(value: object) -> bool:
+    return value is None or isinstance(value, dict)
+
+
+def _is_list(value: object) -> bool:
+    return isinstance(value, list)
+
+
+def _is_protocol_token(value: object) -> bool:
+    return type(value) is int  # the integer token, not 1.0 or 1e0
+
+
 def _one_of(*choices: str) -> Check:
     return lambda value: isinstance(value, str) and value in choices
 
@@ -490,63 +501,140 @@ def _matches(pattern: re.Pattern[str]) -> Check:
     return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
-def _is_number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+def _whole(minimum: int) -> Check:
+    """A mathematical integer from `minimum` below 2**64, as JSON Schema counts
+    them: 1.0 is one. The test is exact and runs before any conversion."""
 
+    def check(value: object) -> bool:
+        if type(value) is int:
+            whole = True
+        elif type(value) is Decimal:
+            whole = value == value.to_integral_value()
+        else:
+            return False
+        return whole and minimum <= value < 2**64  # type: ignore[operator]
 
-def _is_integral(minimum: int) -> Check:
-    """A mathematical integer, as JSON Schema counts them: 1.0 is one."""
-    return (
-        lambda value: (
-            _is_number(value)
-            and value == int(value)  # type: ignore[call-overload]
-            and value >= minimum
-        )  # type: ignore[operator]
-    )
+    return check
 
 
 def _is_percent(value: object) -> bool:
-    return _is_number(value) and 0 <= value <= 100  # type: ignore[operator]
-
-
-def _is_error(value: object) -> bool:
-    return (
-        isinstance(value, dict)
-        and isinstance(value.get("code"), str)
-        and value["code"] in _ERROR_CODES
-        and isinstance(value.get("message"), str)
-        and value["message"] != ""
-    )
-
-
-def _is_optional_error(value: object) -> bool:
-    return value is None or _is_error(value)
+    return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
 
 
 def _is_usage(value: object) -> bool:
     return value is None or (
-        isinstance(value, dict)
-        and all(_is_integral(0)(count) for count in value.values())
+        isinstance(value, dict) and all(map(_whole(0), value.values()))
     )
 
 
-def _is_list_of(check: Check) -> Check:
-    return lambda value: isinstance(value, list) and all(map(check, value))
+class _EveryMember(dict):
+    """Fields for an object whose member names are not known in advance."""
+
+    def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
+        return Field(lambda value: True, required=False)
 
 
-def _object(
-    frame: Mapping[str, Any],
-    label: str,
-    required: dict[str, Check],
-    optional: dict[str, Check] | None = None,
-) -> None:
-    """Require `required` fields and type-check present `optional` ones."""
-    for name, check in required.items():
-        if name not in frame or not check(frame[name]):
+_FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
+
+_ERROR = {
+    "code": Field(_one_of(*_ERROR_CODES)),
+    "message": Field(_is_nonempty_str),
+}
+_OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
+_RESULT = {
+    "run_id": Field(_matches(_RUN_ID)),
+    "provider": Field(_one_of(*_PROVIDERS)),
+    "status": Field(_one_of(*_RUN_STATUSES)),
+    "text": Field(_is_optional_str),
+    "error": _OPTIONAL_ERROR,
+    "native_session_id": Field(_is_optional_str, required=False),
+    "actual_model": Field(_is_optional_str, required=False),
+    "usage": Field(_is_usage, required=False, inner=_EveryMember()),
+}
+_WINDOW = {
+    "kind": Field(_one_of(*_LIMIT_KINDS)),
+    "used_percent": Field(_is_percent),
+    "resets_at": Field(_is_optional_str),
+    "window_minutes": Field(_whole(1)),
+}
+_PROVIDER_INFO = {
+    "provider": Field(_one_of(*_PROVIDERS)),
+    "executable": Field(_is_optional_str),
+    "version": Field(_is_optional_str),
+    "compatible": Field(_is_bool),
+    "auth_status": Field(_one_of(*_AUTH_STATUSES)),
+    "plan": Field(_is_optional_str),
+    "limits": Field(_is_list, inner=(_WINDOW,)),
+    "usage_status": Field(_one_of(*_USAGE_STATUSES)),
+    "error": _OPTIONAL_ERROR,
+}
+_HELLO = {
+    "protocol": Field(_is_protocol_token),
+    "core_version": Field(_matches(_CORE_VERSION)),
+}
+_EVENT = {
+    "run_id": Field(_matches(_RUN_ID)),
+    "provider": Field(_one_of(*_PROVIDERS)),
+    "sequence": Field(_whole(1)),
+    "kind": Field(_one_of(*_EVENT_KINDS)),
+    "text": Field(_is_optional_str, required=False),
+    "activity": Field(_is_optional_str, required=False),
+}
+# `finished` differs by operation. The other operation's member is forbidden
+# and `truncated` belongs to runs only, so an inventory skips it like any
+# unknown member.
+_FINISHED = {
+    "run": {
+        "result": Field(_is_object, inner=_RESULT),
+        "truncated": Field(_is_bool, required=False),
+        "providers": _FORBIDDEN,
+    },
+    "inventory": {
+        "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
+        "result": _FORBIDDEN,
+    },
+}
+# Every member any frame of an operation may carry, decoded in one pass. The
+# frame's type then picks the table that validates it.
+_FRAME_FIELDS = {
+    operation: {"type": Field(_is_str), **_HELLO, **_EVENT, **finished}
+    for operation, finished in _FINISHED.items()
+}
+
+
+def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
+    """Check `values` against `fields`, including nested objects and items."""
+    if not isinstance(values, dict):
+        raise _bad_frame(f"The core sent an invalid {label}.")
+    for name, field in fields.items():
+        if name not in values:
+            if field.required:
+                raise _bad_frame(f"The core sent an invalid {label} ({name}).")
+            continue
+        value = values[name]
+        if not field.check(value):
             raise _bad_frame(f"The core sent an invalid {label} ({name}).")
-    for name, check in (optional or {}).items():
-        if name in frame and not check(frame[name]):
-            raise _bad_frame(f"The core sent an invalid {label} ({name}).")
+        if isinstance(field.inner, Mapping) and isinstance(value, dict):
+            _validate(value, name, field.inner)
+        elif isinstance(field.inner, tuple) and isinstance(value, list):
+            for item in value:
+                _validate(item, name, field.inner[0])
+
+
+def parse_frame(line: bytes | bytearray, operation: str = "run") -> dict[str, Any]:
+    """Decode one line: strict UTF-8 JSON object with a string `type`.
+
+    The result holds the members that frames of `operation` ("run" or
+    "inventory") know. Their values are decoded but not yet validated.
+    """
+    try:
+        text: str | None = line.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    frame = None if text is None else _read(text, _FRAME_FIELDS[operation])
+    if frame is None or not isinstance(frame.get("type"), str):
+        raise _bad_frame("The core sent a frame that is not a typed UTF-8 JSON object.")
+    return frame
 
 
 # Inbound frames to public models -------------------------------------------
@@ -590,19 +678,7 @@ def _timestamp(raw: str | None) -> datetime | None:
     return moment
 
 
-def _run_result(raw: Any, run_id: str, provider: Provider) -> RunResult:
-    _object(
-        raw, "result",
-        {
-            "run_id": _matches(_RUN_ID), "provider": _one_of(*_PROVIDERS),
-            "status": _one_of(*_RUN_STATUSES), "text": _is_optional_str,
-            "error": _is_optional_error,
-        },
-        {
-            "native_session_id": _is_optional_str, "actual_model": _is_optional_str,
-            "usage": _is_usage,
-        },
-    )  # fmt: skip
+def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResult:
     if raw["run_id"] != run_id or raw["provider"] != provider:
         raise _bad_frame("The core answered for a different run.")
     # The schema ties the text to success and the error to every other
@@ -626,14 +702,7 @@ def _run_result(raw: Any, run_id: str, provider: Provider) -> RunResult:
     )
 
 
-def _rate_limit(raw: Any) -> RateLimitWindow:
-    _object(
-        raw, "rate limit",
-        {
-            "kind": _one_of(*_LIMIT_KINDS), "used_percent": _is_percent,
-            "resets_at": _is_optional_str, "window_minutes": _is_integral(1),
-        },
-    )  # fmt: skip
+def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
     return RateLimitWindow(
         kind=raw["kind"],
         used_percent=float(raw["used_percent"]),
@@ -642,17 +711,9 @@ def _rate_limit(raw: Any) -> RateLimitWindow:
     )
 
 
-def _provider_info(raw: Any, provider: Provider) -> ProviderInfo:
-    _object(
-        raw, "provider entry",
-        {
-            "provider": _one_of(provider), "executable": _is_optional_str,
-            "version": _is_optional_str, "compatible": _is_bool,
-            "auth_status": _one_of(*_AUTH_STATUSES), "plan": _is_optional_str,
-            "limits": _is_list_of(lambda item: isinstance(item, dict)),
-            "usage_status": _one_of(*_USAGE_STATUSES), "error": _is_optional_error,
-        },
-    )  # fmt: skip
+def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
+    if raw["provider"] != provider:
+        raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
     return ProviderInfo(
         provider=provider,
@@ -667,9 +728,8 @@ def _provider_info(raw: Any, provider: Provider) -> ProviderInfo:
     )
 
 
-def _inventory(raw: Any) -> tuple[ProviderInfo, ...]:
-    entries = raw.get("providers")
-    if not isinstance(entries, list) or len(entries) != len(_PROVIDERS):
+def _inventory(entries: list[dict[str, Any]]) -> tuple[ProviderInfo, ...]:
+    if len(entries) != len(_PROVIDERS):
         raise _bad_frame("The core must report codex and claude, in that order.")
     return tuple(map(_provider_info, entries, _PROVIDERS))
 
@@ -685,27 +745,27 @@ class InboundFrames:
 
     def __init__(self, run_id: str | None = None, provider: Provider | None = None):
         self._run = None if run_id is None or provider is None else (run_id, provider)
+        self._operation = "inventory" if self._run is None else "run"
         self._greeted = False
         self._finished = False
         self._last_sequence = 0
 
     def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished:
-        frame = parse_frame(line)
+        frame = parse_frame(line, self._operation)
         kind = frame["type"]
         expected = ("event", "finished") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
+        tables = {
+            "hello": _HELLO,
+            "event": _EVENT,
+            "finished": _FINISHED[self._operation],
+        }
+        _validate(frame, kind, tables[kind])
         handler = {"hello": self._hello, "event": self._event, "finished": self._finish}
         return handler[kind](frame)
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
-        _object(
-            frame, "hello",
-            {
-                "protocol": lambda value: type(value) is int,
-                "core_version": _matches(_CORE_VERSION),
-            },
-        )  # fmt: skip
         if frame["protocol"] != PROTOCOL_VERSION:
             raise _bad_frame("The core speaks an unsupported protocol version.")
         self._greeted = True
@@ -715,14 +775,6 @@ class InboundFrames:
         if self._run is None:
             raise _bad_frame("The core sent an event for an inventory.")
         run_id, provider = self._run
-        _object(
-            frame, "event",
-            {
-                "run_id": _matches(_RUN_ID), "provider": _one_of(*_PROVIDERS),
-                "sequence": _is_integral(1), "kind": _one_of(*_EVENT_KINDS),
-            },
-            {"text": _is_optional_str, "activity": _is_optional_str},
-        )  # fmt: skip
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
         sequence = int(frame["sequence"])
@@ -740,16 +792,11 @@ class InboundFrames:
         return RunEvent(run_id, provider, sequence, frame["kind"], text, activity)
 
     def _finish(self, frame: dict[str, Any]) -> Finished:
-        # The result and the inventory exclude each other, per operation.
-        if "providers" in frame and "result" in frame:
-            raise _bad_frame("The core sent a result together with an inventory.")
         if self._run is not None:
-            _object(frame, "finished", {"result": lambda item: isinstance(item, dict)},
-                    {"truncated": _is_bool})  # fmt: skip
             finished = Finished(
                 _run_result(frame["result"], *self._run), frame.get("truncated") is True
             )
         else:
-            finished = Finished(_inventory(frame))
+            finished = Finished(_inventory(frame["providers"]))
         self._finished = True
         return finished

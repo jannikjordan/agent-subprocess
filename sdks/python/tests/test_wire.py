@@ -5,6 +5,7 @@ import time
 import traceback
 import tracemalloc
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -284,12 +285,39 @@ class LineReaderTest(unittest.TestCase):
         self.assertLess(peak, CAP + SLACK + CHUNK)
 
     def test_each_read_scans_only_its_new_bytes(self):
+        scanned = []
+
+        class Counting(bytes):
+            def find(self, sub, start=0, end=None):
+                scanned.append(len(self) - start)
+                return super().find(sub, start)
+
+        class CountingBuffer(bytearray):
+            def find(self, sub, start=0, end=None):
+                scanned.append(len(self) - start)
+                return super().find(sub, start)
+
+        chunk = Counting(b"x" * CHUNK)
+        with mock.patch.object(wire, "bytearray", CountingBuffer, create=True):
+            reader = LineReader()
+            for _ in range(50):
+                list(reader.feed(chunk))
+            list(reader.feed(Counting(b"\n")))
+        # Scanning the pending buffer again would add its length on every read.
+        self.assertLessEqual(sum(scanned), 50 * CHUNK + 1)
+
+    def test_two_frames_in_one_chunk_never_overlap_in_memory(self):
+        chunk = b"x" * (CAP - 1) + b"\n" + b"y" * (CAP // 2)
         reader = LineReader()
-        chunk = b"x" * CHUNK
-        started = time.perf_counter()
-        for _ in range(400):  # 25 MiB; rescanning the prefix would take minutes
-            list(reader.feed(chunk))
-        self.assertLess(time.perf_counter() - started, 5)
+        tracemalloc.start()
+        try:
+            lines = reader.feed(chunk)
+            self.assertEqual(len(next(lines)), CAP - 1)  # the caller lets go of it
+            self.assertEqual(list(lines), [])
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, CAP + SLACK)
 
 
 class ParseFrameTest(unittest.TestCase):
@@ -1065,6 +1093,190 @@ class ConversionTest(unittest.TestCase):
         stream.accept(dump(inventory(info("codex"), info("claude"))))
         with self.assertRaises(WireError):
             stream.accept(dump(inventory(info("codex"), info("claude"))))
+
+
+class RoundTwoTest(unittest.TestCase):
+    def accept_event(self, sequence: bytes) -> RunEvent:
+        return run_stream().accept(
+            b'{"type":"event","run_id":"r1","provider":"claude","kind":"started",'
+            b'"sequence":' + sequence + b"}"
+        )
+
+    def test_integers_are_checked_exactly_before_any_conversion(self):
+        huge = b"9" * 401
+        for raw in (huge, b"1" + b"0" * 5000, b"1e400", b"1E+99999999999", b"-" + huge):
+            with self.subTest(raw[:12]):
+                with self.assertRaises(WireError) as caught:
+                    self.accept_event(raw)
+                self.assertEqual(caught.exception.code, "core_error")
+        for raw in (b"1.0000000000000000001", b"1.0000000000000000000000001"):
+            with self.assertRaises(WireError):
+                self.accept_event(raw)
+        self.assertEqual(self.accept_event(b"1.000000000000000000000").sequence, 1)
+
+    def test_huge_numbers_in_usage_and_percent_are_core_errors(self):
+        huge = "9" * 401
+        usage = (
+            '{"type":"finished","result":{"run_id":"r1","provider":"claude",'
+            '"status":"succeeded","text":"ok","error":null,"usage":{"n":%s}}}'
+        )
+        for value in (huge, "9007199254740993.0e400", "1e400", "-1"):
+            with self.assertRaises(WireError):
+                run_stream().accept((usage % value).encode())
+        window = (
+            '{"type":"finished","providers":[{"provider":"codex","executable":null,'
+            '"version":null,"compatible":false,"auth_status":"unknown","plan":null,'
+            '"limits":[{"kind":"session","used_percent":%s,"resets_at":null,'
+            '"window_minutes":%s}],"usage_status":"unavailable","error":null},'
+            + json.dumps(info("claude"))
+            + "]}"
+        )
+        for percent, minutes in (
+            (huge, "5"),
+            ("1e400", "5"),
+            ("50", huge),
+            ("50", "1e400"),
+        ):
+            stream = InboundFrames()
+            stream.accept(dump(HELLO))
+            with self.assertRaises(WireError):
+                stream.accept((window % (percent, minutes)).encode())
+
+    def test_decimal_counts_keep_every_digit(self):
+        finished = run_stream().accept(
+            b'{"type":"finished","result":{"run_id":"r1","provider":"claude",'
+            b'"status":"succeeded","text":"ok","error":null,'
+            b'"usage":{"n":9007199254740993.0,"m":9007199254740993}}}'
+        )
+        self.assertEqual(
+            finished.result.usage, {"n": 9007199254740993, "m": 9007199254740993}
+        )
+        self.assertTrue(wire._whole(1)(2**64 - 1))
+        self.assertFalse(wire._whole(1)(2**64))
+        with self.assertRaises(WireError):
+            self.accept_event(b"18446744073709551616")
+
+    def test_a_nested_extension_is_skipped_once_in_bounded_time_and_memory(self):
+        levels = 4 * 1024 * 1024  # 8 MiB of brackets
+        frame = (
+            b'{"type":"hello","protocol":1,"core_version":"0.4.0","x":'
+            + b"[" * levels
+            + b"]" * levels
+            + b"}"
+        )
+        tracemalloc.start()
+        started = time.perf_counter()
+        try:
+            hello = InboundFrames().accept(frame)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(hello, Hello(1, "0.4.0"))
+        self.assertLess(time.perf_counter() - started, 30)
+        # The decoded text and one byte per open level, not an object per level
+        # (a list entry per level alone is 4x the frame).
+        self.assertLess(peak, 3 * len(frame))
+
+    def test_nested_objects_and_mixed_extensions_are_skipped(self):
+        levels = 100_000
+        nested = '{"a":' * levels + "1" + "}" * levels
+        mixed = '[{"a":[' * levels + "0" + "]}]" * levels
+        for value in (nested, mixed):
+            frame = (
+                f'{{"type":"hello","protocol":1,"core_version":"0.4.0","x":{value}}}'
+            )
+            self.assertEqual(InboundFrames().accept(frame.encode()), Hello(1, "0.4.0"))
+        broken = '{"type":"hello","protocol":1,"core_version":"0.4.0","x":[[1]}'
+        with self.assertRaises(WireError):
+            InboundFrames().accept(broken.encode())
+
+    def test_an_inventory_treats_truncated_as_an_unknown_member(self):
+        entries = [info("codex"), info("claude")]
+        for value in (
+            "1" + "0" * 5000,
+            "[" * 100_000 + "]" * 100_000,
+            '{"a":1e999}',
+            "7",
+        ):
+            stream = InboundFrames()
+            stream.accept(dump(HELLO))
+            frame = json.dumps({"type": "finished", "providers": entries})[:-1]
+            done = stream.accept(f'{frame},"truncated":{value}}}'.encode())
+            self.assertFalse(done.truncated)
+            self.assertEqual(len(done.result), 2)
+
+    def test_a_malformed_truncated_still_fails_a_run(self):
+        for value in ("1", '"yes"', "[]", "{}", "1" + "0" * 5000):
+            frame = f'{{"type":"finished","result":{json.dumps(RESULT)},"truncated":{value}}}'
+            with self.assertRaises(WireError):
+                run_stream().accept(frame.encode())
+
+    def test_both_result_and_providers_are_rejected_for_either_operation(self):
+        both = {
+            "type": "finished",
+            "result": RESULT,
+            "providers": [info("codex"), info("claude")],
+        }
+        with self.assertRaises(WireError):
+            run_stream().accept(dump(both))
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        with self.assertRaises(WireError):
+            stream.accept(dump(both))
+
+    def test_offsets_are_limited_to_real_hours_and_minutes(self):
+        for offset in ("+12:99", "+24:00", "-24:00", "+00:60", "+99:00", "-12:75"):
+            with self.assertRaises(WireError) as caught:
+                wire._timestamp("2026-11-07T02:40:00" + offset)
+            self.assertEqual(caught.exception.code, "core_error")
+        for offset in ("+23:59", "-23:59", "+00:00", "-00:00"):
+            self.assertIsNotNone(wire._timestamp("2026-11-07T12:00:00" + offset))
+
+    def test_executables_must_be_a_mapping(self):
+        for executables in (["/bin/x"], "/bin/x", 5, ("codex", "/bin/x")):
+            with self.assertRaises(WireError) as caught:
+                encode_list_providers(False, 5, executables)
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_a_failing_fspath_is_a_fixed_error_without_a_chain(self):
+        class Marker(Exception):
+            pass
+
+        class Broken:
+            def __init__(self, error):
+                self.error = error
+
+            def __fspath__(self):
+                raise self.error
+
+        marker = "MARKER-9c21"
+        for error in (
+            ValueError(marker),
+            TypeError(marker),
+            OSError(marker),
+            Marker(marker),
+        ):
+            calls = {
+                "cwd": lambda: encode_run("r1", request(cwd=Broken(error))),
+                "run executable": lambda: encode_run("r1", request(), Broken(error)),
+                "run launcher argument": lambda: encode_run(
+                    "r1", request(), ["/bin/x", Broken(error)]
+                ),
+                "inventory executable": lambda: encode_list_providers(
+                    False, 5, {"codex": Broken(error)}
+                ),
+            }
+            for name, call in calls.items():
+                with self.subTest(name, error=type(error).__name__):
+                    with self.assertRaises(WireError) as caught:
+                        call()
+                    exception = caught.exception
+                    self.assertEqual(exception.code, "invalid_request")
+                    self.assertIsNone(exception.__cause__)
+                    self.assertIsNone(exception.__context__)
+                    self.assertNotIn(
+                        marker, "".join(traceback.format_exception(exception))
+                    )
 
 
 if __name__ == "__main__":
