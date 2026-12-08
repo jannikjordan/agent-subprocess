@@ -1,0 +1,12 @@
+"""Repository paths shared by the package tests, so no test counts parent directories."""
+
+from pathlib import Path
+
+# The nearest ancestor with the shared protocol directory, so moving the tests
+# deeper or shallower needs no edit here.
+REPOSITORY = next(
+    path for path in Path(__file__).resolve().parents if (path / "protocol").is_dir()
+)
+HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
+CASES = REPOSITORY / "protocol" / "conformance" / "cases"
+PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"

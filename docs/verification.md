@@ -1,9 +1,10 @@
 # Verification
 
 Install the package in an isolated environment using the
-[README](../README.md), then run the library and example suites:
+[README](../README.md), then run the library, repository script and example suites:
 
 ```sh
+python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
 python -m unittest discover -s examples/analysis_job
 ```

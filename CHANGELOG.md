@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Move the Python package to `sdks/python`. Git installs of revisions
+  that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`
+  in the URL.
 - Accept any installed Codex and Claude Code version. Exact version checks are
   replaced by a check that each CLI's help declares the options the operation
   passes. A CLI without them reports `unsupported_setting` with their names.
