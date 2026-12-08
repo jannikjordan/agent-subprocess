@@ -1310,10 +1310,10 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.writes(), [], "the SDK wrote a request past its deadline")
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
 
-    async def test_time_spent_between_hello_and_the_write_is_counted_once(self):
+    async def test_the_budget_sent_is_what_is_left_at_the_write(self):
         # A slow step after hello (here the trace, as a log handler would be)
-        # delays the write. The core counts from hello, so the budget sent is
-        # what was left at hello, not what is left at the write.
+        # delays the write. The core counts from the frame's receipt, so the
+        # SDK takes the delay off the budget it sends.
         run_id, core = self.scenario(
             [HELLO, {"read_stdin": {"lines": 1}}, {"emit": {"type": "finished", "result": READY}}]
         )
@@ -1331,10 +1331,11 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(finished.result.status, "succeeded")
         write = trace.first("write")
         sent = json.loads(write[2]["data"])["deadline_seconds"]
+        left_at_hello = transport._facts.deadline - trace.first("hello")[1]
         left_at_write = transport._facts.deadline - write[1]
-        self.assertGreaterEqual(sent - left_at_write, 0.35, "the delay after hello was counted twice")
-        self.assertAlmostEqual(sent, transport._facts.deadline - transport._facts.hello_read, places=6)
-        self.assertLessEqual(transport._facts.hello_read, trace.first("hello")[1])
+        self.assertGreaterEqual(left_at_hello - sent, 0.35, "the delay before the write was not counted")
+        self.assertAlmostEqual(sent, left_at_write, delta=0.05)
+        self.assertGreaterEqual(sent, left_at_write, "the budget was measured after the write")
 
     async def test_a_deadline_crossed_during_timer_scheduling_writes_nothing(self):
         # The timer is rescheduled once hello is accepted; a slow call there

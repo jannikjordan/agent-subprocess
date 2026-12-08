@@ -271,9 +271,6 @@ class Facts:
     internal_at: Instant | None = None
     cancelled_at: Instant | None = None
     hello_at: Instant | None = None
-    # When the stdout chunk that held `hello` was read: the core started its
-    # clock before writing it, so both sides count the budget from here.
-    hello_read: float | None = None
     # The first handshake failure (bad first frame, EOF before hello, launch).
     handshake_error: tuple[Instant, str] | None = None
     cancel_written_at: Instant | None = None
@@ -299,8 +296,8 @@ class Decision:
     at: str = ""
     # The handshake succeeded.
     greeted: bool = False
-    # The budget to send, if the request may be written now: what was left
-    # when `hello` was read, the instant both sides count from.
+    # The budget to send, if the request may be written now: what is left
+    # now, on the SDK's clock. The core counts it from the frame's receipt.
     budget: float | None = None
     # The handshake failed: kill the core once it is attached.
     terminate: bool = False
@@ -327,7 +324,7 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     the cancel write, giving up stdin and the core's exit arms the watchdog,
     and the operation settles at a validated `finished` or once stdout EOF
     and the exit were both observed. The request may be written only before
-    the deadline, with the budget that was left when `hello` was read.
+    the deadline, with the budget left at that instant.
     Expiry settles as `core_error` and takes precedence; until stdout is
     closed and the core reaped, the watchdog keeps running after any
     settlement.
@@ -375,7 +372,7 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
         outcome,
         at,
         greeted=greeted,
-        budget=facts.deadline - _hello_read(facts) if writable else None,
+        budget=facts.deadline - now if writable else None,
         terminate=first is not None and started and facts.exited_at is None,
         cause=None if first is None else first[1].code,
         expire=expired,
@@ -407,14 +404,6 @@ def _outcome(facts: Facts, first, greeted: bool, expired: bool, deadline) -> tup
             return _interrupted(min(interruptions)[1]), "eof_and_exit"
         return RunError("core_error", facts.problem or _EXITED), "eof_and_exit"
     return None, ""
-
-
-def _hello_read(facts: Facts) -> float:
-    """The instant the budget counts from on both sides; see `Facts.hello_read`."""
-    if facts.hello_read is not None:
-        return facts.hello_read
-    assert facts.hello_at is not None
-    return facts.hello_at[0]
 
 
 def _interrupted(code: str) -> RunError:
@@ -596,8 +585,6 @@ class CoreTransport:
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._greeted = False
-        # When the latest stdout chunk was read.
-        self._chunk_read = 0.0
         self._request_pending = False
         self._gave_up_stdin = False
         # Why the core was killed: the failed handshake, the expiry, or both.
@@ -909,7 +896,6 @@ class CoreTransport:
     def _on_hello(self, hello: Hello) -> None:
         assert self._process is not None
         self._facts.hello_at = self._now()
-        self._facts.hello_read = self._chunk_read
         if not self._evaluate().greeted or self._greeted or self._settled.done():
             return
         if self._trace is not None:
@@ -984,7 +970,6 @@ class CoreTransport:
         """Drain stdout to EOF; after a bad frame, keep draining and discard."""
         lines = LineReader()
         while chunk := await self._chunk():
-            self._chunk_read = self._loop.time()
             try:
                 for line in lines.feed(chunk):
                     await self._frame(line)

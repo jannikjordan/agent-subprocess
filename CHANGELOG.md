@@ -22,11 +22,11 @@
   `finished` returns while the core may
   still be exiting. A shut-down event loop counts as a cancel: the SDK
   serves the core until it exits or the watchdog expires, and a session
-  nobody awaited still publishes its result. Both sides count the deadline
-  from the handshake: the SDK sends the budget left when it read `hello`,
-  and the core counts it from before it wrote `hello`. A request still
-  being written at the deadline is aborted, and a request that reaches the
-  core late times out before any setting is checked. A CLI that exited
+  nobody awaited still publishes its result. The SDK sends the budget left at
+  its write, and the core counts it from the receipt of the complete
+  request frame, so only pipe transit goes uncounted. A request still
+  being written at the deadline is aborted, and a request whose budget ran
+  out in transit times out before any setting is checked. A CLI that exited
   within the budget succeeds even when its cleanup ends past the deadline.
   The core's own output cap can give
   `stream_truncated` while the SDK queue has room.

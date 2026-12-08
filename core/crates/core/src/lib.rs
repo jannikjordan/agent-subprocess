@@ -42,15 +42,10 @@ pub fn main_entry() -> ! {
         Err(_) => std::process::exit(STARTUP_EXIT),
     };
     let identity = Arc::new(Mutex::new(None));
-    // Both sides count the budget from the handshake: the core from before
-    // `hello` is queued, the SDK from when it read `hello`, so the budget it
-    // sends never ends after the caller's deadline and time the SDK spends
-    // before the write is counted once (docs/protocol.md "Deadlines").
-    let start = Instant::now();
     let Ok((writer, output)) = Writer::start(Arc::clone(&identity)) else {
         std::process::exit(STARTUP_EXIT);
     };
-    let code = runtime.block_on(serve(&writer, &identity, start));
+    let code = runtime.block_on(serve(&writer, &identity));
     if code == 0 {
         // Wait until `finished` is written or stdout fails. A stalled reader
         // keeps the core here; the SDK watchdog closes the pipe in that case.
@@ -59,7 +54,7 @@ pub fn main_entry() -> ! {
     std::process::exit(code)
 }
 
-async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>, start: Instant) -> i32 {
+async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
         return STARTUP_EXIT;
     }
@@ -68,6 +63,10 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>, start: In
         return STARTUP_EXIT;
     }
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    // The SDK sends the budget left at its write, so the core counts it from
+    // the receipt of the complete request frame and only pipe transit stays
+    // uncounted (docs/protocol.md "Deadlines").
+    let start = Instant::now();
     let (stop_handle, stop) = stop_channel();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {

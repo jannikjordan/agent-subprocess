@@ -667,14 +667,16 @@ fn unattributable_first_frames_exit_with_status_2() {
     assert_unattributable(&oversized, false);
 }
 
+/// A budget that has run out by the time the core acts on the frame.
+const SPENT: f64 = 1e-6;
+
 #[test]
-fn the_budget_counts_from_hello_so_a_late_frame_times_out_without_launch() {
+fn a_budget_spent_in_transit_times_out_without_launch() {
     let harness = Harness::new("late-frame");
     let mut core = harness.launch(&[], None);
-    // The SDK sends the budget left when it read `hello`; a frame that
-    // arrives later than that budget allows was already out of time there.
-    std::thread::sleep(Duration::from_millis(600));
-    core.send(&harness.run_frame(&codex(json!([])), "Hi", 0.3));
+    // The SDK sends the budget left at its write; one that runs out before
+    // the core acts on the frame times out without launching anything.
+    core.send(&harness.run_frame(&codex(json!([])), "Hi", SPENT));
     let (finished, events) = finished(&core, PATIENCE);
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(finished["result"]["status"], "timed_out", "{finished}");
@@ -687,8 +689,7 @@ fn the_budget_counts_from_hello_so_a_late_frame_times_out_without_launch() {
 fn a_late_run_frame_times_out_before_its_settings_are_checked() {
     let harness = Harness::new("late-settings");
     let mut core = harness.launch(&[], None);
-    std::thread::sleep(Duration::from_millis(400));
-    let mut frame = harness.run_frame(&codex(json!([])), "Hi", 0.1);
+    let mut frame = harness.run_frame(&codex(json!([])), "Hi", SPENT);
     frame["permissions"] = json!("full_access");
     frame["cwd"] = json!(harness.path("missing").to_string_lossy());
     core.send(&frame);
@@ -702,11 +703,10 @@ fn a_late_run_frame_times_out_before_its_settings_are_checked() {
 fn a_late_inventory_frame_times_out_before_its_overrides_are_checked() {
     let harness = Harness::new("late-inventory");
     let mut core = harness.launch(&[], None);
-    std::thread::sleep(Duration::from_millis(400));
     core.send(&json!({
         "type": "list_providers",
         "include_usage": false,
-        "deadline_seconds": 0.1,
+        "deadline_seconds": SPENT,
         "executables": { "codex": ["relative-codex"], "claude": ["relative-claude"] },
     }));
     let (finished, _) = finished(&core, PATIENCE);
@@ -720,14 +720,15 @@ fn a_late_inventory_frame_times_out_before_its_overrides_are_checked() {
 
 #[test]
 fn work_that_fits_the_budget_after_a_slow_request_succeeds() {
-    // The SDK took its time between `hello` and the request; the budget it
-    // sent is what was left at `hello`, so the run still fits.
+    // The SDK took 800 ms between `hello` and its write and then sent the
+    // 2 s it had left. The CLI needs 1.4 s: counted from `hello` it would
+    // end at 2.2 s and time out; counted from the frame's receipt it fits.
     let harness = Harness::new("slow-request");
     let mut core = harness.launch(&[], None);
-    std::thread::sleep(Duration::from_millis(300));
-    let mut steps = vec![json!({ "read_stdin": {} })];
+    std::thread::sleep(Duration::from_millis(800));
+    let mut steps = vec![json!({ "read_stdin": {} }), json!({ "sleep_ms": 1400 })];
     steps.extend(answer());
-    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 20.0));
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 2.0));
     let (finished, _) = finished(&core, PATIENCE);
     assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
     assert_exits_cleanly(&mut core);
@@ -753,7 +754,7 @@ fn a_cli_that_exits_within_its_budget_succeeds_when_cleanup_crosses_the_deadline
     steps.push(json!({ "exit": 0 }));
     let budget = Duration::from_secs(3);
     let mut core = harness.launch(&[], None);
-    // The core's clock started just before `hello`, which was read here.
+    // The core's clock starts when it receives the frame sent here.
     let launched = Instant::now();
     core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", budget.as_secs_f64()));
     assert!(eventually(PATIENCE, || harness

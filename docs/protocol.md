@@ -206,20 +206,19 @@ The SDK turns frames into the public session contract:
 ## Deadlines and cancellation
 
 - The SDK starts a monotonic deadline when the public operation is called,
-  so startup and the handshake count. Both sides then count one budget from
-  the handshake: the core starts its clock just before it queues `hello`,
-  and the SDK sends as `deadline_seconds` the budget that was left when it
-  read the stdout chunk holding `hello`. The core wrote `hello` before the
-  SDK read it, so the core's deadline never falls after the caller's, and
-  time the SDK spends between reading `hello` and writing the request is
-  counted once, not twice.
+  so startup and the handshake count. It sends as `deadline_seconds` the
+  budget left at the write, measured on its own clock. The core starts its
+  clock when it has received the complete request frame, not at `hello`.
+  Each side counts the time before the write once, on its own clock: time
+  the SDK spends before reading `hello` or before writing does not shorten
+  the run a second time. Only pipe transit of the request goes uncounted.
 - The frame is encoded before the core starts and the budget is stamped
   into a fixed-width slot. The last clock check before the write only
   authorizes it: a deadline that passes before that check means no request
   is written and the operation times out.
 - The core checks the deadline before anything else in the request. A
-  frame that arrives after its budget times out (for an inventory, in
-  both entries) before any setting, path or override is
+  budget that ran out before the core acts on the frame times out (for an
+  inventory, in both entries) before any setting, path or override is
   validated and before any provider process starts.
 - A request still not fully written when the deadline passes is aborted:
   the SDK closes stdin, so the core sees a truncated first frame and exits

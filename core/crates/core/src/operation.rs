@@ -22,8 +22,8 @@ const MAX_ANSWER_BYTES: usize = 4_194_304;
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The operation deadline, counted from `start`, the instant before `hello`,
-/// from which the SDK counts the budget it sends as well.
+/// The operation deadline, counted from `start`, the receipt of the request
+/// frame whose budget the SDK measured at its write.
 pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     let budget = Duration::try_from_secs_f64(seconds).unwrap_or(LONGEST_DEADLINE);
     start + budget.min(LONGEST_DEADLINE)
