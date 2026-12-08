@@ -934,6 +934,41 @@ fn a_non_dumpable_leader_completes_cleanup_after_its_exit() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A non-dumpable helper in the provider group outlives the CLI, is
+/// adopted by the core and killed by cleanup. Under `hidepid=1` its status
+/// is unreadable even as a zombie, and only `waitid` shows that it exited.
+/// CI hosts mount `/proc` without `hidepid`, so this covers the path
+/// without the hiding; the unit test on a fake process table covers it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_dumpable_helper_adopted_by_the_core_completes_cleanup() {
+    let harness = Harness::new("non-dumpable-helper");
+    let mut steps = vec![
+        json!({ "read_stdin": {} }),
+        json!({ "spawn": { "steps": [
+            { "non_dumpable": true },
+            { "close_stdio": true },
+            { "hold_lock": "helper.lock" },
+            { "touch": "helper.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "helper.started" }),
+    ];
+    steps.extend(answer());
+    steps.push(json!({ "exit": 0 }));
+    let mut core = harness.launch(&[], None);
+    let started = Instant::now();
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 30.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        harness.released("helper.lock"),
+        "the helper outlived finished"
+    );
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_exits_cleanly(&mut core);
+}
+
 /// A group member whose main thread exited while another thread runs shows
 /// as a zombie in `/proc`; cleanup must still wait for its last thread.
 #[cfg(target_os = "linux")]

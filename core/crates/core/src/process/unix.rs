@@ -616,11 +616,34 @@ fn processes_visible() -> bool {
     })
 }
 
-/// True when `/proc/self` names the core's own PID.
+/// True when `/proc` belongs to the core's own PID namespace.
+///
+/// `/proc/self` must name the core's PID. That alone can pass by chance
+/// with the procfs of an ancestor namespace, so the `NStgid` line of
+/// `/proc/self/status` must also list exactly one PID, the core's own:
+/// its leftmost entry is the PID in the namespace of the process that
+/// mounted this procfs, followed by one entry per nested namespace down to
+/// the core's (proc_pid_status(5), Linux 4.1 and later,
+/// <https://man7.org/linux/man-pages/man5/proc_pid_status.5.html>).
+/// Older kernels have no such line; there the `/proc/self` check stands
+/// alone.
 #[cfg(target_os = "linux")]
 fn own_proc_namespace(own: i32) -> bool {
     std::fs::read_link("/proc/self")
         .is_ok_and(|target| target.to_str() == Some(own.to_string().as_str()))
+        && std::fs::read_to_string("/proc/self/status")
+            .is_ok_and(|status| status_in_own_namespace(&status, own))
+}
+
+/// True unless the `NStgid` line of a status file shows that the procfs
+/// that produced it belongs to another PID namespace than `own`'s.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_in_own_namespace(status: &str, own: i32) -> bool {
+    let Some(line) = status.lines().find_map(|line| line.strip_prefix("NStgid:")) else {
+        return true;
+    };
+    let ids: Vec<&str> = line.split_whitespace().collect();
+    ids.len() == 1 && ids[0].parse() == Ok(own)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -794,7 +817,28 @@ impl Stat {
 /// The members of group `pgid`, each with whether it may still run.
 #[cfg(target_os = "linux")]
 fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
-    members_in(std::path::Path::new("/proc"), pgid, group_of)
+    members_in(std::path::Path::new("/proc"), pgid, group_of, child_exited)
+}
+
+/// True when `pid` is a child of the core that has exited and waits to be
+/// reaped. Needs no `/proc` access and reaps nothing: the orphan drain or
+/// the tree reaps it later. False for a process that is not the core's
+/// child, since the core cannot tell then.
+#[cfg(target_os = "linux")]
+fn child_exited(pid: i32) -> bool {
+    // SAFETY: a zeroed siginfo_t is a valid output buffer.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waits on one PID without reaping it.
+    let found = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled the structure.
+    found == 0 && unsafe { info.si_pid() } == pid
 }
 
 /// The process group of `pid`, or `None` once the process is gone. Needs
@@ -817,13 +861,17 @@ fn group_of(pid: i32) -> io::Result<Option<i32>> {
 /// A process that leaves the system during the scan is skipped. When its
 /// status may not be read, for example under `hidepid` or for a
 /// non-dumpable process, `group` decides membership: an unrelated process
-/// is skipped whoever owns it, and a member whose state cannot be read
-/// counts as live. Any other failure to read the table is an error.
+/// is skipped whoever owns it. A member whose state cannot be read counts
+/// as live unless `exited` shows it is a child of the core that has
+/// exited, such as an orphan the core adopted as child subreaper; the
+/// orphan drain reaps it after the scan. Any other failure to read the
+/// table is an error.
 #[cfg(target_os = "linux")]
 fn members_in(
     root: &std::path::Path,
     pgid: i32,
     group: impl Fn(i32) -> io::Result<Option<i32>>,
+    exited: impl Fn(i32) -> bool,
 ) -> io::Result<Vec<(i32, bool)>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root)? {
@@ -840,7 +888,7 @@ fn members_in(
             Err(error) if vanished(&error) => continue,
             Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
                 if group(pid)? == Some(pgid) {
-                    found.push((pid, true));
+                    found.push((pid, !exited(pid)));
                 }
                 continue;
             }
@@ -1162,10 +1210,15 @@ mod tests {
         let hidden = root.join("102").join("stat");
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         let scan = |group: Option<i32>| {
-            super::members_in(&root, 7, |pid| {
-                assert_eq!(pid, 102, "only the unreadable entry needs its group");
-                Ok(group)
-            })
+            super::members_in(
+                &root,
+                7,
+                |pid| {
+                    assert_eq!(pid, 102, "only the unreadable entry needs its group");
+                    Ok(group)
+                },
+                |_| false,
+            )
             .map(|mut found| {
                 found.sort_unstable();
                 found
@@ -1185,6 +1238,55 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// An unreadable member, like a non-dumpable helper under `hidepid=1`,
+    /// counts as exited only when `waitid` shows it is the core's exited
+    /// child; otherwise it keeps cleanup retrying.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_member_counts_as_exited_only_by_waitid() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads every file, so the denied entry cannot be faked.
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("core-adopted-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("101")).unwrap();
+        let hidden = root.join("101").join("stat");
+        std::fs::write(&hidden, format!("101 (helper) Z 1 100 100 {TAIL} 1 0")).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = |exited: bool| {
+            super::members_in(
+                &root,
+                100,
+                |_| Ok(Some(100)),
+                |pid| {
+                    assert_eq!(pid, 101);
+                    exited
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(scan(true), [(101, false)]);
+        assert!(super::only_leader_left(&scan(true), 100));
+        assert_eq!(scan(false), [(101, true)]);
+        assert!(!super::only_leader_left(&scan(false), 100));
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_status_from_another_pid_namespace_is_rejected() {
+        let status = |ids: &str| format!("Name:\tcore\nTgid:\t7\nNStgid:\t{ids}\nPid:\t7\n");
+        assert!(super::status_in_own_namespace(&status("7"), 7));
+        // Mounted by an ancestor namespace: the leftmost entry is its view.
+        assert!(!super::status_in_own_namespace(&status("4021\t7"), 7));
+        assert!(!super::status_in_own_namespace(&status("7\t7"), 7));
+        assert!(!super::status_in_own_namespace(&status("8"), 7));
+        // Before Linux 4.1 there is no line to check.
+        assert!(super::status_in_own_namespace("Name:\tcore\nPid:\t7\n", 7));
+    }
+
     /// A leader that `waitid` reported as exited but that the scan cannot
     /// see, like a non-dumpable zombie under `hidepid=2`, still confirms an
     /// empty group; a live member does not.
@@ -1199,7 +1301,7 @@ mod tests {
         // No entry for the leader 100; an exited member and another group.
         entry("101", &format!("101 (helper) Z 1 100 100 {TAIL} 1 0"));
         entry("102", &format!("102 (other) S 1 9 9 {TAIL} 1 0"));
-        let scan = || super::members_in(&root, 100, |_| Ok(None)).unwrap();
+        let scan = || super::members_in(&root, 100, |_| Ok(None), |_| false).unwrap();
         assert!(super::only_leader_left(&scan(), 100));
         entry("103", &format!("103 (worker) S 1 100 100 {TAIL} 1 0"));
         assert!(!super::only_leader_left(&scan(), 100));

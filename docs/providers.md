@@ -183,13 +183,17 @@ runs in its own process group:
   only descriptors the SDK passed in at start-up need the listing.
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
-  `proc_listpids` on macOS), and on Linux that `/proc/self` names its own
-  PID, so `/proc` is its own PID namespace. Without that it fails with
+  `proc_listpids` on macOS), and on Linux that `/proc` is its own PID
+  namespace: `/proc/self` names its PID and, where the kernel reports it
+  (Linux 4.1 and later), the `NStgid` line of `/proc/self/status` lists
+  that PID alone. Without that it fails with
   `provider_error`.
   On Linux a process whose status the core may not read, for example under
   `hidepid=1` or `hidepid=2` or a non-dumpable process, is placed with
   `getpgid`: outside a provider group it is skipped whoever owns it, and
-  inside one it counts as still running, so cleanup keeps retrying. With
+  inside one it counts as still running, so cleanup keeps retrying, unless
+  `waitid` (without reaping) shows it is an exited child of the core, such
+  as an orphan the core adopted; the orphan drain then reaps it. With
   `hidepid=2` a process can be missing from `/proc` altogether, which the
   child subreaper below covers. The leader's exit is proven by `waitid`,
   not by `/proc`, so a non-dumpable leader hidden even as a zombie still
