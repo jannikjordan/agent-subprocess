@@ -213,11 +213,15 @@ The SDK turns frames into the public session contract:
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
-- A provider process that exits within the budget keeps the result its
-  output earned by the deadline. A descendant can hold the output streams
-  open after the exit; the core decodes them only until the deadline, so a
-  terminal record that arrives later does not count, and a run without one
-  by then times out. A probe whose output the deadline cut off times out.
+- Output counts only when the core accepts it before the deadline, by
+  the clock, even when the core runs late. A provider process whose exit
+  the core observed within the budget keeps the result its output earned
+  by then. A descendant can hold the output streams open after the exit:
+  the core reads them until they end, the deadline passes, or the forced
+  stop leaves them open. A run with a terminal record keeps its result in
+  every case; without one it times out at the deadline or fails with
+  `protocol_error` for a stream left open. A probe fails the same way
+  whenever its output is incomplete.
 - A `cancel` frame and stdin EOF both request cancellation. Further
   `cancel` frames, and any frame after `finished`, have no effect. The
   core reads stdin and writes stdout on separate tasks, so cancellation,

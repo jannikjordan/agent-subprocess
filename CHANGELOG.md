@@ -51,10 +51,12 @@
 
 ### Fixed
 
-- Decode a run's output only until its deadline. When a descendant held the
-  CLI's output open after the CLI exited, the core kept decoding during
-  cleanup, so a terminal record sent after the deadline could turn the run
-  into a success, and a result completed in time could time out.
+- Accept a run's output only until its deadline, checked by the clock.
+  When a descendant held the CLI's output open after the CLI exited, the
+  core kept decoding during cleanup, so a terminal record sent after the
+  deadline could turn the run into a success. A terminal result completed
+  in time now stands when the drain reaches the deadline or the stream is
+  left open, which the Python package reported as `protocol_error`.
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
   surfaced as `permission_denied`. The Python package now owns the provider

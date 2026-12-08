@@ -243,10 +243,13 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
-    // A terminal result decoded within the budget stands; without one, the
-    // output the deadline cut off could not have established a result.
-    if exit.cut_off && !decoder.terminal {
-        return Err(Failure::timeout().into());
+    // A terminal result decoded within the budget stands, however the
+    // drain after the exit ended; without one, the output missing at the
+    // end could have decided the run.
+    if let Some(failure) = exit.incomplete()
+        && !decoder.terminal
+    {
+        return Err(failure.into());
     }
     let (code, stderr) = (exit.code, exit.stderr);
     if let Some(error) = &decoder.error {
