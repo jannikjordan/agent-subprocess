@@ -1,0 +1,57 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An outdated CLI version is refused for workspace_read before any prompt.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "permissions": "workspace_read"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.170.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting"
+      },
+      "text": null
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version"
+        ]
+      }
+    }
+  }
+}

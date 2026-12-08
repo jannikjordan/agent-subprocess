@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Leaving the session scope while the run is active cancels it.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "control": {
+    "leave_after_events": 1
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "cancelled",
+      "error": {
+        "code": "cancelled"
+      },
+      "text": null
+    }
+  }
+}

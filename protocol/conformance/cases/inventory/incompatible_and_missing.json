@@ -1,0 +1,61 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An incompatible CLI reports its version without an account probe, and a missing CLI reports cli_missing.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": true,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.170.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite",
+            "email": "private-user@example.com"
+          },
+          "requiresOpenaiAuth": true
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": "codex-cli 0.170.0",
+        "compatible": false,
+        "auth_status": "unknown",
+        "plan": null,
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": {
+          "code": "unsupported_setting"
+        }
+      },
+      {
+        "provider": "claude",
+        "executable": null,
+        "version": null,
+        "compatible": false,
+        "auth_status": "unknown",
+        "plan": null,
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": {
+          "code": "cli_missing"
+        }
+      }
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version"
+        ]
+      }
+    }
+  }
+}

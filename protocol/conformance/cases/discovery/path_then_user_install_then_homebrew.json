@@ -1,0 +1,36 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Absolute PATH entries come first, then the user install directory, then Homebrew. Relative PATH entries are ignored.",
+  "operation": "discover",
+  "request": {
+    "provider": "codex",
+    "platform": "darwin",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": [
+        "",
+        ".",
+        "relative",
+        "{root}/path with spaces",
+        "{root}/home/.local/bin"
+      ],
+      "HOMEBREW_PREFIX": "{root}/brew"
+    },
+    "files": [
+      "path with spaces/codex",
+      "home/.local/bin/codex",
+      "brew/bin/codex"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "path with spaces/codex",
+      "home/.local/bin/codex",
+      "brew/bin/codex"
+    ]
+  }
+}

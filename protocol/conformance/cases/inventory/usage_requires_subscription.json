@@ -1,0 +1,126 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Usage is not read for a signed-out or unsupported account, and the Codex probe sees stdin close.",
+  "operation": "list_providers",
+  "request": {
+    "include_usage": true,
+    "deadline_seconds": 15
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": null,
+          "requiresOpenaiAuth": true
+        }
+      },
+      "usage": {
+        "result": {
+          "rateLimitsByLimitId": {
+            "codex": {
+              "primary": {
+                "usedPercent": 12.5,
+                "windowDurationMins": 10080
+              },
+              "secondary": {
+                "usedPercent": 0,
+                "windowDurationMins": 300,
+                "resetsAt": 1730947200
+              }
+            },
+            "other": {
+              "primary": {
+                "usedPercent": 99,
+                "windowDurationMins": 300
+              }
+            }
+          }
+        }
+      }
+    },
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "api-key",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max",
+          "email": "private-user@example.com"
+        }
+      },
+      "usage": {
+        "result": {
+          "subscription_type": "max",
+          "rate_limits_available": true,
+          "rate_limits": {
+            "five_hour": {
+              "utilization": 0,
+              "resets_at": "2026-06-15T20:00:00+02:00"
+            },
+            "limits": [
+              {
+                "kind": "weekly_scoped",
+                "percent": 123,
+                "scope": {
+                  "model": "Haiku"
+                }
+              },
+              {
+                "kind": "weekly_all",
+                "percent": 58.5
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "executable": "fake",
+        "version": "codex-cli 0.171.0",
+        "compatible": true,
+        "auth_status": "signed_out",
+        "plan": null,
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": {
+          "code": "auth_required"
+        }
+      },
+      {
+        "provider": "claude",
+        "executable": "fake",
+        "version": "2.1.330 (Claude Code)",
+        "compatible": true,
+        "auth_status": "subscription_required",
+        "plan": null,
+        "limits": [],
+        "usage_status": "unavailable",
+        "error": {
+          "code": "subscription_required"
+        }
+      }
+    ],
+    "observed": {
+      "codex": {
+        "invocations": [
+          "version",
+          "account"
+        ],
+        "usage_requested": false,
+        "control_eof": true
+      },
+      "claude": {
+        "invocations": [
+          "version",
+          "account"
+        ]
+      }
+    }
+  }
+}

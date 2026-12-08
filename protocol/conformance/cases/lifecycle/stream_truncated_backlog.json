@@ -1,0 +1,104 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "With no reader, events past the 128 queue limit are dropped, stream_truncated precedes finished and the result stays complete. Heavy stderr does not block the run.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "control": {
+    "consume": "after_result"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "stderr": "x",
+            "repeat": 500000
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            },
+            "repeat": 300
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "tail": [
+        {
+          "kind": "activity",
+          "activity": "stream_truncated"
+        },
+        {
+          "kind": "finished"
+        }
+      ],
+      "min_count": 129,
+      "max_count": 130
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "test-thread"
+    }
+  }
+}

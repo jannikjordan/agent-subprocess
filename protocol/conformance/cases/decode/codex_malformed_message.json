@@ -1,0 +1,58 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An assistant message without string text fails the run. The provider stays alive afterwards, so the failure happens mid-stream.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": 7
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "protocol_error"
+      },
+      "text": null
+    }
+  }
+}

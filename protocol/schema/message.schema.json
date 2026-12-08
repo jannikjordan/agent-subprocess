@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/message.schema.json",
+  "title": "Protocol frame",
+  "description": "Any single line of protocol version 1, in either direction.",
+  "oneOf": [
+    {
+      "$ref": "hello.schema.json"
+    },
+    {
+      "$ref": "run.schema.json"
+    },
+    {
+      "$ref": "list-providers.schema.json"
+    },
+    {
+      "$ref": "cancel.schema.json"
+    },
+    {
+      "$ref": "event.schema.json"
+    },
+    {
+      "$ref": "finished.schema.json"
+    }
+  ]
+}

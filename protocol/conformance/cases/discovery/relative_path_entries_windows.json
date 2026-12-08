@@ -1,0 +1,30 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Relative PATH entries never produce candidates on Windows either.",
+  "operation": "discover",
+  "request": {
+    "provider": "claude",
+    "platform": "win32",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": [
+        "",
+        ".",
+        "relative"
+      ]
+    },
+    "files": [
+      "codex",
+      "relative/codex",
+      "claude.exe",
+      "relative/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": []
+  }
+}

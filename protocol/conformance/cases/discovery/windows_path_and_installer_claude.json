@@ -1,0 +1,28 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "On Windows, a command shim on PATH is skipped and the native Claude install is found.",
+  "operation": "discover",
+  "request": {
+    "provider": "claude",
+    "platform": "win32",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "PATH": "\"{root}/custom dir\""
+    },
+    "files": [
+      "custom dir/codex.exe",
+      "custom dir/claude.cmd",
+      "Local AppData/Programs/OpenAI/Codex/bin/codex.exe",
+      "home/.local/bin/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "home/.local/bin/claude.exe"
+    ]
+  }
+}

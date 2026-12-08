@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/cancel.schema.json",
+  "title": "cancel",
+  "description": "SDK to core. Requests cancellation of the current operation. Closing stdin has the same effect.",
+  "type": "object",
+  "required": [
+    "type"
+  ],
+  "properties": {
+    "type": {
+      "const": "cancel"
+    }
+  }
+}

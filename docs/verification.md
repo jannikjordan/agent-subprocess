@@ -8,6 +8,13 @@ python -m unittest discover -s tests
 python -m unittest discover -s examples/analysis_job
 ```
 
+The library suite includes the shared
+[conformance cases](protocol.md#conformance-suite). They need the Rust fake
+CLI: with `cargo` on `PATH` the suite builds it, otherwise set
+`AGENT_SUBPROCESS_FAKE_CLI` to a built binary or the process cases are
+skipped. Run `cargo test` in `core/` to check the fake CLI, the protocol
+schemas and every case file.
+
 The [provider guide](providers.md) records the versions exercised in live
 smoke tests. The checks below describe the evidence a release needs.
 
@@ -39,8 +46,9 @@ provider credentials. It can run on a `dev` revision through manual dispatch,
 or on the exact pull request head when the `run-windows-tests` label is
 applied. The job uses a private GitHub-hosted runner allocation.
 
-Pull requests targeting `main` automatically run the installed-package and
-example suites on Linux, Windows and macOS. These jobs use fake executables
+Pull requests targeting `dev` or `main` automatically run the core tests,
+the installed-package suite with the conformance cases, and the example
+suite on Linux, Windows and macOS. These jobs use fake executables
 and synthetic account responses. Review the three `Release checks` results
 before approving a release PR. Signed-in provider checks run on an
 authorized local host.

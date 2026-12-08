@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The Claude npm payload, named claude.exe on every OS, is found on macOS.",
+  "operation": "discover",
+  "request": {
+    "provider": "claude",
+    "platform": "darwin",
+    "machine": "arm64",
+    "env": {
+      "HOME": "{root}/home",
+      "USERPROFILE": "{root}/home",
+      "LOCALAPPDATA": "{root}/Local AppData",
+      "APPDATA": "{root}/Roaming AppData",
+      "PROGRAMFILES": "{root}/Program Files",
+      "NPM_CONFIG_PREFIX": "{root}/npm"
+    },
+    "files": [
+      "npm/lib/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+      "npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    ]
+  },
+  "expect": {
+    "candidates": [
+      "npm/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    ]
+  }
+}
