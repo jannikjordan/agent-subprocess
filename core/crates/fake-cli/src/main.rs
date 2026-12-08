@@ -14,16 +14,18 @@
 //! names in `record_env`. The scenario format is
 //! `protocol/schema/fake-cli-scenario.schema.json`.
 
+use fake_cli::lineage::{parent_exe, parent_pid};
+use fake_cli::scenario::{self, Observer};
+use fake_cli::stdio::{self, Stream};
+use fake_cli::steps::{ASSERTION_EXIT, StepResult, common_step, repeated, write_bytes, write_json};
 use serde_json::{Map, Value, json};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Exit code for a failed scenario assertion. Observations name the cause.
-const ASSERTION_EXIT: i32 = 99;
 /// Synthetic help by the exact subcommand whose help is probed.
 const HELP: [(&[&str], &str); 4] = [
     (
@@ -45,22 +47,14 @@ const HELP: [(&[&str], &str); 4] = [
 ];
 /// Exit code when the scenario has no answer for this invocation.
 const UNCONFIGURED_EXIT: i32 = 3;
+const USAGE: &str = "fake-cli <scenario.json> [provider arguments...]";
 const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
-const DEFAULT_OBSERVATIONS: &str = "observations.jsonl";
-const DEFAULT_WAIT_MS: u64 = 10_000;
-const SIDECAR_SUFFIX: &str = ".scenario.json";
 
 // Limits keep a mistaken scenario from exhausting memory. Each stays well
 // above the deliberate overflow fixtures (1.2 MB records, 4 MiB+ answers).
-const MAX_SCENARIO_BYTES: u64 = 4 * 1024 * 1024;
 /// Prompts are capped at 1 MiB by the library; this leaves room for a bug report.
 const MAX_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
-/// Largest single generated string or raw write.
-const MAX_GENERATED_BYTES: usize = 16 * 1024 * 1024;
-/// Total text one `emit` payload may expand to.
-const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
-const MAX_REPEAT: u64 = 100_000;
 
 type Outcome = Result<i32, String>;
 
@@ -72,40 +66,21 @@ fn main() {
     if args.first().map(String::as_str) == Some(GRANDCHILD_FLAG) {
         process::exit(grandchild(&args[1..]));
     }
-    let (scenario_path, cli_args) = match sidecar() {
-        Some(path) => (path, &args[..]),
-        None => match args.first() {
-            Some(path) => (absolute(Path::new(path)), &args[1..]),
-            None => {
-                eprintln!("fake-cli: usage: fake-cli <scenario.json> [provider arguments...]");
-                process::exit(2);
-            }
-        },
-    };
-    let scenario = match load_scenario(&scenario_path) {
-        Ok(scenario) => scenario,
+    let opened = match scenario::open(&args, USAGE) {
+        Ok(opened) => opened,
         Err(message) => {
             eprintln!("fake-cli: {message}");
             process::exit(2);
         }
     };
-    let base = scenario_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let (scenario, base, cli_args) = (opened.scenario, opened.base, opened.args);
     let kind = classify(cli_args);
-    let observe = scenario
-        .get("observe")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_OBSERVATIONS);
-    let observer = Observer {
-        path: base.join(observe),
-        kind,
-    };
+    let observer = Observer::new(opened.observations, kind);
     observer.record(json!({
         "argv": cli_args,
         "cwd": std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).ok(),
         "ppid": parent_pid(),
+        "parent_exe": parent_exe().map(|path| path.to_string_lossy().into_owned()),
         "env": declared_env(&scenario),
     }));
     let context = Context {
@@ -139,8 +114,8 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn path(&self, value: &str) -> PathBuf {
-        self.base.join(value)
+    fn path(&self, value: &str) -> Result<PathBuf, String> {
+        scenario::resolve(&self.base, value)
     }
 
     fn record(&self, entry: Value) {
@@ -148,46 +123,6 @@ impl Context<'_> {
             observer.record(entry);
         }
     }
-}
-
-/// Appends one JSON object per line, tagged with the invocation kind and PID.
-struct Observer {
-    path: PathBuf,
-    kind: &'static str,
-}
-
-impl Observer {
-    fn record(&self, entry: Value) {
-        let mut entry = match entry {
-            Value::Object(map) => map,
-            other => Map::from_iter([("value".to_owned(), other)]),
-        };
-        entry.insert("kind".to_owned(), json!(self.kind));
-        entry.insert("pid".to_owned(), json!(process::id()));
-        let mut line = Value::Object(entry).to_string();
-        line.push('\n');
-        // One write per line keeps entries whole when processes append concurrently.
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
-    }
-}
-
-fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The sidecar scenario of this executable, when one exists.
-fn sidecar() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let mut name = executable.file_name()?.to_os_string();
-    name.push(SIDECAR_SUFFIX);
-    let path = executable.with_file_name(name);
-    path.is_file().then_some(path)
 }
 
 /// Values of the variables the scenario names, null when unset. Nothing else
@@ -207,23 +142,6 @@ fn declared_env(scenario: &Value) -> Map<String, Value> {
         .collect()
 }
 
-fn load_scenario(path: &Path) -> Result<Value, String> {
-    let file = File::open(path).map_err(|error| format!("cannot read scenario: {error}"))?;
-    let mut text = String::new();
-    file.take(MAX_SCENARIO_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|error| format!("cannot read scenario: {error}"))?;
-    if text.len() as u64 > MAX_SCENARIO_BYTES {
-        return Err(format!("the scenario exceeds {MAX_SCENARIO_BYTES} bytes"));
-    }
-    let value: Value =
-        serde_json::from_str(&text).map_err(|error| format!("invalid scenario JSON: {error}"))?;
-    if !value.is_object() {
-        return Err("the scenario must be a JSON object".to_owned());
-    }
-    Ok(value)
-}
-
 /// Name the invocation the way the library issues it.
 fn classify(args: &[String]) -> &'static str {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -241,16 +159,6 @@ fn classify(args: &[String]) -> &'static str {
     } else {
         "run"
     }
-}
-
-#[cfg(unix)]
-fn parent_pid() -> Value {
-    json!(std::os::unix::process::parent_id())
-}
-
-#[cfg(not(unix))]
-fn parent_pid() -> Value {
-    Value::Null
 }
 
 fn version(scenario: &Value) -> Outcome {
@@ -521,31 +429,11 @@ fn run_steps(context: &Context, steps: &[Value]) -> Outcome {
 }
 
 /// Perform one step. `Some(code)` ends the process with that code.
-fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>, String> {
-    let repeat = step.get("repeat").and_then(Value::as_u64).unwrap_or(1);
-    if step.contains_key("emit") && repeat > MAX_REPEAT {
-        return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} lines"));
+fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
+    if let Some(outcome) = common_step(&context.base, step) {
+        return outcome;
     }
-    let repeat = usize::try_from(repeat).map_err(|_| "repeat is too large")?;
-    let chunk = step
-        .get("chunk_bytes")
-        .and_then(Value::as_u64)
-        .map(|size| size.max(1) as usize);
-    if let Some(value) = step.get("emit") {
-        let mut budget = MAX_EXPANSION_BYTES;
-        let mut line = expand(value, &mut budget)?.to_string();
-        line.push('\n');
-        let mut output = io::stdout();
-        for _ in 0..repeat {
-            if !write_bytes(&mut output, line.as_bytes(), chunk) {
-                break;
-            }
-        }
-    } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
-        write_bytes(&mut io::stdout(), repeated(text, repeat)?.as_bytes(), chunk);
-    } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
-        write_bytes(&mut io::stderr(), repeated(text, repeat)?.as_bytes(), chunk);
-    } else if let Some(expectation) = step.get("read_stdin") {
+    if let Some(expectation) = step.get("read_stdin") {
         let stdin = read_stdin(context)?;
         if let Some(expected) = expectation.get("expect").and_then(Value::as_str)
             && stdin != expected
@@ -557,12 +445,10 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
         {
             return Err(format!("stdin does not start with {prefix:?}"));
         }
-    } else if let Some(millis) = step.get("sleep_ms").and_then(Value::as_u64) {
-        thread::sleep(Duration::from_millis(millis));
     } else if step.contains_key("ignore_sigterm") {
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {
-        close_stdio();
+        stdio::close(&[Stream::Stdin, Stream::Stdout, Stream::Stderr]);
     } else if step.contains_key("setsid") {
         start_session()?;
     } else if step.contains_key("exit_main_thread") {
@@ -570,36 +456,26 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
     } else if step.contains_key("non_dumpable") {
         non_dumpable()?;
     } else if let Some(path) = step.get("hold_lock").and_then(Value::as_str) {
-        hold_lock(&context.path(path))?;
+        hold_lock(&context.path(path)?)?;
     } else if let Some(descriptor) = step.get("record_descriptor").and_then(Value::as_u64) {
         context.record(json!({
             "descriptor": descriptor,
             "open": descriptor_open(descriptor),
         }));
     } else if let Some(path) = step.get("write_pid").and_then(Value::as_str) {
-        fs::write(context.path(path), process::id().to_string())
+        fs::write(context.path(path)?, process::id().to_string())
             .map_err(|error| format!("write_pid {path}: {error}"))?;
-    } else if let Some(path) = step.get("touch").and_then(Value::as_str) {
-        File::create(context.path(path)).map_err(|error| format!("touch {path}: {error}"))?;
     } else if step.contains_key("remove_executable") {
         // Only a copy laid out for discovery, never the shared fake binary.
-        if sidecar().is_none() {
+        if scenario::sidecar().is_none() {
             return Err("remove_executable needs a sidecar copy".to_owned());
         }
         std::env::current_exe()
             .and_then(fs::remove_file)
             .map_err(|error| format!("remove_executable: {error}"))?;
-    } else if let Some(path) = step.get("wait_for_file").and_then(Value::as_str) {
-        let limit = step
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_WAIT_MS);
-        wait_for_file(&context.path(path), Duration::from_millis(limit))?;
     } else if let Some(spawn) = step.get("spawn") {
         let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
         spawn_grandchild(&context.base, &steps)?;
-    } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
-        return Ok(Some(code as i32));
     } else {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
@@ -611,72 +487,6 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> Result<Option<i32>,
 fn descriptor_open(descriptor: u64) -> bool {
     // Linux links /dev/fd to /proc/self/fd; macOS serves it from fdesc.
     cfg!(unix) && fs::symlink_metadata(format!("/dev/fd/{descriptor}")).is_ok()
-}
-
-/// Repeat text after checking the result size, so nothing large is allocated first.
-fn repeated(text: &str, count: usize) -> Result<String, String> {
-    match text.len().checked_mul(count) {
-        Some(size) if size <= MAX_GENERATED_BYTES => Ok(text.repeat(count)),
-        _ => Err(format!(
-            "generated text would exceed {MAX_GENERATED_BYTES} bytes"
-        )),
-    }
-}
-
-/// Replace `{"$repeat": text, "count": n}` objects with the repeated text,
-/// charging each expansion against `budget`.
-fn expand(value: &Value, budget: &mut usize) -> Result<Value, String> {
-    Ok(match value {
-        Value::Object(map) => {
-            if map.len() == 2
-                && let (Some(text), Some(count)) = (
-                    map.get("$repeat").and_then(Value::as_str),
-                    map.get("count").and_then(Value::as_u64),
-                )
-            {
-                let count = usize::try_from(count).map_err(|_| "count is too large")?;
-                let size = text.len().saturating_mul(count);
-                if size > *budget {
-                    return Err(format!(
-                        "expansion would exceed {MAX_EXPANSION_BYTES} bytes"
-                    ));
-                }
-                *budget -= size;
-                return repeated(text, count).map(Value::String);
-            }
-            Value::Object(
-                map.iter()
-                    .map(|(key, item)| Ok((key.clone(), expand(item, budget)?)))
-                    .collect::<Result<_, String>>()?,
-            )
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| expand(item, budget))
-                .collect::<Result<_, _>>()?,
-        ),
-        other => other.clone(),
-    })
-}
-
-/// Write and flush, optionally in chunks. Returns false once the reader is gone.
-fn write_bytes(output: &mut impl Write, data: &[u8], chunk: Option<usize>) -> bool {
-    let size = chunk.unwrap_or(data.len().max(1));
-    for part in data.chunks(size) {
-        if output
-            .write_all(part)
-            .and_then(|()| output.flush())
-            .is_err()
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn write_json(output: &mut impl Write, value: &Value) {
-    write_bytes(output, format!("{value}\n").as_bytes(), None);
 }
 
 fn read_stdin(context: &Context) -> Result<String, String> {
@@ -813,17 +623,6 @@ fn hold_lock(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn wait_for_file(path: &Path, limit: Duration) -> Result<(), String> {
-    let started = Instant::now();
-    while !path.exists() {
-        if started.elapsed() > limit {
-            return Err(format!("{} did not appear", path.display()));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
-}
-
 /// Start a copy of this binary that shares stdout and stderr, as a CLI's helper would.
 fn spawn_grandchild(base: &Path, steps: &Value) -> Result<(), String> {
     let executable =
@@ -925,29 +724,4 @@ fn non_dumpable() -> Result<(), String> {
 #[cfg(not(unix))]
 fn ignore_sigterm() {
     // Windows ends job members without a signal, so there is nothing to ignore.
-}
-
-#[cfg(unix)]
-fn close_stdio() {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    for fd in 0..3 {
-        // SAFETY: the standard descriptors are open and nothing else owns them.
-        drop(unsafe { OwnedFd::from_raw_fd(fd) });
-    }
-}
-
-#[cfg(windows)]
-fn close_stdio() {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    let handles = [
-        io::stdin().as_raw_handle(),
-        io::stdout().as_raw_handle(),
-        io::stderr().as_raw_handle(),
-    ];
-    for handle in handles {
-        if !handle.is_null() {
-            // SAFETY: the standard handles are open and nothing else closes them.
-            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-        }
-    }
 }

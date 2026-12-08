@@ -1,83 +1,11 @@
 //! Validate the protocol schemas, every conformance case and the sample
 //! frames in docs/protocol.md.
 
-use jsonschema::{Registry, Validator};
+mod common;
+
+use common::{errors, files, read_json, registry, repository, schemas, validator};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
-
-const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
-
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
-
-fn read_json(path: &Path) -> Value {
-    let text =
-        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-fn files(directory: &Path, extension: &str) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory).expect("readable directory") {
-            let path = entry.expect("directory entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|value| value == extension) {
-                found.push(path);
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-fn schemas() -> Vec<(String, Value)> {
-    files(&repository().join("protocol/schema"), "json")
-        .into_iter()
-        .map(|path| {
-            let schema = read_json(&path);
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            assert_eq!(
-                schema["$id"],
-                json!(format!("{SCHEMA_BASE}{name}")),
-                "{name} must declare its own $id"
-            );
-            (name, schema)
-        })
-        .collect()
-}
-
-fn registry() -> Registry<'static> {
-    schemas()
-        .into_iter()
-        .fold(Registry::new(), |builder, (name, schema)| {
-            builder
-                .add(format!("{SCHEMA_BASE}{name}"), schema)
-                .expect("valid schema URI")
-        })
-        .prepare()
-        .expect("schemas resolve")
-}
-
-fn validator(registry: &Registry<'static>, name: &str) -> Validator {
-    let schema = read_json(&repository().join("protocol/schema").join(name));
-    jsonschema::options()
-        .with_registry(registry)
-        .should_validate_formats(true)
-        .build(&schema)
-        .unwrap_or_else(|error| panic!("{name}: {error}"))
-}
-
-fn errors(validator: &Validator, instance: &Value) -> Vec<String> {
-    validator
-        .iter_errors(instance)
-        .map(|error| format!("{} at {}", error, error.instance_path()))
-        .collect()
-}
 
 /// Lines of every ```jsonl block in a Markdown document.
 fn sample_frames(markdown: &str) -> Vec<String> {
@@ -247,6 +175,45 @@ fn invalid_cases_are_rejected() {
             json!({}),
             json!({ "events": { "kinds": ["done"] }, "result": { "status": "failed" } }),
         ),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+}
+
+#[test]
+fn fake_core_scenarios_are_validated() {
+    let registry = registry();
+    let validator = validator(&registry, "fake-core-scenario.schema.json");
+    let hello = json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0" });
+    let valid = json!({ "observe": "seen.jsonl", "stdin": "on_demand", "steps": [
+        { "emit": hello, "repeat": 2, "chunk_bytes": 1 },
+        { "stdout": "no line feed" },
+        { "stdout_hex": "fffe" },
+        { "stderr": "diagnostic" },
+        { "flood": { "frame": hello, "bytes": 65536 } },
+        { "sleep_ms": 10 },
+        { "read_stdin": { "bytes": 4 } },
+        { "read_stdin": {} },
+        { "touch": "ready" },
+        { "wait_for_file": "release", "timeout_ms": 1000 },
+        { "close_stdout": true },
+        { "spawn": { "hold_ms": 100 } },
+        { "exit": 3 },
+    ] });
+    let problems = errors(&validator, &valid);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let invalid = [
+        json!({ "steps": [{ "bogus": 1 }] }),
+        json!({ "steps": [{ "stdout_hex": "abc" }] }),
+        json!({ "steps": [{ "stdout_hex": "zz" }] }),
+        json!({ "steps": [{ "flood": { "frame": {} } }] }),
+        json!({ "steps": [{ "flood": { "frame": {}, "bytes": 0 } }] }),
+        json!({ "steps": [{ "spawn": {} }] }),
+        json!({ "steps": [{ "read_stdin": { "bytes": -1 } }] }),
+        json!({ "steps": [{ "emit": {}, "exit": 1 }] }),
+        json!({ "stdin": "never", "steps": [] }),
+        json!({ "run": {} }),
     ];
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");

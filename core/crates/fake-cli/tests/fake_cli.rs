@@ -1,41 +1,15 @@
 //! Drive the fake CLI binary the way the library does.
 
+mod common;
+
+use common::private_directory;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-cli");
-
-/// Create a new directory only this user can open. Creation fails rather
-/// than reuses a directory that already exists, so the name cannot be
-/// planted in advance.
-fn private_directory() -> PathBuf {
-    for _ in 0..32 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.subsec_nanos());
-        let directory = std::env::temp_dir().join(format!(
-            "fake-cli-test-{}-{}-{nanos:09}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        match builder.create(&directory) {
-            Ok(()) => return directory,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => panic!("create {}: {error}", directory.display()),
-        }
-    }
-    panic!("no unique temporary directory");
-}
 
 /// Run a binary with only fixture variables, as the library's allowlist would.
 fn invoke(binary: &Path, args: &[&str], directory: &Path, stdin: &str) -> Output {
@@ -287,4 +261,33 @@ fn oversized_generation_and_input_are_refused() {
     assert_eq!(output.status.code(), Some(99));
     let observed = scenario.observations();
     assert!(observed.iter().all(|entry| entry.get("stdin").is_none()));
+}
+
+#[test]
+fn observations_name_the_parent_process_and_its_executable() {
+    let scenario = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
+    scenario.invoke(&["--version"], "");
+    let observed = &scenario.observations()[0];
+    // The test process started the fake, so it is the parent on every OS.
+    assert_eq!(observed["ppid"], json!(std::process::id()));
+    let parent = fs::canonicalize(observed["parent_exe"].as_str().unwrap()).unwrap();
+    let test = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(parent, test);
+}
+
+#[test]
+fn scenario_paths_cannot_leave_their_directory() {
+    let outside = std::env::temp_dir().join(format!("fake-cli-escape-{}", std::process::id()));
+    let steps = [
+        json!({ "touch": "../fake-cli-escape" }),
+        json!({ "write_pid": "../fake-cli-escape" }),
+        json!({ "touch": outside.to_string_lossy() }),
+    ];
+    for step in steps {
+        let scenario = Scenario::new(json!({ "run": { "steps": [step] } }));
+        let output = scenario.invoke(&["exec"], "");
+        assert_eq!(output.status.code(), Some(99), "{step}");
+        assert!(!scenario.directory.join("../fake-cli-escape").exists());
+        assert!(!outside.exists());
+    }
 }

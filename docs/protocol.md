@@ -319,8 +319,11 @@ another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
 `expect_argv` checks the received arguments. The fake
-appends what it observed (arguments, working directory, parent PID, stdin,
-probe progress and failed assertions) to its observations file. It records
+appends what it observed (arguments, working directory, parent PID and
+parent executable, stdin, probe progress and failed assertions) to its
+observations file. `ppid` and `parent_exe` come from the operating system on
+macOS, Linux and Windows (`null` when it cannot say), so a test can prove
+which process started the fake. It records
 only the environment variables the scenario lists in `record_env`, and a
 case may only assert variables it declared there. A failed assertion fails
 the case. The schema is
@@ -331,7 +334,43 @@ exhausting memory: scenarios up to 4 MiB, stdin records up to 2 MiB,
 control messages up to 1 MiB, one generated string or raw write up to
 16 MiB, 64 MiB of expanded text per emitted record and 100,000 repeated
 records per step. It checks a size before allocating. A step over a limit
-is a failed assertion.
+is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
+`hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
+scenario's directory; anything else fails the step.
+
+### Fake core
+
+The second binary in `core/crates/fake-cli`, `fake-core`, stands in for
+`agent-subprocess-core`, so an SDK's side of protocol 1 can be tested
+without a real core or a provider: the handshake, the frame codec, the
+watchdog, settling and cancellation. It is a test tool and is not part of
+any release asset. An SDK starts the core by path alone, so a runner copies
+`fake-core` next to its scenario and names the scenario in the sidecar
+`<executable>.scenario.json`; `fake-core <scenario.json>` works for direct
+use. The schema is
+[`fake-core-scenario.schema.json`](../protocol/schema/fake-core-scenario.schema.json).
+
+The fake runs `steps` in order and then exits with code 0. It shares the
+fake CLI's `emit`, `stdout`, `stderr`, `sleep_ms`, `touch`, `wait_for_file`
+and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
+
+| Step | Effect |
+| --- | --- |
+| `stdout_hex` | Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps. |
+| `flood` | Whole copies of one frame until a byte count is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away). |
+| `read_stdin` | Lets the reader take `bytes` more bytes and waits until they are read, or reads to EOF without `bytes`. |
+| `close_stdout` | Closes stdout while the process keeps running. |
+| `spawn` | Starts a child that inherits stdout and stderr and keeps them open for `hold_ms`, so stdout stays open after the fake exits. |
+
+A reader thread takes stdin from the start (`"stdin": "continuous"`) or only
+as `read_stdin` steps allow (`"on_demand"`; with none, the fake never reads).
+It reads without a buffer, so bytes beyond an allowed prefix stay in the
+pipe. Every inbound chunk is appended to the observations file as a `read`
+record with its bytes in `hex`. Each stdout-writing step first records a
+`write`. One `seq` counter orders all records, so a runner proves that the
+SDK sent nothing before `hello` when no `read` precedes the first `write`.
+Other records: `eof`, `closed_stdout`, `spawned` (`child_pid`),
+`flood_done`, `flood_stopped`, `assertion_failed` and `exit`.
 
 ### Runners
 
