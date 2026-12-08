@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Added
+
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
   the `core_error` code, which the Python package does not report yet.
@@ -11,6 +13,12 @@
   the fake CLI, built with cargo or named by `AGENT_SUBPROCESS_FAKE_CLI`,
   and are skipped without it. Release checks now run the core tests and
   the conformance cases on pull requests into `dev` and `main`.
+
+### Fixed
+
+- Report the real outcome when a CLI exits at once after an answer overflow.
+  On macOS, stopping the exited process group raised a permission error that
+  surfaced as `permission_denied`.
 
 ## 0.3.0
 
