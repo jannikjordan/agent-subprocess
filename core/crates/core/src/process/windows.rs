@@ -13,20 +13,18 @@ use crate::hooks;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
-    OPEN_EXISTING,
+    CreateFileW, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -35,11 +33,12 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -256,16 +255,19 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn new(job: &HANDLE, handles: &[HANDLE; 3]) -> io::Result<Self> {
+    /// A list with the job and, unless `handles` is empty, the handles the
+    /// child may inherit.
+    fn new(job: &HANDLE, handles: &[HANDLE]) -> io::Result<Self> {
+        let count = if handles.is_empty() { 1 } else { 2 };
         let mut size = 0;
         // SAFETY: a null list asks for the required size.
         unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size);
+            InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size);
         }
         let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: the buffer has at least `size` bytes.
         check(unsafe {
-            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 2, 0, &mut size)
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &mut size)
         })?;
         // Only an initialized list gets the guard that deletes it.
         let mut attributes = Self { buffer };
@@ -281,15 +283,17 @@ impl Attributes {
                 ptr::null_mut(),
                 ptr::null(),
             ))?;
-            check(UpdateProcThreadAttribute(
-                attributes.list(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            ))?;
+            if !handles.is_empty() {
+                check(UpdateProcThreadAttribute(
+                    attributes.list(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null(),
+                ))?;
+            }
         }
         Ok(attributes)
     }
@@ -328,29 +332,63 @@ fn query_only(job: &Owned) -> Result<Owned> {
     Ok(Owned(limited))
 }
 
+/// True when `job` takes a new process through `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
+///
+/// Starts the core's own executable suspended inside the job and ends it at
+/// once; it never runs.
+fn job_accepts_processes(job: HANDLE) -> bool {
+    let Ok(probe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(mut attributes) = Attributes::new(&job, &[]) else {
+        return false;
+    };
+    // SAFETY: an all-zero startup structure is valid before the fields are set.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.lpAttributeList = attributes.list();
+    let application = wide(probe.as_os_str());
+    let mut line = command_line(&[probe.into_os_string()]);
+    // SAFETY: a zeroed PROCESS_INFORMATION is a valid output buffer.
+    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: every pointer refers to a live, NUL-terminated buffer, and the
+    // probe inherits no handles.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            ptr::null(),
+            ptr::null(),
+            &raw const startup.StartupInfo,
+            &mut information,
+        )
+    };
+    if created == 0 {
+        return false;
+    }
+    let process = Owned(information.hProcess);
+    drop(Owned(information.hThread));
+    // SAFETY: the process handle is open.
+    unsafe {
+        TerminateProcess(process.0, 1);
+    }
+    true
+}
+
 /// Explain a failed `CreateProcessW`.
 ///
-/// An executable the core can open and that is a valid image leaves the job
-/// assignment as the cause, which fails closed as `provider_error`. Problems
-/// with the executable itself stay OS errors, so discovery can skip them.
-fn creation_error(error: io::Error, program: &OsStr) -> Error {
-    let image = [
-        ERROR_FILE_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND,
-        ERROR_BAD_EXE_FORMAT,
-    ];
-    if error
-        .raw_os_error()
-        .is_some_and(|code| image.contains(&(code as u32)))
-    {
-        return error.into();
-    }
-    match std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_DATA | FILE_EXECUTE)
-        .open(program)
-    {
-        Err(open) => open.into(),
-        Ok(_) => contain_error(),
+/// When the job still takes a process, the executable is the cause and the
+/// OS error stays, so discovery can skip it. Otherwise the job assignment
+/// failed, which fails closed as `provider_error`.
+fn creation_error(error: io::Error, job: HANDLE) -> Error {
+    if job_accepts_processes(job) {
+        error.into()
+    } else {
+        contain_error()
     }
 }
 
@@ -403,7 +441,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
         )
     };
     if let Err(error) = check(created) {
-        return Err(creation_error(error, program));
+        return Err(creation_error(error, job_handle));
     }
     drop(attributes);
     drop(assigned);
