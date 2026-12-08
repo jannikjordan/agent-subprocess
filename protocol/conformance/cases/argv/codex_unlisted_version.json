@@ -54,6 +54,7 @@
             "--json",
             "--ephemeral",
             "--ignore-user-config",
+            "--ignore-rules",
             "--strict-config",
             "--skip-git-repo-check"
           ],

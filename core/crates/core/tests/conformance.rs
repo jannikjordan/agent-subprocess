@@ -18,7 +18,7 @@
 mod common;
 
 use agent_subprocess_core::discovery::{self, Host};
-use agent_subprocess_core::platform::Platform;
+use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
     Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
@@ -26,7 +26,6 @@ use common::{
 };
 use fake_cli::executable;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -145,6 +144,13 @@ fn excluded_tags(case: &Value) -> Vec<&str> {
 /// case. Every other wire case names an absolute executable for each
 /// provider, so a release core never reaches an installed CLI. Discovery
 /// cases call the library in process and run on every build.
+/// Whether the core under test ignores the test hooks: a prebuilt release
+/// core, or this release build's own core. The hooks exist only in builds
+/// with debug assertions.
+fn hooks_ignored() -> bool {
+    release_core().is_some() || !cfg!(debug_assertions)
+}
+
 fn needs_debug_core(case: &Value) -> bool {
     case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
 }
@@ -277,6 +283,7 @@ impl Case<'_> {
     fn start_core(&self) -> Core {
         let core = Core::start(Launch {
             env: self.core_env(),
+            native_env: Vec::new(),
             gate: None,
             inherit: None,
         });
@@ -724,18 +731,16 @@ fn discover(case: &Value) -> Outcome {
         let target = below(root, link["target"].as_str().unwrap());
         symlink(&target, &path)?;
     }
-    let mut env = HashMap::new();
+    let mut env = Environment::new();
     for (key, value) in request["env"].as_object().into_iter().flatten() {
         let value = match value {
             Value::Array(items) => {
                 std::env::join_paths(items.iter().map(|item| expand(item.as_str().unwrap())))
                     .map_err(|error| error.to_string())?
-                    .to_string_lossy()
-                    .into_owned()
             }
-            other => expand(other.as_str().unwrap()),
+            other => expand(other.as_str().unwrap()).into(),
         };
-        env.insert(key.clone(), value);
+        env.insert(key.into(), value);
     }
     let host = Host {
         platform: Platform::parse(request["platform"].as_str().unwrap()).unwrap(),
@@ -832,8 +837,7 @@ fn conformance_cases() {
         .filter(|(name, _)| name.contains(&filter))
         .collect();
     assert!(!cases.is_empty(), "no conformance cases matched");
-    // The hooks exist only in builds with debug assertions.
-    let release = release_core().is_some() || !cfg!(debug_assertions);
+    let release = hooks_ignored();
     // Every skip this host and build may have, from the case data alone.
     let expected: Vec<(String, String)> = cases
         .iter()
@@ -1035,7 +1039,7 @@ fn sdk_cases_are_never_wire_cases() {
 /// Windows job and redirect discovery if the core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
-    if release_core().is_none() && cfg!(debug_assertions) {
+    if !hooks_ignored() {
         println!("skip: set {} to test a release core", common::RELEASE_CORE);
         return;
     }
@@ -1052,6 +1056,7 @@ fn release_core_ignores_test_hooks() {
     }
     let mut core = Core::start(Launch {
         env,
+        native_env: Vec::new(),
         gate: None,
         inherit: None,
     });
@@ -1096,4 +1101,150 @@ fn release_core_ignores_test_hooks() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+}
+
+/// How the fake records an environment value: text, or hex bytes.
+#[cfg(unix)]
+fn recorded(value: &std::ffi::OsStr) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    value.to_str().map_or_else(
+        || {
+            let hex: String = value
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            json!({ "hex": hex })
+        },
+        |text| json!(text),
+    )
+}
+
+/// Native bytes survive end to end: the core discovers the fake in a PATH
+/// entry that is not Unicode, where the file system allows one, and the fake
+/// receives that PATH and an allowlisted value that is not Unicode byte for
+/// byte.
+#[cfg(unix)]
+#[test]
+fn native_path_entries_and_values_reach_the_provider() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if hooks_ignored() {
+        // Without the confinement hooks, discovery could start a real CLI.
+        println!("skip: {NEEDS_DEBUG_CORE}");
+        return;
+    }
+    let root = TempDir::new("native");
+    // APFS refuses names that are not UTF-8; there only the value is native.
+    let directory = [OsStr::from_bytes(b"bin-\xe9"), OsStr::new("bin")]
+        .into_iter()
+        .map(|name| root.path.join(name))
+        .find(|directory| fs::create_dir(directory).is_ok())
+        .unwrap();
+    let binary = directory.join("codex");
+    executable::copy(fake_cli(), &binary).unwrap();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "record_env": ["LC_ALL", "PATH"] });
+    let sidecar = directory.join("codex.scenario.json");
+    write_scenario(&sidecar, &scenario, "observations.jsonl");
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![
+            ("PATH".into(), directory.clone().into_os_string()),
+            ("LC_ALL".into(), OsStr::from_bytes(b"caf\xe9").to_owned()),
+        ],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "executables": {},
+    }));
+    let finished = match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    let codex = &finished["providers"][0];
+    assert_eq!(
+        codex["executable"],
+        json!(binary.to_string_lossy()),
+        "{codex}"
+    );
+    let entries = observations(&directory.join("observations.jsonl")).unwrap();
+    assert!(!entries.is_empty(), "the fake was not started");
+    for entry in entries {
+        assert_eq!(entry["env"]["LC_ALL"], json!({ "hex": "636166e9" }));
+        assert_eq!(entry["env"]["PATH"], recorded(directory.as_os_str()));
+    }
+}
+
+/// Only Codex needs a Unicode probe directory: with a temporary base that is
+/// not Unicode first, Claude's probes run there and Codex's fall back.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_codex_probes_fall_back_from_a_native_temp_base() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = TempDir::new("native-temp");
+    let native = root.path.join(OsStr::from_bytes(b"tmp-\xe9"));
+    let text = root.path.join("tmp-text");
+    fs::create_dir(&native).unwrap();
+    fs::create_dir(&text).unwrap();
+    let codex = json!({
+        "version": "codex-cli 0.174.0",
+        "account": { "result": {
+            "account": { "type": "chatgpt", "planType": "prolite" },
+            "requiresOpenaiAuth": true
+        } },
+    });
+    let claude = json!({
+        "version": "2.1.330 (Claude Code)",
+        "account": { "result": {
+            "loggedIn": true, "authMethod": "claude.ai",
+            "apiProvider": "firstParty", "subscriptionType": "max"
+        } },
+    });
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![
+            ("TMPDIR".into(), native.clone().into_os_string()),
+            ("TEMP".into(), text.clone().into_os_string()),
+        ],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "list_providers",
+        "include_usage": false,
+        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "executables": {
+            "codex": fake_override(&root.path, "codex", &codex),
+            "claude": fake_override(&root.path, "claude", &claude),
+        },
+    }));
+    match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) if frame["type"] == "finished" => {}
+        other => panic!("expected finished, got {other:?}"),
+    }
+    for (provider, base) in [("codex", &text), ("claude", &native)] {
+        let path = root.path.join(format!("{provider}.observations.jsonl"));
+        let accounts: Vec<Value> = observations(&path)
+            .unwrap()
+            .into_iter()
+            // Invocation entries carry argv and cwd; later entries of the same
+            // probe (such as control_eof) do not.
+            .filter(|entry| entry["kind"] == "account" && entry.get("argv").is_some())
+            .collect();
+        assert!(!accounts.is_empty(), "{provider} had no account probe");
+        let base = base.to_string_lossy();
+        for entry in accounts {
+            let cwd = entry["cwd"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{provider} probe without a cwd: {entry}"));
+            assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
+        }
+    }
 }

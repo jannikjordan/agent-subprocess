@@ -5,7 +5,7 @@
 //! launch. The version is metadata for the provider inventory.
 
 use crate::failure::{Error, Failure, Result};
-use crate::process::{Invocation, Reply, Stop, command, run_child};
+use crate::process::{Exit, Invocation, Reply, Stop, command, run_child};
 use crate::providers::{Launch, Provider};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -215,8 +215,9 @@ impl<'a> Installation<'a> {
                 "help"
             },
         };
-        match run_child(invocation, &mut collect, self.stop, deadline, None).await {
-            Ok((0, _)) => Ok(Some(output)),
+        let exit = run_child(invocation, &mut collect, self.stop, deadline, None).await;
+        match exit.and_then(Exit::complete) {
+            Ok(Exit { code: 0, .. }) => Ok(Some(output)),
             Ok(_) => Ok(None),
             // Oversized or unreadable output rejects the candidate only.
             Err(Error::Fail(failure))
