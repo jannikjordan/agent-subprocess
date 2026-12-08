@@ -41,7 +41,7 @@
 
 use fake_cli::scenario::{self, Observer};
 use fake_cli::schemas;
-use fake_cli::stdio::{self, Stream};
+use fake_cli::stdio::{self, Readiness, Stream};
 use fake_cli::steps::{
     ASSERTION_EXIT, MAX_GENERATED_BYTES, StepResult, common_step, count, stdout, stdout_failure,
     stdout_flushed, write_bytes,
@@ -73,6 +73,8 @@ const READ_CHUNK: usize = 8192;
 /// How long the reader waits for input before it looks at its state again.
 /// It bounds how long shutdown waits for a read that is just starting.
 const READ_POLL_MS: u64 = 10;
+/// Why a scenario cannot read a console stdin.
+const CONSOLE_STDIN: &str = "stdin is a console, where a read waits for Enter; read_stdin needs a pipe, a file or the null device";
 const FLOOD_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_FLOOD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_HOLD_MS: u64 = 600_000;
@@ -185,6 +187,9 @@ struct Reader {
     /// The reader is between deciding to read and having logged what it read.
     busy: bool,
     eof: bool,
+    /// The reader stopped without reading because stdin is a Windows
+    /// console; see `stdio::Readiness::Console`.
+    console: bool,
     done: bool,
     closing: bool,
     failure: Option<String>,
@@ -218,6 +223,7 @@ impl Shared {
                 started: false,
                 busy: false,
                 eof: false,
+                console: false,
                 done: false,
                 closing: false,
                 failure: None,
@@ -272,16 +278,22 @@ impl Shared {
     /// Read stdin in chunks, never more than the allowance, and log each
     /// chunk before the allowance shrinks. A read starts only when stdin has
     /// data or has ended, so it never blocks and shutdown can wait for it.
+    /// On a console no read can be known not to block, so the reader stops
+    /// before the first: an output-only run goes on, and `read_until` fails.
     fn read_loop(&self) -> Result<(), String> {
         let mut input =
             stdio::unbuffered_stdin().map_err(|error| format!("open stdin: {error}"))?;
         let mut buffer = [0u8; READ_CHUNK];
         while let Some(limit) = self.begin_read() {
-            let readable = stdio::stdin_readable(READ_POLL_MS)
+            let readiness = stdio::wait_for_stdin(READ_POLL_MS)
                 .map_err(|error| format!("wait for stdin: {error}"))?;
+            if readiness == Readiness::Console {
+                lock(&self.reader).console = true;
+                return Ok(());
+            }
             let mut taken = 0;
             let mut newlines = 0;
-            if readable {
+            if readiness == Readiness::Ready {
                 match input.read(&mut buffer[..limit]) {
                     Ok(0) => {
                         self.record("eof", Value::Null)?;
@@ -371,6 +383,9 @@ impl Shared {
             };
             if satisfied {
                 return Ok(());
+            }
+            if reader.console {
+                return Err(CONSOLE_STDIN.to_owned());
             }
             if reader.done {
                 return Err(match allowance {

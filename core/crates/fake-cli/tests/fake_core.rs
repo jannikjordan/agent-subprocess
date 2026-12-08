@@ -679,6 +679,44 @@ fn a_stdin_read_error_fails_the_run_instead_of_looking_like_the_end_of_input() {
     assert!(core.stderr().contains(" stdin: "));
 }
 
+/// A console stdin, where a read waits for Enter, neither blocks an
+/// output-only run nor lets a read step wait: the read fails at once.
+/// The test needs a console of its own, so it reruns itself in a child
+/// process that gets a new one without a window.
+#[cfg(windows)]
+#[test]
+fn a_console_stdin_is_never_read() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    const CHILD: &str = "FAKE_CORE_CONSOLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
+            .env(CHILD, "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the console check failed");
+        return;
+    }
+    let console = || {
+        let input = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$")
+            .unwrap();
+        Stdio::from(input)
+    };
+    let output_only = json!({ "steps": [{ "emit": hello() }] });
+    let mut core = Core::run(scratch(&output_only, true), console());
+    assert_eq!(core.stdout().frame(), hello());
+    assert_eq!(core.exit_code(), Some(0));
+    let reads = json!({ "steps": [{ "emit": hello() }, { "read_stdin": {} }] });
+    let mut core = Core::run(scratch(&reads, true), console());
+    assert_eq!(core.exit_code(), Some(99));
+    assert!(core.stderr().contains("stdin is a console"));
+}
+
 #[test]
 fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
     let directory = private_directory();

@@ -97,9 +97,24 @@ pub fn unbuffered_stdin() -> io::Result<File> {
     }
 }
 
+/// Whether a read of stdin can start without blocking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Data is pending, the writer closed the pipe, or stdin is a file or the
+    /// null device, where a read returns at once.
+    Ready,
+    /// Nothing arrived within the wait.
+    Waiting,
+    /// Stdin is a Windows console. A read there waits until someone presses
+    /// Enter, and nothing tells in advance whether it would, so no read may
+    /// start. A POSIX terminal is polled like a pipe and never gives this.
+    Console,
+}
+
 /// Bytes sitting in the stdin pipe that nobody has read. `None` when stdin
-/// is not a pipe (the null device, a file, a terminal): it has no pending
-/// data to report, and scenarios that only produce output need none.
+/// is not a pipe (the null device, a file, a terminal) or cannot be peeked:
+/// there is no pending count to report, and scenarios that only produce
+/// output need none.
 #[cfg(unix)]
 pub fn stdin_pending() -> Option<u64> {
     let mut pending: libc::c_int = 0;
@@ -111,7 +126,7 @@ pub fn stdin_pending() -> Option<u64> {
 /// Wait up to `millis` until a read of stdin cannot block: data is pending or
 /// the writer closed the pipe.
 #[cfg(unix)]
-pub fn stdin_readable(millis: u64) -> io::Result<bool> {
+pub fn wait_for_stdin(millis: u64) -> io::Result<Readiness> {
     let mut poll = libc::pollfd {
         fd: 0,
         events: libc::POLLIN,
@@ -120,12 +135,12 @@ pub fn stdin_readable(millis: u64) -> io::Result<bool> {
     let timeout = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);
     // SAFETY: one valid pollfd for the length given.
     match unsafe { libc::poll(&mut poll, 1, timeout) } {
-        0 => Ok(false),
-        count if count > 0 => Ok(true),
+        0 => Ok(Readiness::Waiting),
+        count if count > 0 => Ok(Readiness::Ready),
         _ => {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
+                Ok(Readiness::Waiting)
             } else {
                 Err(error)
             }
@@ -133,26 +148,47 @@ pub fn stdin_readable(millis: u64) -> io::Result<bool> {
     }
 }
 
-/// What `PeekNamedPipe` says about stdin.
+/// What a read of stdin would meet now.
 #[cfg(windows)]
 enum Peek {
+    /// A pipe holding this many unread bytes.
     Pending(u64),
-    /// The writer closed the pipe (`ERROR_BROKEN_PIPE`).
+    /// A pipe whose writer closed it (`ERROR_BROKEN_PIPE`).
     Ended,
-    /// Not a pipe, so there is nothing to peek at.
-    NotPipe,
+    /// A file, the null device or a handle that is not usable: a read
+    /// returns at once, with data, end of file or an error.
+    Immediate,
+    /// A console, where a read waits for Enter.
+    Console,
 }
 
+/// Classify stdin by its file type before peeking, so a console is never
+/// mistaken for something a read cannot block on, and a pipe that fails to
+/// peek for another reason than a closed writer is an error.
 #[cfg(windows)]
-fn peek_stdin() -> Peek {
+fn peek_stdin() -> io::Result<Peek> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::GetConsoleMode;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let handle = io::stdin().as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: both calls only query the handle; a handle of another kind or
+    // a closed one makes them fail, and the out pointer is valid.
+    match unsafe { GetFileType(handle) } {
+        FILE_TYPE_PIPE => {}
+        // The null device is a character device too, but has no console mode.
+        FILE_TYPE_CHAR if unsafe { GetConsoleMode(handle, &mut mode) } != 0 => {
+            return Ok(Peek::Console);
+        }
+        _ => return Ok(Peek::Immediate),
+    }
     let mut pending = 0u32;
     // SAFETY: the handle is stdin's and the one out pointer is valid.
     let peeked = unsafe {
         PeekNamedPipe(
-            io::stdin().as_raw_handle(),
+            handle,
             std::ptr::null_mut(),
             0,
             std::ptr::null_mut(),
@@ -161,33 +197,35 @@ fn peek_stdin() -> Peek {
         )
     };
     if peeked != 0 {
-        Peek::Pending(u64::from(pending))
-    } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-        Peek::Ended
+        return Ok(Peek::Pending(u64::from(pending)));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+        Ok(Peek::Ended)
     } else {
-        Peek::NotPipe
+        Err(error)
     }
 }
 
 #[cfg(windows)]
 pub fn stdin_pending() -> Option<u64> {
     match peek_stdin() {
-        Peek::Pending(pending) => Some(pending),
-        Peek::Ended => Some(0),
-        Peek::NotPipe => None,
+        Ok(Peek::Pending(pending)) => Some(pending),
+        Ok(Peek::Ended) => Some(0),
+        Ok(Peek::Immediate | Peek::Console) | Err(_) => None,
     }
 }
 
-/// Windows has no `poll` for pipes, so this checks every millisecond. Stdin
-/// that is not a pipe (a file, the null device) never blocks a read.
+/// Windows has no `poll` for pipes, so this checks every millisecond.
 #[cfg(windows)]
-pub fn stdin_readable(millis: u64) -> io::Result<bool> {
+pub fn wait_for_stdin(millis: u64) -> io::Result<Readiness> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(millis);
     loop {
-        match peek_stdin() {
-            Peek::Ended | Peek::NotPipe | Peek::Pending(1..) => return Ok(true),
-            Peek::Pending(0) if Instant::now() >= deadline => return Ok(false),
+        match peek_stdin()? {
+            Peek::Console => return Ok(Readiness::Console),
+            Peek::Ended | Peek::Immediate | Peek::Pending(1..) => return Ok(Readiness::Ready),
+            Peek::Pending(0) if Instant::now() >= deadline => return Ok(Readiness::Waiting),
             Peek::Pending(0) => std::thread::sleep(Duration::from_millis(1)),
         }
     }

@@ -410,8 +410,10 @@ The reader thread starts at the first step that writes stdout or reads stdin
 without them never reads). It reads without a buffer, so bytes beyond an
 allowed prefix stay in the pipe, and it reads only when stdin has data or has
 ended, so shutdown never waits on an open pipe: the fake stops the reader
-after the read in progress is logged. Every inbound chunk is a `read` record
-with its bytes in `hex`.
+after the read in progress is logged. A Windows console gives no such
+signal (a read there waits for Enter), so the reader never reads one: an
+output-only run goes on, and a `read_stdin` step fails at once. Every
+inbound chunk is a `read` record with its bytes in `hex`.
 
 No fake can catch every early write. Three records make one visible (a fourth, `write_failed`, is below):
 
