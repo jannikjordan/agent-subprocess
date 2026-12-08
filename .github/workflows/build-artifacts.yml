@@ -143,6 +143,16 @@ jobs:
       - name: Remove the preinstalled Rust toolchain
         run: |
           rm -rf "$HOME/.cargo" "$HOME/.rustup"
+          # Images can also carry Rust elsewhere, e.g. Homebrew's rustup on macOS.
+          for tool in cargo rustc rustup; do
+            for attempt in 1 2 3 4 5; do
+              hash -r
+              found=$(command -v "$tool") || break
+              echo "Removing $found"
+              rm -f "$found" 2>/dev/null || sudo rm -f "$found"
+            done
+          done
+          hash -r
           if command -v cargo || command -v rustc; then
             echo "Rust is still on PATH." >&2
             exit 1
