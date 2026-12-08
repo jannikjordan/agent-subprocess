@@ -24,6 +24,7 @@ use common::{
     Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
+use fake_cli::executable;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -222,18 +223,17 @@ impl Case<'_> {
                 // back to /bin/sh would run it and leave the marker.
                 let marker = self.root.path.join(SHELL_RAN);
                 let script = format!("echo ran > '{}'\n", marker.display());
-                fs::write(&binary, script).unwrap();
-                make_executable(&binary);
+                executable::write(&binary, script.as_bytes()).unwrap();
             } else if let Some(error) = entry.get("launch_error") {
                 // The kernel reports the interpreter's error for the launch.
                 let interpreter = directory.join("interpreter");
                 if error == "permission_denied" {
                     fs::write(&interpreter, "not executable\n").unwrap();
                 }
-                fs::write(&binary, format!("#!{}\n", interpreter.display())).unwrap();
-                make_executable(&binary);
+                let shebang = format!("#!{}\n", interpreter.display());
+                executable::write(&binary, shebang.as_bytes()).unwrap();
             } else {
-                fs::copy(fake_cli(), &binary).unwrap();
+                executable::copy(fake_cli(), &binary).unwrap();
                 let sidecar = directory.join(format!("{name}.scenario.json"));
                 write_scenario(&sidecar, &entry["scenario"], "observations.jsonl");
             }
@@ -681,15 +681,6 @@ fn check_source(
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
-
-#[cfg(unix)]
 fn symlink(target: &Path, path: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(target, path).map_err(|error| error.to_string())
 }
@@ -721,8 +712,7 @@ fn discover(case: &Value) -> Outcome {
     for name in request["files"].as_array().into_iter().flatten() {
         let path = below(root, name.as_str().unwrap());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"fixture").unwrap();
-        make_executable(&path);
+        executable::write(&path, b"fixture").unwrap();
     }
     for link in request["symlinks"].as_array().into_iter().flatten() {
         let path = below(root, link["path"].as_str().unwrap());

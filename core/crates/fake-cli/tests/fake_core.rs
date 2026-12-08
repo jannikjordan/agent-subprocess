@@ -683,7 +683,7 @@ fn a_stdin_read_error_fails_the_run_instead_of_looking_like_the_end_of_input() {
 fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
     let directory = private_directory();
     let binary = directory.join(Path::new(FAKE).file_name().unwrap());
-    fs::copy(FAKE, &binary).unwrap();
+    fake_cli::executable::copy(Path::new(FAKE), &binary).unwrap();
     let mut sidecar = binary.file_name().unwrap().to_os_string();
     sidecar.push(".scenario.json");
     fs::write(
