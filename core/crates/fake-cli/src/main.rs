@@ -406,12 +406,33 @@ fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(run.get("expect_argv"), args)?;
+    if let Some(option) = run.get("record_file_arg").and_then(Value::as_str) {
+        record_file_arg(context, option, args)?;
+    }
     let steps = run
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     run_steps(context, &steps)
+}
+
+/// Record the path that follows `option` and the text of that file at launch,
+/// so a runner can compare the content and check the file is gone after the
+/// run. Null values mean the option, or a readable UTF-8 file, was absent.
+fn record_file_arg(context: &Context, option: &str, args: &[String]) -> Result<(), String> {
+    let path = args
+        .iter()
+        .position(|arg| arg == option)
+        .and_then(|index| args.get(index + 1));
+    let content = path.and_then(|path| {
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_STDIN_BYTES).read_to_end(&mut data))
+            .ok()
+            .and_then(|_| String::from_utf8(data).ok())
+    });
+    context.record(json!({ "file_arg": { "option": option, "path": path, "content": content } }))
 }
 
 /// Run a grandchild started by a `spawn` step: `--fake-cli-grandchild <base> <steps>`.

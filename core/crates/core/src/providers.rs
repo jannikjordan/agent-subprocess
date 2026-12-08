@@ -992,6 +992,21 @@ mod tests {
     }
 
     #[test]
+    fn codex_never_combines_the_sandbox_with_workspace_permission_keys() {
+        // S0 X4: with both, a resumed session read outside the workspace.
+        for permissions in [Permission::PromptOnly, Permission::WorkspaceRead] {
+            let launch = codex_run_launch(permissions, None, None, "/work");
+            let all = [&launch.globals, &launch.scope, &launch.args];
+            let args: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
+            let sandbox = args.iter().any(|arg| matches!(*arg, "--sandbox" | "-s"));
+            let workspace_keys = args.iter().any(|arg| {
+                arg.contains("default_permissions") || arg.contains("permissions.provider-proxy")
+            });
+            assert_ne!(sandbox, workspace_keys, "{permissions:?}: {args:?}");
+        }
+    }
+
+    #[test]
     fn child_environment_is_allowlisted() {
         let source = [
             ("HOME", "/home/user"),

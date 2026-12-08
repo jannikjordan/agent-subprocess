@@ -54,6 +54,17 @@
 
 ### Added
 
+- Protocol 1 gains opt-in feature gating: the core lists the request
+  features it implements in `hello.features` (empty for now), the Python
+  SDK fails a request that opts into a feature the core does not list with
+  `core_error` before it writes the request, and rejects unsolicited opt-in
+  values (`report` events, `structured_output`, the `output_invalid` and
+  `session_not_found` codes) as `core_error`. Conformance cases can declare
+  `requires`; the Python runner skips and names the cases whose features it
+  does not support yet. `sdks/python/tests/make_api_snapshot.py`
+  regenerates the public API snapshot, and its test names added, removed and
+  changed members separately.
+
 - Specify version 1 of the core wire protocol in `docs/protocol.md`, with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
   the `core_error` code.

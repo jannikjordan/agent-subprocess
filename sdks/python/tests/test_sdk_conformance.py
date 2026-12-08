@@ -21,6 +21,7 @@ core's launch that the core is gone.
 """
 
 import asyncio
+import dataclasses
 import json
 import multiprocessing
 import os
@@ -86,7 +87,10 @@ SUPPORTED = {
     "transport": keys(
         *CASE,
         operation=one_of("run", "list_providers"),
-        request=keys("provider", "deadline_seconds", "include_usage", prompt=keys("text", repeat=keys("text", "count"))),
+        request=keys(
+            "provider", "deadline_seconds", "include_usage", "opt_in",
+            prompt=keys("text", repeat=keys("text", "count")),
+        ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
         control=keys(
@@ -410,6 +414,17 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"))
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class OptInRunOperation(_core.RunOperation):
+    """A run that opts into the case's features, synthetic ones included."""
+
+    features: frozenset[str] = frozenset()
+
+    @property
+    def opt_ins(self) -> frozenset[str]:
+        return self.features
+
+
 class TransportConformanceTest(_CoreCase):
     """Every transport case through `_core.CoreTransport` and fake-core."""
 
@@ -503,6 +518,8 @@ class TransportConformanceTest(_CoreCase):
             Prompt.text(text),
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
         )
+        if "opt_in" in request:
+            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
         return _core.RunOperation(run_id, run, overrides[provider])
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:

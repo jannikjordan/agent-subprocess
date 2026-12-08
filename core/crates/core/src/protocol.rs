@@ -13,6 +13,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::mpsc;
 
 pub const PROTOCOL: u32 = 1;
+/// The opt-in request features this core implements on the wire, sent in
+/// `hello`. An SDK sends an opt-in field only when its feature is listed.
+pub const FEATURES: &[&str] = &[];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
 /// Largest core frame, newline included.
@@ -460,6 +463,7 @@ fn hello() -> Value {
         "type": "hello",
         "protocol": PROTOCOL,
         "core_version": env!("CARGO_PKG_VERSION"),
+        "features": FEATURES,
     })
 }
 

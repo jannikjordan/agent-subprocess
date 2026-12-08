@@ -33,6 +33,14 @@
         ]
       }
     },
+    "requires": {
+      "description": "Opt-in features the case needs (docs/protocol.md, Versioning). The Rust harness runs every case; an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/feature"
+      }
+    },
     "operation": {
       "enum": [
         "run",
@@ -144,6 +152,101 @@
           },
           "expect": {
             "$ref": "#/$defs/discover_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "output_schema"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "output_schema"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "session"
+                ]
+              },
+              {
+                "required": [
+                  "resume_session_id"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "session"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "reports"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "reports"
+            }
           }
         }
       }
@@ -347,6 +450,58 @@
         "deadline_seconds": {
           "description": "Defaults to 10. Invalid values test request validation.",
           "type": "number"
+        },
+        "output_schema": {
+          "description": "Opt-in output_schema: a JSON Schema for the final object.",
+          "type": "object"
+        },
+        "session": {
+          "description": "Opt-in session.",
+          "enum": [
+            "ephemeral",
+            "persistent"
+          ]
+        },
+        "resume_session_id": {
+          "description": "Opt-in session: the provider session to resume.",
+          "type": "string"
+        },
+        "reports": {
+          "description": "Opt-in reports: the report types the run may send.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reports"
+          ],
+          "properties": {
+            "reports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "fields"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "enum": [
+                        "string",
+                        "number",
+                        "integer",
+                        "boolean"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -363,7 +518,8 @@
             "activity",
             "answer_delta",
             "answer_snapshot",
-            "finished"
+            "finished",
+            "report"
           ]
         },
         "text": {
@@ -371,6 +527,23 @@
         },
         "activity": {
           "type": "string"
+        },
+        "report": {
+          "description": "A report event's report: its name and typed fields.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "fields"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object"
+            }
+          }
         }
       }
     },
@@ -458,6 +631,21 @@
         "control_eof": {
           "description": "The account or usage probe saw stdin close after its last answer.",
           "type": "boolean"
+        },
+        "recorded_file": {
+          "description": "What the run invocation recorded for its scenario's record_file_arg.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "json": {
+              "description": "The file's content, parsed as JSON, equals this value."
+            },
+            "absent_after": {
+              "description": "The recorded path no longer exists when the run has finished.",
+              "const": true
+            }
+          }
         }
       }
     },
@@ -533,6 +721,13 @@
             },
             "usage": {
               "$ref": "common.schema.json#/$defs/usage"
+            },
+            "structured_output": {
+              "description": "Opt-in output_schema: the provider-validated object, or null.",
+              "type": [
+                "object",
+                "null"
+              ]
             }
           }
         },
@@ -749,6 +944,13 @@
           "$ref": "#/$defs/strings"
         }
       }
+    },
+    "feature": {
+      "enum": [
+        "output_schema",
+        "session",
+        "reports"
+      ]
     }
   }
 }

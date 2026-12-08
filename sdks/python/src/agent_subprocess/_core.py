@@ -144,8 +144,16 @@ class RunOperation:
         request = replace(self.request, deadline_seconds=seconds)
         return encode_run(self.run_id, request, _host_relative(self.executable))
 
+    @property
+    def opt_ins(self) -> frozenset[str]:
+        """The protocol features the request opts into; `hello` must list them.
+
+        No public request field opts into a feature yet.
+        """
+        return frozenset()
+
     def inbound(self) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider)
+        return InboundFrames(self.run_id, self.request.provider, self.opt_ins)
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")

@@ -70,6 +70,17 @@ rows guard against SDK defects and protect the provider processes.
   code or activity name is therefore a minor contract change: it is listed
   in the changelog, and an SDK only ever meets the values of its pinned core.
 - `hello.core_version` is the core's release version.
+- New request features are opt-in. The core lists the request features it
+  implements on the wire in `hello.features` (`output_schema`, `session`,
+  `reports`; none yet). The SDK sends an opt-in request field only when the
+  core listed its feature, and the core sends an opt-in value only for a
+  request that carried its field: the `report` event kind and its `report`
+  member (`reports`), `structured_output` and the `output_invalid` code
+  (`output_schema`), and the `session_not_found` code (`session`). An SDK
+  treats an unsolicited opt-in value as a frame error. Two additions are
+  always on: `hello.features` and the inventory entry's `features`.
+  Requests without opt-in fields see the same statuses, codes, events,
+  result fields and provider arguments as before.
 
 ## Handshake
 
@@ -80,8 +91,9 @@ it:
 - The deadline passes before `hello` arrives: `timed_out` with `timeout`.
 - The caller cancels before `hello` arrives: `cancelled` with `cancelled`.
 - Otherwise `core_error`: the first frame is malformed, oversized or not
-  `hello`, `protocol` is not the major version the SDK implements, or the
-  core exits or closes stdout without writing `hello`.
+  `hello`, `protocol` is not the major version the SDK implements,
+  `features` does not list a feature the request opts into (a missing list
+  is empty), or the core exits or closes stdout without writing `hello`.
 
 No provider process starts before the operation message, so in each of
 these cases the SDK kills the core on every platform and has made no write
@@ -101,7 +113,7 @@ operation as `failed` with `core_error`.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version` |
+| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
 | SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
@@ -131,7 +143,7 @@ supported on this host. Each failure is a `finished` result, never a
 protocol error.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0"}
+{"type":"hello","protocol":1,"core_version":"0.4.0","features":[]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -352,6 +364,17 @@ provider entry. Cases use synthetic data only.
 `macos_only`, `linux_only` and `non_macos`. A runner skips a case whose tags
 exclude its host and reports the skip.
 
+`requires` lists the opt-in features a case needs (see
+[versioning](#versioning)); the schema requires it for every opt-in
+request field (`output_schema`, `session` and `resume_session_id`,
+`reports`), and the runners pass those fields to the core as given. Such a
+case can expect `result.structured_output` and `report` events with their
+`report`. The Rust harness runs every case and checks, on every case, that
+the core sends no opt-in value the request did not opt into. An SDK runner
+keeps one set of the features it supports, skips exactly the cases whose
+`requires` is not a subset, names them, and asserts that its skips equal
+that rule's set.
+
 ### Fake CLI
 
 `core/crates/fake-cli` is a scripted stand-in for both CLIs. A runner writes
@@ -377,7 +400,11 @@ stdio, hold a file lock, write its PID to a file, start a new session, end its m
 another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
-`expect_argv` checks the received arguments. The fake
+`expect_argv` checks the received arguments. `run.record_file_arg` names
+an option whose next argument is a file; the fake records that path and
+the file's text at launch, and a case's `observed.<provider>.recorded_file`
+compares the text as JSON (`json`) and checks that the path is gone once
+the run has finished (`absent_after`). The fake
 appends what it observed (arguments, working directory, parent PID and
 parent executable, stdin, probe progress and failed assertions) to its
 observations file. `ppid` and `parent_exe` come from the operating system on
@@ -565,7 +592,10 @@ checked. A runner puts the SDK's own run ID where a scenario says
 on_demand`, `hello` and `read_stdin` for one byte, which waits until the SDK
 wrote its request, so a frame the core sends is usually a reply to it.
 `handshake/reply_right_after_hello` omits the barrier on purpose, and
-the handshake failure cases never reach it.
+the handshake failure cases never reach it. A `transport` run request can
+list `opt_in` features, which the runner passes through a test hook of the
+SDK's transport layer, so the `hello.features` gate is tested with a
+synthetic feature before any public field opts in.
 
 `scope` says what a runner needs. A `transport` case needs only the SDK's
 core process layer and is judged by the settled `result` and what fake-core

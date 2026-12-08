@@ -14,6 +14,9 @@
 //! rule's set (`needs_debug_core`), whichever way the core was chosen. The
 //! run logs that set and can record it or compare it with a recorded one
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
+//!
+//! The harness runs every case whatever features it `requires`, and checks
+//! that the core sends an opt-in value only for a request that opted in.
 
 mod common;
 
@@ -46,6 +49,21 @@ const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
+/// Request fields that opt into a feature, which the harness sends as given.
+const OPT_IN_FIELDS: [(&str, &str); 4] = [
+    ("output_schema", "output_schema"),
+    ("session", "session"),
+    ("resume_session_id", "session"),
+    ("reports", "reports"),
+];
+/// Values a core sends only for a request that opted into their feature
+/// (docs/protocol.md, Versioning): event kinds, result fields, error codes.
+const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
+const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+    ("output_invalid", "output_schema"),
+    ("session_not_found", "session"),
+];
 
 type Outcome = Result<(), String>;
 
@@ -161,12 +179,81 @@ struct Event {
     kind: String,
     text: Value,
     activity: Value,
+    report: Value,
 }
 
 impl Event {
-    fn view(&self, sequence: usize) -> Value {
-        json!({ "sequence": sequence, "kind": self.kind, "text": self.text, "activity": self.activity })
+    fn new(kind: &str, text: Value, activity: Value) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            text,
+            activity,
+            report: Value::Null,
+        }
     }
+
+    fn view(&self, sequence: usize) -> Value {
+        json!({
+            "sequence": sequence, "kind": self.kind, "text": self.text,
+            "activity": self.activity, "report": self.report,
+        })
+    }
+}
+
+/// The features a case's request opts into.
+fn opt_ins(request: &Value) -> Vec<&'static str> {
+    OPT_IN_FIELDS
+        .iter()
+        .filter(|(field, _)| request.get(*field).is_some())
+        .map(|(_, feature)| *feature)
+        .collect()
+}
+
+/// Fail when `frame` carries an opt-in value whose feature is not in
+/// `opted`. `hello.features` and inventory `features` are always-on.
+fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
+    let find = |table: &[(&str, &'static str)], key: Option<&str>| {
+        table
+            .iter()
+            .find(|(name, _)| Some(*name) == key)
+            .map(|(_, feature)| *feature)
+    };
+    let result = &frame["result"];
+    let mut errors: Vec<&Value> = vec![&result["error"]];
+    errors.extend(
+        frame["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| &entry["error"]),
+    );
+    let mut used: Vec<(String, &str)> = Vec::new();
+    if frame["type"] == "event" {
+        used.extend(
+            find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
+                .map(|f| ("kind report".to_owned(), f)),
+        );
+        if frame.get("report").is_some() {
+            used.push(("an event report".to_owned(), "reports"));
+        }
+    }
+    for (field, feature) in OPT_IN_RESULT_FIELDS {
+        if result.get(field).is_some() {
+            used.push((format!("result.{field}"), feature));
+        }
+    }
+    for code in errors.iter().filter_map(|error| error["code"].as_str()) {
+        used.extend(
+            find(&OPT_IN_ERROR_CODES, Some(code)).map(|f| (format!("error code {code}"), f)),
+        );
+    }
+    for (value, feature) in used {
+        ensure!(
+            opted.contains(&feature),
+            "the core sent {value} without the {feature} opt-in"
+        );
+    }
+    Ok(())
 }
 
 struct Case<'a> {
@@ -360,6 +447,12 @@ impl Case<'_> {
             "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
             "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
         });
+        for (field, _) in OPT_IN_FIELDS {
+            if let Some(value) = request.get(field) {
+                frame[field] = value.clone();
+            }
+        }
+        let opted = opt_ins(request);
         let mut executables = self.executables();
         if let Some(executable) = executables.remove(provider) {
             frame["executable"] = executable;
@@ -382,6 +475,7 @@ impl Case<'_> {
                 Some(other) => return Err(format!("core stdout ended early: {other:?}")),
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
+            check_solicited(&frame, &opted)?;
             match frame["type"].as_str() {
                 Some("event") => {
                     core_sequence += 1;
@@ -397,11 +491,13 @@ impl Case<'_> {
                         sdk_overflow = true;
                         continue;
                     }
-                    events.push(Event {
-                        kind: frame["kind"].as_str().unwrap().to_owned(),
-                        text: frame["text"].clone(),
-                        activity: frame["activity"].clone(),
-                    });
+                    let mut event = Event::new(
+                        frame["kind"].as_str().unwrap(),
+                        frame["text"].clone(),
+                        frame["activity"].clone(),
+                    );
+                    event.report = frame["report"].clone();
+                    events.push(event);
                     if Some(events.len() as u64) == cancel_after {
                         core.send(&json!({ "type": "cancel" }));
                     }
@@ -410,17 +506,10 @@ impl Case<'_> {
                     // Released locks are checked once, when the result arrives.
                     self.released()?;
                     if sdk_overflow || frame["truncated"] == true {
-                        events.push(Event {
-                            kind: "activity".to_owned(),
-                            text: Value::Null,
-                            activity: json!("stream_truncated"),
-                        });
+                        let truncated = json!("stream_truncated");
+                        events.push(Event::new("activity", Value::Null, truncated));
                     }
-                    events.push(Event {
-                        kind: "finished".to_owned(),
-                        text: Value::Null,
-                        activity: Value::Null,
-                    });
+                    events.push(Event::new("finished", Value::Null, Value::Null));
                     break frame;
                 }
                 other => return Err(format!("unexpected frame type {other:?}")),
@@ -503,7 +592,13 @@ impl Case<'_> {
         if let Some(error) = expected.get("error") {
             check_error(&result["error"], error, "result")?;
         }
-        for key in ["text", "native_session_id", "actual_model", "usage"] {
+        for key in [
+            "text",
+            "native_session_id",
+            "actual_model",
+            "usage",
+            "structured_output",
+        ] {
             if let Some(value) = expected.get(key) {
                 ensure_eq(&result[key], value, key)?;
             }
@@ -569,6 +664,7 @@ impl Case<'_> {
             Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
             other => return Err(format!("expected finished, got {other:?}")),
         };
+        check_solicited(&finished, &[])?;
         self.finish_core(&mut core)?;
         self.observed(&self.root.path)?;
         let fake = fake_cli().to_string_lossy().into_owned();
@@ -688,6 +784,41 @@ fn check_source(
             let seen = entries.iter().any(|entry| entry[flag] == true);
             ensure_eq(&json!(seen), expected, &format!("{name} {flag}"))?;
         }
+    }
+    if let Some(expected) = spec.get("recorded_file") {
+        check_recorded_file(name, entries, expected)?;
+    }
+    Ok(())
+}
+
+/// The run's `file_arg` record against `recorded_file`, checked after the
+/// run finished: the content as JSON, and that the path is gone.
+fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outcome {
+    let records: Vec<&Value> = entries
+        .iter()
+        .filter_map(|entry| entry.get("file_arg"))
+        .collect();
+    ensure!(
+        records.len() == 1,
+        "{name}: expected one file_arg record, got {}",
+        records.len()
+    );
+    let path = records[0]["path"]
+        .as_str()
+        .ok_or(format!("{name}: the file option was absent"))?;
+    if let Some(json) = expected.get("json") {
+        let content = records[0]["content"]
+            .as_str()
+            .ok_or(format!("{name}: the file was unreadable"))?;
+        let parsed: Value =
+            serde_json::from_str(content).map_err(|error| format!("{name}: {error}"))?;
+        ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
+    }
+    if expected["absent_after"] == true {
+        ensure!(
+            !Path::new(path).exists(),
+            "{name}: {path} still exists after the run"
+        );
     }
     Ok(())
 }
@@ -1243,4 +1374,96 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
             assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
         }
     }
+}
+
+#[test]
+fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
+    let result = |extra: Value| {
+        let mut result = json!({ "status": "succeeded", "text": "Ready.", "error": null });
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "type": "finished", "result": result })
+    };
+    let failed = |code: &str| result(json!({ "error": { "code": code, "message": "x" } }));
+    let report =
+        json!({ "type": "event", "kind": "report", "report": { "name": "n", "fields": {} } });
+    let entry = json!({ "error": { "code": "session_not_found", "message": "x" } });
+    let inventory = json!({ "type": "finished", "providers": [{ "error": null }, entry] });
+    for (frame, feature) in [
+        (report, "reports"),
+        (
+            json!({ "type": "event", "kind": "started", "report": {} }),
+            "reports",
+        ),
+        (result(json!({ "structured_output": {} })), "output_schema"),
+        (failed("output_invalid"), "output_schema"),
+        (failed("session_not_found"), "session"),
+        (inventory, "session"),
+    ] {
+        assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");
+        assert!(
+            check_solicited(&frame, &[feature]).is_ok(),
+            "refused {frame}"
+        );
+    }
+    let hello = json!({ "type": "hello", "features": ["output_schema"] });
+    assert!(
+        check_solicited(&hello, &[]).is_ok(),
+        "hello.features is always-on"
+    );
+    let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
+    assert_eq!(opt_ins(&request), ["session", "reports"]);
+}
+
+#[test]
+fn opt_in_expectations_fail_when_wrong() {
+    let case = json!({
+        "expect": {
+            "result": { "status": "succeeded", "structured_output": { "answer": 1 } },
+            "events": { "head": [{ "kind": "report", "report": { "name": "a", "fields": {} } }] },
+        }
+    });
+    let case = Case {
+        case: &case,
+        root: TempDir::new("self-test"),
+    };
+    let succeeded = |output: Value| json!({ "status": "succeeded", "structured_output": output });
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 1 })))
+            .is_ok()
+    );
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 2 })))
+            .is_err()
+    );
+    assert!(case.check_result(&succeeded(Value::Null)).is_err());
+    let mut event = Event::new("report", Value::Null, Value::Null);
+    event.report = json!({ "name": "a", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_ok());
+    event.report = json!({ "name": "b", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_err());
+    let file = case.root.path.join("schema.json");
+    fs::write(&file, "{}").unwrap();
+    let record = json!({ "file_arg": { "path": file.to_string_lossy(), "content": "{\"a\":1}" } });
+    let gone = json!({ "absent_after": true });
+    let records = [record];
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 1 } })).is_ok());
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 2 } })).is_err());
+    assert!(
+        check_recorded_file("run", &records, &gone).is_err(),
+        "a kept file passed"
+    );
+    fs::remove_file(&file).unwrap();
+    assert!(check_recorded_file("run", &records, &gone).is_ok());
+    assert!(
+        check_recorded_file("run", &[], &gone).is_err(),
+        "a missing record passed"
+    );
+    let absent = json!({ "file_arg": { "path": null, "content": null } });
+    assert!(
+        check_recorded_file("run", &[absent], &gone).is_err(),
+        "an absent option passed"
+    );
 }

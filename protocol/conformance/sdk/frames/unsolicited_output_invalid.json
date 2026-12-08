@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "The output_invalid code on a request that did not opt into output_schema is a frame error: core_error.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": []}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "failed", "text": null, "error": {"code": "output_invalid", "message": "Synthetic."}}}},
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin_closed": true}}
+}

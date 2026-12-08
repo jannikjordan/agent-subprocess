@@ -111,6 +111,32 @@ fn run_steps_emit_records_and_record_stdin() {
 }
 
 #[test]
+fn record_file_arg_records_the_named_file_at_launch() {
+    let scenario = Scenario::new(json!({ "run": { "record_file_arg": "--output-schema" } }));
+    let file = scenario.directory.join("schema.json");
+    fs::write(&file, "{\"type\":\"object\"}").unwrap();
+    let path = file.to_str().unwrap();
+    scenario.invoke(&["exec", "--output-schema", path, "-"], "");
+    scenario.invoke(&["exec", "-"], "");
+    fs::remove_file(&file).unwrap();
+    scenario.invoke(&["exec", "--output-schema", path, "-"], "");
+    let recorded: Vec<Value> = scenario
+        .observations()
+        .into_iter()
+        .filter_map(|entry| entry.get("file_arg").cloned())
+        .collect();
+    let option = "--output-schema";
+    assert_eq!(
+        recorded,
+        [
+            json!({ "option": option, "path": path, "content": "{\"type\":\"object\"}" }),
+            json!({ "option": option, "path": null, "content": null }),
+            json!({ "option": option, "path": path, "content": null }),
+        ]
+    );
+}
+
+#[test]
 fn failed_argv_assertion_is_recorded() {
     let scenario = Scenario::new(json!({ "run": { "expect_argv": { "contains": ["--json"] } } }));
     let output = scenario.invoke(&["exec"], "");

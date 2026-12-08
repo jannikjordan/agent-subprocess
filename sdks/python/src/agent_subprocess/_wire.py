@@ -57,6 +57,12 @@ _ERROR_CODES = frozenset(
     }
 )  # fmt: skip
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
+# Values a core sends only for a request that opted into their feature
+# (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
+_OPT_IN_EVENT_KINDS = {"report": "reports"}
+_OPT_IN_ERROR_CODES = {"output_invalid": "output_schema", "session_not_found": "session"}
+_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema"}
+_FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
 _STATUS_OF_CODE = {"timeout": "timed_out", "cancelled": "cancelled"}
@@ -375,8 +381,9 @@ def _check_text(value: Any) -> None:
 
 
 Check = Callable[[object], bool]
-# What a known member holds: an object with known members, or an array of such.
-Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"]]
+# What a known member holds: an object with known members, or an array of
+# such objects, or of scalars (None).
+Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,14 +464,16 @@ def _members(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[dict, in
             return members, pos
 
 
-def _items(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[list, int]:
+def _items(text: str, pos: int, fields: Mapping[str, Field] | None) -> tuple[list, int]:
     items: list[Any] = []
     _, pos = _expect(text, pos, "[")
     if _at(text, pos, "]"):
         return items, _expect(text, pos, "]")[1]
     while True:
         pos = _skip_space(text, pos)
-        if text.startswith("{", pos):
+        if fields is None:  # an array of scalars; a container stays opaque
+            item, pos = _value(text, pos, _SCALAR)
+        elif text.startswith("{", pos):
             item, pos = _members(text, pos, fields)
         else:  # not an object: the checks reject it, so only its syntax matters
             item, pos = _OPAQUE, _skip_value(text, pos)
@@ -571,6 +580,11 @@ def _whole(minimum: int) -> Check:
     return check
 
 
+def _is_feature_list(value: object) -> bool:
+    matches = _matches(_FEATURE)
+    return isinstance(value, list) and all(map(matches, value)) and len(set(value)) == len(value)
+
+
 def _is_percent(value: object) -> bool:
     return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
 
@@ -587,9 +601,10 @@ class _EveryMember(dict):
 
 
 _FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
+_SCALAR = Field(lambda value: True)  # an array item, checked by its array
 
 _ERROR = {
-    "code": Field(_one_of(*_ERROR_CODES)),
+    "code": Field(_one_of(*_ERROR_CODES, *_OPT_IN_ERROR_CODES)),
     "message": Field(_is_nonempty_str),
 }
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
@@ -604,6 +619,8 @@ _RESULT = {
     "usage": Field(
         _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
     ),
+    # Known so an unsolicited one is refused; its feature decodes it.
+    "structured_output": Field(lambda value: True, required=False),
 }
 _WINDOW = {
     "kind": Field(_one_of(*_LIMIT_KINDS)),
@@ -625,12 +642,13 @@ _PROVIDER_INFO = {
 _HELLO = {
     "protocol": Field(_is_protocol_token),
     "core_version": Field(_matches(_CORE_VERSION)),
+    "features": Field(_is_feature_list, required=False, inner=(None,)),
 }
 _EVENT = {
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "sequence": Field(_whole(1)),
-    "kind": Field(_one_of(*_EVENT_KINDS)),
+    "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
     "text": Field(_is_optional_str, required=False),
     "activity": Field(_is_optional_str, required=False),
 }
@@ -671,7 +689,7 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
             raise _bad_frame(f"The core sent an invalid {label} ({name}).")
         if isinstance(field.inner, Mapping) and isinstance(value, dict):
             _validate(value, name, field.inner)
-        elif isinstance(field.inner, tuple) and isinstance(value, list):
+        elif isinstance(field.inner, tuple) and field.inner[0] and isinstance(value, list):
             for item in value:
                 _validate(item, name, field.inner[0])
 
@@ -701,6 +719,7 @@ class Hello:
 
     protocol: int
     core_version: str
+    features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -792,14 +811,25 @@ def _inventory(entries: list[dict[str, Any]]) -> tuple[ProviderInfo, ...]:
 class InboundFrames:
     """Checks the frames of one operation, in order, and converts them.
 
-    Pass the run's ID and provider for a run, nothing for an inventory.
-    `accept` takes each line from `LineReader` and returns `Hello`, then a
-    `RunEvent` per event (still numbered by the wire), then `Finished`. After
-    `Finished` it rejects every frame; the caller ignores them.
+    Pass the run's ID and provider for a run, nothing for an inventory, and
+    the features the request opts into. `accept` takes each line from
+    `LineReader` and returns `Hello`, then a `RunEvent` per event (still
+    numbered by the wire), then `Finished`. After `Finished` it rejects every
+    frame; the caller ignores them.
+
+    `hello` must list every opted-in feature, so a request never reaches a
+    core that would skip its opt-in fields, and the core may send an opt-in
+    value only for a feature the request opted into.
     """
 
-    def __init__(self, run_id: str | None = None, provider: Provider | None = None):
+    def __init__(
+        self,
+        run_id: str | None = None,
+        provider: Provider | None = None,
+        opt_ins: frozenset[str] = frozenset(),
+    ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
+        self._opt_ins = opt_ins
         self._operation = "inventory" if self._run is None else "run"
         self._greeted = False
         self._finished = False
@@ -818,8 +848,20 @@ class InboundFrames:
     def _hello(self, frame: dict[str, Any]) -> Hello:
         if frame["protocol"] != PROTOCOL_VERSION:
             raise _bad_frame("The core speaks an unsupported protocol version.")
+        features = tuple(frame.get("features", ()))
+        if not self._opt_ins <= set(features):
+            raise _bad_frame("The core does not support a feature the request uses.")
         self._greeted = True
-        return Hello(frame["protocol"], frame["core_version"])
+        return Hello(frame["protocol"], frame["core_version"], features)
+
+    def _solicited(self, feature: str | None) -> None:
+        """Reject an opt-in value whose feature the request did not opt into."""
+        if feature is not None and feature not in self._opt_ins:
+            raise _bad_frame("The core sent a value the request did not opt into.")
+
+    def _solicited_error(self, error: dict[str, str] | None) -> None:
+        if error is not None:
+            self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
 
     def _event(self, frame: dict[str, Any]) -> RunEvent:
         if self._run is None:
@@ -827,6 +869,7 @@ class InboundFrames:
         run_id, provider = self._run
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
+        self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
         sequence = int(frame["sequence"])
         if sequence != self._last_sequence + 1:
             raise _bad_frame("The core skipped or repeated an event sequence.")
@@ -843,10 +886,16 @@ class InboundFrames:
 
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
+            result = frame["result"]
+            for name in result.keys() & _OPT_IN_RESULT_FIELDS.keys():
+                self._solicited(_OPT_IN_RESULT_FIELDS[name])
+            self._solicited_error(result["error"])
             finished = Finished(
                 _run_result(frame["result"], *self._run), frame.get("truncated") is True
             )
         else:
+            for entry in frame["providers"]:
+                self._solicited_error(entry["error"])
             finished = Finished(_inventory(frame["providers"]))
         self._finished = True
         return finished

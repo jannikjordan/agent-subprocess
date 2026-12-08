@@ -153,6 +153,11 @@
         "expect_argv": {
           "$ref": "#/$defs/expect_argv"
         },
+        "record_file_arg": {
+          "description": "An option whose next argument names a file. The run records that path and the file's UTF-8 text at launch as file_arg, null when the option or a readable file is missing.",
+          "type": "string",
+          "pattern": "^-"
+        },
         "steps": {
           "$ref": "#/$defs/steps"
         }

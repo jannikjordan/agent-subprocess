@@ -193,7 +193,13 @@
             }
           ]
         },
-        "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0}
+        "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0},
+        "opt_in": {
+          "description": "Features the request opts into, through a test hook of the SDK's transport layer and not through request fields, so a case can name a synthetic feature. The gate compares them with hello.features.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        }
       }
     },
     "error": {"$ref": "conformance-case.schema.json#/$defs/error_match"},

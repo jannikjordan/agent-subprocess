@@ -22,7 +22,7 @@ from _binaries import EXPECT_CORE, fake_cli, needs_debug_core, real_core
 from _process_fixture import lock_byte
 from _repository import CASES
 from _scenarios import install_fake, install_sidecar, read_observations
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
 
 DEFAULT_RUN_DEADLINE = 10
 DEFAULT_INVENTORY_DEADLINE = 15
@@ -57,8 +57,15 @@ CONFINE_HOOK = "AGENT_SUBPROCESS_CORE_TEST_CONFINE"
 # Left by a PATH entry that something ran through a shell.
 SHELL_RAN = "shell-ran"
 DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
-# The case paths whose check passed in this process.
+# The opt-in features (docs/protocol.md, Versioning) this SDK supports. A
+# case that requires another one is skipped and named until its bundle adds it.
+SUPPORTED_FEATURES: frozenset[str] = frozenset()
+# Request fields that opt into a feature, passed to RunRequest as given.
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
+# The case paths whose check passed in this process, and those skipped for a
+# feature this SDK does not support yet.
 PASSED: set[str] = set()
+FEATURE_SKIPPED: set[str] = set()
 
 
 def load_cases() -> list[tuple[str, str, dict]]:
@@ -70,9 +77,28 @@ def excluded_tags(case: dict) -> list[str]:
     return [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
 
 
+def missing_features(case: dict) -> list[str]:
+    """The features the case requires that this SDK does not support yet."""
+    return sorted(set(case.get("requires", ())) - SUPPORTED_FEATURES)
+
+
+def opt_in_fields(spec: dict) -> dict:
+    """The case request's opt-in fields, as RunRequest keywords."""
+    return {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+
+
 def needs_hooks(case: dict) -> bool:
     """The release rule of docs/protocol.md: a wire case that leaves a provider to discovery."""
     return case["operation"] != "discover" and "path_executables" in case.get("setup", {})
+
+
+def feature_skip(case: dict) -> bool:
+    """Whether the runner skips the case for its features alone.
+
+    A release core skips a case that needs hooks first, as the Rust harness
+    does, so that case stays in the release skip set.
+    """
+    return bool(missing_features(case)) and not (EXPECT_CORE and needs_hooks(case))
 
 
 def runs_here(case: dict) -> bool:
@@ -80,16 +106,19 @@ def runs_here(case: dict) -> bool:
     return (
         case["operation"] != "discover"
         and not excluded_tags(case)
+        and not missing_features(case)
         and not (EXPECT_CORE and needs_hooks(case))
     )
 
 
 def event_view(event) -> dict:
+    # getattr: opt-in members exist only once their feature is supported.
     return {
         "sequence": event.sequence,
         "kind": event.kind,
         "text": event.text,
         "activity": event.activity,
+        "report": getattr(event, "report", None),
     }
 
 
@@ -102,6 +131,7 @@ def result_view(result) -> dict:
         "native_session_id": result.native_session_id,
         "actual_model": result.actual_model,
         "usage": result.usage,
+        "structured_output": getattr(result, "structured_output", None),
     }
 
 
@@ -197,11 +227,23 @@ class _CaseMixin:
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
             if key in expected:
                 self.assertEqual(view[key], expected[key], key)
         if repeat := expected.get("text_repeat"):
             self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
+
+    def assert_recorded_file(self, name, entries, expected):
+        """The run's file_arg record: its content as JSON, and the path gone after the run."""
+        records = [entry["file_arg"] for entry in entries if "file_arg" in entry]
+        self.assertEqual(len(records), 1, f"{name}: expected one file_arg record")
+        path = records[0]["path"]
+        self.assertIsNotNone(path, f"{name}: the file option was absent")
+        if "json" in expected:
+            self.assertIsNotNone(records[0]["content"], f"{name}: the file was unreadable")
+            self.assertEqual(json.loads(records[0]["content"]), expected["json"], name)
+        if expected.get("absent_after"):
+            self.assertFalse(os.path.lexists(path), f"{name}: {path} still exists after the run")
 
     def assert_providers(self, expected, providers, fake):
         """The codex then claude entries match the case's, key by key."""
@@ -334,6 +376,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             if flag in spec:
                 seen = any(entry.get(flag) for entry in entries)
                 self.assertEqual(seen, spec[flag], f"{name} {flag}")
+        if "recorded_file" in spec:
+            self.assert_recorded_file(name, entries, spec["recorded_file"])
 
     def assert_released(self, locks):
         """Check, without a grace period, that no process holds the case's locks."""
@@ -406,6 +450,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             effort=spec.get("effort"),
             permissions=spec.get("permissions", "prompt_only"),
             deadline_seconds=spec.get("deadline_seconds", DEFAULT_RUN_DEADLINE),
+            **opt_in_fields(spec),
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
@@ -435,6 +480,54 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assert_redacted(views, expect.get("redacted", ()))
 
 
+class RunnerSelfTest(_CaseMixin, unittest.TestCase):
+    """The runner's feature rule and opt-in checks fail on known-wrong expectations."""
+
+    def test_a_case_is_skipped_exactly_for_unsupported_features(self):
+        case = {"operation": "run", "requires": ["session", "output_schema"]}
+        self.assertEqual(missing_features(case), sorted(case["requires"]))
+        self.assertTrue(feature_skip(case) and not runs_here(case))
+        with patch(f"{__name__}.SUPPORTED_FEATURES", frozenset({"session", "output_schema"})):
+            self.assertEqual(missing_features(case), [])
+            self.assertTrue(runs_here(case))
+        self.assertFalse(feature_skip({"operation": "run"}))
+
+    def test_feature_skips_must_equal_the_rule(self):
+        with patch.object(_case_outcomes, "REQUIRED", True):
+            _case_outcomes.check("feature-skipped", {"a"}, {"a"})
+            for skipped in (set(), {"a", "b"}):
+                with self.assertRaises(AssertionError):
+                    _case_outcomes.check("feature-skipped", {"a"}, skipped)
+
+    def test_opt_in_request_fields_are_projected(self):
+        spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}
+        self.assertEqual(opt_in_fields(spec), {"session": "persistent", "output_schema": {}})
+
+    def test_wrong_opt_in_expectations_fail(self):
+        result = RunResult("r1", "codex", "succeeded", text="Ready.")
+        self.assert_result({"status": "succeeded", "structured_output": None}, result)
+        with self.assertRaises(AssertionError):
+            self.assert_result({"status": "succeeded", "structured_output": {"a": 1}}, result)
+        event = RunEvent("r1", "codex", 1, "started")
+        self.assert_events({"head": [{"kind": "started", "report": None}]}, [event])
+        with self.assertRaises(AssertionError):
+            self.assert_events({"head": [{"kind": "started", "report": {"name": "a"}}]}, [event])
+
+    def test_recorded_file_checks_content_and_removal(self):
+        path = self.root / "schema.json"
+        path.write_text("{}", "utf-8")
+        record = [{"file_arg": {"path": str(path), "content": '{"a": 1}'}}]
+        self.assert_recorded_file("run", record, {"json": {"a": 1}})
+        wrong = ({"json": {"a": 2}}, record), ({"absent_after": True}, record), ({"absent_after": True}, [])
+        for expected, entries in wrong:
+            with self.subTest(expected=expected, entries=len(entries)), self.assertRaises(AssertionError):
+                self.assert_recorded_file("run", entries, expected)
+        path.unlink()
+        self.assert_recorded_file("run", record, {"absent_after": True})
+        with self.assertRaises(AssertionError):
+            self.assert_recorded_file("run", [{"file_arg": {"path": None, "content": None}}], {"absent_after": True})
+
+
 class CaseFilesTest(unittest.TestCase):
     def test_every_area_has_cases(self):
         areas = {path.split("/")[0] for _, path, _ in load_cases()}
@@ -446,20 +539,27 @@ class CaseFilesTest(unittest.TestCase):
 def tearDownModule():
     """Every case this host and core can run passed; the smoke also gets the rest.
 
-    The wire cases for this host that did not pass are exactly the release
-    skip set in the smoke, which compares them with the Rust harness's record.
+    The wire cases for this host that did not pass, except those skipped only
+    for features this SDK does not support yet, are exactly the release skip
+    set in the smoke, which compares them with the Rust harness's record. The
+    feature skips must be exactly the cases `feature_skip` names.
     """
     cases = load_cases()
     wire = {path for _, path, case in cases if case["operation"] != "discover" and not excluded_tags(case)}
-    _case_outcomes.write_unpassed(wire - PASSED)
+    for_features = {path for _, path, case in cases if path in wire and feature_skip(case)}
+    _case_outcomes.write_unpassed(wire - for_features - PASSED)
     expected = {path for _, path, case in cases if runs_here(case)}
     _case_outcomes.check("process conformance", expected, PASSED)
+    _case_outcomes.check("feature-skipped", for_features, FEATURE_SKIPPED)
 
 
 def _case_test(name: str, path: str, case: dict):
     check = "check_run" if case["operation"] == "run" else "check_inventory"
 
     async def test(self):
+        if missing := missing_features(case):
+            FEATURE_SKIPPED.add(path)
+            raise unittest.SkipTest(f"needs features this SDK does not support yet: {', '.join(missing)}")
         await getattr(self, check)(case)
         PASSED.add(path)
 

@@ -35,6 +35,7 @@
           ],
           "absent": [
             "--sandbox",
+            "-s",
             "features.shell_tool=false"
           ],
           "contains_substring": [
