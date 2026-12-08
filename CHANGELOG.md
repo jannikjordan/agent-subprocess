@@ -66,6 +66,21 @@
   systems fail the same way.
 - Count an exit status above 255 by its low byte on macOS in the Python
   package and the core, as `waitpid` and Linux report it.
+- Match the Python runtime in the core where it differed:
+  - Environment values that are not UTF-8 are kept for discovery and the
+    CLI's environment. One such entry no longer drops the whole `PATH`.
+  - Without `HOME`, the Codex project-config check finds the home
+    directory in the user database.
+  - A stale `TMPDIR` no longer blocks every run and inventory. The probe
+    directory goes to the first usable of `TMPDIR`, `TEMP`, `TMP` and the
+    platform defaults, as with Python's `tempfile`.
+  - Claude reset times with ISO week dates or fractional UTC offsets keep
+    their `resets_at`.
+  - Deeply nested native event members that the decoder ignores no longer
+    fail a run.
+  - Accepted difference: the core leaves usage counts above 2^64-1 out of
+    `usage`, as the protocol's count limit requires. The Python runtime
+    reported them.
 
 ## 0.3.0
 

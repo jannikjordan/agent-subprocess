@@ -3,6 +3,7 @@
 
 use crate::failure::Failure;
 use crate::platform::{self, Environment, Platform};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -133,16 +134,6 @@ const CODEX_CONFIG: [&str; 26] = [
     "features.shell_snapshot=false",
     "features.ultrafast_mode=false",
     "features.view_image=false",
-];
-
-const USAGE_FIELDS: [&str; 7] = [
-    "input_tokens",
-    "output_tokens",
-    "cached_input_tokens",
-    "cache_write_input_tokens",
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-    "reasoning_output_tokens",
 ];
 
 /// True for a plain model, effort or native identifier.
@@ -472,10 +463,165 @@ fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
     let counts: Map<String, Value> = value?
         .as_object()?
         .iter()
-        .filter(|(key, count)| USAGE_FIELDS.contains(&key.as_str()) && count.is_u64())
+        .filter(|(key, count)| USAGE_SHAPE.member(key).is_some() && count.is_u64())
         .map(|(key, count)| (key.clone(), count.clone()))
         .collect();
     (!counts.is_empty()).then_some(counts)
+}
+
+/// The part of a native event the decoder reads. The parser builds only
+/// this part and skips every other member without nesting limits, so large
+/// or deeply nested metadata the decoder ignores cannot fail a run.
+enum Shape {
+    /// A scalar. A nested value here becomes an empty one of the same kind.
+    Leaf,
+    Array(&'static Shape),
+    Object(&'static [(&'static str, Shape)]),
+}
+
+const USAGE_SHAPE: Shape = Shape::Object(&[
+    ("input_tokens", Shape::Leaf),
+    ("output_tokens", Shape::Leaf),
+    ("cached_input_tokens", Shape::Leaf),
+    ("cache_write_input_tokens", Shape::Leaf),
+    ("cache_read_input_tokens", Shape::Leaf),
+    ("cache_creation_input_tokens", Shape::Leaf),
+    ("reasoning_output_tokens", Shape::Leaf),
+]);
+
+const CODEX_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("thread_id", Shape::Leaf),
+    ("message", Shape::Leaf),
+    ("usage", USAGE_SHAPE),
+    ("error", Shape::Object(&[("message", Shape::Leaf)])),
+    (
+        "item",
+        Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+    ),
+]);
+
+const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+
+const CLAUDE_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("subtype", Shape::Leaf),
+    ("session_id", Shape::Leaf),
+    ("model", Shape::Leaf),
+    ("tools", Shape::Array(&Shape::Leaf)),
+    ("mcp_servers", Shape::Array(&Shape::Leaf)),
+    ("parent_tool_use_id", Shape::Leaf),
+    ("result", Shape::Leaf),
+    ("is_error", Shape::Leaf),
+    ("errors", Shape::Array(&Shape::Leaf)),
+    ("usage", USAGE_SHAPE),
+    (
+        "event",
+        Shape::Object(&[
+            ("type", Shape::Leaf),
+            ("content_block", CLAUDE_BLOCK),
+            (
+                "delta",
+                Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+            ),
+        ]),
+    ),
+    (
+        "message",
+        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+    ),
+]);
+
+impl Shape {
+    fn member(&self, name: &str) -> Option<&'static Shape> {
+        match self {
+            Self::Object(members) => members
+                .iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &'static Shape {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &'static Shape {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        match self {
+            Shape::Array(item) => {
+                while let Some(value) = items.next_element_seed(*item)? {
+                    kept.push(value);
+                }
+            }
+            _ => while items.next_element::<IgnoredAny>()?.is_some() {},
+        }
+        Ok(Value::Array(kept))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(name) = members.next_key::<String>()? {
+            match self.member(&name) {
+                Some(shape) => {
+                    kept.insert(name, members.next_value_seed(shape)?);
+                }
+                None => {
+                    members.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(kept))
+    }
+}
+
+/// Parse one native record, keeping only the members `shape` names.
+fn parse_record(text: &str, shape: &'static Shape) -> serde_json::Result<Value> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = shape.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
 }
 
 /// The kind of a decoded live event.
@@ -543,7 +689,11 @@ impl Decoder {
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
         let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
-        let event: Value = serde_json::from_str(text).map_err(|_| invalid_record())?;
+        let shape = match self.provider {
+            Provider::Codex => &CODEX_EVENT,
+            Provider::Claude => &CLAUDE_EVENT,
+        };
+        let event = parse_record(text, shape).map_err(|_| invalid_record())?;
         let Value::Object(event) = event else {
             return Err(invalid_record());
         };
@@ -849,6 +999,56 @@ mod tests {
         expected.push(":/usr/bin");
         assert_eq!(get("PATH"), Some(&expected));
         assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn deeply_nested_ignored_members_do_not_fail_decoding() {
+        let deep = nested(10_000);
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(
+            r#"{{"type":"turn.completed","meta":{deep},"usage":{{"input_tokens":3,"x":{deep}}}}}"#
+        );
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let usage = codex.usage.expect("usage");
+        assert_eq!(Value::Object(usage), serde_json::json!({"input_tokens": 3}));
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::WorkspaceRead);
+        let init = r#"{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let tool = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Read","input":{deep}}}]}}}}"#
+        );
+        assert_eq!(
+            claude.decode(tool.as_bytes()),
+            Ok(Some((EventKind::Activity, "tool_started".to_owned())))
+        );
+    }
+
+    #[test]
+    fn kept_members_keep_their_kind() {
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let servers = format!(
+            r#"{{"type":"system","subtype":"init","tools":[],"mcp_servers":[{{"name":{}}}]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(servers.as_bytes()).unwrap_err().code,
+            "permission_denied"
+        );
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let tools = format!(
+            r#"{{"type":"system","subtype":"init","tools":[{}],"mcp_servers":[]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(tools.as_bytes()).unwrap_err().code,
+            "protocol_error"
+        );
+        assert!(claude.decode(b"{\"type\":\"result\"} x").is_err());
     }
 
     #[test]
