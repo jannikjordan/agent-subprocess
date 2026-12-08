@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Specify version 1 of the core wire protocol in `docs/protocol.md`, with
+  JSON Schemas for every message in `protocol/schema`. The protocol adds
+  the `core_error` code, which the Python package does not report yet.
+- Add a shared conformance suite in `protocol/conformance` and a Rust fake
+  CLI in `core/crates/fake-cli`. The Python test suite runs every case
+  against the current package. Release checks now run the core tests and
+  the conformance cases on pull requests into `dev` and `main`.
+
 ## 0.3.0
 
 - Rename the Python distribution to `agent-subprocess` and the import to

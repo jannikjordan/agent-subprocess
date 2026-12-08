@@ -2,7 +2,7 @@ name: Release checks
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
 
@@ -17,7 +17,7 @@ jobs:
   fixtures:
     name: Offline fixtures (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +25,7 @@ jobs:
     env:
       DO_NOT_TRACK: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +33,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Select the stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Core tests
+        working-directory: core
+        run: cargo test --locked
       - run: python -m venv .venv
       - name: Select the Windows venv
         if: runner.os == 'Windows'
@@ -42,5 +48,6 @@ jobs:
         shell: bash
         run: printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install .
+      # Includes the conformance cases, which run against the fake CLI built above.
       - run: python -m unittest discover -s tests -v
       - run: python -m unittest discover -s examples/analysis_job -v
