@@ -737,7 +737,7 @@ class CoreTransport:
         applying after it.
         """
         decision = decide(self._facts, self._loop.time(), self._watchdog_seconds)
-        if self._cleaned.done():  # reaped and closed: nothing is left to act on
+        if self._settled.done() and self._cleaned.done():  # nothing is left to act on
             return decision
         if self._trace is not None:
             self._tell(decision)
