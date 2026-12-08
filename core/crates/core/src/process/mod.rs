@@ -1,0 +1,433 @@
+//! The process runner: one provider invocation with deadline, cancellation,
+//! output draining, record caps and process-tree cleanup.
+//!
+//! Every invocation, including version and account probes, runs in its own
+//! process group on POSIX and in its own kill-on-close job on Windows. The
+//! runner confirms the tree is gone before it returns, so a result is only
+//! reported after cleanup.
+
+use crate::failure::{Error, Failure, Result};
+use crate::hooks;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::mpsc as sync_mpsc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as sys;
+#[cfg(unix)]
+pub use unix::{install_panic_cleanup, lead_own_group};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as sys;
+#[cfg(windows)]
+pub use windows::{install_panic_cleanup, lead_own_group};
+
+/// Longest native record, including its newline.
+pub const MAX_RECORD: usize = 1_048_576;
+const STDERR_SAMPLE: usize = 65_536;
+/// Time a process tree gets between the polite and the forced stop.
+pub const GRACE: Duration = Duration::from_millis(250);
+/// Upper bound for confirming that a stopped tree has left the system.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(10);
+
+/// Why an operation was asked to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// A `cancel` frame or stdin EOF.
+    Cancel,
+    /// An invalid SDK frame after the operation frame.
+    Invalid,
+}
+
+/// The receiving side of an operation's stop request.
+#[derive(Clone)]
+pub struct Stop(watch::Receiver<Option<StopReason>>);
+
+/// Sets the stop request once; later requests keep the first reason.
+pub struct StopHandle(watch::Sender<Option<StopReason>>);
+
+pub fn stop_channel() -> (StopHandle, Stop) {
+    let (sender, receiver) = watch::channel(None);
+    (StopHandle(sender), Stop(receiver))
+}
+
+impl StopHandle {
+    pub fn request(&self, reason: StopReason) {
+        self.0.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl Stop {
+    pub fn is_set(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    pub fn reason(&self) -> Option<StopReason> {
+        *self.0.borrow()
+    }
+
+    /// Resolve once a stop is requested. Never resolves if none can arrive.
+    pub async fn wait(&self) {
+        let mut receiver = self.0.clone();
+        if receiver.wait_for(Option::is_some).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// What a record handler wants sent back to an interactive process.
+pub enum Reply {
+    Nothing,
+    Send(Vec<u8>),
+    /// Close the process's stdin.
+    Close,
+}
+
+/// Receives each nonblank stdout record of a provider process.
+pub type RecordHandler<'a> = dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure> + 'a;
+
+/// One provider invocation.
+pub struct Invocation<'a> {
+    pub argv: &'a [String],
+    pub cwd: &'a std::path::Path,
+    pub input: Vec<u8>,
+    /// Keep stdin open for replies from the record handler.
+    pub interactive: bool,
+    /// Names the invocation for test hooks: version, account, usage or run.
+    pub label: &'static str,
+}
+
+/// What the spawner thread needs to start a process.
+pub struct Spec {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub label: &'static str,
+}
+
+type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
+type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
+
+/// A started provider process with its pipes and its contained tree.
+pub struct Child {
+    stdin: Option<ChildInput>,
+    stdout: Option<ChildOutput>,
+    stderr: Option<ChildOutput>,
+    tree: sys::Tree,
+}
+
+type SpawnRequest = (Spec, oneshot::Sender<Result<Child>>);
+static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
+
+/// Start the thread that creates every provider process.
+///
+/// One long-lived thread spawns all children. On Linux the parent-death
+/// signal follows the thread that forked the child, so a short-lived worker
+/// thread would kill its children when it exits.
+pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
+    let (sender, receiver) = sync_mpsc::channel::<SpawnRequest>();
+    std::thread::Builder::new()
+        .name("spawner".to_owned())
+        .spawn(move || {
+            let _context = runtime.enter();
+            for (spec, reply) in receiver {
+                let delay = hooks::spawn_delay(spec.label);
+                let started = sys::spawn(&spec);
+                if let (Ok(_), Some(delay)) = (&started, delay) {
+                    std::thread::sleep(delay);
+                }
+                if let Err(Ok(mut child)) = reply.send(started) {
+                    // Nobody waits for this process any more; stop it at once.
+                    child.tree.kill_now();
+                }
+            }
+        })?;
+    SPAWNER
+        .set(std::sync::Mutex::new(sender))
+        .map_err(|_| io::Error::other("the spawner is already running"))
+}
+
+fn request_spawn(spec: Spec) -> io::Result<oneshot::Receiver<Result<Child>>> {
+    let (reply, receiver) = oneshot::channel();
+    let spawner = SPAWNER
+        .get()
+        .ok_or_else(|| io::Error::other("the spawner is not running"))?;
+    spawner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .send((spec, reply))
+        .map_err(|_| io::Error::other("the spawner stopped"))?;
+    Ok(receiver)
+}
+
+/// Await `task` unless the stop request or the deadline comes first.
+pub async fn before_stop<T>(
+    task: impl Future<Output = T>,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<T, Failure> {
+    tokio::select! {
+        biased;
+        value = task => Ok(value),
+        () = stop.wait() => Err(Failure::cancelled()),
+        () = sleep_until(deadline) => Err(Failure::timeout()),
+    }
+}
+
+/// Run a managed process and return its exit code and a stderr sample.
+///
+/// Interactive handlers return bytes to send, or [`Reply::Close`] for EOF.
+/// The process tree is stopped and confirmed gone before this returns.
+pub async fn run_child(
+    invocation: Invocation<'_>,
+    on_record: &mut RecordHandler<'_>,
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut dyn FnMut()>,
+) -> Result<(i32, String)> {
+    if stop.is_set() {
+        return Err(Failure::cancelled().into());
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout().into());
+    }
+    let spec = Spec {
+        argv: invocation.argv.to_vec(),
+        cwd: invocation.cwd.to_path_buf(),
+        env: crate::providers::child_environment(),
+        label: invocation.label,
+    };
+    let mut spawn = request_spawn(spec)?;
+    let mut child = match before_stop(&mut spawn, stop, deadline).await {
+        Ok(Ok(Ok(child))) => child,
+        Ok(Ok(Err(error))) => return Err(error),
+        Ok(Err(_)) => return Err(Error::Os(io::Error::other("the spawner stopped"))),
+        Err(failure) => {
+            // The OS may still be creating the process. Keep the handle so
+            // the tree is reaped before the failure is reported.
+            if let Ok(Ok(mut child)) = spawn.await {
+                cleanup(&mut child).await?;
+            }
+            return Err(failure.into());
+        }
+    };
+    let outcome = async {
+        if stop.is_set() {
+            return Err(Failure::cancelled().into());
+        }
+        if let Some(started) = on_started {
+            started();
+            if hooks::enabled(hooks::PANIC_AFTER_STARTED) {
+                panic!("test hook: panic after the run started");
+            }
+        }
+        let interactive = invocation.interactive;
+        before_stop(
+            interact(&mut child, invocation.input, on_record, interactive),
+            stop,
+            deadline,
+        )
+        .await?
+    }
+    .await;
+    cleanup(&mut child).await?;
+    outcome
+}
+
+enum Input {
+    Data(Vec<u8>),
+    Close,
+}
+
+async fn interact(
+    child: &mut Child,
+    input: Vec<u8>,
+    on_record: &mut RecordHandler<'_>,
+    interactive: bool,
+) -> Result<(i32, String)> {
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let _ = sender.send(Input::Data(input));
+    if !interactive {
+        let _ = sender.send(Input::Close);
+    }
+    let replies = interactive.then(|| sender.clone());
+    drop(sender);
+    let pipes = async {
+        tokio::try_join!(
+            async {
+                write_input(stdin, receiver).await;
+                Ok(())
+            },
+            read_records(stdout, on_record, replies),
+            async { Ok(read_stderr(stderr).await) },
+        )
+    };
+    tokio::pin!(pipes);
+    let finished = tokio::select! {
+        biased;
+        result = &mut pipes => Some(result),
+        _ = child.tree.wait() => None,
+    };
+    let (_, (), stderr) = match finished {
+        Some(result) => result?,
+        None => {
+            // A descendant can hold an output stream open after the CLI exits.
+            let mut drained = None;
+            for force in [false, true] {
+                child.tree.stop(force).await?;
+                if let Ok(result) = timeout(GRACE, &mut pipes).await {
+                    drained = Some(result);
+                    break;
+                }
+            }
+            match drained {
+                Some(result) => result?,
+                None => {
+                    return Err(Failure::protocol(
+                        "The CLI left an output stream open after exit.",
+                    )
+                    .into());
+                }
+            }
+        }
+    };
+    Ok((child.tree.wait().await, stderr))
+}
+
+async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) {
+    let Some(mut stdin) = stdin else { return };
+    while let Some(Input::Data(data)) = receiver.recv().await {
+        // A startup failure may close stdin before the CLI reports its cause.
+        if stdin.write_all(&data).await.is_err() || stdin.flush().await.is_err() {
+            break;
+        }
+    }
+    let _ = stdin.shutdown().await;
+}
+
+fn is_blank(record: &[u8]) -> bool {
+    record.iter().all(u8::is_ascii_whitespace)
+}
+
+async fn read_records(
+    stdout: Option<ChildOutput>,
+    on_record: &mut RecordHandler<'_>,
+    replies: Option<mpsc::UnboundedSender<Input>>,
+) -> Result<()> {
+    let Some(stdout) = stdout else { return Ok(()) };
+    let mut reader = BufReader::with_capacity(65_536, stdout);
+    let mut record = Vec::new();
+    let too_large = || Failure::protocol("The CLI sent a record larger than 1 MiB.");
+    loop {
+        // A read error on a closed pipe is the end of the stream.
+        let available = reader.fill_buf().await.unwrap_or(&[]);
+        if available.is_empty() {
+            if !is_blank(&record) {
+                handle_record(&record, on_record, replies.as_ref())?;
+            }
+            return Ok(());
+        }
+        let (take, complete) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if record.len() + take > MAX_RECORD {
+            return Err(too_large().into());
+        }
+        record.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if complete {
+            if !is_blank(&record) {
+                handle_record(&record, on_record, replies.as_ref())?;
+            }
+            record.clear();
+        }
+    }
+}
+
+fn handle_record(
+    record: &[u8],
+    on_record: &mut RecordHandler<'_>,
+    replies: Option<&mpsc::UnboundedSender<Input>>,
+) -> Result<()> {
+    let reply = on_record(record)?;
+    if let Some(replies) = replies {
+        match reply {
+            Reply::Nothing => {}
+            Reply::Send(data) => {
+                let _ = replies.send(Input::Data(data));
+            }
+            Reply::Close => {
+                let _ = replies.send(Input::Close);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_stderr(stderr: Option<ChildOutput>) -> String {
+    let Some(mut stderr) = stderr else {
+        return String::new();
+    };
+    let mut sample = Vec::new();
+    let mut chunk = vec![0; 16_384];
+    while let Ok(size) = stderr.read(&mut chunk).await {
+        if size == 0 {
+            break;
+        }
+        let room = STDERR_SAMPLE.saturating_sub(sample.len());
+        sample.extend_from_slice(&chunk[..size.min(room)]);
+    }
+    String::from_utf8_lossy(&sample).into_owned()
+}
+
+/// Stop the tree, wait for it to leave, and release its OS resources.
+async fn cleanup(child: &mut Child) -> Result<()> {
+    let stopped = async {
+        if child.tree.stop(false).await? {
+            child.tree.wait_gone(GRACE).await;
+            child.tree.stop(true).await?;
+        }
+        let _ = timeout(GRACE, child.tree.wait()).await;
+        io::Result::Ok(())
+    }
+    .await;
+    drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
+    let _ = timeout(GRACE, child.tree.wait()).await;
+    child.tree.wait_gone(CONFIRM_LIMIT).await;
+    child.tree.release();
+    stopped.map_err(Error::Os)
+}
+
+/// Poll `gone` every few milliseconds until it holds or `limit` passes.
+async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if gone() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}

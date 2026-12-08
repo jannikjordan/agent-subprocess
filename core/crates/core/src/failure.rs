@@ -1,0 +1,100 @@
+//! Public failures and the internal error type that also carries OS errors.
+
+use serde_json::{Value, json};
+use std::io;
+
+/// A failure whose code and message are safe for SDK-facing results.
+///
+/// Messages are short fixed summaries. They never contain raw provider
+/// records, stderr, prompt text or account identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new("cancelled", "The run was cancelled.")
+    }
+
+    pub fn timeout() -> Self {
+        Self::new("timeout", "The run exceeded its deadline.")
+    }
+
+    pub fn protocol(message: &str) -> Self {
+        Self::new("protocol_error", message)
+    }
+
+    /// The request frame broke the protocol after the core accepted it.
+    pub fn invalid_frame() -> Self {
+        Self::new("invalid_request", "The SDK sent an invalid protocol frame.")
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "code": self.code, "message": self.message })
+    }
+}
+
+/// An operation error: a public failure, or an OS error the caller maps.
+///
+/// The split mirrors the reference implementation, where some callers retry
+/// or reclassify OS errors (a discovery candidate that cannot start is
+/// skipped) while failures always propagate.
+#[derive(Debug)]
+pub enum Error {
+    Fail(Failure),
+    Os(io::Error),
+}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        Self::Fail(failure)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Os(error)
+    }
+}
+
+impl Error {
+    /// The public failure for this error, mapping OS errors by kind.
+    pub fn into_failure(self) -> Failure {
+        match self {
+            Self::Fail(failure) => failure,
+            Self::Os(error) => os_failure(&error),
+        }
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Fail(failure) => Some(failure.code),
+            Self::Os(_) => None,
+        }
+    }
+}
+
+/// Classify an OS error from starting or reaching a provider CLI.
+pub fn os_failure(error: &io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::NotFound => Failure::new(
+            "cli_missing",
+            "Install the requested official provider CLI.",
+        ),
+        io::ErrorKind::PermissionDenied => {
+            Failure::new("permission_denied", "The host denied access to the CLI.")
+        }
+        _ => Failure::new("provider_error", "The host could not run the provider CLI."),
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

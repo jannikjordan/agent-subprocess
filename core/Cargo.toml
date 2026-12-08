@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fake-cli"]
+members = ["crates/core", "crates/fake-cli"]
 
 [workspace.package]
 edition = "2024"
@@ -11,3 +11,14 @@ publish = false
 [workspace.dependencies]
 serde_json = "1.0.157"
 jsonschema = { version = "0.65.0", default-features = false }
+tokio = { version = "1.54.1", default-features = false }
+libc = "0.2.191"
+windows-sys = "0.101.0"
+
+# The core aborts on panic so its panic hook can stop every provider group
+# before the process ends; unwinding could skip that cleanup.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

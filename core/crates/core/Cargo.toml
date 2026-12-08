@@ -1,0 +1,50 @@
+[package]
+name = "agent-subprocess-core"
+version = "0.3.0"
+description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "agent_subprocess_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-subprocess-core"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["net"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+jsonschema.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

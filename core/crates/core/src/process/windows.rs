@@ -1,0 +1,409 @@
+//! Windows containment: each invocation starts inside its own job.
+//!
+//! The job is a non-inheritable Job Object with
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. `CreateProcessW` assigns it through
+//! `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so the provider never runs outside the
+//! job. When the core exits for any reason, the last job handle closes and
+//! Windows ends the provider tree. Job creation failure fails closed with
+//! `provider_error` before any process starts.
+
+use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
+use crate::failure::{Error, Failure, Result};
+use crate::hooks;
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use tokio::sync::oneshot;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+/// The core is never a POSIX group leader on Windows; its job ties
+/// provider lifetime to the core instead.
+pub fn lead_own_group() {}
+
+/// Nothing to do on Windows: an aborting core closes its job handles and
+/// Windows ends every provider tree.
+pub fn install_panic_cleanup() {}
+
+/// An owned Win32 handle, closed on drop.
+struct Owned(HANDLE);
+
+// SAFETY: a Win32 kernel handle may be used and closed from any thread.
+unsafe impl Send for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: the handle is owned and closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub struct Tree {
+    job: Option<Owned>,
+    exited: oneshot::Receiver<i32>,
+    code: Option<i32>,
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(Some(0)).collect()
+}
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn contain_error() -> Error {
+    Failure::new(
+        "provider_error",
+        "Windows could not contain the provider process.",
+    )
+    .into()
+}
+
+fn create_job() -> Result<Owned> {
+    if hooks::enabled(hooks::FAIL_JOB) {
+        return Err(contain_error());
+    }
+    // SAFETY: null attributes create an unnamed job whose handle is not inheritable.
+    let job = Owned(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) });
+    if job.0.is_null() {
+        return Err(contain_error());
+    }
+    // SAFETY: an all-zero limit structure is valid; only the flag is set.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the pointer and size describe `limits`.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    check(set).map_err(|_| contain_error())?;
+    Ok(job)
+}
+
+static PIPE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// A pipe whose parent end is an overlapped named pipe server and whose
+/// child end is an inheritable synchronous handle.
+fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
+    let name = format!(
+        r"\\.\pipe\agent-subprocess-core-{}-{}-{}",
+        std::process::id(),
+        PIPE_SERIAL.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    );
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .max_instances(1)
+        .pipe_mode(PipeMode::Byte)
+        .access_inbound(!child_reads)
+        .access_outbound(child_reads)
+        .create(&name)?;
+    let access = if child_reads {
+        GENERIC_READ | FILE_WRITE_ATTRIBUTES
+    } else {
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    };
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let path = wide(OsStr::new(&name));
+    // SAFETY: the name is NUL terminated and the attributes outlive the call.
+    let client = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            0,
+            &attributes,
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if client == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((server, Owned(client)))
+}
+
+/// Quote one argument the way the Microsoft C runtime parses it.
+fn quote_argument(argument: &str, line: &mut String) {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        line.push_str(argument);
+        return;
+    }
+    line.push('"');
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        if character == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if character == '"' {
+            line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+        } else {
+            line.extend(std::iter::repeat_n('\\', backslashes));
+        }
+        backslashes = 0;
+        line.push(character);
+    }
+    line.extend(std::iter::repeat_n('\\', backslashes * 2));
+    line.push('"');
+}
+
+fn command_line(argv: &[String]) -> Vec<u16> {
+    let mut line = String::new();
+    for (index, argument) in argv.iter().enumerate() {
+        if index == 0 {
+            // The program name is parsed without backslash escapes.
+            line.push('"');
+            line.push_str(argument);
+            line.push('"');
+        } else {
+            line.push(' ');
+            quote_argument(argument, &mut line);
+        }
+    }
+    wide(OsStr::new(&line))
+}
+
+fn environment_block(env: &[(String, String)]) -> Vec<u16> {
+    let mut pairs: Vec<&(String, String)> = env.iter().collect();
+    pairs.sort_by_key(|(key, _)| key.to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in pairs {
+        block.extend(OsStr::new(&format!("{key}={value}")).encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// A process attribute list holding the job and the inherited handles.
+struct Attributes {
+    buffer: Vec<usize>,
+}
+
+impl Attributes {
+    fn new(job: &HANDLE, handles: &[HANDLE; 3]) -> io::Result<Self> {
+        let mut size = 0;
+        // SAFETY: a null list asks for the required size.
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut size);
+        }
+        let mut attributes = Self {
+            buffer: vec![0; size.div_ceil(size_of::<usize>())],
+        };
+        // SAFETY: the buffer has at least `size` bytes.
+        check(unsafe { InitializeProcThreadAttributeList(attributes.list(), 2, 0, &mut size) })?;
+        // SAFETY: the job and handle values outlive CreateProcessW, which
+        // reads them; the list is deleted only after that call.
+        unsafe {
+            check(UpdateProcThreadAttribute(
+                attributes.list(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                ptr::from_ref(job).cast(),
+                size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null(),
+            ))?;
+            check(UpdateProcThreadAttribute(
+                attributes.list(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+                ptr::null_mut(),
+                ptr::null(),
+            ))?;
+        }
+        Ok(attributes)
+    }
+
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized in `new`.
+        unsafe { DeleteProcThreadAttributeList(self.list()) }
+    }
+}
+
+pub fn spawn(spec: &Spec) -> Result<Child> {
+    let program = spec
+        .argv
+        .first()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let job = create_job()?;
+    let (stdin_server, stdin_child) = pipe(true)?;
+    let (stdout_server, stdout_child) = pipe(false)?;
+    let (stderr_server, stderr_child) = pipe(false)?;
+    let handles = [stdin_child.0, stdout_child.0, stderr_child.0];
+    let mut attributes = Attributes::new(&job.0, &handles).map_err(|_| contain_error())?;
+
+    // SAFETY: an all-zero startup structure is valid before the fields are set.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attributes.list();
+    let application = wide(Path::new(program).as_os_str());
+    let mut line = command_line(&spec.argv);
+    let environment = environment_block(&spec.env);
+    let directory = wide(spec.cwd.as_os_str());
+    // SAFETY: a zeroed PROCESS_INFORMATION is a valid output buffer.
+    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: every pointer refers to a live, NUL-terminated buffer, and
+    // only the three listed pipe handles are inherited.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment.as_ptr().cast(),
+            directory.as_ptr(),
+            &raw const startup.StartupInfo,
+            &mut information,
+        )
+    };
+    check(created)?;
+    drop(attributes);
+    // The child holds its own copies; closing ours lets EOF arrive.
+    drop((stdin_child, stdout_child, stderr_child));
+    drop(Owned(information.hThread));
+    let process = Owned(information.hProcess);
+    let (report, exited) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("provider-exit".to_owned())
+        .spawn(move || {
+            let process = process;
+            let mut code = 1u32;
+            // SAFETY: the handle stays open until this thread drops it.
+            unsafe {
+                if WaitForSingleObject(process.0, INFINITE) == WAIT_OBJECT_0 {
+                    GetExitCodeProcess(process.0, &mut code);
+                }
+            }
+            let _ = report.send(code as i32);
+        })?;
+    Ok(Child {
+        stdin: Some(Box::new(stdin_server) as ChildInput),
+        stdout: Some(Box::new(stdout_server) as ChildOutput),
+        stderr: Some(Box::new(stderr_server) as ChildOutput),
+        tree: Tree {
+            job: Some(job),
+            exited,
+            code: None,
+        },
+    })
+}
+
+impl Tree {
+    /// Wait for the leader's exit code. Cancel safe.
+    pub async fn wait(&mut self) -> i32 {
+        if let Some(code) = self.code {
+            return code;
+        }
+        let code = (&mut self.exited).await.unwrap_or(1);
+        self.code = Some(code);
+        code
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        let job = self.job.as_ref()?;
+        // SAFETY: a zeroed accounting structure is a valid output buffer.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the pointer and size describe `info`.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
+
+    /// Terminate every process in the job. Windows has no polite stop, so
+    /// this never asks for a grace period.
+    pub async fn stop(&mut self, _force: bool) -> io::Result<bool> {
+        self.kill_now();
+        Ok(false)
+    }
+
+    /// Wait until the job has no active process, at most `limit`.
+    pub async fn wait_gone(&mut self, limit: Duration) -> bool {
+        poll_until(limit, || {
+            self.active_processes().is_none_or(|count| count == 0)
+        })
+        .await
+    }
+
+    pub fn kill_now(&mut self) {
+        if let Some(job) = &self.job {
+            // SAFETY: the job handle is open.
+            unsafe {
+                TerminateJobObject(job.0, 1);
+            }
+        }
+    }
+
+    /// Close the job, which also ends anything still inside it.
+    pub fn release(&mut self) {
+        self.job = None;
+    }
+}

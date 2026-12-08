@@ -1,0 +1,98 @@
+//! `agent-subprocess-core`: runs one Codex or Claude Code operation per
+//! process for the Agent Subprocess SDKs.
+//!
+//! The SDK starts the core, reads `hello`, sends one `run` or
+//! `list_providers` frame and reads events until `finished`. See
+//! `docs/protocol.md` for the wire protocol and `docs/architecture.md` for
+//! the design. The library target exists so tests can reach discovery
+//! directly; the binary is the supported interface.
+
+mod auth;
+pub mod discovery;
+mod failure;
+pub mod hooks;
+mod operation;
+pub mod platform;
+mod process;
+mod protocol;
+pub mod providers;
+mod time;
+
+use process::{StopReason, stop_channel};
+use protocol::{Inbound, RunIdentity, Writer};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+/// Exit status for an unattributable invalid operation frame.
+const INVALID_FRAME_EXIT: i32 = 2;
+/// Exit status when the core cannot set up its own runtime.
+const STARTUP_EXIT: i32 = 70;
+
+/// Serve one operation on stdin and stdout, then exit.
+pub fn main_entry() -> ! {
+    process::lead_own_group();
+    process::install_panic_cleanup();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => std::process::exit(STARTUP_EXIT),
+    };
+    let identity = Arc::new(Mutex::new(None));
+    let Ok((writer, output)) = Writer::start(Arc::clone(&identity)) else {
+        std::process::exit(STARTUP_EXIT);
+    };
+    let code = runtime.block_on(serve(&writer, &identity));
+    if code == 0 {
+        // Wait until `finished` is written or stdout fails. A stalled reader
+        // keeps the core here; the SDK watchdog closes the pipe in that case.
+        let _ = output.join();
+    }
+    std::process::exit(code)
+}
+
+async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
+    if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
+        return STARTUP_EXIT;
+    }
+    let (sender, mut frames) = mpsc::unbounded_channel();
+    if protocol::spawn_reader(sender).is_err() {
+        return STARTUP_EXIT;
+    }
+    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    let start = Instant::now();
+    let (stop_handle, stop) = stop_channel();
+    tokio::spawn(async move {
+        while let Some(frame) = frames.recv().await {
+            match frame {
+                Inbound::Cancel | Inbound::Eof => stop_handle.request(StopReason::Cancel),
+                _ => stop_handle.request(StopReason::Invalid),
+            }
+        }
+    });
+    match first {
+        Inbound::Run(request) => {
+            *identity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunIdentity {
+                run_id: request.run_id.clone(),
+                provider: request.provider,
+            });
+            let result = operation::run(request, writer, &stop, start).await;
+            writer.finish_run(result);
+        }
+        Inbound::Inventory(request) => {
+            writer.finish_inventory(operation::inventory(request, &stop, start).await);
+        }
+        Inbound::InvalidRun { run_id, provider } => {
+            let failure = failure::Failure::new("invalid_request", "The request frame is invalid.");
+            writer.finish_run(protocol::failed_result(&run_id, provider, &failure));
+        }
+        Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),
+        Inbound::Eof => writer.close(),
+        Inbound::Cancel | Inbound::Invalid => return INVALID_FRAME_EXIT,
+    }
+    0
+}
