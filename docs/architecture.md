@@ -26,7 +26,7 @@ Rejected options, with reasons:
 | Component | Owns |
 | --- | --- |
 | Core (Rust) | Request validation, `cwd` checks, CLI discovery, exact version pins, sign-in and usage probes, argument and environment construction per provider, event decoding, answer and record caps, deadlines, cancellation, process containment. |
-| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and killing the core only when it is still alive 30 seconds after the deadline or a cancel. |
+| SDK (Python, Node, C#) | Public types and API, `Prompt.from_file`, locating the bundled core, the operation deadline, draining core stdout, the 128-event queue with `stream_truncated`, cancellation, and the 30 second watchdog. |
 | Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
 
 ## Protocol
@@ -77,12 +77,15 @@ Rules:
   the handshake count against the caller's deadline.
 - The core enforces the budget on the provider process and confirms
   provider cleanup before it sends `finished` and exits, as the 0.3 runner
-  does. The SDK never force-kills a live core during normal cleanup: after
-  the deadline or a cancel, it waits for the core to exit. Only a core that
-  is still alive 30 seconds after the deadline or the cancel is treated as
-  a core defect: the SDK kills it, reports `core_error`, and the
-  [residual risk](#process-containment) applies. On Windows the job makes
-  that forced kill safe.
+  does. After the deadline or a cancel, the SDK waits for `finished` and
+  the core's exit.
+- A core that has not sent `finished` 30 seconds after the deadline or the
+  cancel is treated as a core defect. Watchdog expiry takes precedence over
+  every other outcome: the SDK reports one `failed` result with
+  `core_error` and closes the core's stdin. On POSIX the SDK never kills a
+  live core, so the core stays the cleanup owner until it exits on its own.
+  On Windows the SDK kills the core, which is safe because the job ends the
+  provider tree.
 - The core reads stdin and writes stdout on separate tasks. Cancellation,
   deadlines and cleanup never wait on a stdout write, so a stalled reader
   cannot stop cleanup.
@@ -91,7 +94,7 @@ Rules:
   `answer_snapshot` and the reserved slot for `finished`, and sets
   `truncated: true` on `finished`. The final result stays authoritative.
 - If cleanup finishes but `finished` cannot arrive (pipe stalled, core
-  dead, frame error), the SDK synthesizes the one public terminal result:
+  dead, frame error) before the watchdog expires, the SDK synthesizes the one public terminal result:
   `cancelled` when the caller cancelled, `timed_out` when the deadline
   forced the stop, otherwise `failed` with `core_error`. Partial text keeps
   that interrupted status, and sequence numbers stay contiguous.
@@ -144,8 +147,8 @@ the provider tree. This replaces the Python bootstrap launcher in
 Fault tests on macOS, Linux and Windows: kill the core during a probe and
 during a run, kill the SDK host, hit the deadline with a fake CLI that
 ignores SIGTERM and spawns a grandchild, panic the core during a run
-(test build only), hold a provider spawn past the cancel and check that
-cleanup is confirmed before `finished`, run a probe whose grandchild holds
+(test build only), hold a provider spawn past the cancel and past the
+watchdog, and check that the core still reaps the provider, run a probe whose grandchild holds
 the pipes open during a concurrent probe, stall the SDK pipe during an
 activity flood, inject a job assignment failure on Windows, and run inside
 a parent job that denies breakaway.
