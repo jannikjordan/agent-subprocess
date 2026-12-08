@@ -538,8 +538,9 @@ mod tests {
     #[tokio::test]
     async fn windows_exit_code_keeps_all_32_bits() {
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned());
-        let code = exit_code_of(&[&shell, "/c", "exit 1526726658"]).await;
-        assert_eq!(code, 0x5AF0_0002);
+        let status: i32 = 0x5AF0_0002;
+        let code = exit_code_of(&[&shell, "/c", &format!("exit {status}")]).await;
+        assert_eq!(code, status);
     }
 
     /// An exit(300) keeps its low byte: macOS `waitid` reports the full
