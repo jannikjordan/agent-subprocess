@@ -9,10 +9,10 @@ use crate::process::{Invocation, Reply, Stop, StopReason, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
-    recognized_error, run_launch,
+    config_path, recognized_error, run_launch,
 };
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -35,68 +35,6 @@ fn check_platform() -> std::result::Result<Platform, Failure> {
             "Provider processes require macOS, Windows or Linux.",
         )
     })
-}
-
-/// Owner-only on POSIX; on Windows the user's temp directory ACL applies.
-fn private_directory_builder() -> std::fs::DirBuilder {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-}
-
-/// A private, uniquely named directory for probes, removed on drop.
-struct TemporaryDirectory(PathBuf);
-
-impl TemporaryDirectory {
-    fn new() -> std::io::Result<Self> {
-        Self::new_in(platform::temp_bases())
-    }
-
-    /// Create the directory in the first usable base, as Python's
-    /// `tempfile` does, so one stale override does not block every probe.
-    fn new_in(bases: impl IntoIterator<Item = PathBuf>) -> std::io::Result<Self> {
-        bases
-            .into_iter()
-            .find_map(|base| Self::create_in(&base).ok())
-            .ok_or_else(|| {
-                // Python's tempfile raises FileNotFoundError here too.
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "no usable temporary directory",
-                )
-            })
-    }
-
-    fn create_in(base: &Path) -> std::io::Result<Self> {
-        for attempt in 0u32..100 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.subsec_nanos());
-            let path = base.join(format!(
-                "provider-cli-check-{}-{nanos:x}-{attempt}",
-                std::process::id()
-            ));
-            match private_directory_builder().create(&path) {
-                Ok(()) => {
-                    // Owned from creation, so a failed resolution removes it.
-                    let mut directory = Self(path);
-                    directory.0 = platform::resolve(&directory.0)?;
-                    return Ok(directory);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(std::io::Error::other("no unique probe directory"))
-    }
-}
-
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 async fn find_installation<'a>(
@@ -249,14 +187,14 @@ async fn execute(
     };
     let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
-        let check = TemporaryDirectory::new()?;
-        let account = account_launch(request.provider, &check.0);
+        let check = platform::TemporaryDirectory::new()?;
+        let account = account_launch(request.provider, check.path())?;
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
             &[&account, &run],
-            &check.0,
+            check.path(),
             stop,
             deadline,
         )
@@ -267,7 +205,7 @@ async fn execute(
         check_subscription(
             request.provider,
             &installation.argv,
-            &check.0,
+            check.path(),
             stop,
             deadline,
             false,
@@ -422,19 +360,24 @@ async fn probe_provider(
 ) -> Result<()> {
     let platform = check_platform()?;
     check_executable(executable)?;
-    let check = TemporaryDirectory::new()?;
+    let check = platform::TemporaryDirectory::new()?;
     // Compatible means: account status and a prompt_only run can launch.
     let run = match info.provider {
-        Provider::Codex => codex_run_launch(Permission::PromptOnly, None, None, &check.0),
+        Provider::Codex => codex_run_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            config_path(check.path())?,
+        ),
         Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
     };
-    let account = account_launch(info.provider, &check.0);
+    let account = account_launch(info.provider, check.path())?;
     let mut installation = find_installation(
         info.provider,
         platform,
         executable,
         &[&account, &run],
-        &check.0,
+        check.path(),
         stop,
         deadline,
     )
@@ -442,12 +385,12 @@ async fn probe_provider(
     info.executable = installation
         .argv
         .first()
-        .map(|path| path.to_string_lossy().into_owned());
+        .map(|path| platform::display_path(path));
     info.compatible = installation.compatible();
     let outcome = account_info(
         info,
         &mut installation,
-        &check.0,
+        check.path(),
         include_usage,
         stop,
         deadline,
@@ -590,19 +533,6 @@ pub fn invalid_inventory() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_stale_temp_base_falls_back_to_the_next() {
-        let usable = platform::resolve(&std::env::temp_dir()).unwrap();
-        let stale = usable.join(format!("missing-temp-base-{}", std::process::id()));
-        let directory = TemporaryDirectory::new_in([stale.clone(), usable.clone()]).unwrap();
-        assert!(directory.0.starts_with(&usable) && directory.0.is_dir());
-        let path = directory.0.clone();
-        drop(directory);
-        assert!(!path.exists());
-        let error = TemporaryDirectory::new_in([stale]).err().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    }
 
     #[test]
     fn a_denied_candidate_is_not_reported_as_missing() {

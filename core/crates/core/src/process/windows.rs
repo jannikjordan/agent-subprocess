@@ -272,7 +272,14 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
 
 fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
     let mut pairs: Vec<&(OsString, OsString)> = env.iter().collect();
-    pairs.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
+    // CreateProcess wants the names sorted by UTF-16 unit, ignoring case.
+    pairs.sort_by_cached_key(|(key, _)| {
+        key.encode_wide()
+            .map(|unit| {
+                u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_uppercase()))
+            })
+            .collect::<Vec<u16>>()
+    });
     let mut block = Vec::new();
     for (key, value) in pairs {
         block.extend(
@@ -900,8 +907,24 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{descends_from, refuses_a_descendant};
+    use super::{descends_from, environment_block, refuses_a_descendant};
     use std::collections::HashMap;
+
+    /// Values keep every UTF-16 unit, names sort without case, and the
+    /// block ends with two NULs.
+    #[test]
+    fn the_environment_block_keeps_native_values() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let odd = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let block = environment_block(&[("b".into(), odd), ("A".into(), "1".into())]);
+        let expected: Vec<u16> = "A=1\0b="
+            .encode_utf16()
+            .chain([0x61, 0xD800, 0x62, 0, 0])
+            .collect();
+        assert_eq!(block, expected);
+        assert_eq!(environment_block(&[]), [0, 0]);
+    }
 
     #[test]
     fn a_descendant_is_found_through_live_parents_only() {

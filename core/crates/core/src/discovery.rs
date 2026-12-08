@@ -202,7 +202,7 @@ fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<Pa
             .flat_map(platform::split_list)
             .filter_map(|entry| {
                 absolute_path(Some(if windows {
-                    platform::trim_ascii(entry, b'"')
+                    platform::trim_quotes(entry)
                 } else {
                     entry
                 }))
@@ -380,11 +380,10 @@ pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn path_entries_that_are_not_utf8_are_searched() {
         use std::os::unix::ffi::OsStrExt;

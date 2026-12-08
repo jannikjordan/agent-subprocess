@@ -4,7 +4,8 @@
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::{
-    Launch, Permission, Provider, claude_launch, claude_status_launch, codex_account_launch,
+    Launch, Permission, Provider, Shape, claude_launch, claude_status_launch, codex_account_launch,
+    config_path, parse_object,
 };
 use crate::time;
 use serde_json::{Map, Value, json};
@@ -106,11 +107,84 @@ fn subscription_required() -> Failure {
     )
 }
 
-fn object(data: &[u8]) -> std::result::Result<Map<String, Value>, Failure> {
-    match serde_json::from_slice(data) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(unverified()),
-    }
+const CLAUDE_STATUS: Shape = Shape::Object(&[
+    ("loggedIn", Shape::Leaf),
+    ("authMethod", Shape::Leaf),
+    ("apiProvider", Shape::Leaf),
+    ("subscriptionType", Shape::Leaf),
+]);
+
+const CLAUDE_LIMIT: Shape = Shape::Object(&[
+    ("kind", Shape::Leaf),
+    ("utilization", Shape::Leaf),
+    ("percent", Shape::Leaf),
+    ("resets_at", Shape::Leaf),
+]);
+
+const CLAUDE_CONTROL: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    (
+        "response",
+        Shape::Object(&[
+            ("subtype", Shape::Leaf),
+            ("request_id", Shape::Leaf),
+            (
+                "response",
+                Shape::Object(&[
+                    ("rate_limits_available", Shape::Leaf),
+                    (
+                        "rate_limits",
+                        Shape::Object(&[
+                            ("five_hour", CLAUDE_LIMIT),
+                            ("seven_day", CLAUDE_LIMIT),
+                            ("limits", Shape::Array(&CLAUDE_LIMIT)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+    ),
+]);
+
+const CODEX_WINDOW: Shape = Shape::Object(&[
+    ("windowDurationMins", Shape::Leaf),
+    ("usedPercent", Shape::Leaf),
+    ("resetsAt", Shape::Leaf),
+]);
+
+const CODEX_BUCKET: Shape = Shape::Object(&[
+    ("limitId", Shape::Leaf),
+    ("primary", CODEX_WINDOW),
+    ("secondary", CODEX_WINDOW),
+]);
+
+const CODEX_MESSAGE: Shape = Shape::Object(&[
+    ("id", Shape::Leaf),
+    ("method", Shape::Leaf),
+    ("error", Shape::Leaf),
+    (
+        "result",
+        Shape::Object(&[
+            ("requiresOpenaiAuth", Shape::Leaf),
+            (
+                "account",
+                Shape::Object(&[("type", Shape::Leaf), ("planType", Shape::Leaf)]),
+            ),
+            (
+                "rateLimitsByLimitId",
+                Shape::Object(&[("codex", CODEX_BUCKET)]),
+            ),
+            ("rateLimits", CODEX_BUCKET),
+        ]),
+    ),
+]);
+
+/// The members of one status message that `shape` names.
+fn object(data: &[u8], shape: &'static Shape) -> std::result::Result<Map<String, Value>, Failure> {
+    std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| parse_object(text, shape))
+        .ok_or_else(unverified)
 }
 
 fn plan_supported(plan: &str, supported: &[&str]) -> bool {
@@ -243,7 +317,7 @@ impl ControlProbe for ClaudeUsageRead {
         if self.size > MAX_STATUS_BYTES {
             return Err(unverified());
         }
-        let message = object(record)?;
+        let message = object(record, &CLAUDE_CONTROL)?;
         if message.get("type").and_then(Value::as_str) != Some("control_response") {
             return Ok(Reply::Nothing);
         }
@@ -300,7 +374,7 @@ impl ControlProbe for CodexAccountRead {
         if self.size > MAX_STATUS_BYTES {
             return Err(unverified());
         }
-        let message = object(record)?;
+        let message = object(record, &CODEX_MESSAGE)?;
         if message.contains_key("method") && !message.contains_key("id") {
             return Ok(Reply::Nothing);
         }
@@ -416,11 +490,11 @@ fn claude_usage_launch() -> Launch {
 }
 
 /// What reading the account status launches.
-pub fn account_launch(provider: Provider, cwd: &Path) -> Launch {
-    match provider {
-        Provider::Codex => codex_account_launch(cwd),
+pub fn account_launch(provider: Provider, cwd: &Path) -> std::result::Result<Launch, Failure> {
+    Ok(match provider {
+        Provider::Codex => codex_account_launch(config_path(cwd)?),
         Provider::Claude => claude_status_launch(),
-    }
+    })
 }
 
 /// What reading usage launches beyond the account status.
@@ -464,7 +538,7 @@ async fn check_codex(
         plan: None,
         limits: Vec::new(),
     };
-    let probe = command(argv, account_launch(Provider::Codex, cwd).argv());
+    let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
     let code = match run_control_probe(&probe, cwd, &mut account, "account", stop, deadline).await {
         Ok(code) => code,
         Err(error) => {
@@ -519,7 +593,7 @@ async fn check_claude(
         label: "account",
     };
     let (exit_code, _) = run_child(invocation, &mut collect, stop, deadline, None).await?;
-    let data = object(&status)?;
+    let data = object(&status, &CLAUDE_STATUS)?;
     match data.get("loggedIn") {
         Some(Value::Bool(false)) => return Err(signed_out(Provider::Claude).into()),
         Some(Value::Bool(true)) if exit_code == 0 => {}

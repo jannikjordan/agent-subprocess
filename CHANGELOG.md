@@ -71,16 +71,23 @@
     CLI's environment. One such entry no longer drops the whole `PATH`.
   - Without `HOME`, the Codex project-config check finds the home
     directory in the user database.
-  - A stale `TMPDIR` no longer blocks every run and inventory. The probe
-    directory goes to the first usable of `TMPDIR`, `TEMP`, `TMP` and the
-    platform defaults, as with Python's `tempfile`.
+  - A stale temporary-directory variable no longer blocks every run and
+    inventory. The probe directory goes to the first of `TMPDIR`, `TEMP`,
+    `TMP`, the platform defaults and the current directory that can hold
+    files, as with Python's `tempfile`. It is private to the user, also on
+    Windows, and cleanup removes only the directory the core created.
   - Claude reset times with ISO week dates or fractional UTC offsets keep
     their `resets_at`.
-  - Deeply nested native event members that the decoder ignores no longer
-    fail a run.
+  - Deeply nested members that the core ignores in native events and in
+    account and usage replies no longer fail a run or a probe.
+  - A usage count that is not a whole number drops only that count; `-0`
+    counts as 0.
   - Accepted difference: the core leaves usage counts above 2^64-1 out of
     `usage`, as the protocol's count limit requires. The Python runtime
     reported them.
+  - Accepted difference: Codex runs in a workspace whose path is not valid
+    Unicode fail with `unsupported_setting`, since Codex settings cannot
+    name it. The Python runtime passed a changed path.
 
 ## 0.3.0
 

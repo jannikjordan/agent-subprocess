@@ -583,4 +583,28 @@ mod tests {
     async fn posix_exit_status_keeps_its_low_byte() {
         assert_eq!(exit_code_of(300).await, 44);
     }
+
+    /// An environment value that is not UTF-8 reaches the child byte for byte.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_environment_values_reach_the_child_intact() {
+        use std::os::unix::ffi::OsStrExt;
+        use tokio::io::AsyncReadExt;
+        let value = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        let spec = super::Spec {
+            argv: ["/bin/sh", "-c", "printf %s \"$PROBE\""]
+                .map(OsString::from)
+                .into(),
+            cwd: std::env::temp_dir(),
+            env: vec![("PROBE".into(), value.into())],
+            label: "version",
+        };
+        let mut child = super::sys::spawn(&spec).unwrap();
+        child.tree.start().await.unwrap();
+        let mut output = Vec::new();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_to_end(&mut output).await.unwrap();
+        super::cleanup(&mut child).await;
+        assert_eq!(output, b"caf\xe9");
+    }
 }

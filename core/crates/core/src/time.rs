@@ -75,8 +75,9 @@ fn digits(text: &str) -> Option<i64> {
         .flatten()
 }
 
-/// Parse `HH[:MM[:SS[.f]]]` or the compact form into seconds and microseconds.
-fn parse_clock(text: &str) -> Option<(i64, u32)> {
+/// Split `HH[:MM[:SS[.f]]]` or the compact form into hours, minutes,
+/// seconds and microseconds, without range checks.
+fn clock_fields(text: &str) -> Option<([i64; 3], u32)> {
     let (main, fraction) = match text.find(['.', ',']) {
         Some(index) => (&text[..index], Some(&text[index + 1..])),
         None => (text, None),
@@ -95,9 +96,6 @@ fn parse_clock(text: &str) -> Option<(i64, u32)> {
     let hour = digits(parts[0])?;
     let minute = parts.get(1).map_or(Some(0), |part| digits(part))?;
     let second = parts.get(2).map_or(Some(0), |part| digits(part))?;
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
     let micros = match fraction {
         Some(fraction) => {
             if parts.len() != 3
@@ -111,13 +109,21 @@ fn parse_clock(text: &str) -> Option<(i64, u32)> {
         }
         None => 0,
     };
-    Some((hour * 3600 + minute * 60 + second, micros))
+    Some(([hour, minute, second], micros))
+}
+
+/// Seconds and microseconds of a time of day.
+fn parse_clock(text: &str) -> Option<(i64, u32)> {
+    let ([hour, minute, second], micros) = clock_fields(text)?;
+    (hour <= 23 && minute <= 59 && second <= 59)
+        .then_some((hour * 3600 + minute * 60 + second, micros))
 }
 
 const MICROS: i64 = 1_000_000;
 
-/// Parse a UTC offset in microseconds: `Z` or `±HH[[:]MM[[:]SS[.f]]]`,
-/// strictly within a day, as Python's `fromisoformat` accepts it.
+/// Parse a UTC offset in microseconds: `Z` or `±HH[[:]MM[[:]SS[.f]]]`.
+/// Like Python's `fromisoformat`, the fields have no ranges of their own;
+/// only the whole offset must stay within a day.
 fn parse_offset(text: &str) -> Option<i64> {
     if text == "Z" || text == "z" {
         return Some(0);
@@ -127,8 +133,8 @@ fn parse_offset(text: &str) -> Option<i64> {
         b'-' => -1,
         _ => return None,
     };
-    let (seconds, micros) = parse_clock(&text[1..])?;
-    let offset = seconds * MICROS + i64::from(micros);
+    let ([hour, minute, second], micros) = clock_fields(&text[1..])?;
+    let offset = (hour * 3600 + minute * 60 + second) * MICROS + i64::from(micros);
     (offset < 86_400 * MICROS).then_some(sign * offset)
 }
 
@@ -176,7 +182,12 @@ fn parse_date(text: &str) -> Option<(i64, &str)> {
         }
         .and_then(|rest| Some((digits(rest.get(..1)?)?, &rest[1..])));
         let (weekday, rest) = day.unwrap_or((1, rest));
-        return Some((days_from_week(year, week, weekday)?, rest));
+        let days = days_from_week(year, week, weekday)?;
+        // A week date can fall in the year before or after; Python has no
+        // dates outside years 1 to 9999.
+        return (1..=9999)
+            .contains(&civil_from_days(days).0)
+            .then_some((days, rest));
     }
     let (month, day, rest) = if dashed {
         (date.get(..2)?, date.get(3..5)?, date.get(5..)?)
@@ -272,6 +283,13 @@ mod tests {
                 "2026-06-15T20:00:00.75-01:00:00.5",
                 "2026-06-15T21:00:01.250000+00:00",
             ),
+            ("2026-06-15T20:00:00+00:75", "2026-06-15T18:45:00+00:00"),
+            ("2026-06-15T20:00:00+00:00:60", "2026-06-15T19:59:00+00:00"),
+            (
+                "2026-06-15T20:00:00+23:59:59.999999",
+                "2026-06-14T20:00:00.000001+00:00",
+            ),
+            ("9999-W52-5T00:00:00Z", "9999-12-31T00:00:00+00:00"),
         ] {
             assert_eq!(utc(text).as_deref(), Some(expected), "{text}");
         }
@@ -283,6 +301,8 @@ mod tests {
             "2026-166T20:00:00Z",
             "2026-06-15T20:00:00+24:00",
             "2026-06-15T20:00:00+02:00.5",
+            "2026-06-15T24:00:00Z",
+            "9999-W52-6T01:00:00+02:00",
         ] {
             assert_eq!(utc(text), None, "{text}");
         }

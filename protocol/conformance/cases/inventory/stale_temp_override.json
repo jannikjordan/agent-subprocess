@@ -1,10 +1,12 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A stale TMPDIR falls back to the next usable temporary directory, as Python tempfile does, so probes still run.",
+  "description": "Stale TMPDIR, TEMP and TMP fall back to the next usable temporary directory, as Python tempfile does, so probes still run.",
   "operation": "list_providers",
   "setup": {
     "host_env": {
-      "TMPDIR": "/nonexistent-agent-subprocess-temp/stale"
+      "TMPDIR": "/nonexistent-agent-subprocess-temp/stale",
+      "TEMP": "/nonexistent-agent-subprocess-temp/stale",
+      "TMP": "/nonexistent-agent-subprocess-temp/stale"
     }
   },
   "request": {

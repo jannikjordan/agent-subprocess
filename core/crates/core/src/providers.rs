@@ -3,7 +3,9 @@
 
 use crate::failure::Failure;
 use crate::platform::{self, Environment, Platform};
+use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -209,9 +211,20 @@ fn json_string(value: &str) -> String {
     Value::String(value.to_owned()).to_string()
 }
 
+/// A directory as text for Codex settings. They are TOML and cannot carry
+/// other bytes, so such a path is refused instead of being passed changed.
+pub fn config_path(path: &Path) -> Result<&str, Failure> {
+    path.to_str().ok_or_else(|| {
+        Failure::new(
+            "unsupported_setting",
+            "Codex needs a directory path that is valid Unicode.",
+        )
+    })
+}
+
 /// Apply the same provider and credential routing to Codex subprocesses.
-pub fn codex_config_options(cwd: &Path, extra: &[String]) -> Vec<String> {
-    let project_key = json_string(&cwd.to_string_lossy());
+pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
+    let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
     CODEX_CONFIG
         .iter()
@@ -223,8 +236,8 @@ pub fn codex_config_options(cwd: &Path, extra: &[String]) -> Vec<String> {
 }
 
 /// Build the App Server launch that reads account status.
-pub fn codex_account_launch(cwd: &Path) -> Launch {
-    let directory = json_string(&cwd.to_string_lossy());
+pub fn codex_account_launch(cwd: &str) -> Launch {
+    let directory = json_string(cwd);
     let config = codex_config_options(
         cwd,
         &[
@@ -304,7 +317,7 @@ pub fn codex_run_launch(
     permissions: Permission,
     model: Option<&str>,
     effort: Option<&str>,
-    cwd: &Path,
+    cwd: &str,
 ) -> Launch {
     let mut config = Vec::new();
     if let Some(effort) = effort {
@@ -383,7 +396,7 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             }
             Ok((
                 permissions,
-                codex_run_launch(permissions, model, effort, cwd),
+                codex_run_launch(permissions, model, effort, config_path(cwd)?),
             ))
         }
         Provider::Claude => Ok((
@@ -469,24 +482,29 @@ fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
     (!counts.is_empty()).then_some(counts)
 }
 
-/// The part of a native event the decoder reads. The parser builds only
-/// this part and skips every other member without nesting limits, so large
-/// or deeply nested metadata the decoder ignores cannot fail a run.
-enum Shape {
+/// The part of a provider's JSON message the core reads. The parser builds
+/// only this part and skips every other member without nesting limits, so
+/// large or deeply nested metadata the core ignores cannot fail a run or a
+/// probe.
+pub enum Shape {
     /// A scalar. A nested value here becomes an empty one of the same kind.
     Leaf,
+    /// A token count, read from its exact JSON text: a whole number from 0
+    /// to 2^64-1, with `-0` as 0. Anything else becomes null, so only this
+    /// count is lost.
+    Count,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
 }
 
 const USAGE_SHAPE: Shape = Shape::Object(&[
-    ("input_tokens", Shape::Leaf),
-    ("output_tokens", Shape::Leaf),
-    ("cached_input_tokens", Shape::Leaf),
-    ("cache_write_input_tokens", Shape::Leaf),
-    ("cache_read_input_tokens", Shape::Leaf),
-    ("cache_creation_input_tokens", Shape::Leaf),
-    ("reasoning_output_tokens", Shape::Leaf),
+    ("input_tokens", Shape::Count),
+    ("output_tokens", Shape::Count),
+    ("cached_input_tokens", Shape::Count),
+    ("cache_write_input_tokens", Shape::Count),
+    ("cache_read_input_tokens", Shape::Count),
+    ("cache_creation_input_tokens", Shape::Count),
+    ("reasoning_output_tokens", Shape::Count),
 ]);
 
 const CODEX_EVENT: Shape = Shape::Object(&[
@@ -548,7 +566,10 @@ impl<'de> DeserializeSeed<'de> for &'static Shape {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(self)
+        match self {
+            Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
+            _ => deserializer.deserialize_any(self),
+        }
     }
 }
 
@@ -616,12 +637,25 @@ impl<'de> Visitor<'de> for &'static Shape {
     }
 }
 
-/// Parse one native record, keeping only the members `shape` names.
-fn parse_record(text: &str, shape: &'static Shape) -> serde_json::Result<Value> {
+/// The count a JSON number's text gives, as [`Shape::Count`] reads it.
+fn count(text: &str) -> Value {
+    let zero = text
+        .strip_prefix('-')
+        .is_some_and(|digits| digits.bytes().all(|digit| digit == b'0'));
+    let digits = if zero { "0" } else { text };
+    digits.parse::<u64>().map_or(Value::Null, Value::from)
+}
+
+/// Parse one JSON object, keeping only the members `shape` names. `None`
+/// when the text is not one JSON object.
+pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Value>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = shape.deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
+    let value = shape.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    match value {
+        Value::Object(members) => Some(members),
+        _ => None,
+    }
 }
 
 /// The kind of a decoded live event.
@@ -693,10 +727,7 @@ impl Decoder {
             Provider::Codex => &CODEX_EVENT,
             Provider::Claude => &CLAUDE_EVENT,
         };
-        let event = parse_record(text, shape).map_err(|_| invalid_record())?;
-        let Value::Object(event) = event else {
-            return Err(invalid_record());
-        };
+        let event = parse_object(text, shape).ok_or_else(invalid_record)?;
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
@@ -1026,6 +1057,34 @@ mod tests {
             claude.decode(tool.as_bytes()),
             Ok(Some((EventKind::Activity, "tool_started".to_owned())))
         );
+    }
+
+    #[test]
+    fn an_unusable_count_drops_only_itself() {
+        let big = "9".repeat(401);
+        let usage = format!(
+            r#"{{"input_tokens":{big},"output_tokens":-0,"cached_input_tokens":1.0,"reasoning_output_tokens":18446744073709551615,"cache_read_input_tokens":-3}}"#
+        );
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(r#"{{"type":"turn.completed","usage":{usage}}}"#);
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let expected = serde_json::json!({
+            "output_tokens": 0,
+            "reasoning_output_tokens": u64::MAX,
+        });
+        assert_eq!(Value::Object(codex.usage.unwrap()), expected);
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let result = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{usage}}}"#
+        );
+        assert_eq!(
+            claude.decode(result.as_bytes()),
+            Ok(Some((EventKind::AnswerSnapshot, "Done.".to_owned())))
+        );
+        assert_eq!(Value::Object(claude.usage.unwrap()), expected);
     }
 
     #[test]
