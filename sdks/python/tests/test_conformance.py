@@ -7,7 +7,6 @@ Rust fake CLI from core/crates/fake-cli, located or built by _binaries.
 import errno
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -15,9 +14,10 @@ from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_cli, write_scenario
+from _binaries import fake_cli
 from _process_fixture import lock_byte
 from _repository import CASES
+from _scenarios import install_fake, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, _client, _discovery
 
 DEFAULT_RUN_DEADLINE = 10
@@ -154,9 +154,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             if scenario is None:
                 executables[provider] = self.root / "absent.exe"
                 continue
-            path = self.root / f"{provider}.scenario.json"
-            write_scenario(path, scenario, f"{provider}.observations.jsonl")
-            executables[provider] = (str(self.fake), str(path))
+            executables[provider] = install_fake(self.root, provider, scenario)
         return executables
 
     @contextmanager
@@ -213,21 +211,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 binary.write_bytes(f"#!{interpreter}\n".encode())
                 binary.chmod(0o700)
             else:
-                shutil.copy2(self.fake, binary)
-                sidecar = binary.with_name(binary.name + ".scenario.json")
-                write_scenario(sidecar, entry["scenario"], "observations.jsonl")
+                install_sidecar(self.fake, binary, entry["scenario"], "observations.jsonl")
             directories.append(str(directory))
         return os.pathsep.join(directories)
 
     def observations(self, relative):
-        path = self.root / relative
-        if not path.exists():
-            return []
-        entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
-        for entry in entries:
-            if "assertion_failed" in entry:
-                self.fail(f"fake {relative} {entry['kind']}: {entry['assertion_failed']}")
-        return entries
+        return read_observations(self.root / relative)
 
     def assert_observed(self, case, workspace):
         expect = case["expect"]

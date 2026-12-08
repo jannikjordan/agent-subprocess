@@ -7,20 +7,31 @@ unchanged after the cutover to the Rust core.
 """
 
 import asyncio
+import dataclasses
+import json
 import math
-import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
 
-from _binaries import fake_cli, write_scenario
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_codex, launches, observations
+from _binaries import fake_cli
+from _scenarios import (
+    ANSWER,
+    READ_PROMPT,
+    codex_scenario,
+    install_fake,
+    install_sidecar,
+    launches,
+    observations,
+)
 from agent_subprocess import Client, Prompt, RunRequest
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
+BAD_USAGE = "include_usage must be a boolean."
 BAD_DEADLINE = "The deadline must be a finite number of seconds above zero."
 FLOOD_MARKER = "PROVIDER-DIAGNOSTIC"
 FLOOD = {"stderr": FLOOD_MARKER + "\n", "repeat": 200_000}
@@ -38,15 +49,25 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
         self.workspace.mkdir()
         self.fake = fake_cli()
 
-    def client(self, *steps, **scenario):
-        override = install_codex(self.root, codex_scenario(*steps, **scenario))
-        return Client(executables={"codex": override})
+    def client(self, *steps):
+        return self.client_for(codex_scenario(*steps))
+
+    def client_for(self, scenario):
+        return Client(executables={"codex": install_fake(self.root, "codex", scenario)})
 
     def request(self, **kwargs):
         kwargs.setdefault("cwd", self.workspace)
         kwargs.setdefault("prompt", Prompt.text("Follow the synthetic instructions."))
         kwargs.setdefault("deadline_seconds", 20)
         return RunRequest("codex", **kwargs)
+
+    async def wait_for_marker(self, name, timeout=20):
+        """Wait for a file the fake creates once it reached a known state."""
+        deadline = time.monotonic() + timeout
+        while not (self.root / name).exists():
+            if time.monotonic() > deadline:
+                self.fail(f"the fake never created {name}")
+            await asyncio.sleep(0.01)
 
     async def events_of(self, session):
         return [event async for event in session.events()]
@@ -122,13 +143,9 @@ class RunValidationTest(_FakeCodexTest):
 
     async def test_path_and_tuple_overrides_are_accepted(self):
         scenario = codex_scenario(READ_PROMPT, *ANSWER)
-        launcher = install_codex(self.root, scenario)
+        launcher = install_fake(self.root, "codex", scenario)
         binary = self.root / ("agent-codex.exe" if sys.platform == "win32" else "agent-codex")
-        shutil.copy2(self.fake, binary)
-        # A copy of the fake reads the sidecar scenario next to it.
-        write_scenario(
-            binary.with_name(binary.name + ".scenario.json"), scenario, "codex.observations.jsonl"
-        )
+        install_sidecar(self.fake, binary, scenario, "codex.observations.jsonl")
         overrides = {
             "Path": binary,
             "str": str(binary),
@@ -161,18 +178,28 @@ class ClientValidationTest(_FakeCodexTest):
                 self.assertEqual(str(caught.exception), BAD_EXECUTABLE)
 
     async def test_list_providers_rejects_bad_arguments_before_any_launch(self):
-        client = self.client(READ_PROMPT, *ANSWER)
-        for include_usage in (1, 0, "yes", None):
-            with self.subTest(include_usage=include_usage):
+        # Both providers are faked, so a probe of either would be recorded, never run for real.
+        client = Client(
+            executables={
+                provider: install_fake(self.root, provider, scenario)
+                for provider, scenario in (
+                    ("codex", codex_scenario(READ_PROMPT, *ANSWER)),
+                    ("claude", {"version": "2.1.330 (Claude Code)"}),
+                )
+            }
+        )
+        calls = [
+            *({"include_usage": value} for value in (1, 0, "yes", None)),
+            *({"deadline_seconds": value} for value in (math.nan, math.inf, True, 0, -1, "1")),
+        ]
+        for arguments in calls:
+            with self.subTest(arguments=arguments):
                 with self.assertRaises(ValueError) as caught:
-                    await client.list_providers(include_usage=include_usage)
-                self.assertEqual(str(caught.exception), "include_usage must be a boolean.")
-        for deadline in (math.nan, math.inf, True, 0, -1, "1"):
-            with self.subTest(deadline=deadline):
-                with self.assertRaises(ValueError) as caught:
-                    await client.list_providers(deadline_seconds=deadline)
-                self.assertEqual(str(caught.exception), BAD_DEADLINE)
-        self.assertEqual(observations(self.root), [])
+                    await client.list_providers(**arguments)
+                expected = BAD_DEADLINE if "deadline_seconds" in arguments else BAD_USAGE
+                self.assertEqual(str(caught.exception), expected)
+                for provider in ("codex", "claude"):
+                    self.assertEqual(observations(self.root, provider), [], provider)
 
 
 class SessionBehaviorTest(_FakeCodexTest):
@@ -195,23 +222,46 @@ class SessionBehaviorTest(_FakeCodexTest):
 
     async def test_a_second_event_iterator_raises(self):
         async with self.client(READ_PROMPT, *ANSWER).start(self.request()) as session:
+            first = session.events()
+            head = await asyncio.wait_for(anext(first), 20)
             with self.assertRaises(RuntimeError):
-                await self.events_of(session)
-                await self.events_of(session)
+                await asyncio.wait_for(anext(session.events()), 20)
+            # The refused iterator leaves the first one intact.
+            events = [head, *[event async for event in first]]
+            self.assertEqual(events[-1].kind, "finished")
+
+    async def test_run_id_correlates_the_session_events_and_result(self):
+        async with self.client(READ_PROMPT, *ANSWER).start(self.request()) as session:
+            events = await self.events_of(session)
+            result = await session.wait()
+        self.assertIsInstance(session.run_id, str)
+        self.assertTrue(session.run_id)
+        self.assertEqual({event.run_id for event in events}, {session.run_id})
+        self.assertEqual(result.run_id, session.run_id)
 
     async def test_cancelling_one_waiter_leaves_the_session_and_other_waiters(self):
         gate = self.root / "gate"
-        steps = [READ_PROMPT, {"wait_for_file": "gate", "timeout_ms": 30_000}, *ANSWER]
+        steps = [
+            READ_PROMPT,
+            {"touch": "held"},
+            {"wait_for_file": "gate", "timeout_ms": 30_000},
+            *ANSWER,
+        ]
         async with self.client(*steps).start(self.request()) as session:
-            cancelled = asyncio.create_task(session.wait())
-            other = asyncio.create_task(session.wait())
-            await asyncio.sleep(0.2)
+            waiting = [asyncio.Event(), asyncio.Event()]
+
+            async def wait_after(entered):
+                entered.set()
+                return await session.wait()
+
+            cancelled, other = (asyncio.create_task(wait_after(event)) for event in waiting)
+            for entered in waiting:
+                await entered.wait()
+            await self.wait_for_marker("held")
             cancelled.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await cancelled
-            # The provider is still held, so a propagated cancel would settle the other waiter.
-            await asyncio.sleep(0.2)
-            self.assertFalse(other.done())
+            # A cancel that reached the session would settle the run as cancelled.
             gate.touch()
             result = await asyncio.wait_for(other, 20)
             self.assertEqual((result.status, result.text), ("succeeded", "Ready."))
@@ -219,37 +269,39 @@ class SessionBehaviorTest(_FakeCodexTest):
 
     async def test_provider_stderr_flood_neither_blocks_nor_leaks(self):
         outcomes = {
-            "answer": [READ_PROMPT, FLOOD, *ANSWER],
-            "failure": [READ_PROMPT, FLOOD, {"exit": 1}],
+            "answer": ([READ_PROMPT, FLOOD, *ANSWER], "succeeded", "Ready."),
+            "failure": ([READ_PROMPT, FLOOD, {"exit": 1}], "failed", None),
         }
-        for name, steps in outcomes.items():
+        for name, (steps, status, text) in outcomes.items():
             with self.subTest(outcome=name):
                 async with self.client(*steps).start(self.request()) as session:
                     events = await self.events_of(session)
                     result = await session.wait()
-                self.assertEqual(result.status, "succeeded" if name == "answer" else "failed")
-                self.assertNotIn(FLOOD_MARKER, repr((events, result)))
+                self.assertEqual((result.status, result.text), (status, text))
+                if name == "failure":
+                    self.assertEqual(result.error.code, "protocol_error")
+                # Serialize every public field, including the ones repr hides.
+                public = json.dumps([dataclasses.asdict(item) for item in (*events, result)])
+                self.assertNotIn(FLOOD_MARKER, public)
+                # The run reached the flood, and the fake saw nothing it did not expect.
+                self.assertIn("run", [entry["kind"] for entry in launches(self.root)])
 
     async def test_cancellation_during_startup_settles_cancelled(self):
         scenario = codex_scenario(READ_PROMPT, *ANSWER)
-        # The account check stalls, so the run is still in startup when it is cancelled.
-        scenario["account"]["before"] = [{"sleep_ms": 60_000}]
-        client = Client(executables={"codex": install_codex(self.root, scenario)})
-        async with client.start(self.request()) as session:
-            await self.wait_for_account_check()
+        # The account check marks itself and holds on a gate that is never opened,
+        # so the run is in startup when it is cancelled.
+        scenario["account"]["before"] = [
+            {"touch": "account-check"},
+            {"wait_for_file": "never-opened", "timeout_ms": 60_000},
+        ]
+        async with self.client_for(scenario).start(self.request()) as session:
+            await self.wait_for_marker("account-check")
             result = await session.cancel()
             events = await self.events_of(session)
         self.assertEqual((result.status, result.error.code), ("cancelled", "cancelled"))
         self.assertEqual([event.kind for event in events], ["finished"])
         self.assertIs(events[-1].result, result)
         self.assertNotIn("run", [entry["kind"] for entry in launches(self.root)])
-
-    async def wait_for_account_check(self):
-        for _ in range(200):
-            if "account" in [entry["kind"] for entry in launches(self.root)]:
-                return
-            await asyncio.sleep(0.05)
-        self.fail("the account check never started")
 
 
 class PromptFromFileTest(unittest.TestCase):

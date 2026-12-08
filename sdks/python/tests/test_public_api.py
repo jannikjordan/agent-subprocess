@@ -73,25 +73,27 @@ def describe_field(field: dataclasses.Field) -> dict:
 
 
 def describe_class(name: str, cls: type) -> dict:
-    members = vars(cls)
+    # Static lookup over the MRO: inherited methods count, no descriptor runs.
+    names = {member for base in cls.__mro__[:-1] for member in vars(base)}
+    members = {member: inspect.getattr_static(cls, member) for member in sorted(names)}
     methods = {
-        member: describe_callable(members[member])
-        for member in sorted(members)
-        if not member.startswith("_") and callable(getattr(members[member], "__func__", members[member]))
+        member: describe_callable(value)
+        for member, value in members.items()
+        if not member.startswith("_") and callable(getattr(value, "__func__", value))
     }
     # A dataclass's generated constructor is already covered by its signature.
     if (
-        "__init__" in members
+        "__init__" in vars(cls)
         and name not in UNLISTED_CONSTRUCTORS
         and not dataclasses.is_dataclass(cls)
     ):
-        methods["__init__"] = describe_callable(members["__init__"])
+        methods["__init__"] = describe_callable(vars(cls)["__init__"])
     description = {"kind": "class", "doc": inspect.getdoc(cls), "methods": methods}
     if dataclasses.is_dataclass(cls):
         parameters = cls.__dataclass_params__
         description["dataclass"] = {
             "frozen": parameters.frozen,
-            "slots": "__slots__" in members,
+            "slots": "__slots__" in vars(cls),
             "signature": signature(cls),
             "fields": [describe_field(field) for field in dataclasses.fields(cls)],
         }

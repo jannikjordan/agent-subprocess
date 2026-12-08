@@ -13,11 +13,6 @@ FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
 _fake_cli: Path | None = None
 
 
-def write_scenario(path: Path, scenario: dict, observe: str) -> None:
-    """Write a fake CLI scenario whose observations land at `observe`, relative to it."""
-    path.write_text(json.dumps({**scenario, "observe": observe}), "utf-8")
-
-
 def fake_cli() -> Path:
     """Locate or build the fake CLI once per test process.
 
@@ -40,7 +35,7 @@ def fake_cli() -> Path:
             "to a built fake-cli binary to run the tests that need the fake CLI."
         )
     build = subprocess.run(
-        [cargo, "build", "--quiet", "--package", "fake-cli", "--message-format", "json"],
+        [cargo, "build", "--locked", "--quiet", "--package", "fake-cli", "--message-format", "json"],
         cwd=REPOSITORY / "core",
         capture_output=True,
         text=True,

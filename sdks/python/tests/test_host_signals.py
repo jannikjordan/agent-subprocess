@@ -1,5 +1,6 @@
 """Ctrl-C reaches the application and settles its session as cancelled (POSIX)."""
 
+import errno
 import json
 import os
 import signal
@@ -12,10 +13,11 @@ from pathlib import Path
 
 import agent_subprocess
 from _process_fixture import lock_byte
-from _scenarios import READ_PROMPT, codex_scenario, install_codex
+from _scenarios import READ_PROMPT, codex_scenario, install_fake
 
 HOST = Path(__file__).with_name("_sigint_host.py")
-PACKAGE_PARENT = Path(agent_subprocess.__file__).resolve().parents[1]
+# The directory the host must import the package from, as this process did.
+IMPORT_ROOT = Path(agent_subprocess.__file__).resolve().parent.parent
 READY_TIMEOUT = 30
 
 
@@ -30,13 +32,17 @@ class HostSigintTest(unittest.TestCase):
     def start_host(self):
         # The provider holds its lock, then signals readiness and waits to be stopped.
         scenario = codex_scenario(
-            READ_PROMPT, {"hold_lock": "lock"}, {"touch": "ready"}, {"sleep_ms": 60_000}
+            READ_PROMPT,
+            {"write_pid": "provider.pid"},
+            {"hold_lock": "lock"},
+            {"touch": "ready"},
+            {"sleep_ms": 60_000},
         )
-        launcher = install_codex(self.root, scenario)
+        launcher = install_fake(self.root, "codex", scenario)
         # A new session makes the host its own process group, as a terminal job.
         host = subprocess.Popen(
             [sys.executable, str(HOST), *launcher, str(self.root / "workspace")],
-            env={**os.environ, "PYTHONPATH": str(PACKAGE_PARENT)},
+            env={**os.environ, "PYTHONPATH": str(IMPORT_ROOT)},
             stdout=subprocess.PIPE,
             text=True,
             start_new_session=True,
@@ -55,6 +61,12 @@ class HostSigintTest(unittest.TestCase):
     def test_sigint_to_the_host_group_settles_the_session_cancelled(self):
         host = self.start_host()
         self.wait_until_held(host)
+        # Only the host receives the signal, and the provider still holds its lock.
+        provider = int((self.root / "provider.pid").read_text())
+        self.assertNotEqual(os.getpgid(provider), os.getpgid(host.pid))
+        with (self.root / "lock").open("r+b") as stream, self.assertRaises(OSError) as held:
+            lock_byte(stream)
+        self.assertIn(held.exception.errno, (errno.EACCES, errno.EAGAIN))
         os.killpg(host.pid, signal.SIGINT)
         output, _ = host.communicate(timeout=READY_TIMEOUT)
         self.assertEqual(
