@@ -11,8 +11,10 @@ from pathlib import Path
 
 # Asset names are defined once, where the assets are built.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package  # noqa: E402
 from package import asset_names, sha256  # noqa: E402
 
+SUMMARY = __doc__
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
@@ -114,8 +116,11 @@ def current_metadata(dry_run: bool) -> dict[str, str] | None:
     return release_metadata()
 
 
-def verified_assets(directory: Path, version: str) -> list[Path]:
-    """Return the complete asset set of `version` after checking SHA256SUMS."""
+def verified_assets(directory: Path, version: str) -> dict[Path, str]:
+    """Check the complete asset set of `version` against SHA256SUMS.
+
+    Returns every file to attach with the digest the release must show for it.
+    """
     sums = directory / "SHA256SUMS"
     listed = {}
     for line in sums.read_text(encoding="utf-8").splitlines():
@@ -134,7 +139,8 @@ def verified_assets(directory: Path, version: str) -> list[Path]:
     for name, digest in listed.items():
         if sha256(directory / name) != digest:
             raise ValueError(f"{name} does not match SHA256SUMS.")
-    return [directory / name for name in sorted(listed)] + [sums]
+    verified = {directory / name: listed[name] for name in sorted(listed)}
+    return {**verified, sums: sha256(sums)}
 
 
 def prepare(plan: Path, output: Path, *, dry_run: bool = False) -> None:
@@ -224,14 +230,14 @@ def remote_assets(repository: str, release_id: int) -> list[dict]:
 
 
 def compare_assets(
-    remote: list[dict], files: list[Path]
+    remote: list[dict], files: dict[Path, str]
 ) -> tuple[list[Path], list[dict]]:
     """Return the missing files and the unfinished uploads of a release.
 
     Fails when a finished remote asset is not byte for byte one of `files`,
     so a release never mixes the files of two builds.
     """
-    expected = {path.name: f"sha256:{sha256(path)}" for path in files}
+    expected = {path.name: f"sha256:{digest}" for path, digest in files.items()}
     unfinished, finished = [], set()
     for asset in remote:
         name = asset["name"]
@@ -249,12 +255,14 @@ def compare_assets(
 
 
 def complete_assets(
-    repository: str, tag: str, release: dict, files: list[Path]
+    repository: str, tag: str, release: dict, files: dict[Path, str]
 ) -> None:
     """Upload what a release lacks, then verify its complete remote set."""
-    missing, unfinished = compare_assets(
-        remote_assets(repository, release["id"]), files
-    )
+
+    def check() -> tuple[list[Path], list[dict]]:
+        return compare_assets(remote_assets(repository, release["id"]), files)
+
+    missing, unfinished = check()
     if unfinished and not release["draft"]:
         names = ", ".join(asset["name"] for asset in unfinished)
         raise ValueError(
@@ -270,9 +278,7 @@ def complete_assets(
         )
     if missing:
         github("release", "upload", tag, "--repo", repository, *map(str, missing))
-    missing, unfinished = compare_assets(
-        remote_assets(repository, release["id"]), files
-    )
+    missing, unfinished = check()
     if missing or unfinished:
         names = ", ".join(path.name for path in missing)
         raise ValueError(f"The release is still incomplete: {names}. {RECOVERY}")
@@ -342,12 +348,10 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
     print(published["html_url"])
 
 
-class ArgumentParser(argparse.ArgumentParser):
-    """Format help consistently with the example CLI."""
+class ArgumentParser(package.ArgumentParser):
+    """The shared help format with this script's summary."""
 
-    def format_help(self) -> str:
-        """Place the script summary above the usage line."""
-        return f"{__doc__}\n\nUsage:{super().format_help().removeprefix('usage:')}"
+    summary = SUMMARY
 
 
 def main() -> int:

@@ -19,6 +19,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "agent-subprocess-core"
 DISTRIBUTION = "agent_subprocess"
@@ -346,7 +347,11 @@ def launch() -> Path:
     lines = process.stdout.splitlines()
     hello = json.loads(lines[0]) if lines else {}
     expected = importlib.metadata.version("agent-subprocess")
-    if hello.get("type") != "hello" or hello.get("core_version") != expected:
+    if (hello.get("type"), hello.get("protocol"), hello.get("core_version")) != (
+        "hello",
+        1,
+        expected,
+    ):
         raise ValueError(f"{core} did not say hello as version {expected}: {hello}")
     print(f"{core} launched as version {expected}.")
     return core
@@ -388,9 +393,11 @@ def smoke(harness: Path) -> None:
 class ArgumentParser(argparse.ArgumentParser):
     """Format help consistently with the other scripts."""
 
+    summary = SUMMARY
+
     def format_help(self) -> str:
         """Place the script summary above the usage line."""
-        return f"{__doc__}\n\nUsage:{super().format_help().removeprefix('usage:')}"
+        return f"{self.summary}\n\nUsage:{super().format_help().removeprefix('usage:')}"
 
 
 def main() -> int:

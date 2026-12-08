@@ -1,16 +1,22 @@
 """The core that platform wheels bundle, as the installed package sees it."""
 
-import importlib.metadata
-import json
+import importlib.util
+import io
 import os
-import subprocess
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 
 import agent_subprocess
 from agent_subprocess import _bundle, _core_path
 
 # Set by the release smoke tests, which install a platform wheel.
 EXPECT_CORE = os.environ.get("AGENT_SUBPROCESS_EXPECT_CORE") == "1"
+# The release scripts check a launched core the same way.
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
+SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
+package = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(package)
 
 
 class CorePathTest(unittest.TestCase):
@@ -25,18 +31,10 @@ class CorePathTest(unittest.TestCase):
         self.assertEqual(path.name, _bundle.CORE_NAME)
 
     def test_bundled_core_says_hello_with_the_package_version(self):
-        path = _core_path()
-        if path is None:
+        if _core_path() is None:
             self.skipTest("no bundled core in this install")
-        process = subprocess.run(
-            [str(path)], input=b"", capture_output=True, timeout=30, check=False
-        )
-        hello = json.loads(process.stdout.splitlines()[0])
-        self.assertEqual(hello["type"], "hello")
-        self.assertEqual(hello["protocol"], 1)
-        self.assertEqual(
-            hello["core_version"], importlib.metadata.version("agent-subprocess")
-        )
+        with redirect_stdout(io.StringIO()):
+            package.launch()
 
 
 if __name__ == "__main__":
