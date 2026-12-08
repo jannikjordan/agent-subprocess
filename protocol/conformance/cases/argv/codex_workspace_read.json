@@ -31,7 +31,10 @@
             "default_permissions='provider-proxy'",
             "permissions.provider-proxy.network.enabled=false",
             "shell_environment_policy.inherit='none'",
-            "--strict-config"
+            "--strict-config",
+            "--ignore-rules",
+            "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+            "openai_base_url=''"
           ],
           "absent": [
             "--sandbox",

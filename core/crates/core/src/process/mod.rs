@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::mpsc as sync_mpsc;
 use std::time::Duration;
@@ -140,7 +141,7 @@ pub fn command<T: Into<OsString>>(
 pub struct Spec {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(OsString, OsString)>,
     pub label: &'static str,
 }
 
@@ -212,7 +213,60 @@ pub async fn before_stop<T>(
     }
 }
 
-/// Run a managed process and return its exit code and a stderr sample.
+/// How the output of a provider process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// Every stream ended within the budget.
+    Complete,
+    /// The deadline ended decoding; later output was not read.
+    CutOff,
+    /// A descendant still held a stream open after the forced stop.
+    LeftOpen,
+}
+
+/// How a provider process ended.
+#[derive(Debug)]
+pub struct Exit {
+    /// The CLI's exit code, observed within the budget.
+    pub code: i32,
+    /// The start of stderr, at most 64 KiB.
+    pub stderr: String,
+    pub output: Output,
+}
+
+impl Exit {
+    /// The failure that output missing at the end means, if any. A caller
+    /// whose result was already earned may keep it instead.
+    pub fn incomplete(&self) -> Option<Failure> {
+        match self.output {
+            Output::Complete => None,
+            Output::CutOff => Some(Failure::timeout()),
+            Output::LeftOpen => Some(Failure::protocol(
+                "The CLI left an output stream open after exit.",
+            )),
+        }
+    }
+
+    /// This exit, or the failure its incomplete output means. For
+    /// invocations whose result depends on all of their output.
+    pub fn complete(self) -> Result<Self> {
+        match self.incomplete() {
+            Some(failure) => Err(failure.into()),
+            None => Ok(self),
+        }
+    }
+}
+
+/// A timeout once the deadline has passed. The clock decides, not a timer,
+/// so a late check never counts as in time.
+pub fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
+    if Instant::now() >= deadline {
+        return Err(Failure::timeout());
+    }
+    Ok(())
+}
+
+/// Run a managed process and return how it ended.
 ///
 /// Interactive handlers return bytes to send, or [`Reply::Close`] for EOF.
 /// The process tree is stopped and confirmed gone before this returns.
@@ -222,7 +276,7 @@ pub async fn run_child(
     stop: &Stop,
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
-) -> Result<(i32, String)> {
+) -> Result<Exit> {
     if stop.is_set() {
         return Err(Failure::cancelled().into());
     }
@@ -259,17 +313,7 @@ pub async fn run_child(
         if let Some(started) = on_started {
             started();
         }
-        let (interactive, blank_records) = (invocation.interactive, invocation.blank_records);
-        interact(
-            &mut child,
-            invocation.input,
-            on_record,
-            interactive,
-            blank_records,
-            stop,
-            deadline,
-        )
-        .await
+        interact(&mut child, invocation, on_record, stop, deadline).await
     }
     .await;
     cleanup(&mut child).await;
@@ -283,77 +327,116 @@ enum Input {
 
 /// Exchange records with the CLI until it exits and its streams end.
 ///
-/// The deadline bounds the CLI, not the bookkeeping after it: once the CLI
-/// exited within its budget, draining a stream a descendant still holds
-/// cannot turn the completed invocation into a timeout. A stop request
-/// interrupts every phase.
+/// The deadline bounds the CLI and the output that can decide its result.
+/// Readers check the clock after every read, before they accept a record,
+/// stderr bytes or the end of a stream, so output that is ready only after
+/// the deadline never counts, even when the core runs late. An exit
+/// observed within the budget keeps its status; draining a stream a
+/// descendant still holds then ends at the deadline or after the forced
+/// stop, and [`Exit::output`] says which. A stop request interrupts every
+/// phase.
 async fn interact(
     child: &mut Child,
-    input: Vec<u8>,
+    invocation: Invocation<'_>,
     on_record: &mut RecordHandler<'_>,
-    interactive: bool,
-    blank_records: bool,
     stop: &Stop,
     deadline: Instant,
-) -> Result<(i32, String)> {
+) -> Result<Exit> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (sender, receiver) = mpsc::unbounded_channel();
-    let _ = sender.send(Input::Data(input));
-    if !interactive {
+    let _ = sender.send(Input::Data(invocation.input));
+    if !invocation.interactive {
         let _ = sender.send(Input::Close);
     }
-    let replies = interactive.then(|| sender.clone());
+    let replies = invocation.interactive.then(|| sender.clone());
     drop(sender);
-    let pipes = async {
-        tokio::try_join!(
-            async {
-                write_input(stdin, receiver).await;
-                Ok(())
-            },
-            read_records(stdout, on_record, replies, blank_records),
-            async { Ok(read_stderr(stderr).await) },
-        )
-    };
-    tokio::pin!(pipes);
-    let finished = tokio::select! {
-        biased;
-        result = &mut pipes => Some(result),
-        _ = child.tree.wait() => None,
-        () = stop.wait() => return Err(Failure::cancelled().into()),
-        () = sleep_until(deadline) => return Err(Failure::timeout().into()),
-    };
-    let (_, (), stderr) = match finished {
-        Some(result) => result?,
-        None => {
-            // A descendant can hold an output stream open after the CLI exits.
-            let mut drained = None;
-            for force in [false, true] {
-                child.tree.stop(force).await;
-                let drain = tokio::select! {
-                    biased;
-                    result = timeout(GRACE, &mut pipes) => result,
-                    () = stop.wait() => return Err(Failure::cancelled().into()),
-                };
-                if let Ok(result) = drain {
-                    drained = Some(result);
-                    break;
+    let mut sample = Vec::new();
+    let (code, output) = {
+        let pipes = async {
+            let ((), stdout_cut, stderr_cut) = tokio::try_join!(
+                async {
+                    write_input(stdin, receiver).await;
+                    Ok(())
+                },
+                read_records(
+                    stdout,
+                    on_record,
+                    replies,
+                    invocation.blank_records,
+                    deadline
+                ),
+                async { Ok(read_stderr(stderr, &mut sample, deadline).await) },
+            )?;
+            Ok(stdout_cut || stderr_cut)
+        };
+        tokio::pin!(pipes);
+        let exited = tokio::select! {
+            biased;
+            result = &mut pipes => {
+                if result? {
+                    return Err(Failure::timeout().into());
                 }
+                None
             }
-            match drained {
-                Some(result) => result?,
-                None => {
-                    return Err(Failure::protocol(
-                        "The CLI left an output stream open after exit.",
-                    )
-                    .into());
-                }
+            code = child.tree.wait() => Some(code),
+            () = stop.wait() => return Err(Failure::cancelled().into()),
+            () = sleep_until(deadline) => return Err(Failure::timeout().into()),
+        };
+        check_deadline(deadline)?;
+        match exited {
+            Some(code) => {
+                hooks::exit_gate(invocation.label);
+                (
+                    code,
+                    drain_after_exit(&mut child.tree, pipes, stop, deadline).await?,
+                )
+            }
+            None => {
+                // Streams that ended before the exit leave the CLI running,
+                // still under the deadline.
+                let code = before_stop(child.tree.wait(), stop, deadline).await?;
+                check_deadline(deadline)?;
+                (code, Output::Complete)
             }
         }
     };
-    // Streams that ended before the exit leave the CLI running, still under
-    // the deadline; after the exit this returns at once.
-    let code = before_stop(child.tree.wait(), stop, deadline).await?;
-    Ok((code, stderr))
+    Ok(Exit {
+        code,
+        stderr: String::from_utf8_lossy(&sample).into_owned(),
+        output,
+    })
+}
+
+/// Drain the output streams a descendant can hold open after the CLI
+/// exited, and say how the drain ended.
+///
+/// The readers stop accepting output at the deadline, which also ends the
+/// drain; a stream still open after the forced stop ends it as well.
+async fn drain_after_exit(
+    tree: &mut sys::Tree,
+    mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Output> {
+    for force in [false, true] {
+        tree.stop(force).await;
+        tokio::select! {
+            biased;
+            drained = timeout(GRACE, &mut pipes) => {
+                if let Ok(result) = drained {
+                    return Ok(if result? { Output::CutOff } else { Output::Complete });
+                }
+            }
+            () = stop.wait() => return Err(Failure::cancelled().into()),
+            () = sleep_until(deadline) => return Ok(Output::CutOff),
+        }
+    }
+    // A grace period that ran out with the deadline ends at the deadline.
+    Ok(if check_deadline(deadline).is_err() {
+        Output::CutOff
+    } else {
+        Output::LeftOpen
+    })
 }
 
 async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) {
@@ -376,20 +459,28 @@ async fn read_records(
     on_record: &mut RecordHandler<'_>,
     replies: Option<mpsc::UnboundedSender<Input>>,
     blank_records: bool,
-) -> Result<()> {
-    let Some(stdout) = stdout else { return Ok(()) };
+    deadline: Instant,
+) -> Result<bool> {
+    let Some(stdout) = stdout else {
+        return Ok(false);
+    };
     let mut reader = BufReader::with_capacity(65_536, stdout);
     let mut record = Vec::new();
     let too_large = || Failure::protocol("The CLI sent a record larger than 1 MiB.");
     loop {
         // A read error on a closed pipe is the end of the stream.
         let available = reader.fill_buf().await.unwrap_or(&[]);
+        // Nothing read after the deadline counts: no record, no size
+        // violation and no end of the stream.
+        if check_deadline(deadline).is_err() {
+            return Ok(true);
+        }
         if available.is_empty() {
             // An empty buffer after the last newline is not a record.
             if !record.is_empty() && (blank_records || !is_blank(&record)) {
                 handle_record(&record, on_record, replies.as_ref())?;
             }
-            return Ok(());
+            return Ok(false);
         }
         let (take, complete) = match available.iter().position(|&byte| byte == b'\n') {
             Some(index) => (index + 1, true),
@@ -429,20 +520,25 @@ fn handle_record(
     Ok(())
 }
 
-async fn read_stderr(stderr: Option<ChildOutput>) -> String {
+/// Read stderr to its end and keep its start in `sample`. Returns true
+/// when the deadline ended the read first.
+async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline: Instant) -> bool {
     let Some(mut stderr) = stderr else {
-        return String::new();
+        return false;
     };
-    let mut sample = Vec::new();
     let mut chunk = vec![0; 16_384];
-    while let Ok(size) = stderr.read(&mut chunk).await {
+    loop {
+        // A read error on a closed pipe is the end of the stream.
+        let size = stderr.read(&mut chunk).await.unwrap_or(0);
+        if check_deadline(deadline).is_err() {
+            return true;
+        }
         if size == 0 {
-            break;
+            return false;
         }
         let room = STDERR_SAMPLE.saturating_sub(sample.len());
         sample.extend_from_slice(&chunk[..size.min(room)]);
     }
-    String::from_utf8_lossy(&sample).into_owned()
 }
 
 /// Stop the tree, confirm it has left the system, and release it.
@@ -551,7 +647,7 @@ mod tests {
             label: "version",
         };
         let (_stop_handle, stop) = stop_channel();
-        let (code, _) = run_child(
+        let exit = run_child(
             invocation,
             &mut |_| Ok(Reply::Nothing),
             &stop,
@@ -561,7 +657,59 @@ mod tests {
         .await
         .expect("the process ran to its end");
         std::fs::remove_dir_all(&directory).ok();
-        code
+        exit.code
+    }
+
+    /// Readers given a deadline that has passed, with output already waiting.
+    mod past_the_deadline {
+        use super::super::{MAX_RECORD, Reply, read_records, read_stderr};
+        use tokio::time::Instant;
+
+        async fn read_stdout(data: Vec<u8>) -> (bool, usize) {
+            let mut records = 0;
+            let mut count = |_: &[u8]| {
+                records += 1;
+                Ok(Reply::Nothing)
+            };
+            let cut = read_records(
+                Some(Box::new(std::io::Cursor::new(data))),
+                &mut count,
+                None,
+                false,
+                Instant::now(),
+            )
+            .await
+            .expect("output after the deadline is not judged");
+            (cut, records)
+        }
+
+        /// An unfinished record over the size limit is not a protocol error.
+        #[tokio::test]
+        async fn an_oversized_record_is_not_read() {
+            assert_eq!(read_stdout(vec![b'x'; MAX_RECORD + 1]).await, (true, 0));
+        }
+
+        /// A complete record is not handed to the decoder.
+        #[tokio::test]
+        async fn a_record_is_not_decoded() {
+            assert_eq!(read_stdout(b"{}\n".to_vec()).await, (true, 0));
+        }
+
+        /// The end of the stream does not complete the output.
+        #[tokio::test]
+        async fn the_end_of_stdout_does_not_complete_it() {
+            assert_eq!(read_stdout(Vec::new()).await, (true, 0));
+        }
+
+        /// Stderr bytes are not sampled, and its end does not complete it.
+        #[tokio::test]
+        async fn stderr_is_not_sampled() {
+            for data in [&b"late"[..], b""] {
+                let mut sample = Vec::new();
+                assert!(read_stderr(Some(Box::new(data)), &mut sample, Instant::now()).await);
+                assert!(sample.is_empty());
+            }
+        }
     }
 
     /// Windows keeps all 32 bits of the status, so any value belongs to the provider.
@@ -578,5 +726,29 @@ mod tests {
     #[tokio::test]
     async fn posix_exit_status_keeps_its_low_byte() {
         assert_eq!(exit_code_of(300).await, 44);
+    }
+
+    /// An environment value that is not UTF-8 reaches the child byte for byte.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_environment_values_reach_the_child_intact() {
+        use std::os::unix::ffi::OsStrExt;
+        use tokio::io::AsyncReadExt;
+        let value = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        let spec = super::Spec {
+            argv: ["/bin/sh", "-c", "printf %s \"$PROBE\""]
+                .map(OsString::from)
+                .into(),
+            cwd: std::env::temp_dir(),
+            env: vec![("PROBE".into(), value.into())],
+            label: "version",
+        };
+        let mut child = super::sys::spawn(&spec).unwrap();
+        child.tree.start().await.unwrap();
+        let mut output = Vec::new();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_to_end(&mut output).await.unwrap();
+        super::cleanup(&mut child).await;
+        assert_eq!(output, b"caf\xe9");
     }
 }

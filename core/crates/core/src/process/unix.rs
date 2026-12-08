@@ -694,7 +694,11 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     let env: Vec<CString> = spec
         .env
         .iter()
-        .map(|(key, value)| nul_free(OsStr::new(&format!("{key}={value}"))))
+        .map(|(key, value)| {
+            nul_free(OsStr::from_bytes(
+                &[key.as_bytes(), b"=", value.as_bytes()].concat(),
+            ))
+        })
         .collect::<io::Result<_>>()?;
     let reservation = Reservation(reserve());
     let Some(slot) = reservation.0 else {

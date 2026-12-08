@@ -40,10 +40,14 @@
           ],
           "contains": [
             "features.shell_tool=false",
-            "approval_policy='never'"
+            "approval_policy='never'",
+            "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+            "openai_base_url=''",
+            "features.api_key_model_discovery=false"
           ],
           "absent_substring": [
-            "forced_login_method"
+            "forced_login_method",
+            "model_catalog_url"
           ]
         }
       },
@@ -54,6 +58,7 @@
             "--json",
             "--ephemeral",
             "--ignore-user-config",
+            "--ignore-rules",
             "--strict-config",
             "--skip-git-repo-check"
           ],
@@ -68,12 +73,17 @@
             "project_doc_max_bytes=0",
             "approval_policy='never'",
             "features.hooks=false",
-            "--strict-config"
+            "--strict-config",
+            "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+            "openai_base_url=''"
           ],
           "options": {
             "--sandbox": "read-only",
             "--color": "never"
-          }
+          },
+          "absent_substring": [
+            "model_catalog_url"
+          ]
         },
         "steps": [
           {

@@ -2,8 +2,12 @@
 //! environment, native event decoding and error classification.
 
 use crate::failure::Failure;
-use crate::platform::{self, Platform};
+use crate::platform::{self, Environment, Platform};
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -105,9 +109,23 @@ const WINDOWS_ENV_KEYS: [&str; 10] = [
 ];
 const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-const CODEX_CONFIG: [&str; 26] = [
+/// Settings every Codex launch pins, above user and profile configuration.
+///
+/// The endpoint keys are the credential-routing keys Codex itself refuses
+/// from project config (`PROJECT_LOCAL_CONFIG_DENYLIST` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/loader/mod.rs).
+/// `chatgpt_base_url` gets Codex's default, `DEFAULT_CHATGPT_BASE_URL` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/model-provider/src/chatgpt_base_url.rs;
+/// pinned, it only loses the FedRAMP fallback for API-key accounts, which
+/// the subscription check refuses anyway. An empty `openai_base_url` is
+/// read as unset, so the built-in `openai` provider keeps its default
+/// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
+/// Managed requirements still take precedence.
+const CODEX_CONFIG: [&str; 28] = [
     "approval_policy='never'",
     "model_provider='openai'",
+    "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+    "openai_base_url=''",
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
     "analytics.enabled=false",
@@ -134,16 +152,6 @@ const CODEX_CONFIG: [&str; 26] = [
     "features.view_image=false",
 ];
 
-const USAGE_FIELDS: [&str; 7] = [
-    "input_tokens",
-    "output_tokens",
-    "cached_input_tokens",
-    "cache_write_input_tokens",
-    "cache_read_input_tokens",
-    "cache_creation_input_tokens",
-    "reasoning_output_tokens",
-];
-
 /// True for a plain model, effort or native identifier.
 pub fn is_token(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -161,45 +169,46 @@ pub fn is_token(value: &str) -> bool {
 ///
 /// Built once from the core's own environment. Discovery reads the full
 /// trusted environment separately.
-pub fn child_environment() -> Vec<(String, String)> {
-    static ENVIRONMENT: OnceLock<Vec<(String, String)>> = OnceLock::new();
+pub fn child_environment() -> Vec<(OsString, OsString)> {
+    static ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
     ENVIRONMENT
         .get_or_init(|| build_child_environment(&platform::environment()))
         .clone()
 }
 
-fn build_child_environment(source: &[(String, String)]) -> Vec<(String, String)> {
+fn build_child_environment(source: &Environment) -> Vec<(OsString, OsString)> {
     let windows = cfg!(windows);
-    let allowed =
-        |key: &str| ENV_KEYS.contains(&key) || (windows && WINDOWS_ENV_KEYS.contains(&key));
-    let mut env: Vec<(String, String)> = source
+    let allowed = |key: &OsStr| {
+        let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
+        (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)))
+            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+            && key != "PATH"
+    };
+    let mut env: Vec<(OsString, OsString)> = source
         .iter()
         .filter(|(key, _)| allowed(key))
-        .filter(|(key, _)| !NONESSENTIAL_ENV.iter().any(|(name, _)| name == key))
-        .cloned()
+        .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     env.extend(
         NONESSENTIAL_ENV
             .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+            .map(|(key, value)| ((*key).into(), (*value).into())),
     );
-    let separator = if windows { ';' } else { ':' };
-    let path = source
-        .iter()
-        .find(|(key, _)| key == "PATH")
-        .map(|(_, value)| value.as_str())
-        .unwrap_or_default()
-        .split(separator)
-        .filter(|entry| !entry.is_empty() && Path::new(entry).is_absolute())
-        .collect::<Vec<_>>()
-        .join(&separator.to_string());
-    let path = if path.is_empty() && !windows {
-        "/bin:/usr/bin".to_owned()
-    } else {
-        path
-    };
-    env.retain(|(key, _)| key != "PATH");
-    env.push(("PATH".to_owned(), path));
+    let entries = source
+        .get(OsStr::new("PATH"))
+        .into_iter()
+        .flat_map(|path| platform::split_list(path).filter(|entry| Path::new(entry).is_absolute()));
+    let mut path = OsString::new();
+    for entry in entries {
+        if !path.is_empty() {
+            path.push(platform::LIST_SEPARATOR);
+        }
+        path.push(entry);
+    }
+    if path.is_empty() && !windows {
+        path.push("/bin:/usr/bin");
+    }
+    env.push(("PATH".into(), path));
     env
 }
 
@@ -216,9 +225,20 @@ fn json_string(value: &str) -> String {
     Value::String(value.to_owned()).to_string()
 }
 
+/// A directory as text for Codex settings. They are TOML and cannot carry
+/// other bytes, so such a path is refused instead of being passed changed.
+pub fn config_path(path: &Path) -> Result<&str, Failure> {
+    path.to_str().ok_or_else(|| {
+        Failure::new(
+            "unsupported_setting",
+            "Codex needs a directory path that is valid Unicode.",
+        )
+    })
+}
+
 /// Apply the same provider and credential routing to Codex subprocesses.
-pub fn codex_config_options(cwd: &Path, extra: &[String]) -> Vec<String> {
-    let project_key = json_string(&cwd.to_string_lossy());
+pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
+    let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
     CODEX_CONFIG
         .iter()
@@ -229,12 +249,25 @@ pub fn codex_config_options(cwd: &Path, extra: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Turns off API-key model discovery in the account probe. App Server
+/// refreshes the model catalog with the account's credential at startup
+/// (https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/models_refresh_worker.rs);
+/// with the feature off, a cached API key fetches nothing
+/// (`load_catalog` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/models-manager/src/manager.rs,
+/// applied in app-server/src/model_catalog.rs). ChatGPT accounts keep
+/// Codex's own catalog routing and cache; a catalog URL in the user's
+/// Codex home is limited to ChatGPT hosts by Codex
+/// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
+const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
+
 /// Build the App Server launch that reads account status.
-pub fn codex_account_launch(cwd: &Path) -> Launch {
-    let directory = json_string(&cwd.to_string_lossy());
+pub fn codex_account_launch(cwd: &str) -> Launch {
+    let directory = json_string(cwd);
     let config = codex_config_options(
         cwd,
         &[
+            CODEX_PROBE_DISCOVERY.to_owned(),
             "features.shell_tool=false".to_owned(),
             format!("sqlite_home={directory}"),
             format!("log_dir={directory}"),
@@ -311,7 +344,7 @@ pub fn codex_run_launch(
     permissions: Permission,
     model: Option<&str>,
     effort: Option<&str>,
-    cwd: &Path,
+    cwd: &str,
 ) -> Launch {
     let mut config = Vec::new();
     if let Some(effort) = effort {
@@ -321,6 +354,7 @@ pub fn codex_run_launch(
         "--json",
         "--ephemeral",
         "--ignore-user-config",
+        "--ignore-rules",
         "--strict-config",
         "--skip-git-repo-check",
         "--color",
@@ -390,7 +424,7 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             }
             Ok((
                 permissions,
-                codex_run_launch(permissions, model, effort, cwd),
+                codex_run_launch(permissions, model, effort, config_path(cwd)?),
             ))
         }
         Provider::Claude => Ok((
@@ -470,10 +504,186 @@ fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
     let counts: Map<String, Value> = value?
         .as_object()?
         .iter()
-        .filter(|(key, count)| USAGE_FIELDS.contains(&key.as_str()) && count.is_u64())
+        .filter(|(key, count)| USAGE_SHAPE.member(key).is_some() && count.is_u64())
         .map(|(key, count)| (key.clone(), count.clone()))
         .collect();
     (!counts.is_empty()).then_some(counts)
+}
+
+/// The part of a provider's JSON message the core reads. The parser builds
+/// only this part and skips every other member without nesting limits, so
+/// large or deeply nested metadata the core ignores cannot fail a run or a
+/// probe.
+pub enum Shape {
+    /// A scalar. A nested value here becomes an empty one of the same kind.
+    Leaf,
+    /// A token count, read from its exact JSON text: a whole number from 0
+    /// to 2^64-1, with `-0` as 0. Anything else becomes null, so only this
+    /// count is lost.
+    Count,
+    Array(&'static Shape),
+    Object(&'static [(&'static str, Shape)]),
+}
+
+const USAGE_SHAPE: Shape = Shape::Object(&[
+    ("input_tokens", Shape::Count),
+    ("output_tokens", Shape::Count),
+    ("cached_input_tokens", Shape::Count),
+    ("cache_write_input_tokens", Shape::Count),
+    ("cache_read_input_tokens", Shape::Count),
+    ("cache_creation_input_tokens", Shape::Count),
+    ("reasoning_output_tokens", Shape::Count),
+]);
+
+const CODEX_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("thread_id", Shape::Leaf),
+    ("message", Shape::Leaf),
+    ("usage", USAGE_SHAPE),
+    ("error", Shape::Object(&[("message", Shape::Leaf)])),
+    (
+        "item",
+        Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+    ),
+]);
+
+const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+
+const CLAUDE_EVENT: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("subtype", Shape::Leaf),
+    ("session_id", Shape::Leaf),
+    ("model", Shape::Leaf),
+    ("tools", Shape::Array(&Shape::Leaf)),
+    ("mcp_servers", Shape::Array(&Shape::Leaf)),
+    ("parent_tool_use_id", Shape::Leaf),
+    ("result", Shape::Leaf),
+    ("is_error", Shape::Leaf),
+    ("errors", Shape::Array(&Shape::Leaf)),
+    ("usage", USAGE_SHAPE),
+    (
+        "event",
+        Shape::Object(&[
+            ("type", Shape::Leaf),
+            ("content_block", CLAUDE_BLOCK),
+            (
+                "delta",
+                Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+            ),
+        ]),
+    ),
+    (
+        "message",
+        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+    ),
+]);
+
+impl Shape {
+    fn member(&self, name: &str) -> Option<&'static Shape> {
+        match self {
+            Self::Object(members) => members
+                .iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &'static Shape {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        match self {
+            Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
+            _ => deserializer.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for &'static Shape {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        match self {
+            Shape::Array(item) => {
+                while let Some(value) = items.next_element_seed(*item)? {
+                    kept.push(value);
+                }
+            }
+            _ => while items.next_element::<IgnoredAny>()?.is_some() {},
+        }
+        Ok(Value::Array(kept))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(name) = members.next_key::<String>()? {
+            match self.member(&name) {
+                Some(shape) => {
+                    kept.insert(name, members.next_value_seed(shape)?);
+                }
+                None => {
+                    members.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(kept))
+    }
+}
+
+/// The count a JSON number's text gives, as [`Shape::Count`] reads it.
+fn count(text: &str) -> Value {
+    let zero = text
+        .strip_prefix('-')
+        .is_some_and(|digits| digits.bytes().all(|digit| digit == b'0'));
+    let digits = if zero { "0" } else { text };
+    digits.parse::<u64>().map_or(Value::Null, Value::from)
+}
+
+/// Parse one JSON object, keeping only the members `shape` names. `None`
+/// when the text is not one JSON object.
+pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Value>> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = shape.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    match value {
+        Value::Object(members) => Some(members),
+        _ => None,
+    }
 }
 
 /// The kind of a decoded live event.
@@ -541,10 +751,11 @@ impl Decoder {
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
         let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
-        let event: Value = serde_json::from_str(text).map_err(|_| invalid_record())?;
-        let Value::Object(event) = event else {
-            return Err(invalid_record());
+        let shape = match self.provider {
+            Provider::Codex => &CODEX_EVENT,
+            Provider::Claude => &CLAUDE_EVENT,
         };
+        let event = parse_object(text, shape).ok_or_else(invalid_record)?;
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
@@ -816,12 +1027,13 @@ mod tests {
             ("PATH", "relative:/usr/bin::/bin"),
             ("DO_NOT_TRACK", "0"),
         ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        .map(|(key, value)| (key.into(), value.into()))
+        .into();
         let env = build_child_environment(&source);
         let get = |name: &str| {
             env.iter()
                 .find(|(key, _)| key == name)
-                .map(|(_, v)| v.as_str())
+                .map(|(_, v)| v.to_str().unwrap())
         };
         assert_eq!(get("SECRET"), None);
         assert_eq!(get("DO_NOT_TRACK"), Some("1"));
@@ -829,6 +1041,101 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
         }
+        assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_environment_keeps_values_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
+        let mut path = odd.to_os_string();
+        path.push(":relative:/usr/bin");
+        let source: Environment = [("PATH".into(), path), ("LANG".into(), odd.into())].into();
+        let env = build_child_environment(&source);
+        let get = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, v)| v);
+        let mut expected = odd.to_os_string();
+        expected.push(":/usr/bin");
+        assert_eq!(get("PATH"), Some(&expected));
+        assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn deeply_nested_ignored_members_do_not_fail_decoding() {
+        let deep = nested(10_000);
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(
+            r#"{{"type":"turn.completed","meta":{deep},"usage":{{"input_tokens":3,"x":{deep}}}}}"#
+        );
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let usage = codex.usage.expect("usage");
+        assert_eq!(Value::Object(usage), serde_json::json!({"input_tokens": 3}));
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::WorkspaceRead);
+        let init = r#"{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let tool = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Read","input":{deep}}}]}}}}"#
+        );
+        assert_eq!(
+            claude.decode(tool.as_bytes()),
+            Ok(Some((EventKind::Activity, "tool_started".to_owned())))
+        );
+    }
+
+    #[test]
+    fn an_unusable_count_drops_only_itself() {
+        let big = "9".repeat(401);
+        let usage = format!(
+            r#"{{"input_tokens":{big},"output_tokens":-0,"cached_input_tokens":1.0,"reasoning_output_tokens":18446744073709551615,"cache_read_input_tokens":-3}}"#
+        );
+        let mut codex = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let record = format!(r#"{{"type":"turn.completed","usage":{usage}}}"#);
+        assert_eq!(codex.decode(record.as_bytes()), Ok(None));
+        let expected = serde_json::json!({
+            "output_tokens": 0,
+            "reasoning_output_tokens": u64::MAX,
+        });
+        assert_eq!(Value::Object(codex.usage.unwrap()), expected);
+
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let init = r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#;
+        claude.decode(init.as_bytes()).unwrap();
+        let result = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{usage}}}"#
+        );
+        assert_eq!(
+            claude.decode(result.as_bytes()),
+            Ok(Some((EventKind::AnswerSnapshot, "Done.".to_owned())))
+        );
+        assert_eq!(Value::Object(claude.usage.unwrap()), expected);
+    }
+
+    #[test]
+    fn kept_members_keep_their_kind() {
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let servers = format!(
+            r#"{{"type":"system","subtype":"init","tools":[],"mcp_servers":[{{"name":{}}}]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(servers.as_bytes()).unwrap_err().code,
+            "permission_denied"
+        );
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        let tools = format!(
+            r#"{{"type":"system","subtype":"init","tools":[{}],"mcp_servers":[]}}"#,
+            nested(1_000)
+        );
+        assert_eq!(
+            claude.decode(tools.as_bytes()).unwrap_err().code,
+            "protocol_error"
+        );
+        assert!(claude.decode(b"{\"type\":\"result\"} x").is_err());
     }
 
     #[test]
