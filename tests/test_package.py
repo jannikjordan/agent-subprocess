@@ -4,6 +4,8 @@ import importlib.util
 import io
 import stat
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -141,6 +143,23 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(names), 13)
         self.assertEqual(sum(name.endswith(".whl") for name in names), 6)
         self.assertEqual(sum(name.startswith(package.CORE) for name in names), 6)
+
+    def test_launch_fails_when_the_core_exits_nonzero_after_hello(self):
+        hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3"}'
+        script = f"import sys; print({hello!r}); sys.exit(17)"
+        run = subprocess.run
+
+        def fake_core(command, **options):
+            return run([sys.executable, "-c", script], **options)
+
+        with (
+            patch("agent_subprocess._core_path", return_value=Path(sys.executable)),
+            patch.object(package.importlib.metadata, "version", return_value="1.2.3"),
+            patch.object(package.subprocess, "run", fake_core),
+            self.assertRaises(subprocess.CalledProcessError) as failure,
+        ):
+            package.launch()
+        self.assertEqual(failure.exception.returncode, 17)
 
     def test_windows_targets_bundle_an_exe(self):
         spec = package.TARGETS["aarch64-pc-windows-msvc"]

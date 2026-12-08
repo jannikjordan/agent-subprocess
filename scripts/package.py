@@ -343,7 +343,9 @@ def launch() -> Path:
         raise ValueError("The installed package bundles no core.")
     if os.name != "nt" and not os.access(core, os.X_OK):
         raise ValueError(f"{core} is not executable.")
-    process = subprocess.run([str(core)], input=b"", capture_output=True, timeout=30)
+    process = subprocess.run(
+        [str(core)], input=b"", capture_output=True, timeout=30, check=True
+    )
     lines = process.stdout.splitlines()
     hello = json.loads(lines[0]) if lines else {}
     expected = importlib.metadata.version("agent-subprocess")

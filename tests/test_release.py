@@ -100,7 +100,7 @@ class ReleaseTest(unittest.TestCase):
             "id": 7,
             "draft": draft,
             "name": TAG,
-            "body": NOTES,
+            "body": release.draft_body(NOTES, AFTER),
             "author": "github-actions[bot]",
             **changes,
         }
@@ -152,7 +152,10 @@ class ReleaseTest(unittest.TestCase):
             return json.dumps({"object": {"type": "commit", "sha": AFTER}})
         if args[:3] == ("api", f"repos/{REPO}/releases?per_page=100", "--paginate"):
             self.assertIn(f'.tag_name == "{TAG}"', args[4])
-            return "\n".join(map(json.dumps, self.releases))
+            # Like gh, keep non-ASCII separators literal in the JSON.
+            return "\n".join(
+                json.dumps(entry, ensure_ascii=False) for entry in self.releases
+            )
         if args[:5] == ("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f"):
             self.assertEqual(args[5:], (f"ref=refs/tags/{TAG}", "-f", f"sha={AFTER}"))
             self.assertIsNone(self.target)
@@ -162,13 +165,19 @@ class ReleaseTest(unittest.TestCase):
             fields = json.loads(stdin)
             self.assertEqual(
                 fields,
-                {"tag_name": TAG, "name": TAG, "body": NOTES, "draft": True},
+                {
+                    "tag_name": TAG,
+                    "name": TAG,
+                    "body": release.draft_body(NOTES, AFTER),
+                    "draft": True,
+                },
             )
             self.assertEqual(self.target["sha"], AFTER)
             return json.dumps(self.existing(draft=True))
         if args[:4] == ("api", "--method", "PATCH", f"repos/{REPO}/releases/7"):
-            self.assertEqual(json.loads(stdin), {"tag_name": TAG, "draft": False})
-            self.releases[0]["draft"] = False
+            fields = {"tag_name": TAG, "body": NOTES, "draft": False}
+            self.assertEqual(json.loads(stdin), fields)
+            self.releases[0].update(fields)
             return json.dumps({"html_url": "https://example.com/release"})
         if args[:3] == ("api", "--method", "DELETE"):
             asset_id = int(args[3].removeprefix(f"repos/{REPO}/releases/assets/"))
@@ -317,6 +326,29 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Several releases"):
             self.publish()
         self.assertEqual(self.commands(), [])
+
+    def test_a_draft_of_another_commit_triggers_no_writes(self):
+        for target in (None, {"type": "commit", "sha": AFTER}):
+            with self.subTest(target=target):
+                self.releases.clear()
+                self.existing(draft=True, body=release.draft_body(NOTES, BEFORE))
+                self.target = target
+                with self.assertRaisesRegex(ValueError, "Recover a failed release"):
+                    self.publish()
+                self.assertEqual(self.commands(), [])
+        # Even this commit's draft is not resumed once its tag is gone.
+        self.releases.clear()
+        self.existing(draft=True)
+        self.target = None
+        with self.assertRaisesRegex(ValueError, "without its tag"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
+
+    def test_json_lines_split_only_on_newlines(self):
+        records = [{"body": "a\x85b\u2028c"}, {"body": "d"}]
+        output = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
+        self.assertEqual(release.json_lines(output), records)
+        self.assertEqual(release.json_lines(""), [])
 
     def test_interrupted_upload_is_resumed_from_its_draft(self):
         self.upload_limit = 3

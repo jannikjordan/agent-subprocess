@@ -176,17 +176,26 @@ def tag_target(repository: str, tag: str) -> str | None:
     return None
 
 
+def json_lines(output: str) -> list[dict]:
+    """Decode the one-object-per-line output of `gh api --jq`.
+
+    Only a newline ends a record: JSON strings may hold other separators,
+    such as U+0085, that `str.splitlines` would split on.
+    """
+    return [json.loads(line) for line in output.split("\n") if line]
+
+
 def find_releases(repository: str, tag: str) -> list[dict]:
     """List the published and draft releases that name the tag."""
-    lines = github(
+    output = github(
         "api",
         f"repos/{repository}/releases?per_page=100",
         "--paginate",
         "--jq",
         f'.[] | select(.tag_name == "{tag}")'
         " | {id, draft, name, body, author: .author.login}",
-    ).splitlines()
-    return [json.loads(line) for line in lines]
+    )
+    return json_lines(output)
 
 
 def write_release(repository: str, method: str, path: str, fields: dict) -> dict:
@@ -203,13 +212,18 @@ def write_release(repository: str, method: str, path: str, fields: dict) -> dict
     return json.loads(reply)
 
 
-def check_draft(release: dict, tag: str, notes: str) -> None:
-    """Resume only a draft that this workflow created for these notes."""
+def draft_body(notes: str, commit: str) -> str:
+    """The notes plus a marker naming the workflow and commit of a draft."""
+    return f"{notes}\n<!-- publish-release draft for commit {commit} -->\n"
+
+
+def check_draft(release: dict, tag: str, expected_body: str) -> None:
+    """Resume only a draft that this workflow created for this commit."""
     body = (release["body"] or "").replace("\r\n", "\n").strip()
     if (
         release["author"] != RELEASE_AUTHOR
         or release["name"] != tag
-        or body != notes.strip()
+        or body != expected_body.strip()
     ):
         raise ValueError(
             f"Draft release {release['id']} for {tag} was not created by this"
@@ -219,14 +233,14 @@ def check_draft(release: dict, tag: str, notes: str) -> None:
 
 def remote_assets(repository: str, release_id: int) -> list[dict]:
     """List the assets of one release with their upload state and digest."""
-    lines = github(
+    output = github(
         "api",
         f"repos/{repository}/releases/{release_id}/assets?per_page=100",
         "--paginate",
         "--jq",
         ".[] | {id, name, state, digest}",
-    ).splitlines()
-    return [json.loads(line) for line in lines]
+    )
+    return json_lines(output)
 
 
 def compare_assets(
@@ -313,10 +327,13 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
         raise ValueError(f"Several releases exist for {tag}. {RECOVERY}")
     release = releases[0] if releases else None
     if release is not None:
+        # The workflow tags before it drafts, so its releases have the tag.
+        if target != commit:
+            raise ValueError(
+                f"A release for {tag} exists without its tag at this commit. {RECOVERY}"
+            )
         if release["draft"]:
-            check_draft(release, tag, notes)
-        elif target != commit:
-            raise ValueError(f"A conflicting release already exists for {tag}.")
+            check_draft(release, tag, draft_body(notes, commit))
 
     if target is None:
         github(
@@ -333,7 +350,12 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
         raise ValueError(f"Tag {tag} does not point to the pushed commit.")
 
     if release is None:
-        fields = {"tag_name": tag, "name": tag, "body": notes, "draft": True}
+        fields = {
+            "tag_name": tag,
+            "name": tag,
+            "body": draft_body(notes, commit),
+            "draft": True,
+        }
         release = write_release(repository, "POST", "releases", fields)
     complete_assets(repository, tag, release, files)
     if not release["draft"]:
@@ -343,7 +365,7 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
         repository,
         "PATCH",
         f"releases/{release['id']}",
-        {"tag_name": tag, "draft": False},
+        {"tag_name": tag, "body": notes, "draft": False},
     )
     print(published["html_url"])
 

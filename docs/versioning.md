@@ -109,15 +109,22 @@ binaries, which can differ from the uploaded ones. The job then stops with
 "differs from this build" and changes nothing.
 
 When the job stops on a draft (different bytes, an unexpected asset, a draft
-it did not create or several releases for the tag), delete the draft and
-rerun. Deleting a draft keeps the tag. Never move or delete the tag.
+it did not create for this commit, or several releases for the tag), delete
+the draft and rerun. Deleting a draft keeps the tag. Never move or delete the tag.
 
 ```sh
 gh api repos/jannikjordan/agent-subprocess/releases --jq '.[] | [.id, .draft, .tag_name, .author.login] | @tsv'
 ```
 
+Confirm that the ID you pick is a draft (`true` in the second column) of the
+intended tag. Then enter it and delete that draft:
+
 ```sh
-gh api --method DELETE repos/jannikjordan/agent-subprocess/releases/<draft id>
+read -r draft_id
+```
+
+```sh
+gh api --method DELETE "repos/jannikjordan/agent-subprocess/releases/$draft_id"
 ```
 
 A published release that the job rejects stays as it is. Fix forward with a
