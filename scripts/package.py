@@ -459,8 +459,7 @@ def smoke(harness: Path) -> None:
         commands = (
             [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
             [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-            [sys.executable, "-m", "unittest", "discover", "-s", "examples/python/analysis_job"],
-            [sys.executable, "-m", "unittest", "discover", "-s", "examples/python/stream_run"],
+            [sys.executable, "scripts/check_examples.py"],
         )
         for command in commands:
             print("+", " ".join(command[1:]), flush=True)

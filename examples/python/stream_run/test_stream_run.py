@@ -1,36 +1,104 @@
-"""Smoke-test the streaming example offline, for both providers and a cancel."""
+"""Run the streaming example offline: live output, both providers and Ctrl-C."""
 
-import asyncio
+import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent_subprocess import Client, Prompt, RunRequest
-from stream import FAKE_PROVIDER, PROMPT, stream
+from stream import EXAMPLE_DIR, FAKE_PROVIDER
 
 sys.path.append(str(FAKE_PROVIDER.parent))
 import test_analysis_job  # noqa: E402
 
 ANSWER = "18 tickets closed. Wednesday had the highest count with 9."
-# The shared fake CLI, except that a Claude run never answers.
-HANGING_PROVIDER = f"""import sys, time
-sys.path.insert(0, {str(FAKE_PROVIDER.parent)!r})
+# The shared fake CLI, except that a Claude run records its PID and then holds
+# after its first answer update until the release file exists. Giving up fails
+# the run, so output that only arrives at the end cannot pass.
+HELD_PROVIDER = """import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {shared!r})
 import fake_provider
-fake_provider.claude = lambda: time.sleep(60)
+emit = fake_provider.emit
+
+def held(kind, **fields):
+    if kind != "stream_event":
+        return emit(kind, **fields)
+    Path({pid!r}).write_text(str(os.getpid()))
+    emit(kind, **fields)
+    limit = time.monotonic() + 30
+    while not Path({release!r}).exists():
+        if time.monotonic() > limit:
+            raise SystemExit("never released")
+        time.sleep(0.05)
+
+fake_provider.emit = held
 raise SystemExit(fake_provider.main())
+"""
+# The example's own command line, pointed at another fake CLI.
+LAUNCHER = """import sys
+from pathlib import Path
+sys.path.insert(0, {example!r})
+import stream
+stream.FAKE_PROVIDER = Path({provider!r})
+raise SystemExit(stream.main())
 """
 
 
-class StreamRunTest(unittest.IsolatedAsyncioTestCase):
+@contextmanager
+def held_run(directory: Path) -> Iterator[tuple[subprocess.Popen, list[str]]]:
+    """Start the example and read its output up to the first answer update."""
+    provider = directory / "held_provider.py"
+    provider.write_text(
+        HELD_PROVIDER.format(
+            shared=str(FAKE_PROVIDER.parent),
+            pid=str(directory / "pid"),
+            release=str(directory / "release"),
+        ),
+        encoding="utf-8",
+    )
+    launcher = LAUNCHER.format(example=str(EXAMPLE_DIR), provider=str(provider))
+    process = subprocess.Popen(
+        [sys.executable, "-c", launcher], stdout=subprocess.PIPE, text=True
+    )
+    # A run that stops printing must not hang the test.
+    watchdog = threading.Timer(60, process.kill)
+    watchdog.start()
+    try:
+        lines = []
+        for line in process.stdout:
+            lines.append(line)
+            if "answer_delta" in line:
+                break
+        yield process, lines
+    finally:
+        watchdog.cancel()
+        process.kill()
+        process.communicate()
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class StreamRunTest(unittest.TestCase):
     """These start the core, so they need a platform wheel or the override."""
 
     # The same rule as the other example: skip without a core, fail where one is required.
     setUpClass = classmethod(test_analysis_job.AnalysisJobTest.setUpClass.__func__)
 
     def test_prints_events_then_the_result(self) -> None:
-        script = Path(__file__).with_name("stream.py").resolve()
+        script = EXAMPLE_DIR / "stream.py"
         updates = {"codex": "answer_snapshot", "claude": "answer_delta"}
         for provider, update in updates.items():
             with self.subTest(provider=provider), TemporaryDirectory() as directory:
@@ -47,27 +115,33 @@ class StreamRunTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("finished", events)
                 self.assertIn(f"text: {ANSWER}\n", outcome)
 
-    async def test_a_cancel_reports_the_cancelled_result(self) -> None:
-        """Cancel the task, which is what asyncio.run does on Ctrl-C."""
-        with TemporaryDirectory() as directory:
-            provider = Path(directory) / "hanging_provider.py"
-            provider.write_text(HANGING_PROVIDER, encoding="utf-8")
-            client = Client(executables={"claude": (sys.executable, str(provider), "claude")})
-            request = RunRequest("claude", directory, Prompt.text(PROMPT), deadline_seconds=45)
-            lines: list[str] = []
-            started = asyncio.Event()
+    def test_prints_an_update_while_the_provider_is_still_running(self) -> None:
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve()
+            with held_run(directory) as (process, lines):
+                self.assertIn("answer_delta", "".join(lines))
+                (directory / "release").touch()
+                rest = process.communicate(timeout=40)[0]
+        self.assertEqual(process.returncode, 0, rest)
+        self.assertIn("status: succeeded\n", rest)
 
-            def show(line: str) -> None:
-                lines.append(line)
-                if "started" in line:
-                    started.set()
-
-            task = asyncio.create_task(stream(client, request, show))
-            await asyncio.wait_for(started.wait(), 30)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
-        self.assertTrue(lines[-1].startswith("status: cancelled\nerror: cancelled:"), lines)
+    @unittest.skipIf(
+        os.name == "nt", "A test cannot send Ctrl-C to one Windows process reliably."
+    )
+    def test_ctrl_c_cancels_the_run_and_ends_the_provider(self) -> None:
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve()
+            with held_run(directory) as (process, lines):
+                self.assertIn("answer_delta", "".join(lines))
+                provider = int((directory / "pid").read_text())
+                process.send_signal(signal.SIGINT)
+                rest = process.communicate(timeout=40)[0]
+        self.assertEqual(process.returncode, 130, rest)
+        self.assertIn("status: cancelled\nerror: cancelled:", rest)
+        limit = time.monotonic() + 10
+        while is_running(provider) and time.monotonic() < limit:
+            time.sleep(0.05)
+        self.assertFalse(is_running(provider), "the provider outlived the cancel")
 
 
 if __name__ == "__main__":

@@ -11,8 +11,7 @@ cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core"
 python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
-python -m unittest discover -s examples/python/analysis_job
-python -m unittest discover -s examples/python/stream_run
+python scripts/check_examples.py
 ```
 
 Set `AGENT_SUBPROCESS_REQUIRE_CASES=1`, as CI does, to fail instead of skip

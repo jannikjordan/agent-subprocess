@@ -7,9 +7,27 @@ runs without a provider account or inference.
 
 ## Set up
 
-Install the library and a core as for the other example: a
-[release wheel](../../../docs/versioning.md#install-a-release-wheel), or a
-[checkout with `AGENT_SUBPROCESS_CORE_PATH`](../analysis_job/README.md#set-up-a-checkout).
+Create a virtual environment and install a
+[release wheel](../../../docs/versioning.md#install-a-release-wheel), which
+includes the core, with that environment's Python. Use the file name of the
+wheel you downloaded. On macOS or Linux:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+```
+
+In Windows PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .\agent_subprocess-X.Y.Z-py3-none-win_amd64.whl
+```
+
+To work from a checkout instead, follow
+[set up a checkout](../analysis_job/README.md#set-up-a-checkout), which builds
+the core and sets `AGENT_SUBPROCESS_CORE_PATH`.
 
 ## Run it
 
@@ -34,9 +52,12 @@ status: succeeded
 text: 18 tickets closed. Wednesday had the highest count with 9.
 ```
 
-Press Ctrl-C during a run to stop it. The library cancels the run and cleans
-up the provider processes, the script prints `status: cancelled` and exits
-with code 130.
+Press Ctrl-C during a run to stop it. The library cancels the run, the
+script prints the result and exits with code 130. Normally that is
+`status: cancelled`, after the provider processes were cleaned up. If the core
+does not answer in time, the result is `core_error` and cleanup may still be
+running; see the
+[watchdog behavior](../../../docs/session-contract.md#run-and-cancellation).
 
 ## Use an installed provider
 

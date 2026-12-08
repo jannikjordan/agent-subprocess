@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
@@ -57,23 +56,28 @@ def describe_result(result: RunResult) -> str:
     return "\n".join(lines)
 
 
-async def stream(
-    client: Client, request: RunRequest, show: Callable[[str], None]
-) -> RunResult:
+def show(line: str) -> None:
+    """Print at once, so output that goes to a pipe streams too."""
+    print(line, flush=True)
+
+
+async def stream(client: Client, request: RunRequest) -> RunResult:
     """Show every event and the result, also when the caller cancels."""
     session = None
     try:
-        # Leaving this block, for any reason, cancels an active run and waits
-        # for the provider processes to be cleaned up.
+        # Leaving this block cancels a run that is still active and waits for
+        # its result.
         async with client.start(request) as session:
             async for event in session.events():
                 show(describe_event(event))
-    finally:
-        # On Ctrl-C, asyncio.run cancels this task. The session has settled by
-        # now, so the result is there to report before the cancellation goes on.
-        if session is not None:
             result = await session.wait()
-            show(describe_result(result))
+    except asyncio.CancelledError:
+        # On Ctrl-C, asyncio.run cancels this task. The session has settled by
+        # now, so report its result before the cancellation goes on.
+        if session is not None:
+            show(describe_result(await session.wait()))
+        raise
+    show(describe_result(result))
     return result
 
 
@@ -91,11 +95,8 @@ def main() -> int:
         deadline_seconds=60,
     )
 
-    def show(line: str) -> None:
-        print(line, flush=True)
-
     try:
-        result = asyncio.run(stream(Client(executables=executables), request, show))
+        result = asyncio.run(stream(Client(executables=executables), request))
     except KeyboardInterrupt:
         return 130
     return 0 if result.status == "succeeded" else 1
