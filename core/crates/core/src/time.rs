@@ -75,8 +75,9 @@ fn digits(text: &str) -> Option<i64> {
         .flatten()
 }
 
-/// Parse `HH[:MM[:SS[.f]]]` or the compact form into seconds and microseconds.
-fn parse_clock(text: &str) -> Option<(i64, u32)> {
+/// Split `HH[:MM[:SS[.f]]]` or the compact form into hours, minutes,
+/// seconds and microseconds, without range checks.
+fn clock_fields(text: &str) -> Option<([i64; 3], u32)> {
     let (main, fraction) = match text.find(['.', ',']) {
         Some(index) => (&text[..index], Some(&text[index + 1..])),
         None => (text, None),
@@ -95,9 +96,6 @@ fn parse_clock(text: &str) -> Option<(i64, u32)> {
     let hour = digits(parts[0])?;
     let minute = parts.get(1).map_or(Some(0), |part| digits(part))?;
     let second = parts.get(2).map_or(Some(0), |part| digits(part))?;
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
     let micros = match fraction {
         Some(fraction) => {
             if parts.len() != 3
@@ -111,10 +109,21 @@ fn parse_clock(text: &str) -> Option<(i64, u32)> {
         }
         None => 0,
     };
-    Some((hour * 3600 + minute * 60 + second, micros))
+    Some(([hour, minute, second], micros))
 }
 
-/// Parse a UTC offset: `Z`, `±HH`, `±HHMM`, `±HH:MM` or `±HH:MM:SS`.
+/// Seconds and microseconds of a time of day.
+fn parse_clock(text: &str) -> Option<(i64, u32)> {
+    let ([hour, minute, second], micros) = clock_fields(text)?;
+    (hour <= 23 && minute <= 59 && second <= 59)
+        .then_some((hour * 3600 + minute * 60 + second, micros))
+}
+
+const MICROS: i64 = 1_000_000;
+
+/// Parse a UTC offset in microseconds: `Z` or `±HH[[:]MM[[:]SS[.f]]]`.
+/// Like Python's `fromisoformat`, the fields have no ranges of their own;
+/// only the whole offset must stay within a day.
 fn parse_offset(text: &str) -> Option<i64> {
     if text == "Z" || text == "z" {
         return Some(0);
@@ -124,32 +133,85 @@ fn parse_offset(text: &str) -> Option<i64> {
         b'-' => -1,
         _ => return None,
     };
-    let (seconds, micros) = parse_clock(&text[1..])?;
-    (micros == 0 && seconds < 86_400).then_some(sign * seconds)
+    let ([hour, minute, second], micros) = clock_fields(&text[1..])?;
+    let offset = (hour * 3600 + minute * 60 + second) * MICROS + i64::from(micros);
+    (offset < 86_400 * MICROS).then_some(sign * offset)
+}
+
+/// The ISO weekday of a day count since the epoch, Monday being 1.
+fn iso_weekday(days: i64) -> i64 {
+    // 1970-01-01 was a Thursday.
+    (days + 3).rem_euclid(7) + 1
+}
+
+/// Days since the epoch of an ISO week date. Week 53 exists only in years
+/// that start on a Thursday, or on a Wednesday in a leap year.
+fn days_from_week(year: i64, week: i64, weekday: i64) -> Option<i64> {
+    let first = days_from_civil(year, 1, 1);
+    let long_year = match iso_weekday(first) {
+        4 => true,
+        3 => days_in_month(year, 2) == 29,
+        _ => false,
+    };
+    let last_week = if long_year { 53 } else { 52 };
+    if !(1..=last_week).contains(&week) || !(1..=7).contains(&weekday) {
+        return None;
+    }
+    let january_4 = first + 3;
+    let week_1 = january_4 - (iso_weekday(january_4) - 1);
+    Some(week_1 + (week - 1) * 7 + weekday - 1)
+}
+
+/// Parse the date at the start of `text`: `YYYY-MM-DD`, `YYYYMMDD`,
+/// `YYYY-Www[-D]` or `YYYYWww[D]`. Returns days since the epoch and the
+/// rest of the text.
+fn parse_date(text: &str) -> Option<(i64, &str)> {
+    let year = digits(text.get(..4)?)?;
+    if year < 1 {
+        return None;
+    }
+    let dashed = text.as_bytes().get(4) == Some(&b'-');
+    let date = &text[4 + usize::from(dashed)..];
+    if let Some(week_date) = date.strip_prefix('W') {
+        let week = digits(week_date.get(..2)?)?;
+        let rest = &week_date[2..];
+        let day = if dashed {
+            rest.strip_prefix('-')
+        } else {
+            Some(rest)
+        }
+        .and_then(|rest| Some((digits(rest.get(..1)?)?, &rest[1..])));
+        let (weekday, rest) = day.unwrap_or((1, rest));
+        let days = days_from_week(year, week, weekday)?;
+        // A week date can fall in the year before or after; Python has no
+        // dates outside years 1 to 9999.
+        return (1..=9999)
+            .contains(&civil_from_days(days).0)
+            .then_some((days, rest));
+    }
+    let (month, day, rest) = if dashed {
+        (date.get(..2)?, date.get(3..5)?, date.get(5..)?)
+    } else {
+        (date.get(..2)?, date.get(2..4)?, date.get(4..)?)
+    };
+    if dashed && date.as_bytes()[2] != b'-' {
+        return None;
+    }
+    let (month, day) = (digits(month)?, digits(day)?);
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some((days_from_civil(year, month, day), rest))
 }
 
 /// An ISO 8601 date and time with an offset, converted to UTC.
 /// A value without an offset is rejected, as the reference package does.
 pub fn from_iso(value: &Value) -> Option<String> {
     let text = value.as_str()?;
-    if !text.is_ascii() || text.len() < 11 {
+    if !text.is_ascii() {
         return None;
     }
-    let (date, rest) = if text.as_bytes().get(4) == Some(&b'-') {
-        (&text[..10], &text[10..])
-    } else {
-        (&text[..8], &text[8..])
-    };
-    let compact = date.replace('-', "");
-    if compact.len() != 8 || (date.len() == 10 && (&date[4..5], &date[7..8]) != ("-", "-")) {
-        return None;
-    }
-    let year = digits(&compact[..4])?;
-    let month = digits(&compact[4..6])?;
-    let day = digits(&compact[6..8])?;
-    if year < 1 || !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
-        return None;
-    }
+    let (days, rest) = parse_date(text)?;
     let separator = rest.as_bytes().first()?;
     if !matches!(separator, b'T' | b't' | b' ') {
         return None;
@@ -158,9 +220,12 @@ pub fn from_iso(value: &Value) -> Option<String> {
     let split = time.find(['Z', 'z', '+', '-'])?;
     let (clock, offset) = time.split_at(split);
     let (seconds, micros) = parse_clock(clock)?;
-    let offset = parse_offset(offset)?;
-    let local = days_from_civil(year, month, day) * 86_400 + seconds;
-    format(local - offset, micros)
+    let local = (days * 86_400 + seconds) * MICROS + i64::from(micros);
+    let utc = local - parse_offset(offset)?;
+    format(
+        utc.div_euclid(MICROS),
+        u32::try_from(utc.rem_euclid(MICROS)).ok()?,
+    )
 }
 
 #[cfg(test)]
@@ -196,5 +261,50 @@ mod tests {
         assert_eq!(from_iso(&json!("2026-06-15T20:00:00")), None);
         assert_eq!(from_iso(&json!("2026-02-30T20:00:00Z")), None);
         assert_eq!(from_iso(&json!("not a time")), None);
+    }
+
+    /// Expected values come from Python 3.11's `datetime.fromisoformat`.
+    #[test]
+    fn iso_week_dates_and_fractional_offsets_match_python() {
+        let utc = |text: &str| from_iso(&json!(text));
+        for (text, expected) in [
+            ("2026-W24-1T20:00:00+02:00", "2026-06-08T18:00:00+00:00"),
+            ("2026W241T20:00:00Z", "2026-06-08T20:00:00+00:00"),
+            ("2026-W24T20:00:00Z", "2026-06-08T20:00:00+00:00"),
+            ("2026W24T20:00:00Z", "2026-06-08T20:00:00+00:00"),
+            ("2026-W53-1T00:00:00Z", "2026-12-28T00:00:00+00:00"),
+            ("2020-W53-7T00:00:00Z", "2021-01-03T00:00:00+00:00"),
+            ("0001-W01-1T00:00:00Z", "0001-01-01T00:00:00+00:00"),
+            (
+                "2026-06-15T20:00:00+02:00:30.5",
+                "2026-06-15T17:59:29.500000+00:00",
+            ),
+            (
+                "2026-06-15T20:00:00.75-01:00:00.5",
+                "2026-06-15T21:00:01.250000+00:00",
+            ),
+            ("2026-06-15T20:00:00+00:75", "2026-06-15T18:45:00+00:00"),
+            ("2026-06-15T20:00:00+00:00:60", "2026-06-15T19:59:00+00:00"),
+            (
+                "2026-06-15T20:00:00+23:59:59.999999",
+                "2026-06-14T20:00:00.000001+00:00",
+            ),
+            ("9999-W52-5T00:00:00Z", "9999-12-31T00:00:00+00:00"),
+        ] {
+            assert_eq!(utc(text).as_deref(), Some(expected), "{text}");
+        }
+        for text in [
+            "2025-W53-1T00:00:00Z",
+            "2026-W00-1T00:00:00Z",
+            "2026-W24-8T00:00:00Z",
+            "2026-W241T00:00:00Z",
+            "2026-166T20:00:00Z",
+            "2026-06-15T20:00:00+24:00",
+            "2026-06-15T20:00:00+02:00.5",
+            "2026-06-15T24:00:00Z",
+            "9999-W52-6T01:00:00+02:00",
+        ] {
+            assert_eq!(utc(text), None, "{text}");
+        }
     }
 }

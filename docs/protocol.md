@@ -232,6 +232,15 @@ The SDK turns frames into the public session contract:
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
+- Output counts only when the core accepts it before the deadline, by
+  the clock, even when the core runs late. A provider process whose exit
+  the core observed within the budget keeps the result its output earned
+  by then. A descendant can hold the output streams open after the exit:
+  the core reads them until they end, the deadline passes, or the forced
+  stop leaves them open. A run with a terminal record keeps its result in
+  every case; without one it times out at the deadline or fails with
+  `protocol_error` for a stream left open. A probe fails the same way
+  whenever its output is incomplete.
 - A `cancel` frame and stdin EOF both request cancellation. Further
   `cancel` frames, and any frame after `finished`, have no effect. The
   core reads stdin and writes stdout on separate tasks, so cancellation,
@@ -374,7 +383,8 @@ parent executable, stdin, probe progress and failed assertions) to its
 observations file. `ppid` and `parent_exe` come from the operating system on
 macOS, Linux and Windows (`null` when it cannot say), so a test can prove
 which process started the fake. It records
-only the environment variables the scenario lists in `record_env`, and a
+only the environment variables the scenario lists in `record_env` (a
+value that is not Unicode as `{"hex": ...}` with its exact bytes), and a
 case may only assert variables it declared there. A failed assertion fails
 the case. The schema is
 [`fake-cli-scenario.schema.json`](../protocol/schema/fake-cli-scenario.schema.json).

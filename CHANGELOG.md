@@ -79,6 +79,13 @@
 
 ### Fixed
 
+- Accept a run's output only until its deadline, checked by the clock.
+  When a descendant held the CLI's output open after the CLI exited, the
+  core kept decoding during cleanup, so a terminal record sent after the
+  deadline could turn the run into a success. A terminal result completed
+  in time now stands when the drain reaches the deadline or the stream is
+  left open. The Python package reported `timeout` when the deadline came
+  first and `protocol_error` when both grace periods ran out first.
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
   surfaced as `permission_denied`. The Python package now owns the provider
@@ -94,6 +101,29 @@
   systems fail the same way.
 - Count an exit status above 255 by its low byte on macOS in the Python
   package and the core, as `waitpid` and Linux report it.
+- Match the Python runtime in the core where it differed:
+  - Environment values that are not UTF-8 are kept for discovery and the
+    CLI's environment. One such entry no longer drops the whole `PATH`.
+  - Without `HOME`, the Codex project-config check finds the home
+    directory in the user database.
+  - A stale temporary-directory variable no longer blocks every run and
+    inventory. The probe directory goes to the first of `TMPDIR`, `TEMP`,
+    `TMP`, the platform defaults and the current directory that can hold
+    files, as with Python's `tempfile`. It is private to the user, also on
+    Windows, and cleanup removes only the directory the core created. Codex
+    probes skip a directory whose path is not valid Unicode.
+  - Claude reset times with ISO week dates or fractional UTC offsets keep
+    their `resets_at`.
+  - Deeply nested members that the core ignores in native events and in
+    account and usage replies no longer fail a run or a probe.
+  - A usage count that is not a whole number drops only that count; `-0`
+    counts as 0.
+  - Accepted difference: the core leaves usage counts above 2^64-1 out of
+    `usage`, as the protocol's count limit requires. The Python runtime
+    reported them.
+  - Accepted difference: Codex runs in a workspace whose path is not valid
+    Unicode fail with `unsupported_setting`, since Codex settings cannot
+    name it. The Python runtime passed a changed path.
 
 ## 0.3.0
 

@@ -270,12 +270,17 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
     line
 }
 
-fn environment_block(env: &[(String, String)]) -> Vec<u16> {
-    let mut pairs: Vec<&(String, String)> = env.iter().collect();
-    pairs.sort_by_key(|(key, _)| key.to_uppercase());
+fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
+    let mut pairs: Vec<&(OsString, OsString)> = env.iter().collect();
+    // CreateProcess wants the names sorted by UTF-16 unit, ignoring case.
+    pairs.sort_by_cached_key(|(key, _)| key.encode_wide().map(upcase).collect::<Vec<u16>>());
     let mut block = Vec::new();
     for (key, value) in pairs {
-        block.extend(OsStr::new(&format!("{key}={value}")).encode_wide());
+        block.extend(
+            key.encode_wide()
+                .chain([u16::from(b'=')])
+                .chain(value.encode_wide()),
+        );
         block.push(0);
     }
     if block.is_empty() {
@@ -283,6 +288,16 @@ fn environment_block(env: &[(String, String)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+/// One UTF-16 unit in upper case, when that is again one unit, as Windows
+/// compares names. A surrogate unit stays as it is.
+fn upcase(unit: u16) -> u16 {
+    let upper = char::from_u32(u32::from(unit)).map(char::to_uppercase);
+    match upper.map(|mut upper| (upper.next(), upper.next())) {
+        Some((Some(single), None)) => u16::try_from(u32::from(single)).unwrap_or(unit),
+        _ => unit,
+    }
 }
 
 /// A process attribute list holding the job and the inherited handles.
@@ -896,8 +911,36 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{descends_from, refuses_a_descendant};
+    use super::{descends_from, environment_block, refuses_a_descendant};
     use std::collections::HashMap;
+
+    /// Values keep every UTF-16 unit, names sort without case, and the
+    /// block ends with two NULs.
+    #[test]
+    fn the_environment_block_keeps_native_values() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let odd = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let block = environment_block(&[("b".into(), odd), ("A".into(), "1".into())]);
+        let expected: Vec<u16> = "A=1\0b="
+            .encode_utf16()
+            .chain([0x61, 0xD800, 0x62, 0, 0])
+            .collect();
+        assert_eq!(block, expected);
+        assert_eq!(environment_block(&[]), [0, 0]);
+        // Case folds per unit, beyond ASCII too, and a lone surrogate sorts
+        // by its own unit, not as the U+FFFD a lossy conversion makes of it.
+        let order = |keys: [OsString; 2]| {
+            let env = keys.map(|key| (key, OsString::new()));
+            let block = environment_block(&env);
+            let first = block.split(|&unit| unit == u16::from(b'=')).next().unwrap();
+            OsString::from_wide(first)
+        };
+        assert_eq!(order(["B".into(), "a".into()]), "a");
+        assert_eq!(order(["\u{d0}".into(), "\u{e9}".into()]), "\u{e9}");
+        let surrogate = OsString::from_wide(&[0xD800]);
+        assert_eq!(order(["\u{fffd}".into(), surrogate.clone()]), surrogate);
+    }
 
     #[test]
     fn a_descendant_is_found_through_live_parents_only() {
