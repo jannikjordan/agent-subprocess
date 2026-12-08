@@ -32,7 +32,19 @@
 
 - Report the real outcome when a CLI exits at once after an answer overflow.
   On macOS, stopping the exited process group raised a permission error that
-  surfaced as `permission_denied`.
+  surfaced as `permission_denied`. The Python package now owns the provider
+  process group as the Rust core does: it observes the group leader's exit
+  without reaping it, reads the remaining members from the process table
+  instead of trusting `killpg`, and reaps the leader only after cleanup, so
+  the group ID cannot be reused while it is signalled. Cleanup now retries
+  a forced stop until the group is confirmed gone, so a refused signal no
+  longer replaces the run's outcome with `permission_denied`. A host whose
+  process table the package cannot read (on Linux, a `/proc` from another
+  PID namespace) fails with `provider_error` before any CLI starts. Process
+  ownership is supported on Linux, macOS and Windows only; other POSIX
+  systems fail the same way.
+- Count an exit status above 255 by its low byte on macOS in the Python
+  package and the core, as `waitpid` and Linux report it.
 
 ## 0.3.0
 
