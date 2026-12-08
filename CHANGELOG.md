@@ -12,16 +12,23 @@
   the bundled one; an empty or relative value raises `ValueError`. A
   relative or empty `cwd` resolves against the host's working directory.
   After a watchdog expiry on POSIX, cleanup stays with the core and is
-  not awaited; the SDK keeps only the process handle. Requests the wire
+  not awaited; a reaper thread that outlives the event loop reaps it, and
+  no operation state stays alive. On Windows the SDK kills the core at
+  expiry and waits for the exit. Requests the wire
   cannot carry settle before the core starts; an unknown provider and a
   permission profile that is not text stay `unsupported_setting`, and a
   directly built `Session` still resolves a relative program against the
-  host's working directory. A valid `finished` returns while the core may
+  host's working directory when its operation is prepared. A valid
+  `finished` returns while the core may
   still be exiting. A shut-down event loop counts as a cancel: the SDK
   serves the core until it exits or the watchdog expires, and a session
-  nobody awaited still publishes its result. The core counts the deadline
-  from before its `hello`, so a request still being written at the
-  deadline is aborted and times out. The core's own output cap can give
+  nobody awaited still publishes its result. Both sides count the deadline
+  from the handshake: the SDK sends the budget left when it read `hello`,
+  and the core counts it from before it wrote `hello`. A request still
+  being written at the deadline is aborted, and a request that reaches the
+  core late times out before any setting is checked. A CLI that exited
+  within the budget succeeds even when its cleanup ends past the deadline.
+  The core's own output cap can give
   `stream_truncated` while the SDK queue has room.
 - Move the Python package to `sdks/python`. Git installs of revisions
   that contain `sdks/python/pyproject.toml` need `#subdirectory=sdks/python`

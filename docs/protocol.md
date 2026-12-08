@@ -205,23 +205,31 @@ The SDK turns frames into the public session contract:
 
 ## Deadlines and cancellation
 
-- The SDK starts a monotonic deadline when the public operation is called
-  and sends the remaining budget, so startup and the handshake count. The
-  frame is encoded before the core starts; the last clock check stamps the
-  remaining budget into a fixed-width slot and the frame is written at
-  once. A deadline that passes before that check means no request is
-  written and the operation times out.
-- The core counts `deadline_seconds` from an instant before it queues
-  `hello`, not from receipt of the request. The SDK stamps the remaining
-  budget only after it read `hello`, so the core's deadline never falls
-  after the caller's, however long the frame takes to cross the pipe. A
-  frame that arrives after that budget times out without a provider launch.
+- The SDK starts a monotonic deadline when the public operation is called,
+  so startup and the handshake count. Both sides then count one budget from
+  the handshake: the core starts its clock just before it queues `hello`,
+  and the SDK sends as `deadline_seconds` the budget that was left when it
+  read the stdout chunk holding `hello`. The core wrote `hello` before the
+  SDK read it, so the core's deadline never falls after the caller's, and
+  time the SDK spends between reading `hello` and writing the request is
+  counted once, not twice.
+- The frame is encoded before the core starts and the budget is stamped
+  into a fixed-width slot. The last clock check before the write only
+  authorizes it: a deadline that passes before that check means no request
+  is written and the operation times out.
+- The core checks the deadline before anything else in the request. A
+  frame that arrives after its budget times out (for an inventory, in
+  both entries) before any setting, path or override is
+  validated and before any provider process starts.
 - A request still not fully written when the deadline passes is aborted:
   the SDK closes stdin, so the core sees a truncated first frame and exits
   without `finished`, and the operation settles `timed_out` at EOF and exit.
-- A `finished` the core wrote is within its budget by the rule above, so
-  the SDK accepts it when it reads it after its own deadline, up to
-  watchdog expiry.
+- The deadline bounds provider processes until they exit, not the cleanup
+  after them. A CLI that exited within the budget completes the operation
+  even when draining a stream a descendant holds, settling orphans or
+  writing `finished` ends after the deadline. Such a `finished` is within
+  the budget by these rules, so the SDK accepts it when it reads it after
+  its own deadline, up to watchdog expiry.
 - The core enforces the budget on every provider process, including the
   version and account probes. It confirms provider cleanup before it
   writes `finished`.
@@ -527,6 +535,12 @@ harnesses and the Python runner read, and none of those loads them. The
 areas are `handshake` (the `hello` frame and the order of writes), `frames`
 (frame errors and ordering after `hello`), `settle` (EOF, exit, watchdog
 and cancellation) and `public` (what the public events show).
+
+A runner validates every case it discovers against the schema before it
+routes the case by `scope`, with the validator the Rust schema tests use
+(`fake-core --check-sdk-cases`), and fails a case the schema rejects. It
+then fails a valid case with a member, value or variant it cannot execute,
+so no obligation passes unchecked.
 
 A case names the `operation`, its `request` and the `core` the SDK starts:
 a fake-core `scenario`, a path with nothing behind it (`missing`), or a

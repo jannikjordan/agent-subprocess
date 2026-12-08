@@ -42,7 +42,10 @@ workspace and the requested permission profile independently of prompt text.
 - `async with client.start(request) as session` starts a run. Use
   `session.events()` for one async event iterator, `await session.wait()` for
   the result and `await session.cancel()` to request cancellation. Events
-  and `wait()` refer to the same run. Leaving the context requests cleanup
+  and `wait()` refer to the same run. A directly built `Session` resolves
+  a relative program against the working directory in effect when its
+  operation is prepared, on the session's first loop step. Leaving the
+  context requests cleanup
   of a still-active run. Expected startup failures yield a session with a
   failed result and a `finished` event. A request the wire cannot carry
   (an invalid deadline, prompt text or run ID, an unknown provider, a
@@ -56,7 +59,10 @@ workspace and the requested permission profile independently of prompt text.
   shutdown waits at most that long, and a session nobody awaited still
   publishes its terminal `finished` and result, which a later loop can
   read. A POSIX core still running at expiry keeps running to finish its
-  provider cleanup; a loop that closes before it exits cannot reap it.
+  provider cleanup; a reaper thread owns it from then on, so it is reaped
+  even after the loop closed, and it keeps no operation state alive. On
+  Windows the SDK kills the core at expiry and stays its owner until the
+  exit and its closed pipes confirm the kill.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
@@ -87,9 +93,10 @@ workspace and the requested permission profile independently of prompt text.
   waits 30 s for its `finished`. If none
   comes, the result is `failed` with `core_error` and the SDK stops
   waiting. On Windows it kills the core, whose Job Object ends the
-  provider tree. On POSIX cleanup then stays with the core and is not
-  awaited: the SDK closes its pipes to the core and keeps only the process
-  handle it needs to reap it.
+  provider tree, and waits for that exit. On POSIX cleanup then stays with
+  the core and is not awaited: the SDK closes its pipes to the core, drops
+  the operation's state and hands the process to a reaper thread that
+  outlives the event loop.
 
 ## Provider inventory
 
