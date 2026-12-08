@@ -83,11 +83,11 @@ def describe_class(name: str, cls: type) -> dict:
     }
     # A dataclass's generated constructor is already covered by its signature.
     if (
-        "__init__" in vars(cls)
+        "__init__" in members
         and name not in UNLISTED_CONSTRUCTORS
         and not dataclasses.is_dataclass(cls)
     ):
-        methods["__init__"] = describe_callable(vars(cls)["__init__"])
+        methods["__init__"] = describe_callable(members["__init__"])
     description = {"kind": "class", "doc": inspect.getdoc(cls), "methods": methods}
     if dataclasses.is_dataclass(cls):
         parameters = cls.__dataclass_params__

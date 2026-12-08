@@ -269,12 +269,18 @@ class SessionBehaviorTest(_FakeCodexTest):
 
     async def test_provider_stderr_flood_neither_blocks_nor_leaks(self):
         outcomes = {
-            "answer": ([READ_PROMPT, FLOOD, *ANSWER], "succeeded", "Ready."),
-            "failure": ([READ_PROMPT, FLOOD, {"exit": 1}], "failed", None),
+            "answer": (ANSWER, "succeeded", "Ready."),
+            "failure": ([{"exit": 1}], "failed", None),
         }
-        for name, (steps, status, text) in outcomes.items():
+        for name, (tail, status, text) in outcomes.items():
             with self.subTest(outcome=name):
-                async with self.client(*steps).start(self.request()) as session:
+                # Each outcome has its own fake and observation file, so the
+                # marker proves that this run, not another one, got past the flood.
+                home = self.root / name
+                home.mkdir()
+                scenario = codex_scenario(READ_PROMPT, FLOOD, {"touch": "flooded"}, *tail)
+                client = Client(executables={"codex": install_fake(home, "codex", scenario)})
+                async with client.start(self.request()) as session:
                     events = await self.events_of(session)
                     result = await session.wait()
                 self.assertEqual((result.status, result.text), (status, text))
@@ -283,8 +289,8 @@ class SessionBehaviorTest(_FakeCodexTest):
                 # Serialize every public field, including the ones repr hides.
                 public = json.dumps([dataclasses.asdict(item) for item in (*events, result)])
                 self.assertNotIn(FLOOD_MARKER, public)
-                # The run reached the flood, and the fake saw nothing it did not expect.
-                self.assertIn("run", [entry["kind"] for entry in launches(self.root)])
+                self.assertTrue((home / "flooded").exists())
+                self.assertIn("run", [entry["kind"] for entry in launches(home)])
 
     async def test_cancellation_during_startup_settles_cancelled(self):
         scenario = codex_scenario(READ_PROMPT, *ANSWER)
