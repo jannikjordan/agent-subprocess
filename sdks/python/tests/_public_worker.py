@@ -27,8 +27,7 @@ their answer included, and exits the worker at once.
 placeholders), `control` (cancel, consume), `fault` and, optionally,
 `hold_bound` (seconds, default HOLD_BOUND). `fault` is None or one of the
 harness's own regressions: "never_publish", "absorb_cancel" or
-"slow_reap", which reports ("reaping", pid) and never returns from
-`Popen.wait`.
+"slow_reap" (`_slow_reaps`).
 """
 
 import asyncio
@@ -94,15 +93,15 @@ async def _serve(commands, reports, spec: dict) -> None:
     def held_spawn(core):
         # Called by the constructor of `launched[-1]`, which publishes the
         # core only after this returns, so nothing reaps it meanwhile.
+        process = launched[-1]
         with guard:
             popen, pipes = spawn(core)
-            launched[-1].spawned = popen
+            process.spawned = popen
         reports.send(("core", popen.pid))
         answer = _answer(answers, popen.pid, hold_bound)
         if answer == "held":
             return popen, pipes
-        with guard:
-            _signal_kill(popen)
+        _kill(process)
         for pipe in pipes:
             pipe.close()
         if answer is None:
@@ -110,7 +109,7 @@ async def _serve(commands, reports, spec: dict) -> None:
             # The test may still be opening a handle on this PID, so the core
             # stays unreaped, its PID reserved, until the test answered.
             _answer(answers, popen.pid, None)
-        popen.wait()
+        _reap(process)
         raise RuntimeError(f"the test did not hold core {popen.pid}")
 
     class Launched(_core._CoreProcess):
@@ -125,12 +124,7 @@ async def _serve(commands, reports, spec: dict) -> None:
     if spec["fault"] == "never_publish":
         Session._publish = lambda session, finished: None
     elif spec["fault"] == "slow_reap":
-
-        def slow_wait(popen, timeout=None):
-            reports.send(("reaping", popen.pid))
-            time.sleep(3600)
-
-        subprocess.Popen.wait = slow_wait
+        _slow_reaps(reports)
     threading.Thread(target=listen, name="public-case-commands", daemon=True).start()
     reports.send(("started", None))
     task = asyncio.ensure_future(_case(spec))
@@ -150,27 +144,59 @@ async def _serve(commands, reports, spec: dict) -> None:
         await asyncio.wait({task}, timeout=0.1)
 
 
+# On POSIX a core's owner lock (`_CoreProcess._lock`) is held by every reap
+# of the core, the owner's own and `_reap`, so a kill under it that finds
+# the core unreaped signals the core's own PID. Windows kills through the
+# process handle `Popen` keeps, which no reap invalidates.
+
+
 def _kill(process: "_core._CoreProcess") -> None:
-    """Kill a launched core unless it was reaped; under its owner's lock, as `kill` does."""
-    if process.spawned is None:
+    """Kill a launched core unless it was reaped, without reaping it."""
+    popen = process.spawned
+    if popen is None:
         return  # not started yet; the guard keeps it from starting now
     with process._lock:
-        if process._returncode is None:
-            try:
-                process.spawned.kill()
-            except OSError:
-                pass  # the test confirms the core's exit by identity
+        if popen.returncode is not None:
+            return
+        try:
+            if os.name == "nt":
+                popen.kill()  # through the process handle, which Popen keeps
+            else:
+                os.kill(popen.pid, signal.SIGKILL)  # Popen.kill would poll, and so reap
+        except OSError:
+            pass  # the test confirms the core's exit by identity
 
 
-def _signal_kill(popen) -> None:
-    """Kill a core without reaping it, as `Popen.kill` may (it polls first)."""
-    if os.name == "nt":
-        popen.kill()  # through the process handle, which Popen keeps
-        return
-    try:
-        os.kill(popen.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass  # only once reaped, which nothing does before this worker
+def _reap(process: "_core._CoreProcess") -> None:
+    """Reap a core that was never published, under its owner's lock and without blocking in it."""
+    while True:
+        with process._lock:
+            if process.spawned.poll() is not None:
+                return
+        time.sleep(0.01)
+
+
+def _slow_reaps(reports) -> None:
+    """The "slow_reap" fault: every reap reports ("reaping", pid) and takes a second.
+
+    A signal sent to a PID meanwhile is reported as ("signalled_reaped", pid).
+    """
+    reaping: set[int] = set()
+    handle_exitstatus, kill = subprocess.Popen._handle_exitstatus, os.kill
+
+    def slow_handle_exitstatus(popen, *args, **kwargs):
+        reaping.add(popen.pid)  # waitpid already returned the status
+        reports.send(("reaping", popen.pid))
+        time.sleep(1.0)
+        return handle_exitstatus(popen, *args, **kwargs)
+
+    def traced_kill(pid, sig):
+        if pid in reaping:
+            reports.send(("signalled_reaped", pid))
+        return kill(pid, sig)
+
+    subprocess.Popen._handle_exitstatus = slow_handle_exitstatus
+    os.kill = traced_kill
 
 
 def _answer(answers: queue.Queue, pid: int, bound: float | None) -> str | None:

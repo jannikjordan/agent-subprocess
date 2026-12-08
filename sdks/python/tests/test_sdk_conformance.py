@@ -36,7 +36,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import _case_outcomes
 import _public_worker
@@ -669,6 +669,11 @@ class PublicWorker:
     register `end` and only then `start` it, so a failing start is still
     torn down. `end` stops the worker, kills it if it does not close in time,
     and confirms every exit.
+
+    Two locks order the reader against `end`: `_acquiring` covers opening a
+    core's handle and, in `end`, killing the worker and closing its
+    commands, either of which can free the core's PID; `_sending` covers
+    every write to the commands and their close.
     """
 
     def __init__(self, spec: dict):
@@ -684,8 +689,9 @@ class PublicWorker:
         self.cores: list[ProcessHandle] = []
         self.problems: list[str] = []
         self._sending = threading.Lock()
+        self._acquiring = threading.Lock()
         self._adopting = threading.Lock()
-        self._cores_taken = False
+        self._released = False  # set once `end` may free the cores' PIDs
         self._inbox: queue.Queue[tuple[str, object]] = queue.Queue()
         self._messages: dict[str, object] = {}
         self._ended: tuple[list[str], str | None] | None = None
@@ -707,8 +713,10 @@ class PublicWorker:
         return self._process.pid is not None
 
     def _send(self, kind: str, value: object = None) -> None:
+        """Write a command unless `end` closed them; the reader's way to answer."""
         with self._sending:
-            self._commands.send((kind, value))
+            if not self._commands.closed:
+                self._commands.send((kind, value))
 
     def _hold(self, pid: int) -> ProcessHandle:
         return ProcessHandle(pid)
@@ -724,33 +732,38 @@ class PublicWorker:
             if kind == "core":
                 answer = self._adopt(value)
                 try:
-                    self._send(answer, value)
+                    if answer is not None:
+                        self._send(answer, value)
                 except OSError:
                     pass  # the worker is gone; `end` confirms its exit
             elif kind == "unheld":
                 self.problems.append(f"the worker gave up waiting for the test to hold core {value}")
             self._inbox.put((kind, value))
 
-    def _adopt(self, pid: int) -> str:
-        """Hold core `pid` for the teardown; the answer for the worker.
+    def _adopt(self, pid: int) -> str | None:
+        """Hold core `pid` for the teardown; the answer for the worker, None once released.
 
-        A handle opened after `end` took the cores is closed at once, so a
-        reader that outlived its bound leaks nothing.
+        Once `end` released the worker the PID may be another process's, so
+        it is not opened; a handle opened while `end` went ahead without
+        waiting for this reader is closed at once, so nothing leaks.
         """
-        try:
-            core = self._hold(pid)
-        except OSError as error:
-            self.problems.append(f"the test could not hold core {pid}: {error!r}")
-            return "refused"
-        with self._adopting:
-            if not self._cores_taken:
-                self.cores.append(core)
-                return "held"
+        with self._acquiring:
+            if self._released:
+                return None
+            try:
+                core = self._hold(pid)
+            except OSError as error:
+                self.problems.append(f"the test could not hold core {pid}: {error!r}")
+                return "refused"
+            with self._adopting:
+                if not self._released:
+                    self.cores.append(core)
+                    return "held"
         try:
             core.close()
         except OSError:
             pass  # the teardown already reported the reader that never ended
-        return "refused"
+        return None
 
     async def receive(self, *kinds: str, bound: float) -> tuple[str, object]:
         """The first of `kinds` the worker reports within `bound`; TimeoutError otherwise."""
@@ -763,7 +776,11 @@ class PublicWorker:
                 if kind in self._messages:
                     return kind, self._messages[kind]
             if "gone" in self._messages:
-                raise AssertionError(f"the public worker ended with exit code {self._process.exitcode}")
+                try:
+                    code = self._process.exitcode
+                except (OSError, ValueError) as refused:
+                    code = f"unknown ({refused!r})"
+                raise AssertionError(f"the public worker ended with exit code {code}")
             if time.monotonic() > give_up:
                 raise TimeoutError(f"the public worker reported none of {kinds} within {bound} s")
             await asyncio.sleep(0.01)
@@ -805,33 +822,55 @@ class PublicWorker:
                 problems.append(f"{failure}: {refused!r}")
             return False
 
+        stopped = True
         if self._started():
-            try:
-                self._send("stop")
-            except (OSError, ValueError):
-                pass  # the worker is gone already
+            if await self._take(self._sending, bound):
+                try:
+                    if not self._commands.closed:
+                        self._commands.send(("stop", None))
+                except (OSError, ValueError):
+                    pass  # the worker is gone already
+                finally:
+                    self._sending.release()
+            else:
+                problems.append("the reader kept the commands busy")
             try:
                 _, error = await self.receive("closed", bound=bound)
             except TimeoutError:
                 problems.append("the public case's task absorbed every cancellation")
             except AssertionError as gone:
                 problems.append(str(gone))
-            if not await settled(lambda: not self.alive(), "the public worker did not stop", report=False):
+            stopped = await settled(lambda: not self.alive(), "the public worker did not stop", report=False)
+        # Killing the worker or ending its commands (EOF, which also covers a
+        # kill the OS refused) can free its cores' PIDs, so it waits for a
+        # handle being opened, and no handle is opened after it.
+        acquiring = await self._take(self._acquiring, bound)
+        if not acquiring:
+            problems.append("the reader never finished opening a core's handle")
+        try:
+            with self._adopting:
+                self._released = True
+            if not stopped:
                 try:
                     self._process.kill()
                 except (OSError, ValueError) as refused:
                     problems.append(f"killing the public worker failed: {refused!r}")
-        # Without the commands the worker kills its cores and exits on its
-        # own (EOF), which also covers a kill the OS refused.
-        self._close("commands", self._commands.close)
+            if await self._take(self._sending, bound):
+                try:
+                    self._close("commands", self._commands.close)
+                finally:
+                    self._sending.release()
+            else:
+                problems.append("the reader kept the commands from closing")
+        finally:
+            if acquiring:
+                self._acquiring.release()
         if self._started():
             await settled(lambda: not self.alive(), "the public worker survived its kill")
         # The reader adds a handle for each core it hears of, so it ends
         # before the cores are checked. A killed worker closes the core's
         # stdin, so the core ends on its own.
         await settled(lambda: not self._reader.is_alive(), "the worker's reports never ended")
-        with self._adopting:
-            self._cores_taken = True
         await settled(lambda: not self.core_alive(), "the public case's core outlived its teardown")
         # Only what is confirmed ended is closed; anything else is reported above.
         for core in self.cores:
@@ -844,6 +883,11 @@ class PublicWorker:
             self._close("reports", self._reports.close)
         self._ended = problems, error
         return self._ended
+
+    @staticmethod
+    async def _take(lock: threading.Lock, bound: float) -> bool:
+        """Acquire `lock` within `bound` without blocking the loop; True once held."""
+        return await wait_until(lambda: lock.acquire(blocking=False), bound)
 
     def _close(self, name: str, close) -> None:
         try:
@@ -1067,7 +1111,7 @@ class PublicFixtureTest(_PublicCase):
         self.assertIsNone(error)
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
-    async def test_a_worker_reaping_a_refused_core_still_exits_when_it_loses_the_test(self):
+    async def test_a_worker_reaping_a_refused_core_exits_on_eof_without_signalling_it(self):
         class RefusingThenLost(PublicWorker):
             def _hold(self, pid):
                 raise ProcessLookupError(errno.ESRCH, "No such process")
@@ -1090,6 +1134,8 @@ class PublicFixtureTest(_PublicCase):
                 self.request(), self.SCENARIO, {}, 5.0, fault="slow_reap", worker_type=RefusingThenLost
             )
         self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        self.assertIn("reaping", self.worker._messages, "the fault never reaped the core")
+        self.assertNotIn("signalled_reaped", self.worker._messages, "the worker signalled a reaped PID")
         problems, error = await self.worker.end(CLOSE_BOUND)
         self.assertEqual(len(problems), 2, problems)
         self.assertRegex(problems[0], r"^the test could not hold core \d+: ")
@@ -1106,23 +1152,136 @@ class PublicFixtureTest(_PublicCase):
         class LateReport(PublicWorker):
             def _read(self):
                 super()._read()
-                # The reader adds a handle only once the cores were checked,
-                # or after a second if the teardown waits for the reader.
-                checked.wait(1.0)
-                self.cores.append(ProcessHandle(late.pid))
+                # A report the teardown hears of only once it read the cores'
+                # liveness; waiting for this reader first, it must not pass.
+                checked.wait(CLOSE_BOUND)
+                self._adopt(late.pid)
 
             def core_alive(self):
+                alive = super().core_alive()
                 checked.set()
-                return super().core_alive()
+                return alive
 
         await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=LateReport)
-        problems, error = await self.worker.end(3.0)
-        self.assertEqual(problems, ["the public case's core outlived its teardown"])
+        problems, error = await self.worker.end(1.0)
+        self.assertEqual(problems, ["the worker's reports never ended"])
         self.assertIsNone(error)
-        late.kill()
-        late.wait()
-        self.assertTrue(self.worker.cores[-1].exited())
-        self.worker.cores[-1].close()
+        self.assertTrue(await wait_until(lambda: not self.worker._reader.is_alive(), CLOSE_BOUND))
+        self.assertEqual(len(self.worker.cores), 1, "the late core was adopted after the teardown")
+        self.worker._reports.close()
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_the_teardown_frees_no_pid_while_the_reader_opens_its_handle(self):
+        killing = threading.Event()
+
+        class SlowHold(PublicWorker):
+            reserved = None
+
+            def _hold(self, pid):
+                # The old teardown ended the worker meanwhile (EOF, as its kill
+                # is refused), which kills the core and frees its PID before
+                # the reader could open it.
+                killing.wait(8.0)  # the new teardown waits for this reader instead
+                gone_by = time.monotonic() + 1.0
+                self.reserved = True
+                while time.monotonic() < gone_by:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        self.reserved = False
+                        break
+                    time.sleep(0.01)
+                return super()._hold(pid)
+
+        with self.assertRaises(TimeoutError):  # the worker waits for the acknowledgment
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, fault="absorb_cancel", worker_type=SlowHold)
+        refused = OSError(errno.EPERM, "Operation not permitted")
+
+        def refused_kill():
+            killing.set()
+            raise refused
+
+        with patch.object(self.worker._process, "kill", refused_kill):
+            problems, error = await self.worker.end(3.0)
+        self.assertTrue(self.worker.reserved, "the core's PID was freed while the reader opened it")
+        self.assertEqual(
+            problems,
+            ["the public case's task absorbed every cancellation", f"killing the public worker failed: {refused!r}"],
+        )
+        self.assertIsNone(error)
+        self.assertFalse(self.worker.alive(), "the worker outlived the end of its commands")
+        self.assertFalse(self.worker.core_alive(), "the core outlived its worker")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_the_commands_close_only_after_the_reader_wrote_its_answer(self):
+        stopping, killed, closing = threading.Event(), threading.Event(), threading.Event()
+        overlaps: list[str] = []
+
+        class Commands:
+            """The commands connection, with an acknowledgment that is slow to write."""
+
+            def __init__(self, connection):
+                self.connection, self.writing = connection, False
+
+            @property
+            def closed(self):
+                return self.connection.closed
+
+            def send(self, message):
+                self.writing = True
+                try:
+                    if message[0] == "stop":
+                        stopping.set()
+                    elif message[0] == "held":
+                        killed.wait(CLOSE_BOUND)  # still writing when the teardown kills
+                        closing.wait(1.0)
+                    return self.connection.send(message)
+                finally:
+                    self.writing = False
+
+            def close(self):
+                closing.set()
+                if self.writing:
+                    overlaps.append("the commands closed while the reader wrote to them")
+                self.connection.close()
+
+        class SlowAnswer(PublicWorker):
+            def __init__(self, spec):
+                super().__init__(spec)
+                self._commands = Commands(self._commands)
+
+            def _send(self, kind, value=None):
+                if kind == "held":
+                    stopping.wait(CLOSE_BOUND)  # the acknowledgment comes once the teardown began
+                super()._send(kind, value)
+
+        with self.assertRaises(TimeoutError):  # the worker waits for the acknowledgment
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, worker_type=SlowAnswer)
+        kill = self.worker._process.kill
+
+        def traced_kill():
+            kill()
+            killed.set()
+
+        with patch.object(self.worker._process, "kill", traced_kill):
+            problems, error = await self.worker.end(3.0)
+        self.assertEqual(overlaps, [])
+        self.assertEqual(problems, ["the public case's task absorbed every cancellation"])
+        self.assertIsNone(error)
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_an_exit_status_the_os_refuses_still_closes_the_connections(self):
+        await self.fail_within(3.0, "absorb_cancel", {})
+        self.worker._commands.close()  # the worker exits on EOF, without reporting "closed"
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        refused = ValueError("process object is closed")
+        exitcode = PropertyMock(side_effect=refused)
+        with patch.object(type(self.worker._process), "exitcode", new_callable=lambda: exitcode):
+            problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(problems, [f"the public worker ended with exit code unknown ({refused!r})"])
+        self.assertIsNone(error)
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
     async def test_a_worker_kill_the_os_refuses_ends_by_eof_and_closes_the_connections(self):
