@@ -728,17 +728,23 @@ fn a_console_stdin_is_never_read() {
 #[cfg(windows)]
 #[test]
 fn a_socket_stdin_is_never_read() {
-    use std::os::windows::io::{FromRawHandle, IntoRawSocket, OwnedHandle};
+    use std::os::windows::io::{AsRawSocket, BorrowedHandle};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    // The accepted ends stay open, so the fake's socket never sees an end.
-    let accepted = Mutex::new(Vec::new());
+    // Both ends stay with Winsock, which closes them with closesocket. The
+    // fake gets a handle duplicate, as std makes for any inherited stdin,
+    // so it never sees an end.
+    let sockets = Mutex::new(Vec::new());
     unsupported_stdin_is_never_read(|| {
         // The connection waits in the backlog, so accept returns at once.
         let socket = std::net::TcpStream::connect(address).unwrap();
-        accepted.lock().unwrap().push(listener.accept().unwrap().0);
-        // SAFETY: the raw socket is a handle this test owns from here on.
-        Stdio::from(unsafe { OwnedHandle::from_raw_handle(socket.into_raw_socket() as _) })
+        // SAFETY: the socket stays open in `sockets` while the handle is used.
+        let handle = unsafe { BorrowedHandle::borrow_raw(socket.as_raw_socket() as _) };
+        let stdin = Stdio::from(handle.try_clone_to_owned().unwrap());
+        let mut sockets = sockets.lock().unwrap();
+        sockets.push(listener.accept().unwrap().0);
+        sockets.push(socket);
+        stdin
     });
 }
 

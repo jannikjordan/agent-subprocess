@@ -195,9 +195,17 @@ struct Reader {
     failure: Option<String>,
 }
 
+/// How the reader reaches stdin: its readiness, and the unbuffered
+/// duplicate it reads from. A test replaces them.
+struct StdinAccess {
+    wait: fn(u64) -> io::Result<Readiness>,
+    open: fn() -> io::Result<File>,
+}
+
 /// The observations file, the stdin reader and what ties them together.
 struct Shared {
     observer: Observer,
+    stdin: StdinAccess,
     on_demand: bool,
     /// The next sequence number; its lock also orders the appends.
     next: Mutex<u64>,
@@ -212,6 +220,10 @@ impl Shared {
     fn new(observer: Observer, on_demand: bool, checks_frame: bool) -> Self {
         Self {
             observer,
+            stdin: StdinAccess {
+                wait: stdio::wait_for_stdin,
+                open: stdio::unbuffered_stdin,
+            },
             on_demand,
             next: Mutex::new(0),
             reader: Mutex::new(Reader {
@@ -286,7 +298,7 @@ impl Shared {
         let mut input: Option<File> = None;
         let mut buffer = [0u8; READ_CHUNK];
         while let Some(limit) = self.begin_read() {
-            let readiness = stdio::wait_for_stdin(READ_POLL_MS)
+            let readiness = (self.stdin.wait)(READ_POLL_MS)
                 .map_err(|error| format!("wait for stdin: {error}"))?;
             if readiness == Readiness::Unsupported {
                 self.record("stdin_unsupported", Value::Null)?;
@@ -299,8 +311,7 @@ impl Shared {
                 let input = match &mut input {
                     Some(input) => input,
                     None => input.insert(
-                        stdio::unbuffered_stdin()
-                            .map_err(|error| format!("open stdin: {error}"))?,
+                        (self.stdin.open)().map_err(|error| format!("open stdin: {error}"))?,
                     ),
                 };
                 match input.read(&mut buffer[..limit]) {
@@ -628,4 +639,32 @@ fn spawn_holder(shared: &Shared, base: &Path, spawn: &Map<String, Value>) -> Res
         .map_err(|error| format!("spawn holder: {error}"))?;
     shared.record("spawned", json!({ "child_pid": child.id() }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stdin the reader must not touch is classified on the original
+    /// handle; the duplicate, which a socket's provider may refuse, is
+    /// never made.
+    #[test]
+    fn unsupported_stdin_is_never_duplicated() {
+        let directory = std::env::temp_dir().join(format!("fake-core-dup-{}", process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut shared = Shared::new(
+            Observer::new(directory.join("observations.jsonl"), "core"),
+            false,
+            false,
+        );
+        shared.stdin = StdinAccess {
+            wait: |_| Ok(Readiness::Unsupported),
+            open: || panic!("stdin was duplicated before it was classified"),
+        };
+        assert_eq!(shared.read_loop(), Ok(()));
+        assert!(lock(&shared.reader).unsupported);
+        let observed = std::fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(observed.contains("stdin_unsupported"), "{observed}");
+    }
 }

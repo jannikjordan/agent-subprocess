@@ -1265,7 +1265,9 @@ mod tests {
     /// sees it, plus entry 100 with the stat line `bad`. Only entry 100 can
     /// make spawn refuse, so a scan that swallowed its failure would pass.
     #[cfg(target_os = "linux")]
-    fn table_with_bad_entry(name: &str, bad: &str) -> std::path::PathBuf {
+    /// Returns the table and the bad entry's directory, whose PID is never
+    /// the core's own.
+    fn table_with_bad_entry(name: &str, bad: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("core-spawn-{name}-{}", std::process::id()));
         let entry = |pid: &str, line: &str| {
             std::fs::create_dir_all(root.join(pid)).unwrap();
@@ -1277,8 +1279,10 @@ mod tests {
             &own.to_string(),
             &format!("{own} (core) S 1 {group} {group} {TAIL} 1 0"),
         );
-        entry("100", bad);
-        root
+        let other = if own == 100 { 101 } else { 100 };
+        entry(&other.to_string(), bad);
+        let bad_entry = root.join(other.to_string());
+        (root, bad_entry)
     }
 
     /// Scan `root` as `members` scans `/proc`, with a refused group lookup.
@@ -1300,9 +1304,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unparsable_stat_makes_spawn_refuse() {
-        let root = table_with_bad_entry("garbled", "100 (cli) S 1 x");
+        let (root, bad) = table_with_bad_entry("garbled", "100 (cli) S 1 x");
         assert_refused(scan_of(&root));
-        std::fs::remove_dir_all(root.join("100")).unwrap();
+        std::fs::remove_dir_all(bad).unwrap();
         assert_passed(spawn_after(scan_of(&root)));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1318,12 +1322,12 @@ mod tests {
             // Root reads every file, so the denied entry cannot be faked.
             return;
         }
-        let root = table_with_bad_entry("denied", &format!("100 (cli) S 1 7 7 {TAIL} 1 0"));
-        let stat = root.join("100").join("stat");
+        let (root, bad) = table_with_bad_entry("denied", &format!("100 (cli) S 1 7 7 {TAIL} 1 0"));
+        let stat = bad.join("stat");
         std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_refused(scan_of(&root));
         std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::remove_dir_all(root.join("100")).unwrap();
+        std::fs::remove_dir_all(bad).unwrap();
         assert_passed(spawn_after(scan_of(&root)));
         std::fs::remove_dir_all(&root).unwrap();
     }
