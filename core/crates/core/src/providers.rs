@@ -249,18 +249,17 @@ pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The catalog URL the account probe pins. App Server refreshes the model
-/// catalog with the account's credential at startup, and the user's Codex
-/// home may route that request through `model_providers.openai.model_catalog_url`
-/// (https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/models_refresh_worker.rs).
-/// This is the request Codex makes without one for ChatGPT accounts:
-/// `CHATGPT_CODEX_BASE_URL` plus the `models` path
-/// (https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/model-provider-info/src/lib.rs,
-/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/codex-api/src/endpoint/models.rs).
-/// `exec` needs no pin: it ignores the user config, and Codex refuses
-/// `model_providers` from project config.
-const CODEX_PROBE_CATALOG: &str =
-    "model_providers.openai.model_catalog_url='https://chatgpt.com/backend-api/codex/models'";
+/// Turns off API-key model discovery in the account probe. App Server
+/// refreshes the model catalog with the account's credential at startup
+/// (https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/models_refresh_worker.rs);
+/// with the feature off, a cached API key fetches nothing
+/// (`load_catalog` in
+/// https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/models-manager/src/manager.rs,
+/// applied in app-server/src/model_catalog.rs). ChatGPT accounts keep
+/// Codex's own catalog routing and cache; a catalog URL in the user's
+/// Codex home is limited to ChatGPT hosts by Codex
+/// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
+const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
 
 /// Build the App Server launch that reads account status.
 pub fn codex_account_launch(cwd: &str) -> Launch {
@@ -268,7 +267,7 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
     let config = codex_config_options(
         cwd,
         &[
-            CODEX_PROBE_CATALOG.to_owned(),
+            CODEX_PROBE_DISCOVERY.to_owned(),
             "features.shell_tool=false".to_owned(),
             format!("sqlite_home={directory}"),
             format!("log_dir={directory}"),

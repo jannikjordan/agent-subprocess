@@ -61,10 +61,12 @@ check the OS-specific startup, pipes and process cleanup.
   `chatgpt_base_url` to Codex's default `https://chatgpt.com/backend-api/`
   and an empty `openai_base_url`, which Codex reads as unset. User and
   profile configuration cannot redirect credentials; managed requirements
-  still apply. The account probe also pins
-  `model_providers.openai.model_catalog_url` to the catalog request Codex
-  makes for ChatGPT accounts, since App Server refreshes the model catalog
-  with the account's credential at startup. The realtime endpoint keys are not pinned: an empty value
+  still apply. App Server refreshes the model catalog with the account's
+  credential at startup, so the account probe turns off API-key model
+  discovery: a cached API key fetches nothing. A ChatGPT login keeps
+  Codex's catalog routing and cache. Residual: a catalog URL set in the
+  user's Codex home (`model_providers.openai.model_catalog_url`) still
+  receives that refresh; Codex accepts only ChatGPT hosts there. The realtime endpoint keys are not pinned: an empty value
   would replace the endpoint, and no launch starts a realtime session.
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project

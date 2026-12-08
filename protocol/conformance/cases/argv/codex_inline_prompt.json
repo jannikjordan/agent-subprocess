@@ -43,10 +43,11 @@
             "approval_policy='never'",
             "chatgpt_base_url='https://chatgpt.com/backend-api/'",
             "openai_base_url=''",
-            "model_providers.openai.model_catalog_url='https://chatgpt.com/backend-api/codex/models'"
+            "features.api_key_model_discovery=false"
           ],
           "absent_substring": [
-            "forced_login_method"
+            "forced_login_method",
+            "model_catalog_url"
           ]
         }
       },
