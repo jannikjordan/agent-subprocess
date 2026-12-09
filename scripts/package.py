@@ -49,21 +49,16 @@ DISCOVERY_ROOTS = (
 EXECUTABLE_MODE = stat.S_IFREG | 0o755
 REGULAR_MODE = stat.S_IFREG | 0o644
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
-# The fixed roots core discovery reads besides the environment ones: the
-# system binary directories of discovery.rs `Host::current`, the npm module
-# directories beside them and the macOS applications directory. Windows has
-# none. The argument gate hides them, so a core that ran discovery anyway
-# could meet only the fake first on PATH.
-FIXED_ROOTS = {
-    "darwin": ("/opt/homebrew", "/usr/local", "/usr/bin", "/usr/lib/node_modules", "/Applications"),
-    "linux": ("/home/linuxbrew", "/usr/local", "/usr/lib/node_modules", "/lib/node_modules", "/bin", "/usr/bin"),
-}
-# The exit status of the Linux wrapper when the host refuses the namespaces.
-HIDE_FAILED = 125
-# Linux unshare(2) and mount(2) flags.
-CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
-MS_REC, MS_PRIVATE = 0x4000, 0x40000
-# Windows process creation and job object calls.
+# The provider configuration homes, redirected with the discovery roots.
+CONFIG_HOMES = ("XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+# The fixed macOS roots core discovery reads besides the environment ones:
+# the system binary directories of discovery.rs `Host::current`, the npm
+# module directories beside them and the applications directory. The
+# argument gate hides them in an unprivileged sandbox. Linux offers no such
+# sandbox without privileges (Ubuntu restricts user namespaces), so there
+# they stay reachable; Windows has none.
+MAC_FIXED_ROOTS = ("/opt/homebrew", "/usr/local", "/usr/bin", "/usr/lib/node_modules", "/Applications")
+# Windows process creation flag: start suspended until the job holds it.
 CREATE_SUSPENDED = 0x4
 # How much of a core's stdout the gate reads at once; it keeps only the count.
 READ_CHUNK = 65536
@@ -228,8 +223,9 @@ def check_argument_gate(core: Path, fake: Path) -> None:
     """Check that a release core refuses a command line before it does anything.
 
     Started with `--test-discover codex`, stdin open, a copy of the fake CLI
-    first on PATH, the environment roots redirected and the fixed roots
-    hidden, the core must exit with status 2 within the time limit, leave
+    alone on PATH, every environment root and configuration home redirected
+    to an empty directory, which is also its working directory, and on
+    macOS the fixed roots hidden, the core must exit with status 2 within the time limit, leave
     stdout closed and empty (no hello) and start no provider: the fake
     records every invocation. Exit and stdout share one deadline, so a
     descendant that holds stdout fails the check instead of stalling it, and
@@ -243,12 +239,13 @@ def check_argument_gate(core: Path, fake: Path) -> None:
         shutil.copy2(fake, codex)
         scenario = {"version": "codex-cli 0.0.0", "observe": "invocations.jsonl"}
         codex.with_name(codex.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
-        roots = {name.upper() for name in (*DISCOVERY_ROOTS, "PATH")}
+        empty = root / "empty"
+        empty.mkdir()
+        redirected = (*DISCOVERY_ROOTS, *CONFIG_HOMES)
+        roots = {name.upper() for name in (*redirected, "PATH")}
         env = {key: value for key, value in os.environ.items() if key.upper() not in roots}
-        env.update(dict.fromkeys(DISCOVERY_ROOTS, str(root / "elsewhere")), PATH=str(directory))
-        status, written, held = run_refused(hidden([str(core), "--test-discover", "codex"]), env)
-        if status == HIDE_FAILED and sys.platform == "linux":
-            raise ValueError("This host refuses the user and mount namespaces that hide the fixed discovery roots.")
+        env.update(dict.fromkeys(redirected, str(empty)), PATH=str(directory))
+        status, written, held = run_refused(hidden([str(core), "--test-discover", "codex"]), env, empty)
         if status != ARGUMENT_GATE_EXIT:
             raise ValueError(
                 f"{core} must exit with {ARGUMENT_GATE_EXIT} within {ARGUMENT_GATE_SECONDS} s "
@@ -263,43 +260,15 @@ def check_argument_gate(core: Path, fake: Path) -> None:
 
 
 def hidden(command: list[str]) -> list[str]:
-    """Wrap `command` so it runs with this platform's fixed discovery roots hidden."""
-    if sys.platform == "darwin":
-        paths = " ".join(f'(subpath "{root}")' for root in FIXED_ROOTS["darwin"])
-        profile = f"(version 1)(allow default)(deny file-read* {paths})"
-        return ["/usr/bin/sandbox-exec", "-p", profile, *command]
-    if sys.platform == "linux":
-        entry = "import sys; sys.path.insert(0, sys.argv.pop(1)); import package; package.exec_hidden(sys.argv[1:])"
-        return [sys.executable, "-I", "-c", entry, str(Path(__file__).resolve().parent), *command]
-    return command
+    """Wrap `command` so it runs with the fixed macOS discovery roots hidden; elsewhere unchanged."""
+    if sys.platform != "darwin":
+        return command
+    paths = " ".join(f'(subpath "{root}")' for root in MAC_FIXED_ROOTS)
+    profile = f"(version 1)(allow default)(deny file-read* {paths})"
+    return ["/usr/bin/sandbox-exec", "-p", profile, *command]
 
 
-def exec_hidden(command: list[str]) -> None:
-    """Replace this process with `command` in Linux namespaces that hide the fixed roots.
-
-    An unprivileged user namespace maps this user to root inside, where an
-    empty tmpfs covers each fixed root. Exits with `HIDE_FAILED` when the
-    host refuses the namespaces or a mount.
-    """
-    libc = ctypes.CDLL(None, use_errno=True)
-    uid, gid = os.getuid(), os.getgid()
-
-    def check(result: int, action: str) -> None:
-        if result != 0:
-            print(f"cannot {action}: {os.strerror(ctypes.get_errno())}", file=sys.stderr)
-            os._exit(HIDE_FAILED)
-
-    check(libc.unshare(CLONE_NEWUSER | CLONE_NEWNS), "enter user and mount namespaces")
-    for name, value in (("setgroups", "deny"), ("uid_map", f"0 {uid} 1"), ("gid_map", f"0 {gid} 1")):
-        Path("/proc/self", name).write_text(value)
-    check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None), "make the mounts private")
-    for root in FIXED_ROOTS["linux"]:
-        if os.path.isdir(root):
-            check(libc.mount(b"tmpfs", root.encode(), b"tmpfs", 0, None), f"hide {root}")
-    os.execv(command[0], command)
-
-
-def run_refused(command: list[str], env: dict[str, str]) -> tuple[int | None, int, bool]:
+def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int | None, int, bool]:
     """Start `command` with stdin open and give it one deadline to exit and close stdout.
 
     Returns its exit status (None past the deadline), the bytes it wrote to
@@ -312,7 +281,8 @@ def run_refused(command: list[str], env: dict[str, str]) -> tuple[int | None, in
     else:
         options = {"start_new_session": True}
     process = subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, **options
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cwd,
+        **options,
     )
     kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
     written, failures = [], []

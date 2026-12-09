@@ -181,7 +181,8 @@ packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
    (`panic = "abort"`, LTO, stripped). `scripts/package.py stage` checks
    each core's format, architecture, minimum macOS version and static
    linking, that no test hook text remains in it, and that it refuses a
-   command line before `hello`, with the fixed discovery roots hidden.
+   command line before `hello` (on macOS with the fixed discovery roots
+   hidden).
 2. Build the sdist with the pinned setuptools in
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).

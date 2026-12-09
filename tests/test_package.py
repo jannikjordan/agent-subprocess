@@ -552,12 +552,30 @@ class PackageTest(unittest.TestCase):
             package.check_argument_gate(self.stand_in_core({"exit": 2}), _binaries.fake_cli())
         self.assertIs(raised.exception, failure)
 
+    def test_argument_gate_redirects_every_root_and_home_to_an_empty_directory(self):
+        seen = {}
+
+        def refused(command, env, cwd):
+            names = sorted(path.name for path in Path(env["PATH"]).iterdir())
+            seen.update(env=env, cwd=cwd, entries=list(cwd.iterdir()), names=names)
+            return package.ARGUMENT_GATE_EXIT, 0, False
+
+        with patch.dict(os.environ, {"CODEX_HOME": "/home/codex", "home": "/lowercase"}):
+            with patch.object(package, "run_refused", refused):
+                package.check_argument_gate(Path(sys.executable), _binaries.fake_cli())
+        self.assertEqual(seen["entries"], [])
+        for name in (*package.DISCOVERY_ROOTS, *package.CONFIG_HOMES):
+            self.assertEqual(seen["env"][name], str(seen["cwd"]), name)
+        self.assertNotIn("home", seen["env"])
+        codex = "codex.exe" if os.name == "nt" else "codex"
+        self.assertEqual(seen["names"], [codex, codex + ".scenario.json"])
+
     @_binaries.needs_debug_core
     def test_argument_gate_hides_the_fixed_discovery_roots(self):
         if self.core_override:
             package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
         command = [str(_binaries.debug_core()), "--test-discover"]
-        if os.name == "nt":
+        if sys.platform != "darwin":
             self.assertEqual(package.hidden(command), command)
             return
         environment = {"HOME": str(self.root / "home"), "PATH": str(self.root / "empty")}
