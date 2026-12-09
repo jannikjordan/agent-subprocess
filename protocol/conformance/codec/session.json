@@ -1,0 +1,293 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Interactive session frames: every session_event kind and the session finished inbound, open_session and every command outbound.",
+  "context": {"operation": "session", "session_ref": "s1", "provider": "claude"},
+  "vectors": [
+    {
+      "name": "session awaiting attestation",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"session\",\"turn_id\":null,\"data\":{\"native_session_id\":null,\"state\":\"awaiting_attestation\",\"approval_mode\":\"ask\",\"model\":null,\"cwd\":\"/w\",\"title\":null,\"title_source\":\"unknown\"}}",
+      "expect": {"accept": true, "fields": {"data.state": "awaiting_attestation"}}
+    },
+    {
+      "name": "turn_started",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_started\",\"turn_id\":\"t1\",\"data\":{\"command_id\":\"c1\"}}",
+      "expect": {"accept": true, "fields": {"turn_id": "t1", "data.command_id": "c1"}}
+    },
+    {
+      "name": "answer_delta",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "answer_snapshot truncated",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_snapshot\",\"turn_id\":\"t1\",\"data\":{\"text\":\"x\",\"truncated\":true}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "tool_call updated",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"updated\",\"exit_code\":null}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":false,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"add\",\"diff\":\"+x\"}],\"grant_root\":null}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_resolved withdrawn",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_resolved\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"reason\":\"provider_withdrawn\",\"decision\":null}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "plan",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[{\"text\":\"Step\",\"status\":\"in_progress\"}]}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "usage at 2^64-1",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":18446744073709551615}}}",
+      "expect": {"accept": true, "fields": {"data.usage.output_tokens": "18446744073709551615"}}
+    },
+    {
+      "name": "title",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"T\",\"title_source\":\"provider\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "notice events_discarded",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"events_discarded\",\"count\":9007199254740993}}",
+      "expect": {"accept": true, "fields": {"data.count": "9007199254740993"}}
+    },
+    {
+      "name": "notice unsupported_request",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"unsupported_request\",\"method\":\"mcpServer/elicitation/request\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "command_result rejected with reason",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"reason\":\"decision_not_offered\",\"message\":\"x\"}}}",
+      "expect": {"accept": true, "fields": {"data.error.reason": "decision_not_offered"}}
+    },
+    {
+      "name": "turn_finished plan_accepted",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"plan_accepted\",\"error\":null,\"next_mode\":\"accept_edits\"}}",
+      "expect": {"accept": true, "fields": {"data.next_mode": "accept_edits"}}
+    },
+    {
+      "name": "unknown member ignored",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\",\"later\":{\"x\":[1]}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "session finished",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "unknown kind",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"progress\",\"turn_id\":null,\"data\":{}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown tool status",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"running\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown decision",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"approve\"],\"preview_complete\":true,\"action\":{}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown error code",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"busy\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sdk-only consumer_stalled from the core",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"consumer_stalled\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sdk-only stream_truncated notice from the core",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"stream_truncated\",\"count\":1}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "usage at 2^64",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":18446744073709551616}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "notice count 1.5",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"updates_dropped\",\"count\":1.5}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "turn_started without turn_id",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_started\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "command_result inside a turn",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":\"t1\",\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "plan_accepted without next_mode",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"plan_accepted\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "foreign session_ref",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s2\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run event in a session",
+      "direction": "inbound",
+      "input": "{\"type\":\"event\",\"run_id\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"started\",\"text\":null,\"activity\":null}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run result for a session",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"s1\",\"provider\":\"claude\",\"status\":\"succeeded\",\"text\":\"x\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sequence gap, then events after finished",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":3,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"b\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
+    },
+    {
+      "name": "finished ends the session",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":2,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"late\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
+    },
+    {
+      "name": "open_session, every member",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"cwd\":\"/work/é app\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"ask\",\"model\":\"haiku\",\"effort\":\"low\",\"resume_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\",\"title\":\"Café\",\"startup_timeout_seconds\":120,\"turn_deadline_seconds\":600.5,\"approval_timeout_seconds\":30,\"idle_close_seconds\":900,\"executable\":[\"/opt/claude\",\"\"],\"env_passthrough\":[\"AWS_PROFILE\",\"HTTPS_PROXY\"],\"trust_workspace\":false}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "open_session, an approval mode the core refuses passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"cwd\":\"/w\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"bypassPermissions\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "send with escapes",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u001f/  é😀\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, decline with message",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c2\",\"request_id\":\"a1\",\"decision\":\"decline\",\"message\":\"Not now.\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, answers",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c3\",\"request_id\":\"a2\",\"decision\":\"answer\",\"answers\":{\"q1\":\"Yes\",\"q2\":\"Option B\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, plan accept with next mode",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c4\",\"request_id\":\"a3\",\"decision\":\"accept\",\"next_mode\":\"accept_edits\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, unknown decision passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c5\",\"request_id\":\"a1\",\"decision\":\"maybe\"}",
+      "expect": {"accept": true}
+    },
+    {"name": "interrupt", "direction": "outbound", "input": "{\"type\":\"interrupt\",\"command_id\":\"c6\"}", "expect": {"accept": true}},
+    {
+      "name": "set_mode",
+      "direction": "outbound",
+      "input": "{\"type\":\"set_mode\",\"command_id\":\"c7\",\"approval_mode\":\"plan\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "set_title",
+      "direction": "outbound",
+      "input": "{\"type\":\"set_title\",\"command_id\":\"c8\",\"title\":\"Parser tests\"}",
+      "expect": {"accept": true}
+    },
+    {"name": "close", "direction": "outbound", "input": "{\"type\":\"close\",\"command_id\":\"c9\"}", "expect": {"accept": true}},
+    {
+      "name": "send with a lone surrogate",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"\\ud800\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send exactly at the 8 MiB cap",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "a", "count": 8388564, "suffix": "\"}"},
+      "expect": {"accept": true}
+    },
+    {
+      "name": "send one byte over the 8 MiB cap",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "a", "count": 8388565, "suffix": "\"}"},
+      "expect": {"accept": false, "code": "invalid_request"}
+    }
+  ]
+}

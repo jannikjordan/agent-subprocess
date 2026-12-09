@@ -828,7 +828,10 @@ system, and it does not re-check a path between validation and use.
   available.
 
 `cargo test` in `core/` validates every schema against JSON Schema 2020-12,
-every case file against its case schema (`cases/` and `sdk/`) and every
+the codec vectors in `protocol/conformance/codec` against
+[`codec-vectors.schema.json`](../protocol/schema/codec-vectors.schema.json)
+(an accepted frame must also match the message schema, an outbound one in
+compact form), every case file against its case schema (`cases/` and `sdk/`) and every
 frame in the `jsonl` samples on this page against the message schema. It
 also asserts that no `sdk` case is read as a wire case.
 
