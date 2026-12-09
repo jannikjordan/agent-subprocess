@@ -120,18 +120,23 @@ Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
 other path.
 
 - `start` takes the `live-cli` lock and starts the launch and time budget
-  (at most 30 launches and 240 minutes). The lock is a file in the private
-  folder `~/.agent-subprocess-live/` (mode 0700), outside every provider
-  workspace and CLI home, so no provider can remove or rewrite it and runs
-  under different temp roots exclude each other. Its record is written in
-  full and then linked into place. A maintainer who uses the Orchestrator
+  (at most 30 launches and 240 minutes). The lock and all control state of
+  a run (budget counters, the recorded Codex threads and their archive
+  progress, the launch locks) live in the private folder
+  `~/.agent-subprocess-live/`, outside every provider workspace, temp root
+  and CLI home, so no provider can change what the harness locks, counts or
+  archives, and runs under different temp roots exclude each other. The
+  folder must be a real directory of the user with mode 0700. Control files
+  are never opened through a symbolic link, and each new file is written to
+  an exclusively created staging file, then renamed or linked into place,
+  so a reader never sees a partial record. A maintainer who uses the Orchestrator
   kit also takes the kit's lock before `start`
   (`orch lock take live-cli --holder <session> --issue <ref>`) and releases
   it after `finish` (`orch lock release live-cli --holder <session>`).
 - `start` creates a run directory (mode 0700) under
   `$TMPDIR/agent-subprocess-live-runs/` with `ws/`, a fresh Git repository
   with synthetic files, and `outside/`, the one disposable target outside
-  every workspace. The temp root comes from `TMPDIR`, `TEMP` or `TMP`
+  every workspace. It holds scratch data only. The temp root comes from `TMPDIR`, `TEMP` or `TMP`
   (else `/tmp`) and is checked before anything is written there. `start`
   refuses a location inside a repository or one that contains or lies in
   a CLI home: `~/.claude`, `~/.claude.json`, `~/.codex`, and
@@ -158,15 +163,14 @@ other path.
   launches changed a settings file or were stopped at the deadline, and
   whether each CLI is signed in (`claude auth status --json` and
   `codex login status`, yes or no only).
-- `finish` archives each recorded Codex thread with
+- `finish` archives each Codex thread recorded in the control state with
   `codex --no-daemon archive <id>` in the Codex home of the launch that
   recorded it, removes the run directory and releases the lock. It refuses
   while a launch is open and reads the thread list only after taking the
-  run's launch lock. It checks every record again and skips one that is not
-  a UUID with an absolute Codex home, since the run state lies under the
-  temp root a sandboxed provider may write. Status and archive calls
-  discard the CLIs' output. If an archive or the removal fails, it keeps the
-  lock so `finish` can run again. The Codex workspace stays until the next
+  launch lock. Nothing under the temp root decides what is archived. Each
+  successful archive is recorded before the next step, so a retry skips
+  it. Status and archive calls discard the CLIs' output. If an archive or
+  the removal fails, it keeps the lock so `finish` can run again. The Codex workspace stays until the next
   `start`. Claude test transcripts stay in the user's history under the
   scratch project folder and age out by Claude's retention.
 
@@ -185,10 +189,16 @@ loader.exec_module(live_run)
   `with run.launch(workspace, env) as launch:`. It counts the launch and
   refuses one beyond the budget; the state file is updated under a file
   lock and replaced atomically, so several handles or processes share one
-  budget. Start the provider with `start_new_session=True` and pass it to
-  `launch.watch(process)` right away: at the run's deadline, or when the
-  block ends, its process group is killed, including children that outlive
-  the provider. `launch.remaining()` gives the seconds left.
+  budget. Start each provider with `launch.start(argv, cwd)`, which uses
+  the environment given to `run.launch` and returns a `Provider` with
+  `stdin`, `stdout`, `stderr` pipes, `wait(timeout)` and `poll()`. It runs
+  under a supervisor that leads its own process group and stays alive until
+  the group is killed, so the group ID cannot be reused while the harness
+  may signal it. At the run's deadline, or when the block ends, the group
+  is killed, including children that outlive the provider, and the pipes
+  close when the block ends. One lock serializes starting providers,
+  recording threads, the deadline and the end of the launch.
+  `launch.remaining()` gives the seconds left.
 - `launch.unchanged` then says whether the launch changed the effective
   Claude `settings.json` (`CLAUDE_CONFIG_DIR` from `env`, else
   `~/.claude`), the workspace's `.claude/settings.json` or

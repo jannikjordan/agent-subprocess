@@ -8,14 +8,16 @@ import os
 import re
 import secrets
 import shlex
+import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,18 +35,20 @@ import package  # noqa: E402
 SUMMARY = __doc__
 STATE_DIR = "agent-subprocess-live-runs"
 RUN_NAME = re.compile(r"run-[0-9a-f]{8}")
-RUN_FILE = "run.json"
-STATE_LOCK = "state.lock"
-ACTIVE_LOCK = "active.lock"
 # The one Codex workspace the owner trusts; relative to the home directory.
 CODEX_WORKSPACE = Path("Repository", "temp", "agent-subprocess-live")
 MARKER = ".agent-subprocess-live"
 MARKER_TEXT = "Scratch folder of agent-subprocess scripts/live-run; reset before each run.\n"
-# The live-cli lock lives in a private per-user folder outside every provider
-# workspace and CLI home: no provider can remove or rewrite it, and runs under
-# different temp roots exclude each other.
-LOCK_DIR = ".agent-subprocess-live"
+# The lock and all control state of a run live in a private per-user folder
+# outside every provider workspace, temp root and CLI home: no provider can
+# change what the harness locks, counts or archives, and runs under different
+# temp roots exclude each other.
+CONTROL_DIR = ".agent-subprocess-live"
 LOCK_FILE = "live-cli.lock"
+STATE_FILE = "state.json"
+STATE_LOCK = "state.lock"
+ACTIVE_LOCK = "active.lock"
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 # The only cases that may answer a request for the whole session.
 SESSION_GRANT_CASES = ("S1 C2b", "I5 C2b repeat")
 SYNTHETIC_FILES = {
@@ -183,11 +187,28 @@ def codex_workspace() -> Path:
     return Path.home() / CODEX_WORKSPACE
 
 
+def stage(path: Path, text: str) -> Path:
+    """Write `text` to a new file next to `path` and return that file.
+
+    The file is created exclusively and never through a link, so nothing
+    planted under its name can redirect the write.
+    """
+    partial = path.with_name(f"{path.name}.{secrets.token_hex(4)}.partial")
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+    return partial
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Replace a file so a reader sees the old or the new content, never a part."""
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+    os.replace(stage(path, text), path)
+
+
+def read_json(path: Path) -> dict:
+    """Read a control file, never through a link."""
+    with os.fdopen(os.open(path, os.O_RDONLY | NOFOLLOW), encoding="utf-8") as file:
+        return json.load(file)
 
 
 def git(path: Path, *args: str) -> None:
@@ -253,23 +274,35 @@ def reset_codex_workspace(path: Path) -> None:
     seed_workspace(path)
 
 
-def lock_dir() -> Path:
-    """The private folder of the `live-cli` lock in the home directory."""
-    path = Path.home() / LOCK_DIR
+def control_dir(create: bool = False) -> Path:
+    """The private folder that holds the lock and the control state of a run.
+
+    It must be a real directory of this user with mode 0700, reached without
+    a symbolic link.
+    """
+    home = Path.home()
+    if home.resolve() != home:
+        raise HarnessError("The path of the home directory must not contain a symbolic link.")
+    path = home / CONTROL_DIR
     check_disjoint(path)
+    if create and not os.path.lexists(path):
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+    if os.path.lexists(path):
+        info = path.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise HarnessError(f"{label(path)} must be a directory of this user with mode 0700.")
     return path
 
 
 def read_lock() -> dict | None:
     """Return the lock record, or None when the lock is free."""
-    folder = lock_dir()
-    if not folder.exists():
-        return None
-    check_private(folder)
-    try:
-        return json.loads((folder / LOCK_FILE).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+    lock = control_dir() / LOCK_FILE
+    return read_json(lock) if os.path.lexists(lock) else None
 
 
 def take_lock(holder: str, run_path: Path) -> None:
@@ -278,12 +311,10 @@ def take_lock(holder: str, run_path: Path) -> None:
     The record is written in full first and then linked into place, so a
     reader never sees a partial lock.
     """
-    folder = lock_dir()
-    private_dir(folder)
-    partial = folder / f"{LOCK_FILE}.{secrets.token_hex(4)}"
-    partial.write_text(json.dumps({"holder": holder, "run": str(run_path)}), encoding="utf-8")
+    lock = control_dir(create=True) / LOCK_FILE
+    partial = stage(lock, json.dumps({"holder": holder, "run": str(run_path)}))
     try:
-        os.link(partial, folder / LOCK_FILE)
+        os.link(partial, lock)
     except FileExistsError:
         raise HarnessError(f"The live-cli lock is held by {read_lock()['holder']}.") from None
     finally:
@@ -291,7 +322,7 @@ def take_lock(holder: str, run_path: Path) -> None:
 
 
 def release_lock() -> None:
-    (lock_dir() / LOCK_FILE).unlink()
+    (control_dir() / LOCK_FILE).unlink()
 
 
 def held_lock(holder: str) -> dict:
@@ -323,10 +354,13 @@ def run_dir(lock: dict) -> Path:
 
 @contextmanager
 def file_lock(path: Path, mode: int):
-    """Hold an advisory lock on `path` for the block."""
-    with open(path, "a") as handle:
-        fcntl.flock(handle, mode)
+    """Hold an advisory lock on `path` for the block, never through a link."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, mode)
         yield
+    finally:
+        os.close(fd)
 
 
 class ConfigGuard:
@@ -364,22 +398,102 @@ class ConfigGuard:
         self._before = None
 
 
-class Launch:
-    """One counted launch: its settings guard, the run's deadline and its Codex threads.
+SUPERVISOR = """
+import os, signal, subprocess, sys
+status = int(sys.argv[1])
+try:
+    code = subprocess.Popen(sys.argv[2:]).wait()
+except OSError:
+    code = 127
+else:
+    # Only the provider keeps the pipes, so the driver sees their end.
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+os.write(status, b"%d\\n" % code)
+os.close(status)
+while True:
+    signal.pause()
+"""
 
-    Start the provider with `start_new_session=True` and pass it to `watch`;
-    at the deadline, or when the launch block ends, its process group is
-    killed, including children that outlive the provider.
+
+class Provider:
+    """A provider process started by a launch.
+
+    `stdin`, `stdout` and `stderr` are the provider's own pipes. It runs
+    under a supervisor that leads its process group and stays alive until
+    the launch ends, so the group ID cannot be reused while the harness may
+    still signal it.
     """
 
-    def __init__(self, run: "Run", guard: ConfigGuard, deadline: float, codex_home: Path):
+    def __init__(self, supervisor: subprocess.Popen, status_fd: int):
+        self._supervisor = supervisor
+        self._status = os.fdopen(status_fd, "rb")
+        self._stopped = False
+        self.stdin = supervisor.stdin
+        self.stdout = supervisor.stdout
+        self.stderr = supervisor.stderr
+        self.returncode: int | None = None
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Wait for the provider to exit and return its exit code."""
+        if self.returncode is None:
+            try:
+                ready, _, _ = select.select([self._status], [], [], timeout)
+                if not ready:
+                    raise subprocess.TimeoutExpired("provider", timeout)
+                line = self._status.readline().strip()
+            except (ValueError, OSError):
+                # The launch ended and closed the status pipe: the group was killed.
+                line = b""
+            self.returncode = int(line) if line else -signal.SIGKILL
+        return self.returncode
+
+    def poll(self) -> int | None:
+        """The exit code, or None while the provider runs."""
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _stop(self) -> bool:
+        """Kill the provider's process group once; return whether it was still supervised.
+
+        The caller holds the launch lock. The supervisor is reaped only
+        after this signal, so the group ID still belongs to this launch.
+        """
+        if self._stopped:
+            return False
+        self._stopped = True
+        try:
+            os.killpg(self._supervisor.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # A waiting driver thread now reads the end of the status pipe.
+        self._supervisor.wait()
+        return True
+
+
+class Launch:
+    """One counted launch: its settings guard, its providers, its deadline and its Codex threads.
+
+    One lock serializes starting providers, recording threads, the
+    deadline and the end of the launch, so none of them can interleave.
+    """
+
+    def __init__(self, run: "Run", guard: ConfigGuard, deadline: float, env: dict[str, str]):
         self.guard = guard
         self.deadline = deadline
         self.timed_out = False
         self._run = run
-        self._codex_home = codex_home
+        self._env = env
+        self._codex_home = config_homes(env)[1]
+        self._lock = threading.Lock()
         self._open = True
-        self._watched: list[tuple[subprocess.Popen, threading.Timer]] = []
+        self._providers: list[Provider] = []
+        self._timer = threading.Timer(self.remaining(), self._expire)
+        self._timer.daemon = True
+        self._timer.start()
 
     @property
     def unchanged(self) -> bool | None:
@@ -389,60 +503,76 @@ class Launch:
         """Seconds left before the run's deadline."""
         return max(0.0, self.deadline - time.time())
 
-    def watch(self, process: subprocess.Popen) -> None:
-        """Kill the process group of `process` at the deadline."""
-        try:
-            leader = os.getpgid(process.pid) == process.pid
-        except ProcessLookupError:
-            raise HarnessError("Watch the provider right after starting it.") from None
-        if not leader:
-            raise HarnessError("Start the provider with start_new_session=True.")
-        timer = threading.Timer(self.remaining(), self._expire, [process])
-        timer.daemon = True
-        timer.start()
-        self._watched.append((process, timer))
+    def start(
+        self,
+        argv: list[str],
+        cwd: Path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) -> Provider:
+        """Start a provider with the launch's environment in its own process group."""
+        with self._lock:
+            if not self._open or self.timed_out:
+                raise HarnessError("The launch has ended.")
+            status_read, status_write = os.pipe()
+            try:
+                supervisor = subprocess.Popen(
+                    [sys.executable, "-I", "-c", SUPERVISOR, str(status_write), *argv],
+                    cwd=cwd,
+                    env=self._env,
+                    stdin=stdin,
+                    stdout=stdout,
+                    stderr=stderr,
+                    pass_fds=(status_write,),
+                    start_new_session=True,
+                )
+            except BaseException:
+                os.close(status_read)
+                raise
+            finally:
+                os.close(status_write)
+            provider = Provider(supervisor, status_read)
+            self._providers.append(provider)
+            return provider
 
-    def _expire(self, process: subprocess.Popen) -> None:
-        if stop_group(process):
-            self.timed_out = True
+    def _expire(self) -> None:
+        with self._lock:
+            stopped = [provider._stop() for provider in self._providers]
+            if self._open and any(stopped):
+                self.timed_out = True
 
     def close(self) -> None:
-        """Stop the timers and kill every watched process group that still has members."""
-        self._open = False
-        for process, timer in self._watched:
-            timer.cancel()
-            if stop_group(process) and time.time() >= self.deadline:
-                self.timed_out = True
-            process.wait()
+        """End the launch: no more providers or records, every provider group killed.
+
+        The providers' pipes close too: nothing may talk to a provider after its launch.
+        """
+        self._timer.cancel()
+        with self._lock:
+            self._open = False
+            for provider in self._providers:
+                provider._stop()
+                for pipe in (provider.stdin, provider.stdout, provider.stderr, provider._status):
+                    if pipe is not None:
+                        with suppress(BrokenPipeError):
+                            pipe.close()
 
     def record_codex_thread(self, thread_id: str) -> None:
-        """Remember a thread of this launch so `finish` archives it in this launch's store.
+        """Remember a thread this launch created so `finish` archives it in this launch's store.
 
-        Only a canonical UUID is kept: `codex archive` also takes session
-        names, which could select one of the user's own sessions.
+        Pass the ID as the CLI returned it. Only a canonical UUID is kept:
+        `codex archive` also takes session names, which could select one of
+        the user's own sessions.
         """
-        if not self._open:
-            raise HarnessError("Record a Codex thread inside its launch.")
         if not is_thread_id(thread_id):
             raise HarnessError("A Codex thread ID must be a lowercase UUID.")
-        entry = {"id": thread_id, "codex_home": str(self._codex_home)}
-        with self._run._update() as data:
-            if entry not in data["codex_threads"]:
-                data["codex_threads"].append(entry)
-
-
-def stop_group(process: subprocess.Popen) -> bool:
-    """Kill the process group `process` leads; return whether it still had members.
-
-    The group is killed even when its leader has exited, so a child that
-    outlives the provider cannot outlive the launch.
-    """
-    process.poll()
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return False
-    return True
+        entry = {"id": thread_id, "codex_home": str(self._codex_home), "archived": False}
+        with self._lock:
+            if not self._open:
+                raise HarnessError("Record a Codex thread inside its launch.")
+            with self._run._update() as data:
+                if entry not in data["codex_threads"]:
+                    data["codex_threads"].append(entry)
 
 
 def is_thread_id(value: object) -> bool:
@@ -454,7 +584,11 @@ def is_thread_id(value: object) -> bool:
 
 
 class Run:
-    """One live run: its directories and its state file, updated under a file lock."""
+    """One live run: scratch directories under the temp root, control state in the private folder.
+
+    Nothing under the temp root decides what the harness counts, locks or
+    archives: a sandboxed provider may write there.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -476,19 +610,20 @@ class Run:
 
     def state(self) -> dict:
         """The run's budget, counters and recorded Codex threads."""
-        return json.loads((self.path / RUN_FILE).read_text(encoding="utf-8"))
+        return read_json(control_dir() / STATE_FILE)
 
     @contextmanager
     def _update(self):
         """Read, change and publish the state as one step across processes."""
-        with file_lock(self.path / STATE_LOCK, fcntl.LOCK_EX):
+        with file_lock(control_dir() / STATE_LOCK, fcntl.LOCK_EX):
             data = self.state()
             yield data
-            write_atomic(self.path / RUN_FILE, json.dumps(data))
+            write_atomic(control_dir() / STATE_FILE, json.dumps(data))
 
     @classmethod
     def create(cls, path: Path, holder: str, launches: int, minutes: int) -> "Run":
         state = {
+            "run": str(path),
             "holder": holder,
             "started": time.time(),
             "max_launches": launches,
@@ -498,7 +633,7 @@ class Run:
             "timeouts": 0,
             "codex_threads": [],
         }
-        write_atomic(path / RUN_FILE, json.dumps(state))
+        write_atomic(control_dir(create=True) / STATE_FILE, json.dumps(state))
         return cls(path)
 
     @classmethod
@@ -507,17 +642,20 @@ class Run:
         lock = read_lock()
         if lock is None:
             raise HarnessError("The live-cli lock is free; start a run first.")
-        return cls(run_dir(lock))
+        run = cls(run_dir(lock))
+        if run.state()["run"] != str(run.path):
+            raise HarnessError("The control state belongs to another run.")
+        return run
 
     @contextmanager
     def launch(self, workspace: Path, env: dict[str, str]):
         """Count one authenticated launch within the budget, guard its settings, bound its time.
 
-        Yields a `Launch`. `finish` refuses to run while any launch block is open.
+        Yields a `Launch`; start providers with `Launch.start`. `finish`
+        refuses to run while any launch block is open.
         """
         guard = ConfigGuard(workspace, env)
-        _, codex_home = config_homes(env)
-        with file_lock(self.path / ACTIVE_LOCK, fcntl.LOCK_SH):
+        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_SH):
             with self._update() as data:
                 deadline = data["started"] + data["max_minutes"] * 60
                 if data["launches"] >= data["max_launches"]:
@@ -525,7 +663,7 @@ class Run:
                 if time.time() >= deadline:
                     raise HarnessError(f"The run used its {data['max_minutes']} minutes.")
                 data["launches"] += 1
-            launch = Launch(self, guard, deadline, codex_home)
+            launch = Launch(self, guard, deadline, env)
             try:
                 with guard:
                     try:
@@ -814,21 +952,6 @@ def archive_codex_thread(entry: dict) -> bool:
         return False
 
 
-def valid_thread_entry(entry: object) -> bool:
-    """Whether a recorded thread is a UUID with an absolute Codex home.
-
-    The run state lies under the temp root, which a sandboxed provider may
-    write, so `finish` checks every entry again before archiving it.
-    """
-    return (
-        isinstance(entry, dict)
-        and set(entry) == {"id", "codex_home"}
-        and is_thread_id(entry["id"])
-        and isinstance(entry["codex_home"], str)
-        and Path(entry["codex_home"]).is_absolute()
-    )
-
-
 def yes_no(value: bool) -> str:
     return "yes" if value else "no"
 
@@ -883,7 +1006,7 @@ def status(dry_run: bool) -> None:
         except HarnessError as error:
             print(f"Run: {error}")
         except FileNotFoundError:
-            print("Run: directory missing")
+            print("Run: control state missing")
         else:
             minutes = (time.time() - data["started"]) / 60
             print(f"Launches: {data['launches']} of {data['max_launches']}")
@@ -894,59 +1017,70 @@ def status(dry_run: bool) -> None:
     print(f"Codex signed in: {yes_no(codex_signed_in())}")
 
 
+def pending_threads(data: dict | None) -> list[dict]:
+    return [entry for entry in data["codex_threads"] if not entry["archived"]] if data else []
+
+
 def finish(holder: str, dry_run: bool) -> None:
-    """Archive the run's Codex threads, remove the run directory, release the lock."""
+    """Archive the run's Codex threads, remove the run directory, release the lock.
+
+    Each step is recorded before the next, so a failed `finish` can run
+    again: archived threads are skipped and the lock stays until the end.
+    """
     run = Run(run_dir(held_lock(holder)))
+    state_file = control_dir() / STATE_FILE
+    data = run.state() if os.path.lexists(state_file) else None
     if dry_run:
-        threads = run.state()["codex_threads"] if (run.path / RUN_FILE).is_file() else []
         print(
-            f"Would archive {len(threads)} Codex threads, remove {label(run.path)} "
-            "and release the lock."
+            f"Would archive {len(pending_threads(data))} Codex threads, remove "
+            f"{label(run.path)} and release the lock."
         )
         return
-    if run.path.exists():
-        archive_and_remove(run)
+    try:
+        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            # Read under the lock: a launch records threads while it holds it shared.
+            data = run.state() if os.path.lexists(state_file) else None
+            if data and data["run"] != str(run.path):
+                raise HarnessError("The control state belongs to another run.")
+            archive_pending(run, data)
+            if run.path.exists():
+                try:
+                    shutil.rmtree(run.path)
+                except OSError:
+                    raise HarnessError(
+                        f"{label(run.path)} could not be removed; "
+                        "the lock is kept, run finish again."
+                    ) from None
+            if data:
+                state_file.unlink()
+    except BlockingIOError:
+        raise HarnessError("A launch is active; finish after it ends.") from None
     release_lock()
+    if data:
+        print(
+            f"Archived {len(data['codex_threads'])} Codex threads after {data['launches']} "
+            f"launches; changed settings: {data['config_changes']}, stopped at the deadline: "
+            f"{data['timeouts']}."
+        )
     print("Run removed, lock released.")
 
 
-def archive_and_remove(run: Run) -> None:
-    """Archive the threads and delete the run, unless a launch is still open.
-
-    The thread list is read under the active lock: threads are recorded
-    only inside a launch, which holds that lock shared, so none can be
-    added between reading the list and removing the run.
-    """
-    with open(run.path / ACTIVE_LOCK, "a") as active:
-        try:
-            fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise HarnessError("A launch is active; finish after it ends.") from None
-        # A failed removal may have deleted the state file already.
-        data = run.state() if (run.path / RUN_FILE).is_file() else None
-        threads = data["codex_threads"] if data else []
-        invalid = [entry for entry in threads if not valid_thread_entry(entry)]
-        failed = [
-            entry for entry in threads if entry not in invalid and not archive_codex_thread(entry)
-        ]
-        if failed:
-            with run._update() as data:
-                data["codex_threads"] = failed
-            raise HarnessError(
-                f"{len(failed)} of {len(threads)} Codex threads were not archived; "
-                "the run and the lock are kept, run finish again."
-            )
-        try:
-            shutil.rmtree(run.path)
-        except OSError:
-            raise HarnessError(
-                f"{label(run.path)} could not be removed; the lock is kept, run finish again."
-            ) from None
-    if data:
-        print(
-            f"Archived {len(threads) - len(invalid)} Codex threads after {data['launches']} "
-            f"launches; skipped invalid thread records: {len(invalid)}; changed settings: "
-            f"{data['config_changes']}, stopped at the deadline: {data['timeouts']}."
+def archive_pending(run: Run, data: dict | None) -> None:
+    """Archive every recorded thread not yet archived, persisting each success at once."""
+    pending = pending_threads(data)
+    failed = 0
+    for entry in pending:
+        if not archive_codex_thread(entry):
+            failed += 1
+            continue
+        with run._update() as current:
+            for recorded in current["codex_threads"]:
+                if (recorded["id"], recorded["codex_home"]) == (entry["id"], entry["codex_home"]):
+                    recorded["archived"] = True
+    if failed:
+        raise HarnessError(
+            f"{failed} of {len(pending)} Codex threads were not archived; "
+            "the run and the lock are kept, run finish again."
         )
 
 
