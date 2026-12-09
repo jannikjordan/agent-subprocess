@@ -27,7 +27,7 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    Core, Gate, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
     observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
@@ -419,10 +419,16 @@ impl Case<'_> {
     }
 
     fn start_core(&self) -> Core {
+        self.start_core_gated(None)
+    }
+
+    /// Start the core; with a gate, its stdout is not read after `hello`
+    /// until the gate opens.
+    fn start_core_gated(&self, gate: Option<Gate>) -> Core {
         let core = Core::start(Launch {
             env: self.core_env(),
             native_env: Vec::new(),
-            gate: None,
+            gate,
             inherit: None,
         });
         core.hello();
@@ -735,7 +741,10 @@ impl Case<'_> {
             Some(INTERACTIVE) => vec![INTERACTIVE],
             _ => Vec::new(),
         };
-        let mut core = self.start_core();
+        // Opened on every path, so a failing case never leaves the reader parked.
+        let hold = OpenOnDrop(Gate::closed());
+        let held = self.case["request"]["hold_reading"] == true;
+        let mut core = self.start_core_gated(held.then(|| hold.0.clone()));
         let mut written = Vec::new();
         let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
             match core.next_line(remaining()) {
@@ -765,14 +774,17 @@ impl Case<'_> {
             } else if let Some(wait) = entry.get("wait_for_file") {
                 self.wait_for_file(wait, remaining())?;
             } else if let Some(pattern) = entry.get("await_frame") {
-                let from = written.len();
-                while !written[from..].iter().any(|frame| matches(frame, pattern)) {
+                // Any frame read so far counts: the core's order is the case's to assert.
+                while !written.iter().any(|frame| matches(frame, pattern)) {
                     ensure!(read(&core, &mut written)?, "stdout ended before {pattern}");
                 }
             } else if let Some(name) = entry["touch"].as_str() {
                 fs::write(self.case_path(name)?, b"").unwrap();
+            } else if entry.get("release_reading").is_some() {
+                hold.0.open();
             }
         }
+        hold.0.open();
         while read(&core, &mut written)? {}
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
@@ -887,6 +899,15 @@ fn matches(actual: &Value, expected: &Value) -> bool {
     }
 }
 
+/// Opens its gate when dropped.
+struct OpenOnDrop(Gate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 /// Check what a raw case's core wrote, before any expectation: each frame
 /// is a valid core-to-SDK frame of the operation's identity, sequences run
 /// from 1 without gaps, and exactly one `finished` comes last.
@@ -965,6 +986,16 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
         ensure!(
             rest.any(|frame| matches(frame, pattern)),
             "no frame matches {pattern} in order: {written:?}"
+        );
+    }
+    for (kind, count) in expect["counts"].as_object().into_iter().flatten() {
+        let found = written
+            .iter()
+            .filter(|frame| frame["kind"] == *kind)
+            .count();
+        ensure!(
+            Some(found as u64) == count.as_u64(),
+            "{found} {kind} frames, expected {count}"
         );
     }
     for (command, outcome) in expect["commands"].as_object().into_iter().flatten() {
@@ -1512,6 +1543,53 @@ fn sdk_cases_are_never_wire_cases() {
             "{name} is read from outside the cases area"
         );
     }
+}
+
+/// The raw driver's hold really stops draining: while it lasts, a core
+/// whose provider flooded output cannot write `finished`, so it stays alive.
+#[test]
+fn a_held_reader_stops_draining_core_output() {
+    let flood = json!({ "fake": { "codex": {
+        "version": "codex-cli 0.171.0",
+        "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            { "emit": { "type": "turn.started" }, "repeat": 20000 },
+            { "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } },
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
+            { "touch": "flood.done" },
+        ] },
+    } } });
+    let case = Case {
+        case: &flood,
+        root: TempDir::new("hold"),
+    };
+    let workspace = case.root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let hold = OpenOnDrop(Gate::closed());
+    let mut core = case.start_core_gated(Some(hold.0.clone()));
+    core.send(&json!({
+        "type": "run", "run_id": run_id(), "provider": "codex",
+        "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only", "deadline_seconds": 30,
+        "executable": case.executables()["codex"],
+    }));
+    let done = case.root.path.join("flood.done");
+    assert!(common::eventually(GIVE_UP, || done.exists()));
+    assert!(
+        core.wait_exit(Duration::from_secs(2)).is_none(),
+        "the core finished while the runner held its stdout"
+    );
+    hold.0.open();
+    while let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) {
+        if frame["type"] == "finished" {
+            break;
+        }
+    }
+    assert!(
+        core.wait_exit(GIVE_UP).is_some(),
+        "the core did not exit once released"
+    );
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt

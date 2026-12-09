@@ -1,0 +1,52 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "With nobody reading and the event lane full, the core still forwards an interrupt to the provider, and its command_result waits for the provider's acknowledgement: the result follows the drop notice the runner read before acknowledging, and the turn ends interrupted.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "hold_reading": true,
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Synthetic task."},
+      {"wait_for_file": {"path": "saturated"}},
+      {"type": "interrupt", "command_id": "c2"},
+      {"wait_for_file": {"path": "asked"}},
+      {"release_reading": true},
+      {"await_frame": {"kind": "notice", "data": {"reason": "updates_dropped"}}},
+      {"touch": "acknowledge"},
+      {"await_frame": {"kind": "turn_finished", "data": {"outcome": "interrupted"}}},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c2"}}},
+      {"type": "close", "command_id": "c3"}
+    ]
+  },
+  "adapter": {
+    "start": [{"report": {}}],
+    "turns": [
+      [
+        {"updates": {"count": 100000, "kind": "answer_delta"}},
+        {"await_core": {"discarded": true}},
+        {"touch": "saturated"},
+        {"await_interrupt_request": {}},
+        {"touch": "asked"},
+        {"wait_for_file": {"path": "acknowledge"}},
+        {"ack_interrupt": {}}
+      ]
+    ]
+  },
+  "expect": {
+    "commands": {"c1": {"outcome": "accepted"}, "c2": {"outcome": "accepted"}, "c3": {"outcome": "accepted"}},
+    "frames": [
+      {"type": "session_event", "kind": "notice", "data": {"reason": "updates_dropped"}},
+      {"type": "session_event", "kind": "command_result", "data": {"command_id": "c2", "outcome": "accepted"}}
+    ],
+    "finished": {"type": "finished", "session": {"status": "closed", "error": null}}
+  }
+}
