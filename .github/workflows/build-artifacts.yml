@@ -55,6 +55,7 @@ jobs:
         run: >-
           cargo test --release --locked --target "$TARGET" --test conformance
           --no-run --message-format json > "$RUNNER_TEMP/messages.json"
+      # Also starts the release core with a command line, which it must refuse.
       - name: Check and stage the binaries
         run: >-
           python scripts/package.py stage --target "$TARGET"

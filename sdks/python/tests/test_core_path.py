@@ -212,9 +212,10 @@ class TestBinaryLookupTest(unittest.TestCase):
                     environment = {key: value for key, value in os.environ.items() if key not in variables.values()}
                     environment[variables[overridden]] = str(built["override"])
                     cache = {"fake-cli": built["fake-cli"], "fake-core": built["fake-core"]}
+                    # The cache exists only in the optional mode, where tests may build.
                     with self.subTest(overridden=overridden, order=order), patch.dict(
                         os.environ, environment, clear=True
-                    ), patch.dict(_binaries._built, cache, clear=True):
+                    ), patch.dict(_binaries._built, cache, clear=True), patch.object(_binaries, "REQUIRED", False):
                         for name in order:
                             expected = built["override"] if name == overridden else built[name]
                             self.assertEqual(lookups[name](), expected, name)
@@ -243,6 +244,8 @@ class TestBinaryLookupTest(unittest.TestCase):
                 patch.dict(os.environ, environment, clear=True),
                 patch.dict(_binaries._built, {}, clear=True),
                 patch.object(_binaries, "EXPECT_CORE", False),
+                # Building is the optional mode's path; CI runs in required mode.
+                patch.object(_binaries, "REQUIRED", False),
                 patch.object(_binaries.shutil, "which", return_value="cargo"),
                 patch.object(_binaries, "_build", build),
             ):

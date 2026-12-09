@@ -360,24 +360,48 @@ pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<Pat
 
 /// Discovery on the running host with the core's own trusted environment.
 pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
-    let env = platform::environment();
-    let found = candidates(provider, &env, &Host::current(platform));
+    let (kept, dropped) = confined(provider, platform);
+    for _ in dropped {
+        eprintln!("{}", hooks::ESCAPE_MARKER);
+    }
+    kept
+}
+
+/// Host discovery split by the [`hooks::CONFINE`] guard into the candidates
+/// kept and those dropped for lying outside the confinement root.
+fn confined(provider: Provider, platform: Platform) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let found = candidates(provider, &platform::environment(), &Host::current(platform));
     match hooks::get(hooks::CONFINE) {
         Some(root) => {
             let root = PathBuf::from(root);
             found
                 .into_iter()
-                .filter(|candidate| {
-                    let inside = candidate.starts_with(&root);
-                    if !inside {
-                        eprintln!("{}", hooks::ESCAPE_MARKER);
-                    }
-                    inside
-                })
-                .collect()
+                .partition(|candidate| candidate.starts_with(&root))
         }
-        None => found,
+        None => (found, Vec::new()),
     }
+}
+
+/// The debug-only discovery probe (`--test-discover <provider>`): host
+/// discovery and its confinement guard as JSON, without launching anything.
+///
+/// The SDK conformance runners call it before any case that leaves a
+/// provider to discovery, to prove the hooks confine this core.
+#[cfg(debug_assertions)]
+pub fn probe(provider: Provider, platform: Platform) -> String {
+    let (kept, dropped) = confined(provider, platform);
+    let names = |paths: Vec<PathBuf>| -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    serde_json::json!({
+        "provider": provider.name(),
+        "kept": names(kept),
+        "dropped": names(dropped),
+    })
+    .to_string()
 }
 
 #[cfg(all(test, unix))]

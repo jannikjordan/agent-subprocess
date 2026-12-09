@@ -146,9 +146,12 @@ as it arrives and handles Ctrl-C.
 ## Roadmap
 
 1. Version 0.4.0 ships the Rust core and the Python SDK.
-2. Next come assistant features: explicit resume, live Codex text deltas,
-   JSON Schema output and opt-in live task reports. Python gets them first.
-3. Node.js and C# SDKs are planned after that.
+2. Next, in 0.5.0: explicit resume and planned interactive sessions
+   (an embeddable chat with approvals). Python gets them first, and each
+   provider's support is on only when its checks pass. JSON Schema output,
+   opt-in live task reports and live Codex text deltas for restricted runs follow
+   after 0.5.0.
+3. The C# SDK is planned after that, then Node.js.
 4. Tool integrations follow.
 
 The [architecture plan](docs/architecture.md#delivery-order) has the details.
