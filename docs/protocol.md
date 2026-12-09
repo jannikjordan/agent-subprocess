@@ -807,10 +807,30 @@ each invocation:
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`, or never answers for `{"hang": true}`. |
 | `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
-| `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
+| `session` | `app-server ...` or `--input-format stream-json`, when the scenario has a `session` section whose `select_argv` accepts them (all of them without one) | Runs the scripted interactive session (below). |
+| `account` | other `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
-| `usage` | `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
+| `agents` | `... agents ... --json` | Prints the list in `agents` (or `raw`) after its `before` steps. |
+| `usage` | other `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
 | `run` | anything else | Runs the `run.steps` script. |
+
+A `session` serves the Claude stream-json mode and the Codex App Server mode
+with one engine. Its required `script` consumes stdin frames in wire order:
+`expect` takes the next frame, which must contain its pattern (or equal it
+with `exact`), and fails the run on anything else except frames a `defer`
+pattern names, which stay queued for later steps (Claude queues a user frame
+sent during a turn). `capture` keeps values by JSON pointer, `send` writes a
+frame, `expect_eof` waits for stdin to close, and `stop_reading` stops
+reading so the writer's pipe fills. Frames may use `$var`, `$concat` and
+`$template`, the frame shapes recorded from Claude Code 2.1.340 and
+codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by
+a JSON merge patch. After the script the fake waits `eof_timeout_ms` for
+EOF. Input the script never consumed fails the run (exit 99) unless
+`allow_unexpected` is set, also before a scripted `exit`. Every received
+frame is recorded as `received`, each step as `step` before it runs, and
+only a script that ran to its end records `completed` with its exit code, so
+a runner proves a finished conversation by that record and sees where a
+killed fake stopped by the last `step`.
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close

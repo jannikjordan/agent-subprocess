@@ -1,0 +1,455 @@
+{
+  "claude.initialize_response": {
+    "type": "control_response",
+    "response": {
+      "subtype": "success",
+      "request_id": {"$var": "request_id"},
+      "response": {
+        "current_permission_mode": {"$var": "permission_mode"},
+        "pid": 4242,
+        "claude_code_version": "2.1.340",
+        "sandbox_enabled": false,
+        "models": [{"value": "haiku", "displayName": "Haiku"}],
+        "commands": [],
+        "agents": []
+      }
+    }
+  },
+  "claude.control_success": {
+    "type": "control_response",
+    "response": {"subtype": "success", "request_id": {"$var": "request_id"}, "response": {}}
+  },
+  "claude.system_init": {
+    "type": "system",
+    "subtype": "init",
+    "cwd": {"$var": "cwd"},
+    "session_id": {"$var": "session_id"},
+    "tools": [
+      "Bash",
+      "Edit",
+      "Read",
+      "Write",
+      "Task",
+      "TaskStop",
+      "AskUserQuestion",
+      "ExitPlanMode"
+    ],
+    "mcp_servers": [],
+    "model": "claude-haiku-5-5",
+    "permissionMode": {"$var": "permission_mode"},
+    "slash_commands": [],
+    "apiKeySource": "none",
+    "claude_code_version": "2.1.340",
+    "uuid": "00000000-0000-4000-8000-000000000001"
+  },
+  "claude.system_status": {
+    "type": "system",
+    "subtype": "status",
+    "status": "compacting",
+    "session_id": {"$var": "session_id"},
+    "uuid": "00000000-0000-4000-8000-000000000002"
+  },
+  "claude.session_title_changed": {
+    "type": "system",
+    "subtype": "session_title_changed",
+    "title": {"$var": "title"},
+    "session_id": {"$var": "session_id"},
+    "uuid": "00000000-0000-4000-8000-000000000003"
+  },
+  "claude.stream_event": {
+    "type": "stream_event",
+    "event": {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {"type": "text_delta", "text": {"$var": "text"}}
+    },
+    "session_id": {"$var": "session_id"},
+    "parent_tool_use_id": null,
+    "uuid": "00000000-0000-4000-8000-000000000004"
+  },
+  "claude.assistant": {
+    "type": "assistant",
+    "message": {
+      "id": "msg_fake_1",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-haiku-5-5",
+      "content": [{"type": "text", "text": {"$var": "text"}}],
+      "stop_reason": null,
+      "stop_sequence": null,
+      "usage": {"input_tokens": 1, "output_tokens": 1}
+    },
+    "parent_tool_use_id": null,
+    "session_id": {"$var": "session_id"},
+    "uuid": "00000000-0000-4000-8000-000000000005"
+  },
+  "claude.tool_result": {
+    "type": "user",
+    "message": {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": {"$var": "tool_use_id"},
+          "content": "Synthetic tool output."
+        }
+      ]
+    },
+    "tool_use_result": {
+      "stdout": "Synthetic tool output.",
+      "stderr": "",
+      "interrupted": false,
+      "isImage": false,
+      "noOutputExpected": false
+    },
+    "parent_tool_use_id": null,
+    "session_id": {"$var": "session_id"},
+    "uuid": "00000000-0000-4000-8000-000000000006",
+    "tool_result_meta": {}
+  },
+  "claude.result": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 120,
+    "duration_api_ms": 100,
+    "num_turns": 1,
+    "result": {"$var": "text"},
+    "stop_reason": "end_turn",
+    "session_id": {"$var": "session_id"},
+    "total_cost_usd": 0,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+    "permission_denials": [],
+    "uuid": "00000000-0000-4000-8000-000000000007"
+  },
+  "claude.result_interrupted": {
+    "type": "result",
+    "subtype": "error_during_execution",
+    "is_error": true,
+    "duration_ms": 120,
+    "duration_api_ms": 100,
+    "num_turns": 1,
+    "terminal_reason": "aborted_tools",
+    "session_id": {"$var": "session_id"},
+    "total_cost_usd": 0,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+    "permission_denials": [],
+    "uuid": "00000000-0000-4000-8000-000000000008"
+  },
+  "claude.result_renamed": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 1,
+    "duration_api_ms": 0,
+    "num_turns": 0,
+    "result": {"$concat": ["Session renamed to: ", {"$var": "title"}]},
+    "session_id": {"$var": "session_id"},
+    "total_cost_usd": 0,
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+    "permission_denials": [],
+    "uuid": "00000000-0000-4000-8000-000000000009"
+  },
+  "claude.can_use_tool": {
+    "type": "control_request",
+    "request_id": {"$var": "approval_id"},
+    "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "Write",
+      "display_name": "Write",
+      "description": "Write notes.txt",
+      "input": {
+        "file_path": {"$concat": [{"$var": "cwd"}, "/notes.txt"]},
+        "content": "Synthetic content.\n"
+      },
+      "tool_use_id": {"$var": "tool_use_id"},
+      "permission_suggestions": [
+        {"type": "setMode", "mode": "acceptEdits", "destination": "session"}
+      ]
+    }
+  },
+  "claude.ask_user_question": {
+    "type": "control_request",
+    "request_id": {"$var": "approval_id"},
+    "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "AskUserQuestion",
+      "display_name": "AskUserQuestion",
+      "description": "Ask the user a question",
+      "input": {
+        "questions": [
+          {
+            "header": "Color",
+            "question": "Which color?",
+            "multiSelect": false,
+            "options": [
+              {"label": "Red", "description": "Warm"},
+              {"label": "Blue", "description": "Cool"}
+            ]
+          }
+        ]
+      },
+      "tool_use_id": {"$var": "tool_use_id"}
+    }
+  },
+  "claude.exit_plan_mode": {
+    "type": "control_request",
+    "request_id": {"$var": "approval_id"},
+    "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "ExitPlanMode",
+      "display_name": "ExitPlanMode",
+      "description": "Exit plan mode",
+      "input": {
+        "plan": "1. Synthetic step.",
+        "planFilePath": {"$concat": [{"$var": "cwd"}, "/plan.md"]}
+      },
+      "tool_use_id": {"$var": "tool_use_id"},
+      "auto_mode_offered": false,
+      "requires_user_interaction": true
+    }
+  },
+  "claude.control_cancel_request": {
+    "type": "control_cancel_request",
+    "request_id": {"$var": "approval_id"}
+  },
+  "codex.result": {"id": {"$var": "rpc_id"}, "result": {}},
+  "codex.initialize_response": {
+    "id": {"$var": "rpc_id"},
+    "result": {
+      "userAgent": "fake-codex/0.175.0",
+      "codexHome": {"$var": "codex_home"},
+      "platformFamily": "unix",
+      "platformOs": "macos"
+    }
+  },
+  "codex.thread_response": {
+    "id": {"$var": "rpc_id"},
+    "result": {
+      "thread": {"$template": "codex.thread"},
+      "model": "gpt-6-luna",
+      "modelProvider": "openai",
+      "serviceTier": null,
+      "disabledPluginIds": [],
+      "cwd": {"$var": "cwd"},
+      "instructionSources": [],
+      "approvalPolicy": "on-request",
+      "approvalsReviewer": "user",
+      "sandbox": {
+        "type": "workspaceWrite",
+        "writableRoots": [],
+        "networkAccess": false,
+        "excludeTmpdirEnvVar": false,
+        "excludeSlashTmp": false
+      },
+      "reasoningEffort": "low"
+    }
+  },
+  "codex.writer_lock_error": {
+    "id": {"$var": "rpc_id"},
+    "error": {
+      "code": -32600,
+      "message": {
+        "$concat": ["thread ", {"$var": "thread_id"}, " already has an active writer"]
+      }
+    }
+  },
+  "codex.turn_response": {
+    "id": {"$var": "rpc_id"},
+    "result": {"turn": {"$template": "codex.turn"}}
+  },
+  "codex.turn_started": {
+    "method": "turn/started",
+    "params": {"threadId": {"$var": "thread_id"}, "turn": {"$template": "codex.turn"}}
+  },
+  "codex.turn_completed": {
+    "method": "turn/completed",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turn": {
+        "$template": "codex.turn",
+        "status": "completed",
+        "completedAt": 1765300002,
+        "durationMs": 1000
+      }
+    }
+  },
+  "codex.agent_message_delta": {
+    "method": "item/agentMessage/delta",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "itemId": {"$var": "item_id"},
+      "delta": {"$var": "text"}
+    }
+  },
+  "codex.agent_message_completed": {
+    "method": "item/completed",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "completedAtMs": 1765300001500,
+      "item": {
+        "type": "agentMessage",
+        "id": {"$var": "item_id"},
+        "text": {"$var": "text"},
+        "moderation": null,
+        "phase": null,
+        "memoryCitation": null,
+        "delivery": null,
+        "questions": null
+      }
+    }
+  },
+  "codex.command_approval": {
+    "id": {"$var": "server_request_id"},
+    "method": "item/commandExecution/requestApproval",
+    "params": {
+      "kind": "command",
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "itemId": {"$var": "item_id"},
+      "startedAtMs": 1765300000000,
+      "command": "/bin/zsh -lc 'touch marker'",
+      "cwd": {"$var": "cwd"},
+      "reason": "Synthetic reason.",
+      "commandActions": [{"type": "unknown", "command": "touch marker"}],
+      "availableDecisions": [
+        "accept",
+        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["touch", "marker"]}},
+        "cancel"
+      ],
+      "environmentId": "local",
+      "proposedExecpolicyAmendment": ["touch", "marker"]
+    }
+  },
+  "codex.file_change_started": {
+    "method": "item/started",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "startedAtMs": 1765300001000,
+      "item": {
+        "type": "fileChange",
+        "id": {"$var": "item_id"},
+        "changes": [
+          {
+            "path": {"$concat": [{"$var": "cwd"}, "/notes.txt"]},
+            "kind": {"type": "add"},
+            "diff": "Synthetic content.\n"
+          }
+        ],
+        "status": "inProgress",
+        "startedAtMs": 1765300001000
+      }
+    }
+  },
+  "codex.file_change_completed": {
+    "method": "item/completed",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "completedAtMs": 1765300001100,
+      "item": {
+        "type": "fileChange",
+        "id": {"$var": "item_id"},
+        "changes": [
+          {
+            "path": {"$concat": [{"$var": "cwd"}, "/notes.txt"]},
+            "kind": {"type": "add"},
+            "diff": "Synthetic content.\n"
+          }
+        ],
+        "status": "completed",
+        "startedAtMs": 1765300001000,
+        "completedAtMs": 1765300001100
+      }
+    }
+  },
+  "codex.file_change_approval": {
+    "id": {"$var": "server_request_id"},
+    "method": "item/fileChange/requestApproval",
+    "params": {
+      "threadId": {"$var": "thread_id"},
+      "turnId": {"$var": "turn_id"},
+      "itemId": {"$var": "item_id"},
+      "startedAtMs": 1765300000000,
+      "reason": "Synthetic reason.",
+      "grantRoot": null
+    }
+  },
+  "codex.server_request_resolved": {
+    "method": "serverRequest/resolved",
+    "params": {"threadId": {"$var": "thread_id"}, "requestId": {"$var": "server_request_id"}}
+  },
+  "codex.thread_name_updated": {
+    "method": "thread/name/updated",
+    "params": {"threadId": {"$var": "thread_id"}, "threadName": {"$var": "title"}}
+  },
+  "codex.thread": {
+    "id": {"$var": "thread_id"},
+    "sessionId": {"$var": "thread_id"},
+    "forkedFromId": null,
+    "parentThreadId": null,
+    "preview": "",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "openai",
+    "model": "gpt-6-luna",
+    "reasoningEffort": "low",
+    "createdAt": 1765300000,
+    "updatedAt": 1765300000,
+    "recencyAt": 1765300000,
+    "status": {"type": "idle"},
+    "path": null,
+    "cwd": {"$var": "cwd"},
+    "cliVersion": "0.175.0",
+    "originator": "codex_vscode",
+    "source": "vscode",
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": null,
+    "turns": []
+  },
+  "codex.thread_resume_response": {
+    "id": {"$var": "rpc_id"},
+    "result": {
+      "thread": {"$template": "codex.thread"},
+      "model": "gpt-6-luna",
+      "modelProvider": "openai",
+      "serviceTier": null,
+      "disabledPluginIds": [],
+      "cwd": {"$var": "cwd"},
+      "instructionSources": [],
+      "approvalPolicy": "on-request",
+      "approvalsReviewer": "user",
+      "sandbox": {
+        "type": "workspaceWrite",
+        "writableRoots": [],
+        "networkAccess": false,
+        "excludeTmpdirEnvVar": false,
+        "excludeSlashTmp": false
+      },
+      "reasoningEffort": "low",
+      "collaborationMode": null,
+      "turnsBackwardsCursor": null,
+      "itemsBackwardsCursor": null
+    }
+  },
+  "codex.turn": {
+    "id": {"$var": "turn_id"},
+    "rootTurnId": {"$var": "turn_id"},
+    "items": [],
+    "itemsView": "full",
+    "status": "inProgress",
+    "error": null,
+    "startedAt": 1765300001,
+    "completedAt": null,
+    "durationMs": null
+  }
+}

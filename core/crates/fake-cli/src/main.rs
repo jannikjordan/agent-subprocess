@@ -16,6 +16,7 @@
 
 use fake_cli::lineage::parent;
 use fake_cli::scenario::{self, Observer};
+use fake_cli::session;
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
     ASSERTION_EXIT, StepResult, common_step, count, repeated, status, write_bytes, write_json,
@@ -80,7 +81,7 @@ fn main() {
         }
     };
     let (scenario, base, cli_args) = (opened.scenario, opened.base, opened.args);
-    let kind = classify(cli_args);
+    let kind = classify(&scenario, cli_args);
     let observer = Observer::new(opened.observations, kind);
     let context = Context {
         base,
@@ -94,6 +95,8 @@ fn main() {
         }
         "account" => claude_account(&context, &scenario, cli_args),
         "usage" => claude_usage(&context, &scenario, cli_args),
+        "agents" => claude_agents(&context, &scenario, cli_args),
+        "session" => run_session(&context, &observer, &scenario, cli_args),
         _ => run(&context, &scenario, cli_args),
     });
     match outcome {
@@ -161,20 +164,31 @@ fn declared_env(scenario: &Value) -> Map<String, Value> {
         .collect()
 }
 
-/// Name the invocation the way the library issues it.
-fn classify(args: &[String]) -> &'static str {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args == ["--version"] {
-        "version"
-    } else if args.last() == Some(&"--help") {
-        "help"
-    } else if args.first() == Some(&"app-server") || args.ends_with(&["auth", "status", "--json"]) {
-        "account"
-    } else if args
+/// Name the invocation the way the library issues it. A `session` section
+/// takes the stream-json and App Server invocations its `select_argv`
+/// accepts (all of them without one); the probes keep the rest.
+fn classify(scenario: &Value, args: &[String]) -> &'static str {
+    let strings: Vec<&str> = args.iter().map(String::as_str).collect();
+    let app_server = strings.first() == Some(&"app-server");
+    let stream_json = strings
         .windows(2)
-        .any(|pair| pair == ["--input-format", "stream-json"])
-    {
+        .any(|pair| pair == ["--input-format", "stream-json"]);
+    let selected = || {
+        section(scenario, "session")
+            .is_some_and(|spec| check_argv(spec.get("select_argv"), args).is_ok())
+    };
+    if strings == ["--version"] {
+        "version"
+    } else if strings.last() == Some(&"--help") {
+        "help"
+    } else if (app_server || stream_json) && selected() {
+        "session"
+    } else if app_server || strings.ends_with(&["auth", "status", "--json"]) {
+        "account"
+    } else if stream_json {
         "usage"
+    } else if strings.contains(&"agents") && strings.contains(&"--json") {
+        "agents"
     } else {
         "run"
     }
@@ -276,7 +290,7 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
     let read = read_message(&mut input)?;
     expect_field(&read, "method", &json!("account/read"))?;
     expect_field(&read, "params", &json!({ "refreshToken": false }))?;
-    answer_account(
+    answer_probe(
         &mut output,
         account,
         |result| json!({ "id": read["id"], "result": result }),
@@ -311,7 +325,7 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         return Err("the account status probe received stdin".to_owned());
     }
     let mut output = io::stdout();
-    answer_account(&mut output, account, |result| {
+    answer_probe(&mut output, account, |result| {
         // Pretty output checks that the reader accepts a multi-line document.
         Value::String(serde_json::to_string_pretty(&result).unwrap_or_default())
     });
@@ -364,6 +378,32 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
     usage.map_or(Ok(0), |usage| exit_code(usage, 0))
 }
 
+/// Answer `claude agents --json`, the advisory list of live Claude sessions.
+fn claude_agents(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let Some(agents) = section(scenario, "agents") else {
+        eprintln!("fake-cli: no agents configured");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    check_argv(agents.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, agents)? {
+        return Ok(code);
+    }
+    answer_probe(&mut io::stdout(), agents, |result| result);
+    exit_code(agents, 0)
+}
+
+/// Run the scripted interactive session of the `session` section.
+fn run_session(
+    context: &Context,
+    observer: &Observer,
+    scenario: &Value,
+    args: &[String],
+) -> Outcome {
+    let spec = section(scenario, "session").ok_or("no session configured")?;
+    check_argv(spec.get("expect_argv"), args)?;
+    session::run(&context.base, observer, spec)
+}
+
 /// Run the section's `before` steps. `Some(code)` ends the process.
 fn run_before(context: &Context, section: &Map<String, Value>) -> Result<Option<i32>, String> {
     for step in section
@@ -389,14 +429,14 @@ fn usage_error(scenario: &Value) -> String {
 }
 
 /// Write `raw` verbatim, or the wrapped `result`, as one stdout line.
-fn answer_account(
+fn answer_probe(
     output: &mut impl Write,
-    account: &Map<String, Value>,
+    spec: &Map<String, Value>,
     wrap: impl FnOnce(Value) -> Value,
 ) {
-    let line = match account.get("raw").and_then(Value::as_str) {
+    let line = match spec.get("raw").and_then(Value::as_str) {
         Some(raw) => raw.to_owned(),
-        None => match wrap(account.get("result").cloned().unwrap_or(Value::Null)) {
+        None => match wrap(spec.get("result").cloned().unwrap_or(Value::Null)) {
             Value::String(text) => text,
             message => message.to_string(),
         },
