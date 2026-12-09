@@ -204,7 +204,9 @@ fn session_frames_follow_their_schemas() {
     let request = json!({ "request_id": "a1", "kind": "command", "decisions": ["accept", "decline"],
                           "preview_complete": true, "action": { "command": "ls", "cwd": "/w", "network": null } });
     let valid = [
-        open_session(json!({ "env_passthrough": ["AWS_PROFILE"], "trust_workspace": true, "startup_timeout_seconds": 1 })),
+        open_session(
+            json!({ "env_passthrough": ["AWS_PROFILE"], "trust_workspace": true, "startup_timeout_seconds": 1 }),
+        ),
         // Command values are open identifiers: the core, not the schema, refuses them.
         open_session(json!({ "approval_mode": "bypassPermissions" })),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "maybe" }),
@@ -212,10 +214,26 @@ fn session_frames_follow_their_schemas() {
                 "answers": { "q1": "Yes" } }),
         session_event("session", Value::Null, snapshot.clone()),
         session_event("approval_request", t1.clone(), request.clone()),
-        session_event("command_result", Value::Null, json!({ "command_id": "c1", "outcome": "rejected", "error": failed })),
-        session_event("turn_finished", t1.clone(), json!({ "outcome": "plan_accepted", "error": null, "next_mode": "accept_edits" })),
-        session_event("notice", Value::Null, json!({ "reason": "events_discarded", "count": 3 })),
-        session_event("answer_delta", t1.clone(), json!({ "text": "a", "future_member": 1 })),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": failed }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "plan_accepted", "error": null, "next_mode": "accept_edits" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "events_discarded", "count": 3 }),
+        ),
+        session_event(
+            "answer_delta",
+            t1.clone(),
+            json!({ "text": "a", "future_member": 1 }),
+        ),
         json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "closed",
                 "error": null, "native_session_id": null } }),
     ];
@@ -227,36 +245,98 @@ fn session_frames_follow_their_schemas() {
         open_session(json!({ "permissions": "workspace_read" })),
         open_session(json!({ "workspace_trusted": null })),
         open_session(json!({ "env_passthrough": ["AWS_*"] })),
-        open_session(json!({ "env_passthrough": (0..65).map(|n| format!("V{n}")).collect::<Vec<_>>() })),
+        open_session(
+            json!({ "env_passthrough": (0..65).map(|n| format!("V{n}")).collect::<Vec<_>>() }),
+        ),
         open_session(json!({ "idle_close_seconds": 0 })),
         json!({ "type": "send", "text": "Hi" }),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1" }),
         json!({ "type": "close", "command_id": "" }),
         session_event("progress", Value::Null, json!({})),
         session_event("answer_delta", t1.clone(), json!({})),
-        session_event("tool_call", t1.clone(), json!({ "call_id": "k1", "tool": "Bash", "category": "command", "status": "running" })),
-        session_event("command_result", Value::Null, json!({ "command_id": "c1", "outcome": "accepted", "error": failed })),
-        session_event("command_result", Value::Null, json!({ "command_id": "c1", "outcome": "rejected", "error": null })),
-        session_event("command_result", t1.clone(), json!({ "command_id": "c1", "outcome": "accepted", "error": null })),
+        session_event(
+            "tool_call",
+            t1.clone(),
+            json!({ "call_id": "k1", "tool": "Bash", "category": "command", "status": "running" }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "accepted", "error": failed }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": null }),
+        ),
+        session_event(
+            "command_result",
+            t1.clone(),
+            json!({ "command_id": "c1", "outcome": "accepted", "error": null }),
+        ),
         // consumer_stalled is reserved for SDKs.
-        session_event("command_result", Value::Null, json!({ "command_id": "c1", "outcome": "rejected",
-                      "error": { "code": "consumer_stalled", "message": "x" } })),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected",
+                      "error": { "code": "consumer_stalled", "message": "x" } }),
+        ),
         session_event("turn_started", Value::Null, json!({ "command_id": "c1" })),
-        session_event("turn_finished", t1.clone(), json!({ "outcome": "failed", "error": null })),
-        session_event("turn_finished", t1.clone(), json!({ "outcome": "plan_accepted", "error": null })),
-        session_event("turn_finished", t1.clone(), json!({ "outcome": "completed", "error": null, "next_mode": "ask" })),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "failed", "error": null }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "plan_accepted", "error": null }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "completed", "error": null, "next_mode": "ask" }),
+        ),
         // stream_truncated is reserved for the SDK.
-        session_event("notice", Value::Null, json!({ "reason": "stream_truncated", "count": 1 })),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "stream_truncated", "count": 1 }),
+        ),
         session_event("session", Value::Null, json!({ "state": "attested" })),
-        session_event("approval_request", t1.clone(), json!({ "request_id": "a1", "kind": "command", "decisions": [],
-                      "preview_complete": true, "action": {} })),
-        session_event("approval_request", t1.clone(), json!({ "request_id": "a1", "kind": "command",
-                      "decisions": ["approve"], "preview_complete": true, "action": {} })),
-        session_event("approval_request", t1.clone(), json!({ "request_id": "a1", "kind": "command", "decisions": ["accept"],
-                      "preview_complete": true, "action": { "command": ["ls"] } })),
-        session_event("approval_resolved", t1.clone(), json!({ "request_id": "a1", "reason": "answered", "decision": "approve" })),
-        session_event("notice", Value::Null, json!({ "reason": "updates_dropped" })),
-        session_event("notice", Value::Null, json!({ "reason": "unsupported_request" })),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command", "decisions": [],
+                      "preview_complete": true, "action": {} }),
+        ),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command",
+                      "decisions": ["approve"], "preview_complete": true, "action": {} }),
+        ),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command", "decisions": ["accept"],
+                      "preview_complete": true, "action": { "command": ["ls"] } }),
+        ),
+        session_event(
+            "approval_resolved",
+            t1.clone(),
+            json!({ "request_id": "a1", "reason": "answered", "decision": "approve" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "updates_dropped" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "unsupported_request" }),
+        ),
         json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "closed",
                 "error": failed, "native_session_id": null } }),
         json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "failed",
@@ -267,6 +347,82 @@ fn session_frames_follow_their_schemas() {
     ];
     for frame in invalid {
         assert!(!validator.is_valid(&frame), "accepted {frame}");
+    }
+}
+
+/// Whether `text` has no whitespace outside its strings (the compact form).
+fn compact(text: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    text.chars().all(|c| {
+        if inside {
+            (inside, escaped) = (escaped || c != '"', !escaped && c == '\\');
+            true
+        } else {
+            inside = c == '"';
+            !c.is_whitespace()
+        }
+    })
+}
+
+#[test]
+fn codec_vectors_match_their_schema_and_the_frames() {
+    let registry = registry();
+    let vectors_validator = validator(&registry, "codec-vectors.schema.json");
+    let frames = validator(&registry, "message.schema.json");
+    let files = files(&repository().join("protocol/conformance/codec"), "json");
+    assert!(!files.is_empty(), "no codec vectors");
+    for path in &files {
+        let document = read_json(path);
+        let problems = errors(&vectors_validator, &document);
+        assert!(
+            problems.is_empty(),
+            "{}\n{}",
+            path.display(),
+            problems.join("\n")
+        );
+        for vector in document["vectors"].as_array().unwrap() {
+            let steps = vector["frames"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| vec![vector.clone()]);
+            for step in steps {
+                let (Some(text), true) = (step["input"].as_str(), step["expect"]["accept"] == true)
+                else {
+                    continue;
+                };
+                // An accepted frame is a valid frame; an outbound one is also compact.
+                let frame: Value =
+                    serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+                let problems = errors(&frames, &frame);
+                assert!(
+                    problems.is_empty(),
+                    "{}: {}\n{}",
+                    vector["name"],
+                    text,
+                    problems.join("\n")
+                );
+                if vector["direction"] == "outbound" {
+                    assert!(compact(text), "{} is not compact", vector["name"]);
+                }
+            }
+        }
+    }
+    let invalid = [
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}" }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": false } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": true, "code": "core_error" } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "input_base64": "e30=", "expect": { "accept": true } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": true }, "frames": [{ "input": "{}", "expect": { "accept": true } }] }] }),
+    ];
+    for instance in invalid {
+        assert!(
+            !vectors_validator.is_valid(&instance),
+            "accepted {instance}"
+        );
     }
 }
 

@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/codec-vectors.schema.json",
+  "title": "Codec vectors",
+  "description": "Common codec vectors every SDK's frame codec must reproduce (docs/sdk-conformance.md, S8). Inputs are raw text, so no runner's JSON parser can round a number before the codec sees it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["description", "vectors"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "description": {"type": "string", "minLength": 1},
+    "context": {
+      "description": "The identity the SDK expects in inbound frames: the run or session it started and its provider.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operation": {"enum": ["run", "list_providers", "session"]},
+        "run_id": {"type": "string"},
+        "session_ref": {"type": "string"},
+        "provider": {"enum": ["codex", "claude"]}
+      }
+    },
+    "vectors": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/vector"}}
+  },
+  "$defs": {
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accept"],
+      "properties": {
+        "accept": {"type": "boolean"},
+        "code": {
+          "description": "The outcome of a rejection: core_error for an inbound frame, invalid_request for an outbound one.",
+          "enum": ["core_error", "invalid_request"]
+        },
+        "fields": {
+          "description": "Dotted paths into the decoded frame and their values, every number as a decimal string compared as text after the SDK's exact conversion.",
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        }
+      },
+      "if": {"properties": {"accept": {"const": false}}},
+      "then": {"required": ["code"], "not": {"required": ["fields"]}},
+      "else": {"not": {"required": ["code"]}}
+    },
+    "vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "direction"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "direction": {
+          "description": "inbound: the SDK decodes core output after a valid hello. outbound: the SDK encodes the same values into exactly these bytes, or rejects them.",
+          "enum": ["inbound", "outbound"]
+        },
+        "input": {"description": "Raw frame text without the line feed.", "type": "string"},
+        "input_base64": {"description": "Raw frame bytes, for invalid UTF-8 and BOM cases.", "type": "string", "contentEncoding": "base64"},
+        "generate": {
+          "description": "prefix, then repeat count times, then suffix: large frames are built, not stored.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prefix", "repeat", "count", "suffix"],
+          "properties": {
+            "prefix": {"type": "string"},
+            "repeat": {"type": "string", "minLength": 1},
+            "count": {"type": "integer", "minimum": 0},
+            "suffix": {"type": "string"}
+          }
+        },
+        "expect": {"$ref": "#/$defs/expect"},
+        "frames": {
+          "description": "An ordered list of inputs for a stateful vector, each with its own expectation.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["expect"],
+            "properties": {
+              "input": {"description": "Raw frame text without the line feed.", "type": "string"},
+              "input_base64": {"description": "Raw frame bytes, for invalid UTF-8 and BOM cases.", "type": "string", "contentEncoding": "base64"},
+              "generate": {
+                "description": "prefix, then repeat count times, then suffix: large frames are built, not stored.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["prefix", "repeat", "count", "suffix"],
+                "properties": {
+                  "prefix": {"type": "string"},
+                  "repeat": {"type": "string", "minLength": 1},
+                  "count": {"type": "integer", "minimum": 0},
+                  "suffix": {"type": "string"}
+                }
+              },
+              "expect": {"$ref": "#/$defs/expect"}
+            },
+            "oneOf": [{"required": ["input"]}, {"required": ["input_base64"]}, {"required": ["generate"]}]
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "oneOf": [{"required": ["input"]}, {"required": ["input_base64"]}, {"required": ["generate"]}],
+          "required": ["expect"],
+          "not": {"required": ["frames"]}
+        },
+        {
+          "required": ["frames"],
+          "not": {"anyOf": [{"required": ["input"]}, {"required": ["input_base64"]}, {"required": ["generate"]}, {"required": ["expect"]}]}
+        }
+      ]
+    }
+  }
+}
