@@ -5,6 +5,7 @@ mod scripted;
 
 use crate::failure::Failure;
 use crate::operation::deadline_after;
+use crate::process::Stop;
 use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
 use crate::providers::{NONESSENTIAL_ENV, is_session_id, validate_model_effort};
 use serde_json::{Map, Value, json};
@@ -168,8 +169,8 @@ enum ProviderEvent {
     Failed(Failure),
 }
 
-// The adapter owns the control writer and provider reader. Successful
-// admission to its control queue commits a dispatch.
+// The control sender reaches the adapter's input directly. Acceptance
+// commits only when dispatch to that input succeeds.
 trait Adapter {
     fn start(
         self: Box<Self>,
@@ -180,9 +181,11 @@ trait Adapter {
 
 struct Transport {
     control: mpsc::Sender<Control>,
-    tasks: [JoinHandle<()>; 2],
+    tasks: Vec<JoinHandle<()>>,
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
+    #[cfg(debug_assertions)]
+    admission_dir: std::path::PathBuf,
 }
 
 async fn adapter(startup: Instant) -> Result<Box<dyn Adapter>> {
@@ -207,12 +210,17 @@ pub(crate) async fn run(
     frame: Option<Map<String, Value>>,
     writer: &Writer,
     mut frames: mpsc::Receiver<Inbound>,
+    stop: &Stop,
     start: Instant,
 ) {
     let prepared = async {
         let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        Ok((adapter(startup).await?, request, startup))
+        let adapter = tokio::select! {
+            adapter = adapter(startup) => adapter?,
+            () = stop.wait() => return Err(cancelled()),
+        };
+        Ok((adapter, request, startup))
     }
     .await;
     let (outcome, native_id) = match prepared {
@@ -241,7 +249,7 @@ pub(crate) async fn run(
                 closing: None,
             };
             let outcome = session
-                .drive(&mut frames, &mut events, &arm, &mut alarms)
+                .drive(&mut frames, &mut events, &arm, &mut alarms, stop)
                 .await;
             let pending_error = outcome
                 .as_ref()
@@ -262,6 +270,11 @@ pub(crate) async fn run(
                 task.abort();
                 let _ = task.await;
             }
+            #[cfg(debug_assertions)]
+            let outcome = outcome.and(scripted::record_admitted(
+                &transport.admission_dir,
+                &session.commands,
+            ));
             (outcome, session.native_id)
         }
         Err(error) => (Err(error), Value::Null),
@@ -324,6 +337,10 @@ fn startup_timeout() -> Failure {
     Failure::new("timeout", "The interactive provider did not become ready.")
 }
 
+fn cancelled() -> Failure {
+    Failure::new("cancelled", "The interactive session was cancelled.")
+}
+
 fn admit_id(seen: &mut HashSet<String>, id: &str, limit: usize) -> Result<()> {
     if seen.contains(id) {
         return Err(invalid());
@@ -362,6 +379,7 @@ impl Session<'_> {
         events: &mut mpsc::Receiver<ProviderEvent>,
         arm: &watch::Sender<Option<Instant>>,
         alarms: &mut mpsc::Receiver<Instant>,
+        stop: &Stop,
     ) -> Result<()> {
         loop {
             let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
@@ -386,6 +404,7 @@ impl Session<'_> {
                 true
             });
             tokio::select! {
+                () = stop.wait() => return Err(cancelled()),
                 alarm = alarms.recv() => {
                     if alarm != deadline || alarm.is_none() { continue; }
                     if deadline == self.closing { return Ok(()); }
@@ -397,9 +416,7 @@ impl Session<'_> {
                 }
                 input = receive(frames, self.writer) => match input? {
                     (Some(Inbound::Command(frame)), slot) => self.command(frame, slot)?,
-                    (Some(Inbound::Cancel | Inbound::Eof) | None, _) => {
-                        return Err(Failure::new("cancelled", "The interactive session was cancelled."));
-                    }
+                    (None, _) => return Err(cancelled()),
                     _ => return Err(invalid()),
                 },
                 event = events.recv() => match event {
@@ -431,8 +448,9 @@ impl Session<'_> {
             "error": error.map(Failure::to_json),
         }), SessionCapacity::Reserved(command.result));
         #[cfg(debug_assertions)]
-        self.observations
-            .send_if_modified(|state| state.record_result(&command.id));
+        self.observations.send_if_modified(|state| {
+            state.record(&command.id, scripted::CommandMilestone::ResultQueued)
+        });
     }
 
     fn write(&self, control: Control) -> Result<()> {
@@ -455,6 +473,9 @@ impl Session<'_> {
             }
             return Err(failure);
         }
+        #[cfg(debug_assertions)]
+        self.observations
+            .send_if_modified(|state| state.record(id, scripted::CommandMilestone::Admitted));
         let kind = frame["type"].as_str().ok_or_else(invalid)?;
         let rejection = match kind {
             _ if self.closing.is_some() => session_closing(),

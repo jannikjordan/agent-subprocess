@@ -96,6 +96,29 @@ fn control_gate_requires_an_adapter_backed_interactive_case() {
 }
 
 #[test]
+fn interrupt_schema_describes_pending_send_rejection() {
+    let schemas = repository().join("protocol/schema");
+    let commands = read_json(&schemas.join("session-command.schema.json"));
+    let interrupt = commands["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["title"] == "interrupt")
+        .unwrap();
+    let cases = read_json(&schemas.join("session-case.schema.json"));
+    for description in [
+        &interrupt["description"],
+        &cases["$defs"]["step"]["properties"]["interrupt"]["description"],
+    ] {
+        let text = description.as_str().unwrap();
+        assert!(
+            text.contains("rejects a pending send") && text.contains("without turn boundaries"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn protocol_doc_frames_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");

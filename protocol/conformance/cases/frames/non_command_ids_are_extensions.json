@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The open and cancellation frames carry command_id extensions. Only the interrupt is an admitted command.",
+  "operation": "frames",
+  "requires": ["x_test_interactive"],
+  "request": {"frames":[
+    {"type":"open_session","session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","command_id":"open-extension"},
+    {"type":"interrupt","command_id":"interrupt"},
+    {"await_frame":{"kind":"command_result","data":{"command_id":"interrupt"}}},
+    {"type":"cancel","command_id":"cancel-extension"}
+  ]},
+  "adapter":{"start":[{"report":{}}]},
+  "expect":{
+    "commands":{"interrupt":{"outcome":"accepted"}},
+    "counts":{"command_result":1},
+    "finished":{"type":"finished","session":{"status":"cancelled","error":{"code":"cancelled"}}}
+  }
+}

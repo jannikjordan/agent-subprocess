@@ -39,7 +39,7 @@
         "send": {"description": "Sends a user message.", "type": "string"},
         "as": {"description": "Names the command so expect.commands and await_command can refer to it.", "$ref": "#/$defs/alias"},
         "wait": {"description": "Await the command's result before the next step. Defaults to true.", "type": "boolean"},
-        "interrupt": {"description": "Interrupts the running turn.", "const": {}},
+        "interrupt": {"description": "Interrupts the running turn or rejects a pending send before dispatch without turn boundaries.", "const": {}},
         "set_mode": {"description": "Changes the approval mode.", "type": "string"},
         "set_title": {"description": "Sets the title.", "type": "string"},
         "close": {"description": "Closes the session.", "const": {}},
@@ -175,11 +175,11 @@
           }
         },
         "await_core": {
-          "description": "Seam barrier: waits until the core has queued the current turn's turn_finished or the command_result of a command_id.",
+          "description": "Seam barrier: waits until the core admits a command or queues a command_result or the current turn's turn_finished.",
           "$ref": "#/$defs/core_observation"
         },
         "assert_core_pending": {
-          "description": "Fails if the core has already queued the specified frame, including frames that have since been written.",
+          "description": "Fails if the core has already reached the specified milestone, including frames that have since been written.",
           "$ref": "#/$defs/core_observation"
         },
         "startup_control": {
@@ -235,7 +235,8 @@
     "core_observation": {
       "oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
-        {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"$ref": "common.schema.json#/$defs/wire_id"}}}
+        {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"$ref": "common.schema.json#/$defs/wire_id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["command_admitted"], "properties": {"command_admitted": {"$ref": "common.schema.json#/$defs/wire_id"}}}
       ]
     },
     "settlement_timing": {
@@ -421,6 +422,23 @@
                 "additionalProperties": false,
                 "required": ["release_reading"],
                 "properties": {"release_reading": {"const": true}}
+              },
+              {
+                "description": "Releases the SDK send and adapter completion from the same file barrier.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["release_with_frame"],
+                "properties": {
+                  "release_with_frame": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "frame"],
+                    "properties": {
+                      "path": {"type": "string"},
+                      "frame": {"$ref": "session-command.schema.json#/oneOf/0"}
+                    }
+                  }
+                }
               }
             ]
           }
@@ -453,7 +471,12 @@
           "propertyNames": {"$ref": "session-event.schema.json#/properties/kind"},
           "additionalProperties": {"type": "integer", "minimum": 0}
         },
-        "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/wire_command_match"}},
+        "commands": {"type": "object", "additionalProperties": {
+          "oneOf": [
+            {"$ref": "#/$defs/wire_command_match"},
+            {"type": "array", "minItems": 2, "uniqueItems": true, "items": {"$ref": "#/$defs/wire_command_match"}}
+          ]
+        }},
         "observed": {"$ref": "conformance-case.schema.json#/$defs/observed"}
       },
       "oneOf": [

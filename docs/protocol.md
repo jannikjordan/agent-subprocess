@@ -498,7 +498,8 @@ to a run or an inventory.
   neither turn boundary.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
-- `interrupt` ends the running turn as `interrupted`; without one it is
+- `interrupt` ends the running turn as `interrupted`. Before dispatch it
+  rejects a pending send without turn boundaries. An idle interrupt is
   accepted and changes nothing. With a running turn its `command_result`
   follows the provider's acknowledgement of the interrupt, which the core
   reads even while the SDK reads no events; the 30 s control reply bound
@@ -609,6 +610,7 @@ keeps two outbound lanes for the SDK and one writer that drains them:
   written. The core reserves a result slot before admitting each command
   and returns it after writing the result. It admits at most
   `session_queue_frames` commands ahead of their written results.
+  Once read, `cancel` and stdin EOF bypass command admission.
   Turn boundaries use independent capacity reserved before accepting a
   `send`.
 - The event lane holds every other `session_event` in the order the core

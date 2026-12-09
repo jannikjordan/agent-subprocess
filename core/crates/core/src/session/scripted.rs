@@ -3,7 +3,7 @@
 use super::{Adapter, Control, OpenSession, ProviderEvent, Result, Transport};
 use crate::failure::Failure;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -22,25 +22,57 @@ pub(super) struct Script {
 
 #[derive(Default)]
 pub(super) struct Observations {
-    results: HashMap<String, bool>,
+    commands: HashMap<String, CommandObservation>,
     pub finished: u64,
 }
 
+#[derive(Default)]
+struct CommandObservation {
+    admitted: bool,
+    result_queued: bool,
+}
+
+pub(super) enum CommandMilestone {
+    Admitted,
+    ResultQueued,
+}
+
 impl Observations {
-    pub fn record_result(&mut self, id: &str) -> bool {
-        if let Some(queued) = self.results.get_mut(id) {
-            *queued = true;
-            return true;
+    pub fn record(&mut self, id: &str, milestone: CommandMilestone) -> bool {
+        let Some(command) = self.commands.get_mut(id) else {
+            return false;
+        };
+        match milestone {
+            CommandMilestone::Admitted => command.admitted = true,
+            CommandMilestone::ResultQueued => command.result_queued = true,
         }
-        false
+        true
     }
 
     fn observed(&self, data: &Value, turn: u64) -> bool {
         if let Some(id) = data["command_result"].as_str() {
-            return self.results.get(id) == Some(&true);
+            return self
+                .commands
+                .get(id)
+                .is_some_and(|command| command.result_queued);
+        }
+        if let Some(id) = data["command_admitted"].as_str() {
+            return self
+                .commands
+                .get(id)
+                .is_some_and(|command| command.admitted);
         }
         data["turn_finished"] == true && turn != 0 && self.finished >= turn
     }
+}
+
+pub(super) fn record_admitted(directory: &Path, commands: &HashSet<String>) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join("admitted-commands.json"))
+        .map_err(|_| bad_script())?;
+    serde_json::to_writer(file, commands).map_err(|_| bad_script())
 }
 
 fn bad_script() -> Failure {
@@ -104,7 +136,7 @@ impl Adapter for Script {
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
             "title_source": if request.title.is_some() { "set" } else { "unknown" },
         });
-        let results = self
+        let commands = self
             .start
             .iter()
             .chain(
@@ -115,16 +147,16 @@ impl Adapter for Script {
                     .flatten(),
             )
             .flat_map(|action| [&action["await_core"], &action["assert_core_pending"]])
-            .filter_map(|barrier| barrier["command_result"].as_str())
-            .map(|id| (id.to_owned(), false))
+            .flat_map(|barrier| [&barrier["command_result"], &barrier["command_admitted"]])
+            .filter_map(Value::as_str)
+            .map(|id| (id.to_owned(), CommandObservation::default()))
             .collect();
         let (observations, mut observed) = watch::channel(Observations {
-            results,
+            commands,
             finished: 0,
         });
-        let (control, outgoing) = mpsc::channel(16);
-        let (sender, mut controls) = mpsc::channel(16);
-        let writer = tokio::spawn(forward(outgoing, sender));
+        let (control, mut controls) = mpsc::channel(16);
+        let admission_dir = self.directory.clone();
         let reader = tokio::spawn(async move {
             if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
                 let _ = events.send(ProviderEvent::Failed(failure)).await;
@@ -132,8 +164,9 @@ impl Adapter for Script {
         });
         Transport {
             control,
-            tasks: [writer, reader],
+            tasks: vec![reader],
             observations,
+            admission_dir,
         }
     }
 }
@@ -334,18 +367,6 @@ impl Script {
             sleep(Duration::from_millis(5)).await;
         }
         Ok(())
-    }
-}
-
-async fn forward(mut outgoing: mpsc::Receiver<Control>, provider: mpsc::Sender<Control>) {
-    loop {
-        tokio::select! {
-            () = provider.closed() => break,
-            control = outgoing.recv() => {
-                let Some(control) = control else { break; };
-                if provider.send(control).await.is_err() { break; }
-            }
-        }
     }
 }
 

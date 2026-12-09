@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The ready report and input closure arrive together while a send is pending. The adapter input rejects dispatch and the core emits no turn boundaries.",
+  "operation": "frames",
+  "requires": ["x_test_interactive"],
+  "request": {"frames":[
+    {"type":"open_session","session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"work","text":"Synthetic task."},
+    {"type":"set_mode","command_id":"barrier","approval_mode":"plan"},
+    {"await_frame":{"kind":"command_result","data":{"command_id":"barrier","outcome":"rejected"}}},
+    {"touch":"ready"}
+  ]},
+  "adapter":{"start":[{"wait_for_file":{"path":"ready"}},{"report":{}},{"close_control":{}},{"sleep_ms":120000}]},
+  "expect":{
+    "commands":{"work":{"outcome":"rejected","code":"provider_error"},"barrier":{"outcome":"rejected","code":"turn_active"}},
+    "counts":{"turn_started":0,"turn_finished":0},
+    "finished":{"type":"finished","session":{"status":"failed","error":{"code":"provider_error"}}}
+  }
+}

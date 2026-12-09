@@ -188,9 +188,9 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `answer_snapshot` events of `text_bytes` each), `approval` (named by `as`), `await_reply`,
   `withdraw`, `finish`, `await_interrupt` (`await_interrupt_request`
   then `ack_interrupt`, which a case can separate), `await_core` (a seam
-  barrier: the core queued the turn's `turn_finished` or a command's
-  `command_result`), and `assert_core_pending` (fails if that frame was
-  already queued). `startup_control` reports the start or reply of a
+  barrier for command admission or for queuing `turn_finished` or
+  `command_result`), and `assert_core_pending` (fails if the milestone
+  already occurred). `startup_control` reports the start or reply of a
   startup control request. `stop_reading` leaves the control input open,
   `close_control` closes only that input, and `exit` ends the provider.
   File and time actions are
@@ -229,11 +229,12 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   refuses one before it starts the core. It replaces `{run_id}`,
   `{session_ref}` and `{cwd}`. Entries without `type` are runner steps:
   `wait_for_file`, `await_frame` (read until a frame read so far in the
-  case matches), `touch` and `release_reading`, with paths confined to the
-  case directory. With `hold_reading` the runner reads nothing after
-  `hello` until `release_reading` or the last step, so the core's writes
-  block and its event lane fills. The runner keeps stdin open until the
-  core's stdout ends, all within one case budget that also bounds every
+  case matches), `touch`, `release_with_frame` (releases an SDK send and
+  adapter completion from one file barrier), and `release_reading`, with
+  paths confined to the case directory. With `hold_reading` the runner
+  reads nothing after `hello` until `release_reading` or the last step,
+  so the core's writes block and its event lane fills. The runner keeps
+  stdin open until the core's stdout ends, within one budget that also bounds every
   write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
   frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
   bounded. It first checks every frame the core wrote: a valid
@@ -242,12 +243,14 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `finished` otherwise) and identity, sequences from 1 without gaps, at
   most one `command_result` per command, never one for a command it has
   not written yet (so an early reply cannot satisfy a later
-  `await_frame`), and exactly one `finished`, last. Session cases check
-  that every command receives a result and every accepted `send` has
-  one pair of turn boundaries. Then the raw runner checks
+  `await_frame`), and exactly one `finished`, last. In seam cases, the
+  core records the IDs it admitted in `admitted-commands.json`, so the
+  runner can require a result for each. Every accepted
+  `send` must have one pair of turn boundaries. Then the raw runner checks
   `finished` (whose `type` is always `finished`) or `no_output`, `frames`
   (an ordered subsequence before `finished`), `counts` per event kind,
-  `commands`, `exit_status` and `observed`, and the discovery confinement
+  `commands` (a list permits any listed outcome for a race),
+  `exit_status` and `observed`, and the discovery confinement
   checks of run cases. `no_output` excludes the frame expectations
   `finished`, `frames`, `commands` and `counts`; it combines with
   `exit_status` and `observed`, as in `command_as_first_frame`. Only the

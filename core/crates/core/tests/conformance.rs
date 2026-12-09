@@ -790,8 +790,11 @@ impl Case<'_> {
         // Checked before launch as well as by the schema: an inventory frame
         // would leave discovery unconfined on a release core.
         ensure!(
-            frames.iter().all(|frame| frame["type"] != "list_providers"),
-            "a raw case sends list_providers; inventory cases use the list_providers operation"
+            frames.iter().all(|frame| frame["type"] != "list_providers"
+                && frame
+                    .get("release_with_frame")
+                    .is_none_or(|step| step["frame"]["type"] == "send")),
+            "a raw case can race only a send, and list_providers uses its own operation"
         );
         let operation = substituted(&frames[0], &names);
         let entries = frames[1..].iter().map(|frame| substituted(frame, &names));
@@ -868,18 +871,31 @@ impl Case<'_> {
         let mut aliases = Map::new();
         for entry in std::iter::once(operation.clone()).chain(entries) {
             // An entry without a type is a runner step, never a frame.
-            if entry.get("type").is_some() {
-                let mut line = entry.to_string().into_bytes();
+            let race = entry.get("release_with_frame");
+            let frame = race.map_or(&entry, |step| &step["frame"]);
+            if frame.get("type").is_some() {
+                let mut line = frame.to_string().into_bytes();
                 line.push(b'\n');
-                // Counted before the write: the core may answer before it returns.
-                if let Some(command) = entry["command_id"].as_str() {
+                let mut write = || {
+                    let at = Instant::now();
+                    core.send_within(&line, remaining())
+                        .map(|()| at)
+                        .map_err(|error| format!("write {}: {error}", frame["type"]))
+                };
+                let written_at = if let Some(race) = race {
+                    self.release_with_frame(race["path"].as_str().unwrap(), remaining(), write)?
+                } else {
+                    write()?
+                };
+                if operation["type"] == INTERACTIVE
+                    && is_session_command(&frame["type"])
+                    && let Some(command) = frame["command_id"].as_str()
+                {
                     sent.entry(command.to_owned()).or_insert(SentCommand {
-                        send: entry["type"] == "send",
-                        written_at: Instant::now(),
+                        send: frame["type"] == "send",
+                        written_at,
                     });
                 }
-                core.send_within(&line, remaining())
-                    .map_err(|error| format!("write {}: {error}", entry["type"]))?;
             } else if let Some(wait) = entry.get("wait_for_file") {
                 self.wait_for_file(wait, remaining())?;
             } else if let Some((pattern, is_event)) = entry
@@ -926,7 +942,22 @@ impl Case<'_> {
             "the core exited with {status}, expected {expected_status}"
         );
         self.check_confined(&core)?;
-        check_written(&written, &operation, &sent)?;
+        let admitted = if self.case.get("adapter").is_some() {
+            match fs::read(self.root.path.join("admitted-commands.json")) {
+                Ok(data) => serde_json::from_slice(&data).map_err(|err| err.to_string())?,
+                // An operation rejected before the adapter starts never admits commands.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && !written.iter().any(|frame| frame["type"] == "session_event") =>
+                {
+                    HashSet::new()
+                }
+                Err(error) => return Err(format!("cannot read admitted commands: {error}")),
+            }
+        } else {
+            HashSet::new()
+        };
+        check_written(&written, &operation, &sent, &admitted)?;
         if let Some(timing) = self.expect().get("timing") {
             let from = if let Some(id) = timing["from_command"].as_str() {
                 sent.get(id)
@@ -943,6 +974,32 @@ impl Case<'_> {
         self.released()?;
         self.check_redacted(&json!(written), &core.stderr_text())?;
         Ok((written, aliases))
+    }
+
+    fn release_with_frame(
+        &self,
+        path: &str,
+        limit: Duration,
+        write: impl FnOnce() -> Result<Instant, String> + Send,
+    ) -> Result<Instant, String> {
+        let barrier = self.case_path(path)?;
+        std::thread::scope(|scope| {
+            let (waiting, arrived) = std::sync::mpsc::sync_channel(0);
+            let file = &barrier;
+            let sdk = scope.spawn(move || {
+                waiting.send(()).map_err(|error| error.to_string())?;
+                ensure!(
+                    common::eventually(limit, || file.exists()),
+                    "race barrier did not open"
+                );
+                write()
+            });
+            arrived
+                .recv_timeout(limit)
+                .map_err(|error| error.to_string())?;
+            fs::write(&barrier, []).map_err(|error| error.to_string())?;
+            sdk.join().expect("the racing SDK writer did not panic")
+        })
     }
 
     fn session(&self) -> Outcome {
@@ -1233,10 +1290,31 @@ struct SentCommand {
     written_at: Instant,
 }
 
+fn is_session_command(kind: &Value) -> bool {
+    static KINDS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        let path = repository().join("protocol/schema/session-command.schema.json");
+        let schema: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| {
+                branch["properties"]["type"]["const"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    });
+    kind.as_str().is_some_and(|kind| kinds.contains(kind))
+}
+
 fn check_written(
     written: &[Value],
     operation: &Value,
     sent: &HashMap<String, SentCommand>,
+    admitted: &HashSet<String>,
 ) -> Outcome {
     let (event, payload, key) = if operation["type"] == INTERACTIVE {
         ("session_event", "session", "session_ref")
@@ -1315,7 +1393,7 @@ fn check_written(
                 "accepted sends without turns: {accepted_sends:?}"
             );
             if event == "session_event" {
-                for id in sent.keys() {
+                for id in admitted {
                     ensure!(answered.contains(id.as_str()), "command {id} has no result");
                 }
             }
@@ -1345,8 +1423,22 @@ fn raw_output_must_match_the_operation_variant() {
         "type": "event", "run_id": "s1", "session_ref": "s1", "provider": "codex",
         "sequence": 1, "kind": "started", "text": null, "activity": null,
     });
-    assert!(check_written(std::slice::from_ref(&event), &run, &HashMap::new()).is_ok());
-    let problem = check_written(std::slice::from_ref(&event), &open, &HashMap::new()).unwrap_err();
+    assert!(
+        check_written(
+            std::slice::from_ref(&event),
+            &run,
+            &HashMap::new(),
+            &HashSet::new()
+        )
+        .is_ok()
+    );
+    let problem = check_written(
+        std::slice::from_ref(&event),
+        &open,
+        &HashMap::new(),
+        &HashSet::new(),
+    )
+    .unwrap_err();
     assert!(
         problem.contains("event frame during open_session"),
         "{problem}"
@@ -1407,7 +1499,7 @@ fn session_turns_require_distinct_accepted_sends_and_command_results() {
             "sequence":sequence,"kind":kind,"turn_id":turn,"data":data
         })
     };
-    let sent = ["c1", "c2"]
+    let sent: HashMap<String, SentCommand> = ["c1", "c2"]
         .into_iter()
         .map(|id| {
             (
@@ -1419,8 +1511,18 @@ fn session_turns_require_distinct_accepted_sends_and_command_results() {
             )
         })
         .collect();
+    let admitted = sent.keys().cloned().collect();
     assert!(
-        check_written(&[finished], &open, &sent)
+        check_written(
+            std::slice::from_ref(&finished),
+            &open,
+            &sent,
+            &HashSet::new()
+        )
+        .is_ok()
+    );
+    assert!(
+        check_written(&[finished], &open, &sent, &admitted)
             .unwrap_err()
             .contains("has no result")
     );
@@ -1435,7 +1537,7 @@ fn session_turns_require_distinct_accepted_sends_and_command_results() {
     );
     let start = frame(2, "turn_started", json!("t1"), json!({"command_id":"c1"}));
     assert!(
-        check_written(&[rejected, start.clone()], &open, &sent)
+        check_written(&[rejected, start.clone()], &open, &sent, &admitted)
             .unwrap_err()
             .contains("without an unused accepted send")
     );
@@ -1452,7 +1554,8 @@ fn session_turns_require_distinct_accepted_sends_and_command_results() {
         check_written(
             &[accepted(1, "c1"), start, accepted(3, "c2"), other],
             &open,
-            &sent
+            &sent,
+            &admitted
         )
         .unwrap_err()
         .contains("overlapping or reused turn")
@@ -1596,6 +1699,91 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
 }
 
 #[test]
+fn cancel_and_eof_bypass_occupied_command_slots() {
+    if hooks_ignored() {
+        return;
+    }
+    let slots = common::runner_seconds("session_queue_frames") as usize;
+    for eof in [false, true] {
+        let case = json!({"adapter":{
+            "start":[{"report":{}}],
+            "turns":[[
+                {"touch":"turn-running"},
+                {"await_interrupt_request":{}},
+                {"await_core":{"command_admitted":format!("i{}", slots-1)}},
+                {"touch":"slots-occupied"},
+                {"sleep_ms":120000}
+            ]]
+        }});
+        let case = Case {
+            case: &case,
+            root: TempDir::new("occupied-command-slots"),
+        };
+        let mut core = case.started(Core::start_capped(
+            case.adapter_launch(None).unwrap(),
+            Cap {
+                frames: MAX_RAW_FRAMES,
+                bytes: MAX_RAW_BYTES,
+            },
+        ));
+        core.send(&json!({
+            "type":INTERACTIVE,"session_ref":"s1","provider":"claude","cwd":case.root.path,
+            "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
+        }));
+        core.send(&json!({"type":"send","command_id":"work","text":"Synthetic task."}));
+        case.wait_for_file(&json!({"path":"turn-running"}), GIVE_UP)
+            .unwrap();
+        send_interrupts(&mut core, "i", slots);
+        case.wait_for_file(&json!({"path":"slots-occupied"}), GIVE_UP)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if eof {
+            core.close_stdin();
+        } else {
+            core.send(&json!({"type":"cancel"}));
+        }
+        let mut rejected = HashSet::new();
+        let mut interrupted = 0;
+        loop {
+            let Some(Line::Frame(frame)) =
+                core.next_line(deadline.saturating_duration_since(Instant::now()))
+            else {
+                panic!("settlement waited for a provider reply with eof={eof}");
+            };
+            if frame["type"] == "finished" {
+                assert_eq!(frame["session"]["status"], "cancelled", "{frame}");
+                break;
+            }
+            if frame["kind"] == "command_result" && frame["data"]["command_id"] != "work" {
+                assert_eq!(frame["data"]["outcome"], "rejected");
+                assert_eq!(frame["data"]["error"]["code"], "cancelled");
+                assert!(rejected.insert(frame["data"]["command_id"].as_str().unwrap().to_owned()));
+            }
+            if frame["kind"] == "turn_finished" {
+                assert_eq!(frame["data"]["outcome"], "interrupted");
+                interrupted += 1;
+            }
+        }
+        assert_eq!(rejected, (0..slots).map(|id| format!("i{id}")).collect());
+        assert_eq!(interrupted, 1);
+        case.finish_core(&mut core).unwrap();
+    }
+}
+
+fn send_interrupts(core: &mut Core, prefix: &str, count: usize) {
+    let mut commands = String::new();
+    use std::fmt::Write as _;
+    for id in 0..count {
+        writeln!(
+            commands,
+            r#"{{"type":"interrupt","command_id":"{prefix}{id}"}}"#
+        )
+        .unwrap();
+    }
+    core.send_within(commands.as_bytes(), GIVE_UP).unwrap();
+}
+
+#[test]
 fn session_command_limit_rejects_the_excess_id_and_settles() {
     if hooks_ignored() {
         return;
@@ -1617,12 +1805,7 @@ fn session_command_limit_rejects_the_excess_id_and_settles() {
         "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":case.root.path,
         "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
     }));
-    let mut commands = String::new();
-    use std::fmt::Write as _;
-    for id in 0..=limit {
-        writeln!(commands, r#"{{"type":"interrupt","command_id":"c{id}"}}"#).unwrap();
-    }
-    core.send_within(commands.as_bytes(), GIVE_UP).unwrap();
+    send_interrupts(&mut core, "c", limit + 1);
     let mut results = 0;
     let end = Instant::now() + GIVE_UP;
     loop {
@@ -1695,18 +1878,37 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
             results.len()
         );
         let data = &results[0]["data"];
-        ensure_eq(
-            &data["outcome"],
-            &outcome["outcome"],
-            &format!("{command} outcome"),
-        )?;
-        for key in ["code", "reason"] {
-            if let Some(value) = outcome.get(key) {
-                ensure_eq(&data["error"][key], value, &format!("{command} {key}"))?;
-            }
-        }
+        let actual = json!({"outcome": data["outcome"], "code": data["error"]["code"], "reason": data["error"]["reason"]});
+        let matched = outcome.as_array().map_or_else(
+            || matches(&actual, outcome),
+            |alternatives| {
+                alternatives
+                    .iter()
+                    .any(|expected| matches(&actual, expected))
+            },
+        );
+        ensure!(matched, "{command}: {actual} did not match {outcome}");
     }
     Ok(())
+}
+
+#[test]
+fn racing_command_expectations_accept_only_the_two_valid_results() {
+    let expect = json!({
+        "commands":{"racing":[{"outcome":"accepted"},{"outcome":"rejected","code":"turn_active"}]},
+        "finished":{"type":"finished"}
+    });
+    for (outcome, error, valid) in [
+        ("accepted", Value::Null, true),
+        ("rejected", json!({"code":"turn_active"}), true),
+        ("rejected", json!({"code":"invalid_request"}), false),
+    ] {
+        let written = [
+            json!({"kind":"command_result","data":{"command_id":"racing","outcome":outcome,"error":error}}),
+            json!({"type":"finished"}),
+        ];
+        assert_eq!(check_frames(&written, &expect).is_ok(), valid);
+    }
 }
 
 fn check_counts<'a>(kinds: impl Iterator<Item = &'a Value> + Clone, expect: &Value) -> Outcome {

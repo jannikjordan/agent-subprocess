@@ -1,27 +1,24 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A send issued before provider completion is rejected. Another send starts after the core queues completion while the SDK reader is still held.",
+  "description": "One file barrier releases a second send and provider completion together. Either order is valid, with exactly one settled turn per accepted send.",
   "operation": "frames",
   "requires": ["x_test_interactive"],
   "request": {"hold_reading":true,"frames":[
     {"type":"open_session","session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
     {"type":"send","command_id":"first","text":"First synthetic task."},
     {"wait_for_file":{"path":"running"}},
-    {"type":"send","command_id":"early","text":"Early synthetic task."},
-    {"touch":"complete"},
-    {"wait_for_file":{"path":"completed"}},
-    {"type":"send","command_id":"next","text":"Next synthetic task."},
-    {"wait_for_file":{"path":"second"}},
+    {"release_with_frame":{"path":"race","frame":{"type":"send","command_id":"racing","text":"Racing synthetic task."}}},
     {"release_reading":true},
+    {"await_frame":{"kind":"command_result","data":{"command_id":"racing"}}},
+    {"await_frame":{"kind":"turn_finished","data":{"outcome":"completed"}}},
     {"type":"close","command_id":"close"}
   ]},
   "adapter":{"start":[{"report":{}}],"turns":[
-    [{"touch":"running"},{"wait_for_file":{"path":"complete"}},{"await_core":{"command_result":"early"}},{"finish":"completed"},{"await_core":{"turn_finished":true}},{"touch":"completed"}],
-    [{"finish":"completed"},{"await_core":{"turn_finished":true}},{"touch":"second"}]
+    [{"touch":"running"},{"wait_for_file":{"path":"race"}},{"finish":"completed"}],
+    [{"finish":"completed"}]
   ]},
   "expect":{
-    "commands":{"first":{"outcome":"accepted"},"early":{"outcome":"rejected","code":"turn_active"},"next":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
-    "counts":{"turn_started":2,"turn_finished":2},
+    "commands":{"first":{"outcome":"accepted"},"racing":[{"outcome":"accepted"},{"outcome":"rejected","code":"turn_active"}],"close":{"outcome":"accepted"}},
     "finished":{"type":"finished","session":{"status":"closed","error":null}}
   }
 }

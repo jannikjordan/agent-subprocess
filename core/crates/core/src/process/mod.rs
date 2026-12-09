@@ -61,6 +61,7 @@ pub struct Stop(watch::Receiver<Option<StopReason>>);
 
 /// Sets the stop request. A later request only replaces a cancellation
 /// with [`StopReason::Invalid`].
+#[derive(Clone)]
 pub struct StopHandle(watch::Sender<Option<StopReason>>);
 
 pub fn stop_channel() -> (StopHandle, Stop) {

@@ -45,7 +45,7 @@
     },
     {
       "title": "interrupt",
-      "description": "Interrupts the running turn. Without a running turn the result is accepted and nothing changes.",
+      "description": "Interrupts the running turn. Before dispatch it rejects a pending send without turn boundaries. With neither a running turn nor a pending send, it is accepted and changes nothing.",
       "type": "object",
       "required": ["type", "command_id"],
       "properties": {"type": {"const": "interrupt"}, "command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}

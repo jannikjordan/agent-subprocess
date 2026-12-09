@@ -4,6 +4,7 @@
 //! cancellation, deadlines and cleanup never wait on a stalled pipe.
 
 use crate::failure::Failure;
+use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -403,7 +404,7 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
 /// no effect on the operation.
-pub fn spawn_reader(sender: mpsc::Sender<Inbound>) -> io::Result<()> {
+pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
         .spawn(move || {
@@ -418,6 +419,12 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>) -> io::Result<()> {
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
+                // Session cancellation bypasses the command receiver, whose
+                // admission slots may all be waiting for provider replies.
+                if session && matches!(frame, Inbound::Eof | Inbound::Cancel) {
+                    stop.request(StopReason::Cancel);
+                    return;
+                }
                 first = false;
                 session |= matches!(frame, Inbound::OpenSession(..));
                 let last = matches!(
