@@ -127,7 +127,9 @@ from the row's trigger:
   case lists is released and no recorded provider process is alive. The
   core confirms cleanup before it writes `finished`, so a result that
   settles while the core still owes cleanup fails, even when the tree
-  ends later.
+  ends later. The one exception is settlement at watchdog expiry on
+  POSIX, where the core stays the owner of cleanup: that row checks (b)
+  at (c) instead.
 - (c) core exit: the core process exits, observed apart from stdout EOF,
   within `close_bound_seconds` plus `slack_seconds` of the trigger.
 - (d) transport: stdin closed by the SDK where the row says so, and
@@ -142,7 +144,8 @@ Timings use `slack_seconds` and `epsilon_seconds` from S7.
 | Host death with an open approval | The runner kills the SDK host while the adapter holds an approval request. | (a) is the kill. Stdin EOF reaches the core, which denies the request (`approval_resolved` with `draining` where the provider can still be written to, in the adapter's records); (b) holds at (c): the tree has ended and the locks are released when the core exits within the bound. |
 | `close` during a turn | `close()` while the adapter runs a turn. | One accepted `command_result`, the turn ends `interrupted`, `finished` with `closed` is last; (b) at settlement. |
 | Cancellation before the session is ready | Cancel while the adapter delays its report. | The session settles `cancelled` before any `send`; (b) at settlement. |
-| Stalled consumer with only non-droppable frames queued | The consumer stops reading events. | The SDK stops reading the core; an awaited command still gets its result from the reserve, or fails with `consumer_stalled` once the reserve is full; `close()` returns and `finished` arrives; (b) at settlement. |
+| Stalled consumer, normal close | With only non-droppable frames queued and the consumer no longer reading events, the runner calls `close()`; the clock starts at that call, not when consumption stopped. | An awaited command still gets its result from the reserve; `close` gets its accepted result, `finished` with `closed` arrives before the watchdog expires and settles the session; (b) at settlement, so a session that settles before the core confirmed cleanup fails; (c) within `close_bound_seconds` plus `slack_seconds` of the call. |
+| Stalled consumer, watchdog expiry | The reserve fills while a command awaits its result: the SDK fails the await with `consumer_stalled` and closes the core's stdin, which arms the watchdog; the clock starts at that close. The adapter holds cleanup past the watchdog. | No `finished` is read; the session settles `failed` with `core_error` at expiry, no earlier than the watchdog less `epsilon_seconds` and no later than the watchdog plus `slack_seconds`, and (d) shows stdout abandoned then. On POSIX the core is not killed and (b) is checked at (c), whose clock starts when the runner lets the adapter's cleanup finish, after expiry: the core exits on its own within `close_bound_seconds` plus `slack_seconds` of that release, every lock is released and no provider is alive. On Windows the SDK kills the core at expiry and (b) holds at settlement. |
 | Provider exit while draining | The adapter exits after `close`. | No deny is sent to a provider that is gone (adapter records); `finished` is last and the result names the failure; (b) at settlement. |
 
 ### S12 additions
@@ -225,19 +228,20 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `hello` until `release_reading` or the last step, so the core's writes
   block and its event lane fills. The runner keeps stdin open until the
   core's stdout ends, all within one case budget that also bounds every
-  write, fails on a write error, and stops reading at `MAX_RAW_FRAMES`
-  frames, so a flood during a barrier stays bounded. It first checks every
-  frame the core wrote: a valid core-to-SDK frame of the operation's
-  variant (`session_event` frames and a session `finished` for
-  `open_session`, `event` frames and a run `finished` otherwise) and
-  identity, sequences from 1 without gaps, at most one `command_result`
-  per command and exactly one `finished`, last. Then it checks `finished`
-  (whose `type` is always `finished`) or `no_output` (which allows no
-  other expectation), `frames` (an ordered subsequence before
-  `finished`), `counts` per event kind, `commands`, `exit_status` and
-  `observed`, and the discovery confinement checks of run cases. Only the
-  Rust harness runs them; SDK runners route them like `discover` and count
-  them in `HOST_EXCLUDED`.
+  write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
+  frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
+  bounded. It first checks every frame the core wrote: a valid
+  core-to-SDK frame of the operation's variant (`session_event` frames and
+  a session `finished` for `open_session`, `event` frames and a run
+  `finished` otherwise) and identity, sequences from 1 without gaps, at
+  most one `command_result` per command, never one for a command it has
+  not written yet (so an early reply cannot satisfy a later
+  `await_frame`), and exactly one `finished`, last. Then it checks
+  `finished` (whose `type` is always `finished`) or `no_output`, `frames`
+  (an ordered subsequence before `finished`), `counts` per event kind,
+  `commands`, `exit_status` and `observed`, and the discovery confinement
+  checks of run cases. Only the Rust harness runs them; SDK runners route
+  them like `discover` and count them in `HOST_EXCLUDED`.
 - A run case whose result is `timed_out` settles no earlier than its
   deadline less `epsilon_seconds` and no later than the deadline plus
   `slack_seconds`, measured from the request write; the harness's own

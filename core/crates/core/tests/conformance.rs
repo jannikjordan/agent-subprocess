@@ -27,8 +27,8 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Gate, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
-    observations, release_core, repository, run_id, write_scenario,
+    Cap, Core, Gate, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
+    lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
 use serde_json::{Map, Value, json};
@@ -53,6 +53,9 @@ const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// The most frames a raw case keeps, so a core that never stops fails.
 const MAX_RAW_FRAMES: usize = 10_000;
+/// The most bytes a raw case reads from the core in all, so a flood of
+/// large frames below the frame cap still fails with bounded memory.
+const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Time a case may take beyond its own deadline before the harness gives
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
@@ -804,23 +807,33 @@ impl Case<'_> {
         // Opened on every path, so a failing case never leaves the reader parked.
         let hold = OpenOnDrop(Gate::closed());
         let held = self.case["request"]["hold_reading"] == true;
-        // The reader stops at the frame cap itself, so a flood while the
-        // runner waits at a barrier cannot grow memory without bound.
-        let launch = self.launch(held.then(|| hold.0.clone()));
-        let mut core = self.started(Core::start_capped(launch, MAX_RAW_FRAMES));
+        // The reader stops at the frame and byte caps itself, so a flood
+        // while the runner waits at a barrier cannot grow memory without bound.
+        let mut core = self.started(Core::start_capped(
+            self.launch(held.then(|| hold.0.clone())),
+            Cap {
+                frames: MAX_RAW_FRAMES,
+                bytes: MAX_RAW_BYTES,
+            },
+        ));
         let mut written = Vec::new();
-        let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
-            match core.next_line(remaining()) {
-                Some(Line::Frame(frame)) => {
-                    check_solicited(&frame, &opted)?;
-                    written.push(frame);
-                    Ok(true)
+        // The command IDs written so far: a result for any other command is
+        // an early reply, which a later barrier must never take as its own.
+        let mut sent: Vec<Value> = Vec::new();
+        let read =
+            |core: &Core, written: &mut Vec<Value>, sent: &[Value]| -> Result<bool, String> {
+                match core.next_line(remaining()) {
+                    Some(Line::Frame(frame)) => {
+                        check_solicited(&frame, &opted)?;
+                        check_reply_sent(&frame, sent)?;
+                        written.push(frame);
+                        Ok(true)
+                    }
+                    Some(Line::Eof) => Ok(false),
+                    Some(other) => Err(format!("core stdout: {other:?}")),
+                    None => Err("stdout did not end within the case budget".to_owned()),
                 }
-                Some(Line::Eof) => Ok(false),
-                Some(other) => Err(format!("core stdout: {other:?}")),
-                None => Err("stdout did not end within the case budget".to_owned()),
-            }
-        };
+            };
         let entries = std::iter::once(operation.clone())
             .chain(frames[1..].iter().map(|frame| substituted(frame, &names)));
         for entry in entries {
@@ -828,6 +841,10 @@ impl Case<'_> {
             if entry.get("type").is_some() {
                 let mut line = entry.to_string().into_bytes();
                 line.push(b'\n');
+                // Counted before the write: the core may answer before it returns.
+                if let Some(command) = entry.get("command_id") {
+                    sent.push(command.clone());
+                }
                 core.send_within(&line, remaining())
                     .map_err(|error| format!("write {}: {error}", entry["type"]))?;
             } else if let Some(wait) = entry.get("wait_for_file") {
@@ -836,7 +853,10 @@ impl Case<'_> {
                 // Any frame read so far counts: an earlier await may have
                 // read past this one's frame already.
                 while !written.iter().any(|frame| matches(frame, pattern)) {
-                    ensure!(read(&core, &mut written)?, "stdout ended before {pattern}");
+                    ensure!(
+                        read(&core, &mut written, &sent)?,
+                        "stdout ended before {pattern}"
+                    );
                 }
             } else if let Some(name) = entry["touch"].as_str() {
                 fs::write(self.case_path(name)?, b"").unwrap();
@@ -845,7 +865,7 @@ impl Case<'_> {
             }
         }
         hold.0.open();
-        while read(&core, &mut written)? {}
+        while read(&core, &mut written, &sent)? {}
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
         let expect = self.expect();
@@ -1044,6 +1064,37 @@ fn raw_output_must_match_the_operation_variant() {
         problem.contains("event frame during open_session"),
         "{problem}"
     );
+}
+
+/// A `command_result` answers a command the runner has already written.
+fn check_reply_sent(frame: &Value, sent: &[Value]) -> Outcome {
+    if frame["kind"] != "command_result" {
+        return Ok(());
+    }
+    let command = &frame["data"]["command_id"];
+    ensure!(
+        sent.contains(command),
+        "a result for {command} before the runner sent it"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reply_before_its_command_fails() {
+    let reply = |command: &str| json!({ "type": "session_event", "kind": "command_result", "data": { "command_id": command } });
+    let sent = [json!("c1"), json!("c2")];
+    // close_beats_pending_interrupt: c3 and c4 replies before turn_started.
+    for early in ["c3", "c4"] {
+        assert!(
+            check_reply_sent(&reply(early), &sent).is_err(),
+            "{early} passed"
+        );
+    }
+    // Commands already sent may be answered in either order.
+    assert!(check_reply_sent(&reply("c2"), &sent).is_ok());
+    assert!(check_reply_sent(&reply("c1"), &sent).is_ok());
+    let event = json!({ "type": "session_event", "kind": "turn_started", "data": {} });
+    assert!(check_reply_sent(&event, &[]).is_ok());
 }
 
 /// The `finished`, `frames` and `commands` expectations of a frames case.
@@ -1716,7 +1767,8 @@ fn a_held_reader_stops_draining_core_output() {
 }
 
 /// A raw case's writes and reads stay within its budget: a core that stops
-/// reading stdin fails the write in time, and a flood stops at the cap.
+/// reading stdin fails the write in time, and a flood of small or large
+/// frames stops at the frame cap or the byte budget.
 #[test]
 fn raw_io_stays_bounded() {
     struct Stuck;
@@ -1737,12 +1789,49 @@ fn raw_io_stays_bounded() {
         "the write held the runner"
     );
 
+    // Many small frames stop at the frame cap.
+    let small = json!({ "emit": { "type": "turn.started" }, "repeat": 2000 });
+    let cap = Cap {
+        frames: 50,
+        bytes: MAX_RAW_BYTES,
+    };
+    let (frames, excess) = flood_until_cap(small, cap);
+    assert_eq!(frames, 50, "frames before the cap");
+    assert!(excess.contains("more than 50 frames"), "{excess}");
+
+    // Large frames below the frame cap stop at the byte budget.
+    let text = "x".repeat(64 * 1024);
+    let large = json!({
+        "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": text } },
+        "repeat": 200,
+    });
+    let cap = Cap {
+        frames: MAX_RAW_FRAMES,
+        bytes: 1024 * 1024,
+    };
+    let started = Instant::now();
+    let (frames, excess) = flood_until_cap(large, cap);
+    assert!(
+        frames < 20,
+        "{frames} large frames read past a 1 MiB budget"
+    );
+    assert!(excess.contains("more than 1048576 bytes"), "{excess}");
+    assert!(
+        started.elapsed() < GIVE_UP,
+        "the byte cap did not end the read in time"
+    );
+}
+
+/// Run a codex flood of `step` against a core capped by `cap`: the frames
+/// read before the cap and the invalid line that reported it, after which
+/// the reader must stop.
+fn flood_until_cap(step: Value, cap: Cap) -> (usize, String) {
     let flood = json!({ "fake": { "codex": {
         "version": "codex-cli 0.171.0",
         "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
         "run": { "steps": [
             { "read_stdin": {} },
-            { "emit": { "type": "turn.started" }, "repeat": 2000 },
+            step,
             { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
         ] },
     } } });
@@ -1752,7 +1841,7 @@ fn raw_io_stays_bounded() {
     };
     let workspace = case.root.path.join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let mut core = case.started(Core::start_capped(case.launch(None), 50));
+    let mut core = case.started(Core::start_capped(case.launch(None), cap));
     core.send(&json!({
         "type": "run", "run_id": run_id(), "provider": "codex",
         "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
@@ -1763,18 +1852,15 @@ fn raw_io_stays_bounded() {
     let excess = loop {
         match core.next_line(GIVE_UP) {
             Some(Line::Frame(_)) => frames += 1,
-            other => break other,
+            Some(Line::Invalid(text)) => break text,
+            other => panic!("the flood ended without reaching the cap: {other:?}"),
         }
     };
-    assert_eq!(frames, 50, "frames before the cap");
-    assert!(
-        matches!(&excess, Some(Line::Invalid(text)) if text.contains("more than 50 frames")),
-        "{excess:?}"
-    );
     assert!(
         matches!(core.next_line(Duration::from_secs(1)), Some(Line::Eof)),
         "the reader kept reading past the cap"
     );
+    (frames, excess)
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt
