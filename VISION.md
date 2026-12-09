@@ -122,10 +122,11 @@ belong to the consuming orchestrator.
    passes it, with offline fake-CLI tests on all three operating systems and
    live provider checks recorded separately. Move the Python package onto
    the core without changing its public API.
-3. **Assistant and workflow features.** Add explicit resume, interactive
-   sessions (planned, Python in 0.5.0 together with resume), live Codex text
-   deltas (Claude Code already streams them), final JSON Schema output and
-   opt-in live task reports, once in the core and exposed in Python first.
+3. **Assistant and workflow features.** Add explicit resume and interactive
+   sessions (planned), once in the core and exposed in Python first, both in
+   0.5.0. Provider support for interactive sessions is on only when its
+   checks pass. Final JSON Schema output, opt-in live task reports and live
+   Codex text deltas for restricted runs follow after 0.5.0.
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

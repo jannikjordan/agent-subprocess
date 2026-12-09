@@ -107,59 +107,94 @@ off, gets `unsupported_setting` before any provider starts.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| SDK to core | `open_session` | provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, model, effort, optional `resume_session_id`, title and bounds |
+| SDK to core | `open_session` | provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, optional `trust_workspace`, `approval_mode`, model, effort, optional `resume_session_id`, title, `env_passthrough` and bounds |
 | SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
 | core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
 | core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
 | core to SDK, last line | `finished` | always last |
 
 Wire enums for modes, decision kinds, tool categories and event kinds are
-opaque to the SDKs. Only the core knows what a provider does.
+opaque to the SDKs. Only the core knows what a provider does. Tool output,
+approval actions and titles are content: they appear only in event payloads
+and stay out of diagnostics and of SDK `repr` and default log output.
 
 Rules:
 
 - **Turns.** One turn at a time. A `send` during a running turn is rejected
-  with `turn_active`; the app interrupts first. Every event of a turn
+  with `turn_active`; the app waits for `turn_finished` or interrupts the
+  active turn. Every event of a turn
   carries its `turn_id`, and `turn_finished` closes it exactly once.
 - **Approval modes.** `ask`, `accept_edits` and `plan`. A mode change is
   accepted between turns and reopens the provider process on the same native
   session, so narrowing a mode never keeps an older grant. Bypass and
   automatic-review modes, and the CLI flags that enable them, are refused
   with `unsupported_setting`.
-- **Attestation.** The core compares the mode, sandbox and workspace the
-  provider reports with what was requested and ends the session on any
-  difference. For Codex this happens before the first prompt. Claude reports
-  its mode only with the first turn, so the check runs there, before the core
-  answers any approval. The first prompt has then reached the CLI, and its
-  hooks and MCP servers have started. This residual risk is accepted and
-  documented.
+- **Attestation.** The core compares what the provider reports with what
+  was requested and fails closed on any difference.
+  - Codex, before the first prompt: the thread response must show the
+    requested sandbox, approval policy, approvals reviewer and `cwd`. On
+    resume, the stored thread workspace must equal the requested one. A
+    difference is `unsupported_setting` (a workspace mismatch is
+    `permission_denied`), no turn starts and the provider closes. Codex
+    `ask` and `accept_edits` both map to workspace-write with approval on
+    request and the user as reviewer, because workspace-write already edits
+    inside the workspace without asking. `plan` is read-only.
+  - Claude, late: Claude reports its permission mode only with the first
+    turn. Before that, assurance comes from the declared command-line flag,
+    which beats project and user settings; only managed policy can change it,
+    and managed policy is trusted. The core reads the mode and `cwd` from the
+    first turn's init message before it answers any approval, and on a
+    mismatch denies every open request, interrupts and ends the session.
+    Residual risk, accepted by the owner and documented: the first prompt
+    has already reached the CLI, its hooks and MCP servers have started, and
+    a tool that the effective mode allows without approval can run before the
+    check. If a CLI version reports the mode before the first prompt, the
+    check moves there.
 - **Approvals.** Each request has an opaque, core-assigned ID bound to its
   provider process, turn and item. The core offers only decisions it can
   honor and shows the exact action. Anything outside the supported set
   (MCP elicitation, dynamic tool calls, unknown requests) is declined by the
   core with a typed notice. Stale, duplicate or unoffered replies are
   rejected and never forwarded. Persistent grants and policy amendments are
-  never offered. Tool output and model text never appear as decision data.
+  never offered. Tool output and model text never appear as decision data. If the action
+  to approve is cut off by a cap or was never observed (for example a patch
+  without its item data), the request is marked incomplete and only denial
+  or cancellation is offered. When the provider withdraws a request, the ID
+  is invalid from that moment: the core emits `approval_resolved` and
+  rejects any later reply instead of forwarding it.
 - **Closing.** On `close`, cancel, SDK exit, deadline or provider exit the
-  core denies every open request, interrupts, closes provider stdin, waits a
-  bounded grace period and falls back to process containment. Provider
-  reading never waits on the SDK's event queue, so an app that stops reading
-  cannot hang a close. Droppable events are coalesced or counted; approvals,
-  `command_result` and `turn_finished` are never dropped.
+  core denies every open and newly arriving request while the provider
+  channel is writable, interrupts, closes provider stdin, waits a bounded
+  grace period and falls back to process containment. A provider that has
+  already exited needs no denial. Provider reading never waits on the SDK's
+  event queue, so an app that stops reading cannot hang a close. Droppable
+  events are coalesced or counted. On ordinary completion every queued
+  non-droppable frame (approvals, `command_result`, the final snapshot and
+  `turn_finished`) is written before `finished`. On an explicit `close` the
+  core may discard queued events it cannot deliver within the grace period;
+  it reports the count in an `events_discarded` notice before `finished`.
 - **Persistence and handoff.** Interactive sessions are always written to the
   native CLI history. A library-side claim allows one library writer per
   native session (`session_busy` on contention), and each provider's own
   locking or live-session listing is used where it exists. The library never
   lists sessions and never reads transcript or history files. The app may
-  supply a native ID it obtained, and the library resumes it. Titles are set
+  supply a native ID it obtained, and the library resumes it. Authorization
+  stays with the app: it decides that this user, provider, account and
+  workspace may resume that ID, as for one-shot resume. Codex also checks the
+  stored thread workspace against the requested one. Claude has no
+  workspace metadata to check, and the live-session check the core runs for
+  it is advisory only. Titles are set
   only through official CLI paths; a provider without one reports the
   operation as unsupported.
 - **User configuration and environment.** The `user_cli` profile is not a
   sandbox. It forwards a fixed allowlist of environment variables plus the
-  names the app lists, and it forces telemetry off. The app acknowledges
-  workspace trust. For Codex the library never overrides trust, and refuses
-  an untrusted or undecided workspace unless the app opts in and accepts
-  that Codex then records trust in the user's configuration.
+  names the app lists, and it forces telemetry off. Both providers require `workspace_trusted: true`, the
+  app's acknowledgement. For Codex the library never overrides trust. An
+  explicitly untrusted workspace is refused with `unsupported_setting` and
+  no app option changes that. An undecided workspace is refused unless the
+  app also sets `trust_workspace`. Codex then records trust in the user's
+  `config.toml`, as the native CLI does, and the app should ask its user
+  first.
 - **First-release limits.** No transcript restore on resume, plain-text user
   input only, no message into a running turn, no automatic reviewers.
 
@@ -381,12 +416,12 @@ Each phase is one or more PRs into `dev` with independent review.
    The installed candidate proves through the public SDK that it delegates
    to the bundled core: `hello` is observed and the fake CLI records the
    core as its parent.
-5. **Assistant features.** Explicit resume, live Codex text deltas, final
-   JSON Schema output and opt-in live task reports, built once in the core
-   and exposed in Python first.
-6. **Interactive sessions (planned).** The `session` operation and the
-   `user_cli` profile in the core, public in Python first. Planned for 0.5.0
-   together with resume. C# and Node.js inherit them.
+5. **Explicit resume (0.5.0).** Resume of a persistent native session by ID,
+   built once in the core and exposed in Python first.
+6. **Interactive sessions (planned, 0.5.0).** The `session` operation and the
+   `user_cli` profile in the core, public in Python first, released with
+   resume. Provider support is on only when its checks pass. C# and Node.js
+   inherit them.
 7. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
    session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
    `ListProvidersAsync`, an interactive session type and the same inherited
@@ -396,6 +431,10 @@ Each phase is one or more PRs into `dev` with independent review.
    iterator and `AbortSignal`, `client.listProviders` and an interactive
    session. It inherits the same features from the core. Added to the
    release pipeline and smoke tests.
+9. **Further assistant features (after 0.5.0).** Final JSON Schema output,
+   opt-in live task reports and live Codex text deltas for restricted runs,
+   built once in the core and exposed in Python first. They are paused until
+   0.5.0 ships.
 
 ## Owner decisions
 
