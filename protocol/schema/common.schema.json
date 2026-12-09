@@ -381,6 +381,10 @@
           }
         }
       }
+    },
+    "sdk_notice_reason": {
+      "description": "Reserved for the SDK: its public queue overflowed during the turn the notice names. The core never sends it.",
+      "const": "stream_truncated"
     }
   }
 }

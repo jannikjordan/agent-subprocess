@@ -13,10 +13,7 @@
     },
     "provider": {"$ref": "common.schema.json#/$defs/provider"},
     "cwd": {"description": "The workspace. The core checks that it exists.", "type": "string"},
-    "permissions": {
-      "description": "The access profile. user_cli is the only profile an interactive session accepts.",
-      "const": "user_cli"
-    },
+    "permissions": {"description": "The access profile. user_cli is the only profile an interactive session accepts.", "const": "user_cli"},
     "workspace_trusted": {
       "description": "The app's acknowledgement that the user trusts this workspace. Anything but true is invalid_request.",
       "type": "boolean"

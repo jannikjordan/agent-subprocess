@@ -41,66 +41,24 @@
     "data": {"type": "object"}
   },
   "allOf": [
-    {
-      "if": {"properties": {"kind": {"const": "session"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/session"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "turn_started"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/turn_started"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "answer_delta"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/answer_delta"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "answer_snapshot"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/answer_snapshot"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "tool_call"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/tool_call"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "approval_request"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/approval_request"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "approval_resolved"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/approval_resolved"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "plan"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/plan"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "usage"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/usage"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "title"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/title"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "notice"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/notice"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "command_result"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/command_result"}}}
-    },
-    {
-      "if": {"properties": {"kind": {"const": "turn_finished"}}},
-      "then": {"properties": {"data": {"$ref": "#/$defs/turn_finished"}}}
-    },
+    {"if": {"properties": {"kind": {"const": "session"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/session"}}}},
+    {"if": {"properties": {"kind": {"const": "turn_started"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/turn_started"}}}},
+    {"if": {"properties": {"kind": {"const": "answer_delta"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/answer_delta"}}}},
+    {"if": {"properties": {"kind": {"const": "answer_snapshot"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/answer_snapshot"}}}},
+    {"if": {"properties": {"kind": {"const": "tool_call"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/tool_call"}}}},
+    {"if": {"properties": {"kind": {"const": "approval_request"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_request"}}}},
+    {"if": {"properties": {"kind": {"const": "approval_resolved"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_resolved"}}}},
+    {"if": {"properties": {"kind": {"const": "plan"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/plan"}}}},
+    {"if": {"properties": {"kind": {"const": "usage"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/usage"}}}},
+    {"if": {"properties": {"kind": {"const": "title"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/title"}}}},
+    {"if": {"properties": {"kind": {"const": "notice"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/notice"}}}},
+    {"if": {"properties": {"kind": {"const": "command_result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/command_result"}}}},
+    {"if": {"properties": {"kind": {"const": "turn_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/turn_finished"}}}},
     {
       "if": {"properties": {"kind": {"enum": ["turn_started", "turn_finished"]}}},
       "then": {"properties": {"turn_id": {"$ref": "common.schema.json#/$defs/wire_id"}}}
     },
-    {
-      "if": {"properties": {"kind": {"enum": ["session", "command_result"]}}},
-      "then": {"properties": {"turn_id": {"type": "null"}}}
-    }
+    {"if": {"properties": {"kind": {"enum": ["session", "command_result"]}}}, "then": {"properties": {"turn_id": {"type": "null"}}}}
   ],
   "$defs": {
     "session": {
@@ -143,21 +101,7 @@
         "call_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "tool": {"type": "string"},
         "category": {
-          "enum": [
-            "read",
-            "edit",
-            "write",
-            "delete",
-            "move",
-            "command",
-            "search",
-            "web",
-            "mcp",
-            "task",
-            "think",
-            "switch_mode",
-            "other"
-          ]
+          "enum": ["read", "edit", "write", "delete", "move", "command", "search", "web", "mcp", "task", "think", "switch_mode", "other"]
         },
         "status": {
           "description": "updated frames are droppable; a completed or failed frame carries the full capped output, so dropped updates are recovered.",
@@ -192,19 +136,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {
-            "enum": [
-              "allow",
-              "allow_for_session",
-              "deny",
-              "cancel",
-              "answer",
-              "accept",
-              "accept_for_session",
-              "decline",
-              "grant"
-            ]
-          }
+          "items": {"enum": ["allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"]}
         },
         "preview_complete": {
           "description": "False when the exact action exceeded its cap or was not observed; then only refusing decisions are offered.",
@@ -226,10 +158,7 @@
           "description": "answered: the app's reply was forwarded. provider_withdrawn: the provider withdrew the request. timed_out: approval_timeout_seconds denied it. turn_ended: the turn ended (interrupt or plan exit) and the core denied it. draining: the session is closing and the core denied it. attestation_failed: the attestation failed and the core denied it.",
           "enum": ["answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed"]
         },
-        "decision": {
-          "description": "The decision sent to the provider, or null when none was sent.",
-          "type": ["string", "null"]
-        }
+        "decision": {"description": "The decision sent to the provider, or null when none was sent.", "type": ["string", "null"]}
       }
     },
     "plan": {
@@ -246,11 +175,7 @@
         }
       }
     },
-    "usage": {
-      "type": "object",
-      "required": ["usage"],
-      "properties": {"usage": {"$ref": "common.schema.json#/$defs/usage"}}
-    },
+    "usage": {"type": "object", "required": ["usage"], "properties": {"usage": {"$ref": "common.schema.json#/$defs/usage"}}},
     "title": {
       "type": "object",
       "required": ["title", "title_source"],
@@ -277,10 +202,7 @@
       "properties": {
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "outcome": {"enum": ["accepted", "rejected"]},
-        "error": {
-          "description": "Null exactly when accepted.",
-          "$ref": "common.schema.json#/$defs/optional_error"
-        }
+        "error": {"description": "Null exactly when accepted.", "$ref": "common.schema.json#/$defs/optional_error"}
       },
       "if": {"properties": {"outcome": {"const": "accepted"}}},
       "then": {"properties": {"error": {"type": "null"}}},
@@ -291,14 +213,8 @@
       "required": ["outcome", "error"],
       "properties": {
         "outcome": {"enum": ["completed", "interrupted", "failed", "plan_accepted"]},
-        "error": {
-          "description": "Set exactly when the outcome is failed.",
-          "$ref": "common.schema.json#/$defs/optional_error"
-        },
-        "next_mode": {
-          "description": "With plan_accepted: the mode the provider reopens in.",
-          "$ref": "common.schema.json#/$defs/approval_mode"
-        }
+        "error": {"description": "Set exactly when the outcome is failed.", "$ref": "common.schema.json#/$defs/optional_error"},
+        "next_mode": {"description": "With plan_accepted: the mode the provider reopens in.", "$ref": "common.schema.json#/$defs/approval_mode"}
       },
       "allOf": [
         {
@@ -321,11 +237,7 @@
         "tool": {"type": "string"},
         "input": {},
         "paths": {"type": "array", "items": {"type": "string"}},
-        "rule": {
-          "type": "object",
-          "required": ["text", "scope"],
-          "properties": {"text": {"type": "string"}, "scope": {"const": "session"}}
-        },
+        "rule": {"type": "object", "required": ["text", "scope"], "properties": {"text": {"type": "string"}, "scope": {"const": "session"}}},
         "questions": {
           "type": "array",
           "items": {
@@ -338,11 +250,7 @@
               "multi_select": {"type": "boolean"},
               "options": {
                 "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": ["label"],
-                  "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
-                }
+                "items": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}, "description": {"type": "string"}}}
               }
             }
           }
@@ -356,11 +264,7 @@
         "network": {
           "oneOf": [
             {"type": "null"},
-            {
-              "type": "object",
-              "required": ["host", "protocol"],
-              "properties": {"host": {"type": "string"}, "protocol": {"type": "string"}}
-            }
+            {"type": "object", "required": ["host", "protocol"], "properties": {"host": {"type": "string"}, "protocol": {"type": "string"}}}
           ]
         },
         "changes": {
