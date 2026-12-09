@@ -3,14 +3,19 @@
 
 use crate::evidence;
 use crate::failure::Failure;
-use crate::platform::{self, Environment, Platform};
+use crate::platform::{self, Platform};
+pub use crate::user_cli::child_environment;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::OnceLock;
+
+#[allow(
+    dead_code,
+    reason = "The session adapter will wire this client into an operation."
+)]
+pub(crate) mod codex_app_server;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -146,29 +151,17 @@ pub fn is_session_id(value: &str) -> bool {
         })
 }
 
-const NONESSENTIAL_ENV: [(&str, &str); 3] = [
-    ("DO_NOT_TRACK", "1"),
-    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-    ("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1"),
-];
-const ENV_KEYS: [&str; 8] = [
-    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
-];
-const WINDOWS_ENV_KEYS: [&str; 10] = [
-    "APPDATA",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "SYSTEMROOT",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "WINDIR",
-];
 const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-/// Settings every Codex launch pins, above user and profile configuration.
+const CODEX_TELEMETRY_CONFIG: [&str; 5] = [
+    "analytics.enabled=false",
+    "feedback.enabled=false",
+    "otel.exporter='none'",
+    "otel.trace_exporter='none'",
+    "otel.metrics_exporter='none'",
+];
+
+/// Settings restricted Codex launches pin above user and profile configuration.
 ///
 /// The endpoint keys are the credential-routing keys Codex itself refuses
 /// from project config (`PROJECT_LOCAL_CONFIG_DENYLIST` in
@@ -180,18 +173,15 @@ const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// read as unset, so the built-in `openai` provider keeps its default
 /// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
 /// Managed requirements still take precedence.
-const CODEX_CONFIG: [&str; 28] = [
+const CODEX_RESTRICTED_STARTUP_CONFIG: [&str; 6] = [
     "approval_policy='never'",
     "model_provider='openai'",
     "chatgpt_base_url='https://chatgpt.com/backend-api/'",
     "openai_base_url=''",
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
-    "analytics.enabled=false",
-    "feedback.enabled=false",
-    "otel.exporter='none'",
-    "otel.trace_exporter='none'",
-    "otel.metrics_exporter='none'",
+];
+const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
     "web_search='disabled'",
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
@@ -224,53 +214,6 @@ pub fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
 }
 
-/// The allowlisted environment given to every provider process.
-///
-/// Built once from the core's own environment. Discovery reads the full
-/// trusted environment separately.
-pub fn child_environment() -> Vec<(OsString, OsString)> {
-    static ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
-    ENVIRONMENT
-        .get_or_init(|| build_child_environment(&platform::environment()))
-        .clone()
-}
-
-fn build_child_environment(source: &Environment) -> Vec<(OsString, OsString)> {
-    let windows = cfg!(windows);
-    let allowed = |key: &OsStr| {
-        let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
-        (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)))
-            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
-            && key != "PATH"
-    };
-    let mut env: Vec<(OsString, OsString)> = source
-        .iter()
-        .filter(|(key, _)| allowed(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    env.extend(
-        NONESSENTIAL_ENV
-            .iter()
-            .map(|(key, value)| ((*key).into(), (*value).into())),
-    );
-    let entries = source
-        .get(OsStr::new("PATH"))
-        .into_iter()
-        .flat_map(|path| platform::split_list(path).filter(|entry| Path::new(entry).is_absolute()));
-    let mut path = OsString::new();
-    for entry in entries {
-        if !path.is_empty() {
-            path.push(platform::LIST_SEPARATOR);
-        }
-        path.push(entry);
-    }
-    if path.is_empty() && !windows {
-        path.push("/bin:/usr/bin");
-    }
-    env.push(("PATH".into(), path));
-    env
-}
-
 fn workspace_has_codex_config(cwd: &Path) -> bool {
     // The user's default CLI configuration is suppressed by --ignore-user-config.
     let home = platform::home_directory().map(|home| platform::resolve_lenient(&home));
@@ -299,8 +242,10 @@ pub fn config_path(path: &Path) -> Result<&str, Failure> {
 pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
     let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
-    CODEX_CONFIG
+    CODEX_RESTRICTED_STARTUP_CONFIG
         .iter()
+        .chain(&CODEX_TELEMETRY_CONFIG)
+        .chain(&CODEX_RESTRICTED_CAPABILITY_CONFIG)
         .map(|setting| (*setting).to_owned())
         .chain(Some(project))
         .chain(extra.iter().cloned())
@@ -332,8 +277,12 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
             format!("log_dir={directory}"),
         ],
     );
+    codex_app_server_stdio(config)
+}
+
+fn codex_app_server_stdio(config_args: impl IntoIterator<Item = String>) -> Launch {
     let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
-    args.extend(config);
+    args.extend(config_args);
     Launch::new(&["app-server"], args)
 }
 
@@ -1360,47 +1309,6 @@ mod tests {
             });
             assert_ne!(sandbox, workspace_keys, "{permissions:?}: {args:?}");
         }
-    }
-
-    #[test]
-    fn child_environment_is_allowlisted() {
-        let source = [
-            ("HOME", "/home/user"),
-            ("SECRET", "x"),
-            ("PATH", "relative:/usr/bin::/bin"),
-            ("DO_NOT_TRACK", "0"),
-        ]
-        .map(|(key, value)| (key.into(), value.into()))
-        .into();
-        let env = build_child_environment(&source);
-        let get = |name: &str| {
-            env.iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, v)| v.to_str().unwrap())
-        };
-        assert_eq!(get("SECRET"), None);
-        assert_eq!(get("DO_NOT_TRACK"), Some("1"));
-        assert_eq!(get("HOME"), Some("/home/user"));
-        if cfg!(unix) {
-            assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
-        }
-        assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn child_environment_keeps_values_that_are_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
-        let mut path = odd.to_os_string();
-        path.push(":relative:/usr/bin");
-        let source: Environment = [("PATH".into(), path), ("LANG".into(), odd.into())].into();
-        let env = build_child_environment(&source);
-        let get = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, v)| v);
-        let mut expected = odd.to_os_string();
-        expected.push(":/usr/bin");
-        assert_eq!(get("PATH"), Some(&expected));
-        assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
     }
 
     fn nested(depth: usize) -> String {

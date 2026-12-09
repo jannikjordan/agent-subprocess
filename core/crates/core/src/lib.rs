@@ -19,6 +19,7 @@ mod process;
 mod protocol;
 pub mod providers;
 mod time;
+mod user_cli;
 
 use process::{StopReason, stop_channel};
 use protocol::{Inbound, RunIdentity, Writer};
