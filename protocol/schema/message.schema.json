@@ -17,10 +17,19 @@
       "$ref": "cancel.schema.json"
     },
     {
+      "$ref": "open-session.schema.json"
+    },
+    {
+      "$ref": "session-command.schema.json"
+    },
+    {
       "$ref": "event.schema.json"
     },
     {
       "$ref": "finished.schema.json"
+    },
+    {
+      "$ref": "session-event.schema.json"
     }
   ]
 }

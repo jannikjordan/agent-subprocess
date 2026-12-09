@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/finished.schema.json",
   "title": "finished",
-  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed.",
+  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, the inventory, or (opt-in feature interactive) a session result.",
   "oneOf": [
     {
       "title": "Run finished",
@@ -24,8 +24,17 @@
         }
       },
       "not": {
-        "required": [
-          "providers"
+        "anyOf": [
+          {
+            "required": [
+              "providers"
+            ]
+          },
+          {
+            "required": [
+              "session"
+            ]
+          }
         ]
       }
     },
@@ -65,8 +74,47 @@
         }
       },
       "not": {
-        "required": [
-          "result"
+        "anyOf": [
+          {
+            "required": [
+              "result"
+            ]
+          },
+          {
+            "required": [
+              "session"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "title": "Session finished",
+      "type": "object",
+      "required": [
+        "type",
+        "session"
+      ],
+      "properties": {
+        "type": {
+          "const": "finished"
+        },
+        "session": {
+          "$ref": "common.schema.json#/$defs/session_result"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "result"
+            ]
+          },
+          {
+            "required": [
+              "providers"
+            ]
+          }
         ]
       }
     }

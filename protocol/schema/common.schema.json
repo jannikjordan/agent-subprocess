@@ -18,8 +18,7 @@
     },
     "run_id": {
       "description": "Assigned by the SDK and echoed by the core in every event and in the result.",
-      "type": "string",
-      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+      "$ref": "#/$defs/wire_id"
     },
     "deadline_seconds": {
       "description": "Remaining budget for the operation, measured by the SDK from the public call.",
@@ -55,7 +54,11 @@
         "timeout",
         "cancelled",
         "core_error",
-        "session_not_found"
+        "session_not_found",
+        "session_busy",
+        "turn_active",
+        "session_closing",
+        "unsupported_operation"
       ]
     },
     "error": {
@@ -72,6 +75,10 @@
         "message": {
           "type": "string",
           "minLength": 1
+        },
+        "reason": {
+          "description": "Opt-in feature interactive: a typed detail of the code, sent only in an interactive session (docs/protocol.md, Interactive sessions). A run never carries it.",
+          "$ref": "#/$defs/error_reason"
         }
       }
     },
@@ -281,6 +288,99 @@
     "sdk_activity": {
       "description": "Reserved for the SDK. The core reports its own writer overflow with finished.truncated instead.",
       "const": "stream_truncated"
+    },
+    "wire_id": {
+      "description": "An identifier on the wire: run, session, command, turn and approval request IDs.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "error_reason": {
+      "description": "Typed details of an error code in an interactive session. workspace_untrusted refines unsupported_setting; the request_* and decision_* values refine a rejected approval_reply.",
+      "enum": [
+        "workspace_untrusted",
+        "request_not_pending",
+        "wrong_kind",
+        "decision_not_offered",
+        "field_not_allowed"
+      ]
+    },
+    "sdk_error_code": {
+      "description": "Reserved for the SDK, never sent by the core: an SDK whose control reserve filled before an awaited command_result arrived fails the await with it (docs/protocol.md, Interactive sessions).",
+      "const": "consumer_stalled"
+    },
+    "approval_mode": {
+      "description": "Interactive approval modes. The SDK forwards any identifier unchanged; the core refuses one it does not offer with unsupported_setting, so this closed set binds only what the core sends.",
+      "enum": [
+        "ask",
+        "accept_edits",
+        "plan"
+      ]
+    },
+    "session_status": {
+      "enum": [
+        "closed",
+        "failed",
+        "timed_out",
+        "cancelled"
+      ]
+    },
+    "title_source": {
+      "description": "set: the library set it; provider: the provider reported it; unknown: no official read exists.",
+      "enum": [
+        "set",
+        "provider",
+        "unknown"
+      ]
+    },
+    "session_result": {
+      "type": "object",
+      "required": [
+        "session_ref",
+        "provider",
+        "status",
+        "error",
+        "native_session_id"
+      ],
+      "properties": {
+        "session_ref": {
+          "$ref": "#/$defs/wire_id"
+        },
+        "provider": {
+          "$ref": "#/$defs/provider"
+        },
+        "status": {
+          "$ref": "#/$defs/session_status"
+        },
+        "error": {
+          "description": "Null exactly when the status is closed.",
+          "$ref": "#/$defs/optional_error"
+        },
+        "native_session_id": {
+          "description": "The provider session the CLI stored, once known, so the app can resume it.",
+          "$ref": "#/$defs/optional_string"
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "closed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "error": {
+            "$ref": "#/$defs/error"
+          }
+        }
+      }
     }
   }
 }
