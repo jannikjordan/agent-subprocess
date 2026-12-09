@@ -35,7 +35,7 @@
       ]
     },
     "turn_id": {
-      "description": "Core-assigned. Set on turn_started, turn_finished and every event of that turn; null on session and command_result and on events outside a turn.",
+      "description": "Core-assigned. Required on turn_started, turn_finished and the kinds that only occur inside a turn (answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved); null on session and command_result; plan, usage, title and notice carry the turn they belong to or null.",
       "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
     },
     "data": {"type": "object"}
@@ -55,7 +55,13 @@
     {"if": {"properties": {"kind": {"const": "command_result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/command_result"}}}},
     {"if": {"properties": {"kind": {"const": "turn_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/turn_finished"}}}},
     {
-      "if": {"properties": {"kind": {"enum": ["turn_started", "turn_finished"]}}},
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved"]
+          }
+        }
+      },
       "then": {"properties": {"turn_id": {"$ref": "common.schema.json#/$defs/wire_id"}}}
     },
     {"if": {"properties": {"kind": {"enum": ["session", "command_result"]}}}, "then": {"properties": {"turn_id": {"type": "null"}}}}
@@ -82,7 +88,16 @@
       "required": ["command_id"],
       "properties": {"command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}
     },
-    "answer_delta": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}},
+    "answer_delta": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "description": "Never truncated: the core splits text longer than the 256 KiB cap into consecutive deltas, and the answer_snapshot that follows carries the marker.",
+          "type": "string"
+        }
+      }
+    },
     "answer_snapshot": {
       "type": "object",
       "required": ["text"],
@@ -133,12 +148,73 @@
           "items": {"$ref": "#/$defs/decision"}
         },
         "preview_complete": {
-          "description": "False when the exact action exceeded its cap or was not observed; then only refusing decisions are offered.",
+          "description": "False when the exact action exceeded its cap or was not observed; then only refusing decisions (deny, decline, cancel) are offered and the action may be partial. True requires the action members of its kind.",
           "type": "boolean"
         },
         "action": {"$ref": "#/$defs/approval_action"},
         "truncated": {"$ref": "#/$defs/truncated"}
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "tool"}}},
+          "then": {"properties": {"decisions": {"items": {"enum": ["allow", "allow_for_session", "deny", "cancel"]}}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "tool"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["tool", "input", "paths"]}}}
+        },
+        {
+          "if": {"properties": {"decisions": {"contains": {"const": "allow_for_session"}}}},
+          "then": {"properties": {"action": {"required": ["rule"]}}}
+        },
+        {"if": {"properties": {"kind": {"const": "question"}}}, "then": {"properties": {"decisions": {"items": {"enum": ["answer", "deny"]}}}}},
+        {
+          "if": {"properties": {"kind": {"const": "question"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["questions"]}}}
+        },
+        {"if": {"properties": {"kind": {"const": "plan_exit"}}}, "then": {"properties": {"decisions": {"items": {"enum": ["accept", "deny"]}}}}},
+        {
+          "if": {"properties": {"kind": {"const": "plan_exit"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["plan", "next_modes"]}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "command"}}},
+          "then": {"properties": {"decisions": {"items": {"enum": ["accept", "accept_for_session", "decline", "cancel"]}}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "command"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["command", "cwd"]}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "file_change"}}},
+          "then": {"properties": {"decisions": {"items": {"enum": ["accept", "accept_for_session", "decline", "cancel"]}}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "file_change"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["changes", "grant_root"]}}}
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {"const": "file_change"},
+              "action": {"properties": {"grant_root": {"type": "string"}}, "required": ["grant_root"]}
+            }
+          },
+          "then": {"properties": {"decisions": {"not": {"contains": {"const": "accept_for_session"}}}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "permissions"}}},
+          "then": {"properties": {"decisions": {"items": {"enum": ["grant", "deny"]}}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "permissions"}, "preview_complete": {"const": true}}},
+          "then": {"properties": {"action": {"required": ["permissions"]}}}
+        },
+        {
+          "if": {"properties": {"preview_complete": {"const": false}}},
+          "then": {"properties": {"decisions": {"items": {"enum": ["deny", "decline", "cancel"]}}}}
+        }
+      ]
     },
     "approval_resolved": {
       "type": "object",
@@ -166,7 +242,8 @@
             "required": ["text", "status"],
             "properties": {"text": {"type": "string"}, "status": {"enum": ["pending", "in_progress", "completed"]}}
           }
-        }
+        },
+        "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
     "usage": {"type": "object", "required": ["usage"], "properties": {"usage": {"$ref": "common.schema.json#/$defs/usage"}}},
@@ -200,24 +277,27 @@
       "properties": {
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "outcome": {"enum": ["accepted", "rejected"]},
-        "error": {"description": "Null exactly when accepted.", "$ref": "common.schema.json#/$defs/optional_error"}
+        "error": {"description": "Null exactly when accepted.", "$ref": "common.schema.json#/$defs/optional_session_error"}
       },
       "if": {"properties": {"outcome": {"const": "accepted"}}},
       "then": {"properties": {"error": {"type": "null"}}},
-      "else": {"properties": {"error": {"$ref": "common.schema.json#/$defs/error"}}}
+      "else": {"properties": {"error": {"$ref": "common.schema.json#/$defs/session_error"}}}
     },
     "turn_finished": {
       "type": "object",
       "required": ["outcome", "error"],
       "properties": {
         "outcome": {"enum": ["completed", "interrupted", "failed", "plan_accepted"]},
-        "error": {"description": "Set exactly when the outcome is failed.", "$ref": "common.schema.json#/$defs/optional_error"},
-        "next_mode": {"description": "With plan_accepted: the mode the provider reopens in.", "$ref": "common.schema.json#/$defs/approval_mode"}
+        "error": {"description": "Set exactly when the outcome is failed.", "$ref": "common.schema.json#/$defs/optional_session_error"},
+        "next_mode": {
+          "description": "With plan_accepted: the mode the provider reopens in, never plan.",
+          "$ref": "common.schema.json#/$defs/plan_exit_mode"
+        }
       },
       "allOf": [
         {
           "if": {"properties": {"outcome": {"const": "failed"}}},
-          "then": {"properties": {"error": {"$ref": "common.schema.json#/$defs/error"}}},
+          "then": {"properties": {"error": {"$ref": "common.schema.json#/$defs/session_error"}}},
           "else": {"properties": {"error": {"type": "null"}}}
         },
         {
@@ -228,7 +308,7 @@
       ]
     },
     "approval_action": {
-      "description": "The exact action the app shows, as structured provider data. Tool output and model text never appear here or among the decisions. Members by kind: tool (tool, input, paths, rule for allow_for_session), question (questions), plan_exit (plan, next_modes), command (command, cwd, reason, command_actions, network), file_change (changes, grant_root), permissions (permissions).",
+      "description": "The exact action the app shows, as structured provider data. Tool output and model text never appear here or among the decisions. Members by kind, required when preview_complete is true: tool (tool, input, paths; rule when allow_for_session is offered), question (questions), plan_exit (plan, next_modes), command (command, cwd; reason, command_actions, network optional), file_change (changes, grant_root; with a grant_root accept_for_session is not offered), permissions (permissions). Decisions by kind: tool allow, allow_for_session, deny, cancel; question answer, deny; plan_exit accept, deny; command and file_change accept, accept_for_session, decline, cancel; permissions grant, deny.",
       "type": "object",
       "properties": {
         "tool": {"type": "string"},
@@ -250,10 +330,11 @@
                 "items": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}, "description": {"type": "string"}}}
               }
             }
-          }
+          },
+          "minItems": 1
         },
         "plan": {"type": "string"},
-        "next_modes": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/approval_mode"}},
+        "next_modes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "common.schema.json#/$defs/plan_exit_mode"}},
         "command": {"type": "string"},
         "cwd": {"type": "string"},
         "reason": {"$ref": "common.schema.json#/$defs/optional_string"},
@@ -275,14 +356,15 @@
               "diff": {"type": "string"},
               "move_path": {"type": "string"}
             }
-          }
+          },
+          "minItems": 1
         },
         "grant_root": {"$ref": "common.schema.json#/$defs/optional_string"},
         "permissions": {"type": "object"}
       }
     },
     "truncated": {
-      "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Absent means false.",
+      "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Defined on answer_snapshot, tool_call, approval_request and plan, the kinds that carry capped provider content; answer_delta is split instead, and identifiers, paths, titles and messages are bounded by the frame cap alone. Absent means false.",
       "type": "boolean"
     },
     "decision": {"enum": ["allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"]}

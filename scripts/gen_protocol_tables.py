@@ -6,6 +6,7 @@ need no schema files and an SDK holds no provider logic of its own.
 """
 
 import argparse
+import functools
 import json
 import sys
 import textwrap
@@ -17,10 +18,13 @@ TARGETS = {"python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.p
 
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
+    ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
+    ("SESSION_ERROR_CODES", "common", "/$defs/session_error_code/anyOf/1"),
     ("SDK_ERROR_CODES", "common", "/$defs/sdk_error_code"),
     ("ERROR_REASONS", "common", "/$defs/error_reason"),
     ("APPROVAL_MODES", "common", "/$defs/approval_mode"),
+    ("PLAN_EXIT_MODES", "common", "/$defs/plan_exit_mode"),
     ("SESSION_STATUSES", "common", "/$defs/session_status"),
     ("TITLE_SOURCES", "common", "/$defs/title_source"),
     ("SESSION_EVENT_KINDS", "session-event", "/properties/kind"),
@@ -30,6 +34,7 @@ ENUMS = (
     ("APPROVAL_KINDS", "session-event", "/$defs/approval_request/properties/kind"),
     ("DECISIONS", "session-event", "/$defs/decision"),
     ("RESOLUTION_REASONS", "session-event", "/$defs/approval_resolved/properties/reason"),
+    ("FILE_CHANGE_KINDS", "session-event", "/$defs/approval_action/properties/changes/items/properties/kind"),
     ("PLAN_STATUSES", "session-event", "/$defs/plan/properties/entries/items/properties/status"),
     ("NOTICE_REASONS", "session-event", "/$defs/notice/properties/reason"),
     ("SDK_NOTICE_REASONS", "common", "/$defs/sdk_notice_reason"),
@@ -38,8 +43,9 @@ ENUMS = (
 )
 
 
+@functools.cache
 def load(name: str) -> dict:
-    """Parse one schema file by its stem."""
+    """Parse one schema file by its stem (cached; callers never modify it)."""
     return json.loads((SCHEMAS / f"{name}.schema.json").read_text(encoding="utf-8"))
 
 
@@ -47,7 +53,7 @@ def pointer(document: dict, path: str):
     """Resolve a JSON pointer without escapes."""
     node = document
     for part in path.strip("/").split("/"):
-        node = node[part]
+        node = node[int(part)] if isinstance(node, list) else node[part]
     return node
 
 
@@ -60,13 +66,41 @@ def values(node: dict) -> list[str]:
     raise ValueError(f"neither enum nor const: {node}")
 
 
+# Subschemas that constrain other values instead of defining one.
+CONDITIONS = {"if", "then", "else", "not"}
+
+
+def closed_enums(schema: str, path: str = "", seen: set | None = None) -> set[tuple[str, str]]:
+    """(schema, pointer) of every enum or const set reachable from a schema node, following $ref.
+
+    The session codec checks each of them, so each needs a generated table.
+    """
+    seen = set() if seen is None else seen
+    if (schema, path) in seen:
+        return set()
+    seen.add((schema, path))
+    node = pointer(load(schema), path) if path else load(schema)
+    found = set()
+    if "enum" in node and path:
+        found.add((schema, path))
+    for key, child in node.items():
+        if key == "$ref":
+            target, _, fragment = child.partition("#")
+            found |= closed_enums(target.removesuffix(".schema.json") or schema, fragment, seen)
+        elif key in CONDITIONS or key == "x-droppable":
+            continue
+        elif isinstance(child, dict):
+            found |= closed_enums(schema, f"{path}/{key}", seen)
+        elif isinstance(child, list):
+            for index, item in enumerate(child):
+                if isinstance(item, dict):
+                    found |= closed_enums(schema, f"{path}/{key}/{index}", seen)
+    return found
+
+
 def tables() -> dict:
     """Every table, from the schema files."""
-    cache = {}
-    result = {}
-    for name, schema, path in ENUMS:
-        document = cache.setdefault(schema, load(schema))
-        result[name] = values(pointer(document, path))
+    result = {name: values(pointer(load(schema), path)) for name, schema, path in ENUMS}
     result["DROPPABLE"] = [
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]

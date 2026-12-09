@@ -3,15 +3,18 @@
 Regenerate with `python scripts/gen_protocol_tables.py write`.
 """
 
+PROVIDERS = frozenset({"claude", "codex"})
 ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
-    "quota_exceeded", "session_busy", "session_closing", "session_not_found",
-    "subscription_required", "timeout", "turn_active", "unsupported_operation",
+    "quota_exceeded", "session_not_found", "subscription_required", "timeout",
     "unsupported_setting"})
+SESSION_ERROR_CODES = frozenset({"session_busy", "session_closing", "turn_active",
+    "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
 ERROR_REASONS = frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending",
     "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "plan"})
+PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
 TITLE_SOURCES = frozenset({"provider", "set", "unknown"})
 SESSION_EVENT_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
@@ -27,6 +30,7 @@ DECISIONS = frozenset({"accept", "accept_for_session", "allow", "allow_for_sessi
     "cancel", "decline", "deny", "grant"})
 RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "provider_withdrawn",
     "timed_out", "turn_ended"})
+FILE_CHANGE_KINDS = frozenset({"add", "delete", "move", "update"})
 PLAN_STATUSES = frozenset({"completed", "in_progress", "pending"})
 NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "unsupported_request",
     "updates_dropped"})
