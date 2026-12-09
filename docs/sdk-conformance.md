@@ -127,7 +127,9 @@ from the row's trigger:
   case lists is released and no recorded provider process is alive. The
   core confirms cleanup before it writes `finished`, so a result that
   settles while the core still owes cleanup fails, even when the tree
-  ends later.
+  ends later. The one exception is settlement at watchdog expiry on
+  POSIX, where the core stays the owner of cleanup: that row checks (b)
+  at (c) instead.
 - (c) core exit: the core process exits, observed apart from stdout EOF,
   within `close_bound_seconds` plus `slack_seconds` of the trigger.
 - (d) transport: stdin closed by the SDK where the row says so, and
@@ -142,7 +144,8 @@ Timings use `slack_seconds` and `epsilon_seconds` from S7.
 | Host death with an open approval | The runner kills the SDK host while the adapter holds an approval request. | (a) is the kill. Stdin EOF reaches the core, which denies the request (`approval_resolved` with `draining` where the provider can still be written to, in the adapter's records); (b) holds at (c): the tree has ended and the locks are released when the core exits within the bound. |
 | `close` during a turn | `close()` while the adapter runs a turn. | One accepted `command_result`, the turn ends `interrupted`, `finished` with `closed` is last; (b) at settlement. |
 | Cancellation before the session is ready | Cancel while the adapter delays its report. | The session settles `cancelled` before any `send`; (b) at settlement. |
-| Stalled consumer with only non-droppable frames queued | The consumer stops reading events. | The SDK stops reading the core; an awaited command still gets its result from the reserve, or fails with `consumer_stalled` once the reserve is full; `close()` returns and `finished` arrives; (b) at settlement. |
+| Stalled consumer, normal close | With only non-droppable frames queued and the consumer no longer reading events, the runner calls `close()`; the clock starts at that call, not when consumption stopped. | An awaited command still gets its result from the reserve; `close` gets its accepted result, `finished` with `closed` arrives before the watchdog expires and settles the session; (b) at settlement, so a session that settles before the core confirmed cleanup fails; (c) within `close_bound_seconds` plus `slack_seconds` of the call. |
+| Stalled consumer, watchdog expiry | The reserve fills while a command awaits its result: the SDK fails the await with `consumer_stalled` and closes the core's stdin, which arms the watchdog; the clock starts at that close. The adapter holds cleanup past the watchdog. | No `finished` is read; the session settles `failed` with `core_error` at expiry, no earlier than the watchdog less `epsilon_seconds` and no later than the watchdog plus `slack_seconds`, and (d) shows stdout abandoned then. On POSIX the core is not killed and (b) is checked at (c): once the adapter lets cleanup finish, the core exits on its own, every lock is released and no provider is alive. On Windows the SDK kills the core at expiry and (b) holds at settlement. |
 | Provider exit while draining | The adapter exits after `close`. | No deny is sent to a provider that is gone (adapter records); `finished` is last and the result names the failure; (b) at settlement. |
 
 ### S12 additions
