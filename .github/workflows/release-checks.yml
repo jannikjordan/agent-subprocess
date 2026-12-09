@@ -37,6 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The change classification diffs from the merge base.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -46,9 +48,10 @@ jobs:
       - name: Core tests
         working-directory: core
         run: cargo test --locked -- --show-output
-      # The SDK and example tests start the debug core, as a deployment's override would.
-      - name: Use the debug core
-        run: python sdks/python/tests/_binaries.py debug-core --github-env
+      # The SDK and example tests start the debug core, as a deployment's
+      # override would, and the fakes; the manifest is the core's identity.
+      - name: Build the fixtures
+        run: python sdks/python/tests/_binaries.py fixtures --github-env
       - run: python -m venv .venv
       - name: Select the Windows venv
         if: runner.os == 'Windows'
@@ -67,45 +70,59 @@ jobs:
       - run: python -m unittest discover -s sdks/python/tests -v
       - run: python -m unittest discover -s tests -v
       - run: python scripts/check_examples.py --verbose
+      # After the Rust and Python steps, so they always run and report; the
+      # SDK steps it gates follow it. A failure fails this required check
+      # (docs/sdk-conformance.md S10). Manual runs set every flag.
+      - name: Classify the changes
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+          else
+            python scripts/ci_changes.py --all --github-output
+          fi
 
   # The release pipeline is expensive, so a pull request into dev runs it
-  # only when it changes how packages are built. Release pull requests into
-  # main and manual runs always do.
-  scope:
-    name: Select the build matrix
+  # only when the classifier's packaging flag is set. Release pull requests
+  # into main and manual runs always do.
+  artifacts-gate:
+    name: Artifacts gate
     if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      artifacts: ${{ steps.select.outputs.artifacts }}
+      packaging: ${{ steps.changes.outputs.packaging }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The merge commit and its first parent, the pull request's base.
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
-      - name: Decide whether to build the artifacts
-        id: select
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Classify the changes
+        id: changes
         env:
-          BASE_REF: ${{ github.base_ref }}
-        # A failing diff counts as a change, so an error builds too much.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          artifacts=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$BASE_REF" != main ] &&
-            git diff --quiet HEAD^1 HEAD -- scripts/package.py \
-              .github/workflows/build-artifacts.yml sdks/python/pyproject.toml \
-              'core/Cargo.*'; then
-            artifacts=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+          else
+            python scripts/ci_changes.py --all --github-output
           fi
-          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
 
   # The release pipeline itself: release cores, wheels and the packaged
   # smoke on every target, without uploading a release.
   artifacts:
     name: Build artifacts
-    needs: scope
-    # A pull request into main builds even if the selection step failed.
+    needs: artifacts-gate
+    # A pull request into main builds even if the gate failed.
     if: >-
-      !cancelled() && needs.scope.result != 'skipped' &&
-      (github.base_ref == 'main' || needs.scope.outputs.artifacts == 'true')
+      !cancelled() && needs.artifacts-gate.result != 'skipped' &&
+      (github.base_ref == 'main' || needs.artifacts-gate.outputs.packaging == 'true')
     uses: ./.github/workflows/build-artifacts.yml

@@ -31,9 +31,10 @@ jobs:
       # The tests build the debug core and the fakes through _binaries.py.
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      # The SDK and example tests start the debug core, as a deployment's override would.
-      - name: Use the debug core
-        run: python sdks/python/tests/_binaries.py debug-core --github-env
+      # The SDK and example tests start the debug core, as a deployment's
+      # override would, and the fakes; the manifest is the core's identity.
+      - name: Build the fixtures
+        run: python sdks/python/tests/_binaries.py fixtures --github-env
       - run: python -m venv .venv
       - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\build-requirements.txt
       - run: .\.venv\Scripts\python.exe -m pip install .\sdks\python

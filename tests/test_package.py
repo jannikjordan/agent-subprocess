@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -15,7 +16,7 @@ import unittest
 import warnings
 import zipfile
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from importlib import metadata
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +25,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
+# The SDK test helpers locate (or build) the debug core and the fake CLI.
+sys.path.insert(0, str(SCRIPT.parents[1] / "sdks" / "python" / "tests"))
+import _binaries  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
 
@@ -101,6 +105,7 @@ class PackageTest(unittest.TestCase):
         cases = (
             ("aarch64-pc-windows-msvc", pe(0x8664), "machine"),
             ("x86_64-pc-windows-msvc", pe(0x8664, b"AGENT_SUBPROCESS_CORE_TEST_X"), "test hook"),
+            ("x86_64-pc-windows-msvc", pe(0x8664, b"--test-discover"), "test hook"),
             ("x86_64-unknown-linux-musl", elf(62, interpreter=True), "dynamically"),
             ("aarch64-apple-darwin", macho(0x0100000C, (12, 0)), "macOS 12.0"),
             ("x86_64-pc-windows-msvc", macho(0x01000007, (10, 12)), "Mach-O"),
@@ -198,8 +203,9 @@ class PackageTest(unittest.TestCase):
                 "reason": "compiler-artifact", "target": {"name": "conformance"},
                 "profile": {"test": True}, "executable": str(harness),
             }).encode())  # fmt: skip
-            with redirect_stdout(io.StringIO()):
+            with redirect_stdout(io.StringIO()), patch.object(package, "check_argument_gate") as gate:
                 package.stage(triple, release, messages, cores / f"core-{triple}")
+            gate.assert_called_once_with(release / spec.executable(package.CORE), release / spec.executable("fake-cli"))
             self.assertTrue((cores / f"core-{triple}" / spec.executable("fake-core")).is_file())
         # Built from a copy, so the checkout gets no build state and none is reused.
         source = self.root / "source"
@@ -294,7 +300,7 @@ class PackageTest(unittest.TestCase):
             self.assertNotIn(package.CORE_PATH_VARIABLE, env)
             if "unittest" in command and report:
                 Path(env["AGENT_SUBPROCESS_UNPASSED_CASES"]).write_text(
-                    "".join(f"{path}\n" for path in paths), "utf-8"
+                    "".join(f"{path}\tunpassed\n" for path in paths), "utf-8"
                 )
 
         with (
@@ -305,12 +311,85 @@ class PackageTest(unittest.TestCase):
             package.smoke(harness)
         return runs
 
+    def unpassed(self, **reasons: str) -> Path:
+        return self.write("unpassed", "".join(f"{path}\t{reason}\n" for path, reason in reasons.items()).encode())
+
+    def test_check_unpassed_names_both_sides_of_a_difference(self):
+        record = self.write("record", b"a\nb\n")
+        package.check_unpassed("python", self.unpassed(a="unpassed", b="unpassed"), record)
+        for reasons, message in (
+            ({"a": "unpassed"}, r"only python \[\], only Rust \['b'\]"),
+            ({"a": "unpassed", "b": "unpassed", "c": "unpassed"}, r"only python \['c'\], only Rust \[\]"),
+            ({"a": "unpassed", "b": "skipped"}, "unexpected line"),
+        ):
+            with self.subTest(reasons=reasons), self.assertRaisesRegex(ValueError, message):
+                package.check_unpassed("python", self.unpassed(**reasons), record)
+        with self.assertRaisesRegex(ValueError, "no outcomes"):
+            package.check_unpassed("python", self.root / "missing", record)
+
+    def test_a_release_comparison_admits_no_feature_skip(self):
+        record = self.write("record", b"a\n")
+        manifest = self.unpassed(a="unpassed", f="feature_skipped")
+        with self.assertRaisesRegex(ValueError, r"admits no feature skip.*\['f'\]"):
+            package.check_unpassed("python", manifest, record)
+        with patch.object(package, "feature_skips", return_value={"f"}), redirect_stdout(io.StringIO()):
+            package.check_unpassed("python", manifest, record, pre_feature=True)
+        mismatches = (({"f", "g"}, r"only python \[\], only derived \['g'\]"), (set(), r"only python \['f'\]"))
+        for derived, message in mismatches:
+            with self.subTest(derived=derived), patch.object(package, "feature_skips", return_value=derived):
+                with self.assertRaisesRegex(ValueError, message):
+                    package.check_unpassed("python", manifest, record, pre_feature=True)
+
+    def test_feature_skips_are_derived_from_the_case_files(self):
+        root, cases = self.root / "repository", self.root / "repository" / "cases"
+        (root / "sdks" / "python").mkdir(parents=True)
+        (root / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
+        other_host = "windows_only" if os.name == "posix" else "posix_only"
+        HOOK = "AGENT_SUBPROCESS_CORE_TEST_X"
+        files = {
+            "skipped": {"operation": "run", "requires": ["reports", "session"]},
+            "supported": {"operation": "run", "requires": ["session"]},
+            "plain": {"operation": "run"},
+            "other_host": {"operation": "run", "requires": ["reports"], "tags": [other_host]},
+            "discovery/release": {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}},
+            "hooked": {"operation": "run", "requires": ["reports"], "setup": {"host_env": {HOOK: "1"}}},
+            "discover": {"operation": "discover", "requires": ["reports"]},
+        }
+        for name, case in files.items():
+            (cases / name).parent.mkdir(parents=True, exist_ok=True)
+            (cases / f"{name}.json").write_text(json.dumps(case), "utf-8")
+        with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
+            self.assertEqual(package.feature_skips("python"), {"skipped"})
+            # A hook case that also requires an unsupported feature stays a release skip.
+            record = self.write("record", b"discovery/release\nhooked\n")
+            reasons = {"skipped": "feature_skipped", "discovery/release": "unpassed", "hooked": "unpassed"}
+            manifest = self.unpassed(**reasons)
+            with redirect_stdout(io.StringIO()):
+                package.check_unpassed("python", manifest, record, pre_feature=True)
+
+    def test_python_declares_its_production_features(self):
+        features = json.loads((package.PYTHON / "supported-features.json").read_text("utf-8"))
+        self.assertTrue(set(features) <= {"output_schema", "session", "reports"})
+        self.assertEqual(package.feature_skips("python"), set(), "Python must support every feature the cases require")
+
     def test_smoke_compares_the_release_skip_record(self):
         harness = self.harness(record=True)
         runs = self.smoke_reporting(harness, "a")
         env = runs.call_args.kwargs["env"]
         record = (harness / package.RELEASE_SKIPS).resolve()
         self.assertEqual(env["AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT"], str(record))
+
+    def test_smoke_passes_pre_feature_through(self):
+        harness = self.harness(record=True)
+        with (
+            patch.object(package, "check_unpassed") as check,
+            patch.object(package, "launch", return_value=Path("core")),
+            patch.object(package.subprocess, "run"),
+            redirect_stdout(io.StringIO()),
+        ):
+            package.smoke(harness, pre_feature=True)
+        self.assertEqual(check.call_args.args[0], "python")
+        self.assertIs(check.call_args.args[3], True)
 
     def test_smoke_refuses_a_python_skip_set_that_differs_from_the_record(self):
         harness = self.harness(record=True)
@@ -352,6 +431,41 @@ class PackageTest(unittest.TestCase):
         ):
             package.launch()
         self.assertEqual(failure.exception.returncode, 17)
+
+    def stand_in_core(self, *steps: dict, directory: Path | None = None, observe: str = "observations.jsonl") -> Path:
+        """A copy of the fake CLI in `directory` that answers any command line with `steps`."""
+        core = (directory or self.root) / ("core.exe" if os.name == "nt" else "core")
+        scenario = {"run": {"steps": list(steps)}, "observe": observe}
+        shutil.copy2(_binaries.fake_cli(), core)
+        core.with_name(core.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
+        return core
+
+    def test_argument_gate_accepts_a_core_that_refuses_at_once(self):
+        package.check_argument_gate(self.stand_in_core({"exit": 2}), _binaries.fake_cli())
+
+    def test_argument_gate_rejects_a_core_that_does_anything_else(self):
+        cases = (
+            ((), r"exit with 2 .* got 0"),
+            (({"emit": {"type": "hello"}}, {"exit": 2}), "wrote to stdout"),
+            (({"read_stdin": {}},), "got no exit"),
+        )
+        for steps, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                package.check_argument_gate(self.stand_in_core(*steps), _binaries.fake_cli())
+
+    def test_argument_gate_rejects_a_core_that_starts_the_provider(self):
+        # The stand-in records into the file where the provider fake would.
+        gate = self.root / "gate"
+        gate.mkdir()
+        core = self.stand_in_core({"exit": 2}, directory=gate, observe="bin/invocations.jsonl")
+        directory = patch.object(package.tempfile, "TemporaryDirectory", return_value=nullcontext(str(gate)))
+        with directory, self.assertRaisesRegex(ValueError, "started a provider"):
+            package.check_argument_gate(core, _binaries.fake_cli())
+
+    @_binaries.needs_debug_core
+    def test_argument_gate_rejects_the_debug_core_and_its_probe(self):
+        with self.assertRaisesRegex(ValueError, r"exit with 2 .* got 0"):
+            package.check_argument_gate(_binaries.debug_core(), _binaries.fake_cli())
 
     def test_windows_targets_bundle_an_exe(self):
         spec = package.TARGETS["aarch64-pc-windows-msvc"]
