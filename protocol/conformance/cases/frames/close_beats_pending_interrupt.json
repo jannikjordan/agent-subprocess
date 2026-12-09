@@ -1,0 +1,49 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "close while an interrupt awaits the provider's acknowledgement: once the adapter holds the interrupt request, close is accepted and a later send is rejected with session_closing before the acknowledgement; the interrupt keeps its one result and the turn ends interrupted. A core that defers close until the acknowledgement never answers c3 in time.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Synthetic task."},
+      {"await_frame": {"kind": "turn_started"}},
+      {"type": "interrupt", "command_id": "c2"},
+      {"wait_for_file": {"path": "asked"}},
+      {"type": "close", "command_id": "c3"},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c3", "outcome": "accepted"}}},
+      {"type": "send", "command_id": "c4", "text": "Too late."},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c4", "outcome": "rejected"}}},
+      {"touch": "acknowledge"}
+    ]
+  },
+  "adapter": {
+    "start": [{"report": {}}],
+    "turns": [
+      [
+        {"await_interrupt_request": {}},
+        {"touch": "asked"},
+        {"wait_for_file": {"path": "acknowledge"}},
+        {"ack_interrupt": {}}
+      ]
+    ]
+  },
+  "expect": {
+    "commands": {
+      "c1": {"outcome": "accepted"},
+      "c2": {"outcome": "accepted"},
+      "c3": {"outcome": "accepted"},
+      "c4": {"outcome": "rejected", "code": "session_closing"}
+    },
+    "frames": [{"type": "session_event", "kind": "turn_finished", "data": {"outcome": "interrupted"}}],
+    "finished": {"type": "finished", "session": {"status": "closed", "error": null}}
+  }
+}

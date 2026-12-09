@@ -43,23 +43,23 @@ import _case_outcomes
 import _public_worker
 from _binaries import FixtureMissing, fake_core
 from _process_fixture import ProcessHandle
-from _repository import SDK_CASES
+from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
 from agent_subprocess import Prompt, RunEvent, RunRequest, _core
 from agent_subprocess._wire import CANCEL_FRAME, Finished
 from test_conformance import PROVIDERS, _CaseMixin
 
-RUN_DEADLINE = 10
-INVENTORY_DEADLINE = 15
+RUN_DEADLINE = RUNNER["run_deadline_seconds"]
+INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
 # How late a result may arrive after its watchdog period, for scheduling.
-SLACK = 2.0
+SLACK = RUNNER["slack_seconds"]
 # How far apart a watchdog arm and the record of its trigger may be.
-EPSILON = 0.05
+EPSILON = RUNNER["epsilon_seconds"]
 # The bound for a case whose core the SDK must kill; the scenario's barrier
 # waits longer, so a core that outlives the bound fails the case.
-REAP_BOUND = 10.0
+REAP_BOUND = RUNNER["reap_bound_seconds"]
 # How long a core or holder may take to exit once the runner released it.
-CLOSE_BOUND = 20.0
+CLOSE_BOUND = RUNNER["close_bound_seconds"]
 # How long a public worker process may take to start serving.
 WORKER_START_BOUND = 30.0
 # What a killed core reports: SIGKILL on POSIX, TerminateProcess(1) on Windows.
@@ -84,7 +84,7 @@ ERROR = keys("code", "message_contains")
 RESULT = keys("status", "text", "text_repeat", error=ERROR)
 EVENT = keys("kind", "text", "activity")
 CANCEL = keys("at", "after_file")
-CASE = ("$schema", "description", "scope")
+CASE = ("$schema", "description", "scope", "requires")
 
 
 def session_fields(request: dict) -> dict:
@@ -131,6 +131,22 @@ SUPPORTED = {
             truncation=keys("live_events"),
         ),
     ),
+}  # fmt: skip
+# What a feature this SDK does not support yet adds to the obligations of
+# one scope and operation: a case that requires it is skipped by feature,
+# and admitted only when the rest of the case is something the runner
+# exercises. Keyed by operation too, so requiring the feature never widens
+# what a run case may ask for.
+GATED = {
+    "interactive": {
+        ("public", "session"): keys(
+            operation=one_of("session"),
+            request=keys("approval_mode"),
+            fake=keys("codex", "claude"),
+            control=keys("touch_after_result"),
+            expect=keys("sdk_first_write", "provider_launched", core=keys("stdin", "reaped_by_sdk")),
+        ),
+    },
 }  # fmt: skip
 # The trace record each watchdog trigger is checked against.
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
@@ -201,10 +217,27 @@ def admission_problems(case: dict, schema: list[str]) -> list[str]:
 
 
 def unknown_obligations(case: dict) -> list[str]:
-    """Every member, value or variant of the case the runner of its scope cannot exercise."""
+    """Every member, value or variant of the case the runner of its scope cannot exercise.
+
+    The obligations a missing feature gates (`GATED`) are deferred until the
+    SDK supports it; every other member is checked now.
+    """
     if case.get("scope") not in SUPPORTED:
         return [f"scope={case.get('scope')!r}"]
-    return _unsupported(case, SUPPORTED[case["scope"]], "")
+    spec = SUPPORTED[case["scope"]]
+    for feature in _case_outcomes.missing_features(case):
+        spec = _merged(spec, GATED.get(feature, {}).get((case["scope"], case.get("operation")), {}))
+    return _unsupported(case, spec, "")
+
+
+def _merged(spec, extra):
+    """`spec` widened by `extra`: value sets united, objects merged member by member."""
+    if isinstance(spec, frozenset) and isinstance(extra, frozenset):
+        return spec | extra
+    if isinstance(spec, dict) and isinstance(extra, dict):
+        return {key: _merged(spec[key], extra[key]) if key in spec and key in extra else spec.get(key, extra.get(key))
+                for key in spec.keys() | extra.keys()}
+    return spec if spec is not None else extra
 
 
 def _unsupported(value, spec, path: str) -> list[str]:
@@ -2288,6 +2321,26 @@ class CaseCoverageTest(unittest.TestCase):
         self.assertEqual(schema, [], "the variant must be valid for this check")
         self.assertEqual(admission_problems(case, schema), ["request.prompt.repeat"])
 
+    def test_a_missing_feature_defers_only_the_obligations_it_gates(self):
+        session = {
+            "scope": "public", "requires": ["interactive"], "operation": "session",
+            "request": {"provider": "claude", "approval_mode": "ask"},
+            "expect": {"result": {"status": "failed"}, "provider_launched": False},
+        }
+        run = {"scope": "public", "requires": ["interactive"], "operation": "run",
+               "request": {"provider": "codex", "prompt": {"repeat": {"text": "x", "count": 2}}}}
+        without = _case_outcomes.SUPPORTED_FEATURES - {"interactive"}
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without):
+            self.assertEqual(unknown_obligations(session), [])
+            self.assertEqual(exclusion(session), _case_outcomes.FEATURE_SKIPPED)
+            # An unrelated requirement never hides a run obligation, even one
+            # the feature gates for sessions.
+            self.assertEqual(unknown_obligations(run), ["request.prompt.repeat"])
+            first_write = {**run, "request": {"provider": "codex"}, "expect": {"sdk_first_write": {}}}
+            self.assertEqual(unknown_obligations(first_write), ["expect.sdk_first_write"])
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without | {"interactive"}):
+            self.assertIsNone(exclusion(session))
+
     def test_every_case_has_a_test_in_the_runner_of_its_scope(self):
         for scope, runner in RUNNERS.items():
             with self.subTest(scope=scope):
@@ -2326,11 +2379,20 @@ def load_tests(loader, tests, pattern):
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        OUTCOMES[scope].check(dict.fromkeys((path for _, path, _ in CASES[scope]), None))
+        OUTCOMES[scope].check({path: exclusion(case) for _, path, case in CASES[scope]})
+
+
+def exclusion(case: dict) -> str | None:
+    """The case's exclusion reason, None when it must pass."""
+    return _case_outcomes.FEATURE_SKIPPED if _case_outcomes.missing_features(case) else None
 
 
 def _case_test(scope: str, path: str, case: dict):
     async def test(self):
+        if missing := _case_outcomes.missing_features(case):
+            OUTCOMES[scope].skip(
+                _case_outcomes.FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}"
+            )
         await OUTCOMES[scope].record(path, self.check(case))
 
     test.__doc__ = case["description"]

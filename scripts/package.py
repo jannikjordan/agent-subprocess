@@ -67,6 +67,9 @@ CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
 WIRE_CASES = ROOT / "protocol/conformance/cases"
+# The shared runner constants (docs/sdk-conformance.md S7).
+RUNNER_CONSTANTS = ROOT / "protocol/conformance/runner.json"
+CORE_FEATURES = ROOT / "protocol/conformance/core-features.json"
 # The reasons of a runner's unpassed-case manifest (docs/sdk-conformance.md S5).
 UNPASSED, FEATURE_SKIPPED = "unpassed", "feature_skipped"
 # The SDKs whose packaged smoke this script runs.
@@ -701,7 +704,8 @@ def check_unpassed(sdk: str, manifest: Path, record: Path, pre_feature: bool = F
     A release comparison admits no feature skip. With `pre_feature`, the
     feature skips must equal the set derived here from the case files and
     the SDK's `supported-features.json`. Then the unpassed cases must equal
-    the record exactly.
+    the record exactly, less the cases only the Rust harness runs
+    (`rust_only_operations`), which no SDK runner takes.
     """
     if not manifest.is_file():
         raise ValueError(f"the {sdk} conformance runner reported no outcomes")
@@ -717,7 +721,7 @@ def check_unpassed(sdk: str, manifest: Path, record: Path, pre_feature: bool = F
     elif skipped:
         raise ValueError(f"a release comparison admits no feature skip, {sdk} skipped {sorted(skipped)}")
     unpassed = {path for path, reason in reasons.items() if reason == UNPASSED}
-    rust = set(record.read_text("utf-8").split())
+    rust = set(record.read_text("utf-8").split()) - rust_only_cases()
     if unpassed != rust:
         raise ValueError(
             f"the {sdk} release skip set differs from {record}: "
@@ -758,23 +762,42 @@ def check_features(sdk: str, advertised: set[str], pre_feature: bool) -> None:
         raise ValueError(f"{sdk} declares the features {sorted(declared)}, the core advertises {sorted(advertised)}")
 
 
+def rust_only_operations() -> set[str]:
+    """The case operations only the Rust harness runs (`runner.json`)."""
+    return set(json.loads(RUNNER_CONSTANTS.read_text("utf-8"))["rust_only_operations"])
+
+
+def rust_only_cases() -> set[str]:
+    """The wire cases whose operation only the Rust harness runs."""
+    rust_only = rust_only_operations()
+    return {
+        file.relative_to(WIRE_CASES).with_suffix("").as_posix()
+        for file in sorted(WIRE_CASES.rglob("*.json"))
+        if json.loads(file.read_text("utf-8"))["operation"] in rust_only
+    }
+
+
 def feature_skips(sdk: str) -> set[str]:
     """The wire cases a release core runs on this host that `sdk` must skip for features.
 
-    Derived independently of the runner: a case is host-eligible by its tags,
-    a release core skips a case that leaves a provider to discovery or sets
-    a test hook before its features count, and the rest is skipped when it
-    requires a feature outside `sdks/<sdk>/supported-features.json`.
+    Derived independently of the runner: a case is host-eligible by its tags
+    and an operation SDK runners take (`rust_only_operations`),
+    a release core skips a case that leaves a provider to discovery, sets
+    a test hook or requires a debug-only feature before its features count,
+    and the rest is skipped when it requires a feature outside
+    `sdks/<sdk>/supported-features.json`.
     """
     supported = supported_features(sdk)
+    rust_only = rust_only_operations()
+    debug_only = set(json.loads(CORE_FEATURES.read_text("utf-8"))["debug_only"])
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
         setup = case.get("setup", {})
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
-        )
-        eligible = case["operation"] != "discover" and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
+        ) or bool(debug_only & set(case.get("requires", ())))
+        eligible = case["operation"] not in rust_only and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
         if eligible and not hooks and set(case.get("requires", ())) - supported:
             skipped.add(file.relative_to(WIRE_CASES).with_suffix("").as_posix())
     return skipped

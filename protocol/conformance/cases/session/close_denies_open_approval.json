@@ -1,0 +1,37 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "close during a turn with an open approval denies it, ends the turn interrupted, accepts the close and writes finished last.",
+  "requires": ["x_test_interactive"],
+  "operation": "session",
+  "request": {"provider": "claude", "approval_mode": "ask"},
+  "adapter": {
+    "start": [{"report": {}}],
+    "turns": [
+      [
+        {
+          "approval": {
+            "kind": "tool",
+            "preview_complete": true,
+            "decisions": ["allow", "deny", "cancel"],
+            "action": {"tool": "Write", "input": {"file_path": "notes.txt"}, "paths": ["notes.txt"]}
+          },
+          "as": "write"
+        },
+        {"await_interrupt": {}}
+      ]
+    ]
+  },
+  "script": [{"send": "Synthetic task."}, {"await_event": {"kind": "approval_request"}, "capture": "write"}, {"close": {}, "as": "bye"}],
+  "expect": {
+    "result": {"status": "closed", "error": null},
+    "commands": {"bye": {"outcome": "accepted"}},
+    "events": {
+      "in_order": [
+        {"kind": "approval_resolved", "data": {"request_id": {"$alias": "write"}, "reason": "draining", "decision": "deny"}},
+        {"kind": "turn_finished", "data": {"outcome": "interrupted"}},
+        {"kind": "finished"}
+      ]
+    },
+    "adapter": {"replies": [{"approval": "write", "decision": "deny"}], "interrupted": true}
+  }
+}

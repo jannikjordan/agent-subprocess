@@ -785,7 +785,9 @@ exclude its host and reports the skip.
 request field (`output_schema`, `session` and `resume_session_id`,
 `reports`), and the runners pass those fields to the core as given. Such a
 case can expect `result.structured_output` and `report` events with their
-`report`. The Rust harness runs every case and checks, on every case, that
+`report`. The Rust harness runs every case whose features its build ships
+(`protocol/conformance/core-features.json`, which the core's
+`hello.features` must equal) and checks, on every case, that
 the core sends no opt-in value the request did not opt into. An SDK runner
 keeps one set of the features it supports, skips exactly the cases whose
 `requires` is not a subset, names them, and asserts that its skips equal
@@ -952,6 +954,9 @@ system, and it does not re-check a path between validation and use.
 
 ### Runners
 
+The shared contract of the SDK runners, the interactive case format
+included, is the [SDK runner contract](sdk-conformance.md).
+
 - Each case runs in a fresh temporary directory that only the current user
   can open. Scenarios and observations live there and are removed after
   the case.
@@ -987,7 +992,10 @@ system, and it does not re-check a path between validation and use.
 - A release core honors no test hook, so a harness that runs a hook-free
   core applies one eligibility rule: a wire case (`run` or
   `list_providers`) is eligible when it has no `setup.path_executables`
-  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable.
+  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable,
+  and a session or frames case is eligible when it also requires no
+  `debug_only` feature of `protocol/conformance/core-features.json` (the
+  test seam).
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets

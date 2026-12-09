@@ -31,13 +31,13 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _process_fixture import lock_byte
-from _repository import CASES, SUPPORTED_FEATURES_FILE
+from _repository import CASES, CORE_FEATURES, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
-DEFAULT_RUN_DEADLINE = 10
-DEFAULT_INVENTORY_DEADLINE = 15
+DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
+DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
 HOST_TAGS = {
     "posix_only": os.name == "posix",
     "windows_only": os.name == "nt",
@@ -48,17 +48,7 @@ HOST_TAGS = {
 PROVIDERS = ("codex", "claude")
 # Discovery roots besides PATH. Process cases point them into their own
 # directory so an installed CLI is never a candidate.
-DISCOVERY_ROOTS = (
-    "HOME",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PROGRAMFILES",
-    "PROGRAMW6432",
-    "NPM_CONFIG_PREFIX",
-    "HOMEBREW_PREFIX",
-    "CODEX_INSTALL_DIR",
-)
+DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
 # The debug core's hooks (core/crates/core/src/hooks.rs) that replace the
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
@@ -71,7 +61,8 @@ CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
 RESERVED = (*DISCOVERY_ROOTS, "PATH", CORE_PATH_VARIABLE, SYSTEM_BIN_DIRS_HOOK, APPLICATIONS_HOOK, CONFINE_HOOK)
 # Left by a PATH entry that something ran through a shell.
 SHELL_RAN = "shell-ran"
-DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
+# Operations only the Rust harness runs: no public API can produce them.
+RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
@@ -93,10 +84,12 @@ def opt_in_fields(spec: dict) -> dict:
 
 def needs_hooks(case: dict) -> bool:
     """The release rule of docs/protocol.md: a wire case that leaves a
-    provider to discovery or sets a core test hook."""
+    provider to discovery, sets a core test hook or requires a debug-only
+    (test seam) feature."""
     setup = case.get("setup", {})
     sets_hook = any(key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {}))
-    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook)
+    needs_seam = bool(set(case.get("requires", ())) & set(CORE_FEATURES["debug_only"]))
+    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook or needs_seam)
 
 
 def exclusion(case: dict) -> str | None:
@@ -106,7 +99,7 @@ def exclusion(case: dict) -> str | None:
     a case that needs hooks before its features count, as the Rust harness
     does, so that case stays in the release skip set.
     """
-    if case["operation"] == "discover" or excluded_tags(case):
+    if case["operation"] in RUST_ONLY or excluded_tags(case):
         return HOST_EXCLUDED
     if EXPECT_CORE and needs_hooks(case):
         return RELEASE_SKIPPED
@@ -604,17 +597,34 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown"):
             missing_features({"requires": ["reports_resume"]})
 
+    def test_the_core_lists_the_features_of_its_build(self):
+        # Independent of the core under test: a core that stops listing a
+        # shipped feature fails here instead of skipping its cases.
+        with subprocess.Popen([str(real_core())], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+            hello = json.loads(core.stdout.readline())
+            core.stdin.close()
+            core.wait(timeout=10)
+        self.assertEqual(hello["features"], CORE_FEATURES["release" if EXPECT_CORE else "debug"])
+
     def test_supported_features_come_from_the_production_file(self):
         declared = json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8"))
         self.assertEqual(_case_outcomes.SUPPORTED_FEATURES, frozenset(declared))
 
     def test_a_hook_case_is_release_skipped_before_its_features_count(self):
-        case = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        hook = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        seam = {"operation": "session", "requires": ["session", *CORE_FEATURES["debug_only"]]}
         # Both core kinds, whichever this run expects: the release smoke sets EXPECT_CORE.
-        for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
-            with self.subTest(release=release), patch(f"{__name__}.EXPECT_CORE", release):
-                self.assertEqual(exclusion(case), reason)
-                self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
+        for case in (hook, seam):
+            for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
+                with self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release):
+                    self.assertEqual(exclusion(case), reason)
+                    for operation in RUST_ONLY:
+                        self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
+
+    def test_a_missing_production_feature_stays_a_feature_skip_on_release(self):
+        case = {"operation": "run", "requires": ["reports"]}
+        with patch(f"{__name__}.EXPECT_CORE", True), patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
+            self.assertEqual(exclusion(case), FEATURE_SKIPPED)
 
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (
@@ -830,8 +840,8 @@ def _case_test(name: str, path: str, case: dict):
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.
     test.__name__, test.__qualname__ = name, f"ProcessConformanceTest.{name}"
-    if case["operation"] == "discover":
-        return unittest.skip(DISCOVER_REASON)(test)
+    if case["operation"] in RUST_ONLY:
+        return unittest.skip(f"{case['operation']} cases have no public API; the Rust harness runs them")(test)
     if skipped := excluded_tags(case):
         return unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
     return needs_debug_core(test) if needs_hooks(case) else test

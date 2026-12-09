@@ -22,6 +22,17 @@
   records every frame it receives and each step, fails on input the script
   never consumed, bounds every wait, and records `completed` only when the
   script ran to its end. An `agents` section answers `claude agents --json`.
+- The conformance suite gains the interactive case format
+  (`session-case.schema.json`): `session` cases driven through the public
+  session API against a scripted adapter, raw `frames` cases for the wire
+  rules, and the first cases for turns, approvals, close and
+  backpressure, all skipped until a core lists their features.
+  `docs/sdk-conformance.md` starts the SDK runner contract,
+  `protocol/conformance/runner.json` holds the shared runner constants the
+  runners read, and `protocol/conformance/core-features.json` lists the
+  features each core build must advertise, so a core cannot skip a
+  shipped feature's cases by no longer listing it; its test seam features
+  put a case in the release skip set, as test hooks do.
 - Protocol 1 gains opt-in feature gating: the core lists the request
   features it implements in `hello.features`, the Python SDK fails a
   request that opts into a feature the core does not list with

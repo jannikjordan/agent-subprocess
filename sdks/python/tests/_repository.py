@@ -1,5 +1,6 @@
 """Repository paths shared by the package tests, so no test counts parent directories."""
 
+import json
 from pathlib import Path
 
 # The nearest ancestor with the shared protocol directory, so moving the tests
@@ -7,9 +8,14 @@ from pathlib import Path
 REPOSITORY = next(
     path for path in Path(__file__).resolve().parents if (path / "protocol").is_dir()
 )
+SCHEMA_DIR = REPOSITORY / "protocol" / "schema"
 HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 SDK_CASES = REPOSITORY / "protocol" / "conformance" / "sdk"
 PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"
+# The shared runner constants (docs/sdk-conformance.md S7): runners read them, never copy them.
+RUNNER = json.loads((REPOSITORY / "protocol" / "conformance" / "runner.json").read_text("utf-8"))
+# The features each core build must list in hello.features (S6).
+CORE_FEATURES = json.loads((REPOSITORY / "protocol" / "conformance" / "core-features.json").read_text("utf-8"))
 # The wire features this SDK supports in production (docs/sdk-conformance.md S6).
 SUPPORTED_FEATURES_FILE = REPOSITORY / "sdks" / "python" / "supported-features.json"
