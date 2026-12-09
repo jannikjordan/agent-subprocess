@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "After accepting a send, the provider closes only its control input and stops producing output. The driver settles the turn and reports the failure.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request": {"provider":"claude","approval_mode":"ask"},
+  "adapter": {"start":[{"report":{}}],"turns":[[{"close_control":{}},{"sleep_ms":120000}]]},
+  "script": [{"send":"Synthetic task.","as":"work"}],
+  "expect": {
+    "result":{"status":"failed","error":{"code":"provider_error"}},
+    "commands":{"work":{"outcome":"accepted"}},
+    "events":{"in_order":[{"kind":"turn_finished","data":{"outcome":"failed","error":{"code":"provider_error"}}}]}
+  }
+}

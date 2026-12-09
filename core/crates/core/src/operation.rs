@@ -194,8 +194,8 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     let settings = Settings {
         provider: request.provider,
-        model: request.model.as_deref(),
-        effort: request.effort.as_deref(),
+        model: request.selection.model.as_deref(),
+        effort: request.selection.effort.as_deref(),
         permissions: &request.permissions,
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),

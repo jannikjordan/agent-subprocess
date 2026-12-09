@@ -54,6 +54,8 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 /// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
+/// The S14 adapter handoff file for an interactive conformance case.
+pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 

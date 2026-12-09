@@ -481,17 +481,25 @@ to a run or an inventory.
 ### Commands and turns
 
 - `command_id` is assigned by the SDK and unique within the session. Every
-  command gets exactly one `command_result`, `accepted` or `rejected` with
-  an error. A reused `command_id` is a frame error.
+  admitted command gets exactly one `command_result`, `accepted` or
+  `rejected` with an error. The core retains up to 16,384 distinct IDs,
+  including IDs of rejected commands. A reused ID is a frame error. The
+  next new ID after the limit is rejected with `command_limit` and the
+  session ends `failed` with the same code.
 - Turns run one at a time. An accepted `send` yields `turn_started` with
   the core's `turn_id` and the command's ID; every event of the turn
   carries the `turn_id`, and `turn_finished` closes it exactly once with
   `completed`, `interrupted`, `failed` (with an error) or `plan_accepted`
   (with `next_mode`, see approvals). `send` while a turn runs is
   `turn_active`.
+- A `send` received during startup stays pending. The core accepts it
+  after dispatch to a ready adapter. If startup fails or the send is
+  interrupted before dispatch, the core rejects the command and emits
+  neither turn boundary.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
-- `interrupt` ends the running turn as `interrupted`; without one it is
+- `interrupt` ends the running turn as `interrupted`. Before dispatch it
+  rejects a pending send without turn boundaries. An idle interrupt is
   accepted and changes nothing. With a running turn its `command_result`
   follows the provider's acknowledgement of the interrupt, which the core
   reads even while the SDK reads no events; the 30 s control reply bound
@@ -522,6 +530,12 @@ that carry capped provider content (`answer_snapshot`, `tool_call`,
 `answer_delta` is never truncated: the core splits a longer text into
 consecutive deltas, and the turn's `answer_snapshot` carries the marker.
 Identifiers, paths, titles and messages are bounded by the frame cap only.
+The aggregate cap sums the UTF-8 bytes of the JSON values listed in
+`x-tool-data` in the [session event schema](../protocol/schema/session-event.schema.json).
+Count JSON syntax inside each value and omit its enclosing member name
+and surrounding whitespace. Structured values count in full without a
+separate nesting limit. An event over the cap is a frame error, even if
+it carries `truncated: true`.
 
 | Kind | Droppable | Data |
 | --- | --- | --- |
@@ -599,9 +613,16 @@ keeps two outbound lanes for the SDK and one writer that drains them:
 
 - The control lane holds `command_result` frames, the only frames with
   priority: each is written ahead of queued events, after the frame being
-  written. The core reads at most `session_queue_frames` commands ahead
-  of their written results; past that it stops reading the SDK's stdin
-  until results are written, so the lane stays bounded.
+  written. The core reserves a result slot before admitting each command
+  and returns it after writing the result. It admits at most
+  `session_queue_frames` commands ahead of their written results.
+  The bounded stdin queue reserves one slot for an overflow marker. On
+  overflow the reader scans for `cancel`, EOF, and frame errors without
+  admitting further commands. These triggers bypass command admission.
+  If the driver reaches the overflow marker first, it ends the session
+  with `core_error`. An earlier frame error takes precedence over a stop.
+  Turn boundaries use independent capacity reserved before accepting a
+  `send`.
 - The event lane holds every other `session_event` in the order the core
   produced it, so each turn's events stay in order and its `turn_finished`
   is never written ahead of them. It has `session_queue_frames` slots
@@ -674,6 +695,8 @@ SDK side, the same rules in every SDK:
   frame cap plus 1 MiB) and by `session_queue_frames` frames, protected
   frames included. So events from many turns that nobody reads cannot
   accumulate, and a `turn_finished` never overtakes an earlier event.
+  When dropping an update frees an ordinary slot, the first frame from the
+  reserve moves into that slot before the new event is queued.
 - After `close` was written and before its result has been read, an
   event that fits neither
   the queue nor the reserve is discarded and counted, while a protected
@@ -683,8 +706,11 @@ SDK side, the same rules in every SDK:
   protected frames included, is discarded and counted, and the stream
   ends with one `events_discarded` notice carrying the core's and the
   SDK's counts. No stall handling applies after that point.
-- If the reserve fills while a command awaits its result, the consumer
-  has stalled: the SDK fails the await with `consumer_stalled`, a code
+- If a matching `command_result` settles the last pending command outside
+  close draining and has nowhere to fit, the SDK holds that frame and
+  applies backpressure before reading another frame. The settled command
+  keeps its result. If a frame cannot fit while a result is still pending,
+  the SDK fails the await with `consumer_stalled`, a code
   only SDKs use, closes the core's stdin (the core drains as on stdin
   EOF) and keeps draining and discarding stdout until EOF. The session
   then settles under the [watchdog](#watchdog) exactly as a run does: on
@@ -807,10 +833,30 @@ each invocation:
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`, or never answers for `{"hang": true}`. |
 | `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
-| `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
+| `session` | `app-server ...` or `--input-format stream-json`, when the scenario has a `session` section whose `select_argv` accepts them (all of them without one) | Runs the scripted interactive session (below). |
+| `account` | other `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
-| `usage` | `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
+| `agents` | `... agents ... --json` | Prints the list in `agents` (or `raw`) after its `before` steps. |
+| `usage` | other `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
 | `run` | anything else | Runs the `run.steps` script. |
+
+A `session` serves the Claude stream-json mode and the Codex App Server mode
+with one engine. Its required `script` consumes stdin frames in wire order:
+`expect` takes the next frame, which must contain its pattern (or equal it
+with `exact`), and fails the run on anything else except frames a `defer`
+pattern names, which stay queued for later steps (Claude queues a user frame
+sent during a turn). `capture` keeps values by JSON pointer, `send` writes a
+frame, `expect_eof` waits for stdin to close, and `stop_reading` stops
+reading so the writer's pipe fills. Frames may use `$var`, `$concat` and
+`$template`, the frame shapes recorded from Claude Code 2.1.340 and
+codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by
+a JSON merge patch. After the script the fake waits `eof_timeout_ms` for
+EOF. Input the script never consumed fails the run (exit 99) unless
+`allow_unexpected` is set, also before a scripted `exit`. Every received
+frame is recorded as `received`, each step as `step` before it runs, and
+only a script that ran to its end records `completed` with its exit code, so
+a runner proves a finished conversation by that record and sees where a
+killed fake stopped by the last `step`.
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close

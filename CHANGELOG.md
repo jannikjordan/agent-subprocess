@@ -13,6 +13,15 @@
   `protocol/conformance/codec` holds the first common codec vectors (S8
   format), and `scripts/gen_protocol_tables.py` generates the Python SDK's
   wire tables from the schemas, with a drift test.
+- The fake CLI scripts interactive sessions for the coming `interactive`
+  feature: a `session` section runs the Claude stream-json mode or the
+  Codex App Server mode with one engine. Scripts consume frames in wire
+  order (`expect`, exact matching, `defer` for input a CLI queues),
+  capture values, send recorded frame templates (Claude Code 2.1.340,
+  codex-cli 0.175.0), and can stop reading for backpressure tests. The fake
+  records every frame it receives and each step, fails on input the script
+  never consumed, bounds every wait, and records `completed` only when the
+  script ran to its end. An `agents` section answers `claude agents --json`.
 - The conformance suite gains the interactive case format
   (`session-case.schema.json`): `session` cases driven through the public
   session API against a scripted adapter, raw `frames` cases for the wire

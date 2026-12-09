@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from copy import deepcopy
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,8 @@ from unittest.mock import patch
 from _repository import REPOSITORY
 
 from agent_subprocess import _protocol_tables
+from agent_subprocess._session_wire import SessionFrames
+from agent_subprocess._wire import WireError
 
 SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
 generator = importlib.util.module_from_spec(SPEC)
@@ -48,6 +51,33 @@ class ProtocolTablesTest(unittest.TestCase):
         tabled = {(schema, path) for _, schema, path in generator.ENUMS}
         self.assertEqual(reachable - tabled, set())
         self.assertIn(("session-event", "/$defs/approval_action/properties/changes/items/properties/kind"), reachable)
+
+    def test_regeneration_applies_changed_complete_preview_requirements(self):
+        event = (
+            b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+            b'"kind":"approval_request","turn_id":"t1","data":{"request_id":"a1","kind":"tool",'
+            b'"decisions":["allow"],"preview_complete":true,"action":{"tool":"test","input":{}}}}'
+        )
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}')
+        with self.assertRaises(WireError) as error:
+            decoder.accept(event)
+        self.assertEqual(error.exception.code, "core_error")
+
+        schema = deepcopy(generator.load("session-event"))
+        rules = schema["$defs"]["approval"]["allOf"]
+        rule = next(rule for rule in rules if rule["if"]["properties"] == {
+            "kind": {"const": "tool"}, "preview_complete": {"const": True},
+        })
+        rule["then"]["properties"]["action"]["required"].remove("paths")
+        load_original = generator.load
+        with patch.object(generator, "load", side_effect=lambda name: (
+            schema if name == "session-event" else load_original(name)
+        )):
+            generated = {}
+            exec(generator.render_python(generator.tables()), generated)
+        with patch.object(_protocol_tables, "APPROVAL_REQUIRED_ACTION", generated["APPROVAL_REQUIRED_ACTION"]):
+            self.assertEqual(decoder.accept(event)["data"]["action"], {"tool": "test", "input": {}})
 
     def test_session_codes_extend_the_run_codes(self):
         self.assertEqual(_protocol_tables.PROVIDERS, {"codex", "claude"})

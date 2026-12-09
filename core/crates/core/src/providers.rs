@@ -421,9 +421,11 @@ pub fn codex_run_launch(
     }
 }
 
-/// Validate the settings and build the provider arguments for a run.
-pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
-    for value in [settings.model, settings.effort].into_iter().flatten() {
+pub(crate) fn validate_model_effort(
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), Failure> {
+    for value in [model, effort].into_iter().flatten() {
         if !is_token(value) {
             return Err(Failure::new(
                 "invalid_request",
@@ -431,6 +433,12 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             ));
         }
     }
+    Ok(())
+}
+
+/// Validate the settings and build the provider arguments for a run.
+pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
+    validate_model_effort(settings.model, settings.effort)?;
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
         "workspace_read" => Permission::WorkspaceRead,

@@ -1,0 +1,28 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "With SDK stdout paused, the adapter observes an interrupt result only after it sends the acknowledgement.",
+  "operation": "frames",
+  "requires": ["x_test_interactive"],
+  "request": {"hold_reading":true,"frames":[
+    {"type":"open_session","session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"work","text":"Synthetic task."},
+    {"wait_for_file":{"path":"turn-running"}},
+    {"type":"interrupt","command_id":"stop"},
+    {"wait_for_file":{"path":"checked"}},
+    {"release_reading":true},
+    {"type":"close","command_id":"close"}
+  ]},
+  "adapter": {"start":[{"report":{}}],"turns":[[
+    {"touch":"turn-running"},
+    {"await_interrupt_request":{}},
+    {"assert_core_pending":{"command_result":"stop"}},
+    {"ack_interrupt":{}},
+    {"await_core":{"command_result":"stop"}},
+    {"touch":"checked"}
+  ]]},
+  "expect": {
+    "commands":{"work":{"outcome":"accepted"},"stop":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+    "frames":[{"kind":"turn_finished","data":{"outcome":"interrupted"}}],
+    "finished":{"type":"finished","session":{"status":"closed","error":null}}
+  }
+}

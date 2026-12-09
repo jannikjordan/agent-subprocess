@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Interrupt before dispatch rejects the pending send without creating a turn.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request":{"provider":"claude","approval_mode":"ask"},
+  "adapter":{"start":[{"sleep_ms":120000}]},
+  "script":[
+    {"send":"Synthetic task.","as":"work","wait":false},
+    {"interrupt":{},"as":"interrupt"},
+    {"close":{},"as":"close"}
+  ],
+  "expect":{
+    "result":{"status":"closed","error":null},
+    "commands":{"work":{"outcome":"rejected","code":"cancelled"},"interrupt":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+    "events":{"absent":["turn_started","turn_finished"]}
+  }
+}

@@ -7,7 +7,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::OnceLock;
 
-const NONESSENTIAL_ENV: [(&str, &str); 3] = [
+pub(crate) const NONESSENTIAL_ENV: [(&str, &str); 3] = [
     ("DO_NOT_TRACK", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1"),

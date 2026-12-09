@@ -36,7 +36,7 @@ CORE = "agent-subprocess-core"
 DISTRIBUTION = "agent_subprocess"
 # Strings that exist only in builds that read the test hooks or serve the
 # discovery probe.
-HOOK_MARKERS = (b"AGENT_SUBPROCESS_CORE_TEST_", b"test-hook:", b"--test-discover")
+HOOK_MARKERS = (b"AGENT_SUBPROCESS_CORE_TEST_", b"test-hook:", b"--test-discover", b"x_test_interactive")
 # A release core must refuse any command line this fast.
 ARGUMENT_GATE_SECONDS = 5
 ARGUMENT_GATE_EXIT = 2
