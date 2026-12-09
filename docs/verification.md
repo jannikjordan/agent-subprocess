@@ -115,34 +115,50 @@ scripts/live-run status
 scripts/live-run finish --holder <session>
 ```
 
-Each command accepts `--dry-run` and `--help`.
+Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
+`--help`. Output names paths relative to `$TMPDIR` or `~`.
 
-- `start` takes the harness's `live-cli` lock, a file in a private
-  directory under the system temp root, and starts the launch and time
-  budget (at most 30 launches and 240 minutes). It refuses a temp root
-  inside a repository or a CLI home. It creates a run directory (mode 0700)
-  with `ws/`, a fresh Git repository with synthetic files, and `outside/`,
-  the one disposable target outside every workspace.
+- `start` takes the `live-cli` lock and starts the launch and time budget
+  (at most 30 launches and 240 minutes). The lock is a file in the fixed
+  Codex workspace, so runs under different temp roots exclude each other.
+  A maintainer who uses the Orchestrator kit also takes the kit's
+  `live-cli` lock (`orch lock take live-cli`) before `start` and releases
+  it after `finish`.
+- `start` creates a run directory (mode 0700) under
+  `$TMPDIR/agent-subprocess-live-runs/` with `ws/`, a fresh Git repository
+  with synthetic files, and `outside/`, the one disposable target outside
+  every workspace. The temp root comes from `TMPDIR`, `TEMP` or `TMP`
+  (else `/tmp`) and is checked before anything is written there. `start`
+  refuses a location inside a repository or one that contains or lies in
+  a CLI home: `~/.claude`, `~/.claude.json`, `~/.codex`, and
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when set.
 - `start` also resets the fixed Codex workspace
   `~/Repository/temp/agent-subprocess-live`: it deletes everything except
-  the marker file `.agent-subprocess-live`, then seeds the synthetic files
-  in a new Git repository with one commit. On first use it creates the
-  folder and the marker. It refuses a folder that exists without the
-  marker, or whose marker is not a regular file with the harness text.
-  Codex rows run in this folder because Codex needs a trusted workspace
-  and the library never overrides trust. The first live Codex row records
-  this folder's trust in the user's Codex configuration with
-  `trust_workspace`. The owner approves that entry once; the harness never
-  edits it or any other entry. Claude rows use `ws/` or this folder.
+  the marker file `.agent-subprocess-live` and the lock, then seeds the
+  synthetic files in a new Git repository with one commit. On first use it
+  creates the folder and the marker. It refuses a folder that exists
+  without the marker, or whose marker is not a regular file with the
+  harness text. The folder may sit inside another repository; its own
+  `.git` makes it a Git root. Codex rows run in this folder because Codex
+  needs a trusted workspace and the library never overrides trust. The
+  first live Codex row records this folder's trust in the user's Codex
+  configuration with `trust_workspace`. The owner approves that entry once;
+  the harness never edits it or any other entry. Claude rows use `ws/` or
+  this folder.
+- Git runs in the scratch repositories without the caller's `GIT_*`
+  variables, Git configuration or hooks, with a synthetic author and
+  committer.
 - `status` prints the lock holder, launches and minutes used, how many
-  launches changed a settings file, and whether each CLI is signed in
-  (`claude auth status --json` and `codex login status`, yes or no only).
-- `finish` archives the run's Codex threads with `codex archive`, removes
-  the run directory and releases the lock. If an archive fails, it keeps
-  the run and the lock so `finish` can be run again. The Codex workspace
-  stays until the next `start`. Claude test transcripts stay in the user's
-  history under the scratch project folder and age out by Claude's
-  retention.
+  launches changed a settings file or were stopped at the deadline, and
+  whether each CLI is signed in (`claude auth status --json` and
+  `codex login status`, yes or no only).
+- `finish` archives each recorded Codex thread with
+  `codex --no-daemon archive <id>` in the Codex home of the launch that
+  recorded it, removes the run directory and releases the lock. It refuses
+  while a launch is open. If an archive or the removal fails, it keeps the
+  lock so `finish` can run again. The Codex workspace stays until the next
+  `start`. Claude test transcripts stay in the user's history under the
+  scratch project folder and age out by Claude's retention.
 
 A check driver loads the script as a module for the parts that run inside
 its own process:
@@ -156,30 +172,46 @@ loader.exec_module(live_run)
 
 - `Run.current()` returns the locked run with `ws`, `outside` and
   `codex_workspace`. Wrap every authenticated launch in
-  `with run.launch(workspace, env) as guard:`. It refuses a launch beyond
-  the budget. `guard.unchanged` then says whether the launch changed the
-  effective Claude `settings.json` (`CLAUDE_CONFIG_DIR` from `env`, else
+  `with run.launch(workspace, env) as launch:`. It counts the launch and
+  refuses one beyond the budget; the state file is updated under a file
+  lock and replaced atomically, so several handles or processes share one
+  budget. Start the provider with `start_new_session=True` and pass it to
+  `launch.watch(process)`: at the run's deadline, or when the block ends,
+  its process group is killed. `launch.remaining()` gives the seconds left.
+- `launch.unchanged` then says whether the launch changed the effective
+  Claude `settings.json` (`CLAUDE_CONFIG_DIR` from `env`, else
   `~/.claude`), the workspace's `.claude/settings.json` or
   `.claude/settings.local.json`, or the effective Codex `config.toml`
-  (`CODEX_HOME`, else `~/.codex`). It compares SHA-256 digests in memory
-  and keeps neither content nor digests. Call
-  `run.record_codex_thread(thread_id)` for every Codex thread so `finish`
-  archives it.
+  (`CODEX_HOME`, else `~/.codex`). These overrides and the workspace must
+  be absolute paths. The guard compares SHA-256 digests in memory and
+  keeps neither content nor digests. Call
+  `run.record_codex_thread(thread_id, env)` for every Codex thread so
+  `finish` archives it in that launch's store.
 - `Matcher(provider, expected)` answers approvals. Each `Expected` names a
-  synthetic action: a `Command` (exact command string and exact `cwd`) or
-  one `FileChange` (exact path, kind and content; Claude `Write` has kind
-  `write`, Codex changes use their patch kind and diff). `claude_request`
-  and `codex_request` reduce a provider request to everything an approval
-  would authorize. `decide` allows a request only when it equals an
-  expected action in full, and each action once. A second file, a different
-  content or `cwd`, a `grantRoot`, a permission request, network context,
-  policy amendment, move or unknown field rejects it. It answers `allow` or
-  `accept`, and denies and counts everything else (`deny` or `decline`).
-  `allow_for_session` is possible only for an expected Claude command
-  marked `for_session`, the session grant case. `unasked()` lists expected
-  actions that never asked. A row with such an action is unestablished,
-  for example because the user's own rules allowed it first. Compare paths
-  in resolved form (on macOS the temp root resolves under `/private`).
+  distinct synthetic action: a `Command` (exact command string and exact
+  `cwd`) or one `FileChange` (exact path, kind and content; Claude `Write`
+  has kind `write`, Codex changes use their patch kind and diff).
+  `claude_request` and `codex_request` reduce a provider request to
+  everything an approval would authorize. `decide` allows a request only
+  when it equals an expected action in full, and each action once. It
+  answers `allow` or `accept`, and denies and counts everything else
+  (`deny` or `decline`). `unasked()` lists expected actions that never
+  asked. A row with such an action is unestablished, for example because
+  the user's own rules allowed it first.
+- A second file, a different content or `cwd`, a `grantRoot`, a permission
+  request, additional permissions, network context, a policy amendment, a
+  move, an unknown or malformed field, or offered decisions without
+  `accept` reject a request. A Codex file change matches only with the
+  `item/started` notification of the same thread, turn and item.
+- Claude keeps a directory change between Bash calls, so its session
+  directory does not say where a command runs. A Claude row asks for the
+  line `claude_bash(command)` returns, `cd <cwd> && <command>`; a Bash
+  request in any other form is denied.
+- `Matcher.session_grant(label, command)` is the one matcher that answers
+  `allow_for_session`, for the Claude session grant case (S1 C2b and its
+  I5 repeat): one expected command, nothing else.
+- Compare paths in resolved form (on macOS the temp root resolves under
+  `/private`).
 
 ## Consuming project checks
 

@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,8 +19,12 @@ live_run = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(live_run)
 
 SECRET = "person@example.invalid"
+# The synthetic owner's home folder name; it must never reach the output.
+OWNER = "owner-secret-name"
 FAKE_CLAUDE = f"""#!{sys.executable}
 import json, os, sys
+with open(os.environ["FAKE_CALLS"], "a") as calls:
+    calls.write(json.dumps(["claude", *sys.argv[1:]]) + "\\n")
 logged_in = os.environ.get("FAKE_CLAUDE_LOGGED_IN") == "1"
 if sys.argv[1:] == ["auth", "status", "--json"]:
     print(json.dumps({{"loggedIn": logged_in, "email": "{SECRET}", "configDirectory": "/secret"}}))
@@ -27,16 +32,18 @@ if sys.argv[1:] == ["auth", "status", "--json"]:
 sys.exit(2)
 """
 FAKE_CODEX = f"""#!{sys.executable}
-import os, sys
+import json, os, sys
 args = sys.argv[1:]
+with open(os.environ["FAKE_CALLS"], "a") as calls:
+    calls.write(json.dumps(["codex", *args]) + "\\n")
 if args == ["login", "status"]:
     print("Logged in as {SECRET}")
     sys.exit(0 if os.environ.get("FAKE_CODEX_LOGGED_IN") == "1" else 1)
-if len(args) == 2 and args[0] == "archive":
-    if args[1] in os.environ.get("FAKE_CODEX_FAIL", "").split(","):
+if len(args) == 3 and args[:2] == ["--no-daemon", "archive"]:
+    if args[2] in os.environ.get("FAKE_CODEX_FAIL", "").split(","):
         sys.exit(1)
     with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
-        log.write(args[1] + "\\n")
+        log.write(json.dumps([args[2], os.environ.get("CODEX_HOME")]) + "\\n")
     sys.exit(0)
 sys.exit(2)
 """
@@ -51,18 +58,24 @@ def tree(path: Path) -> dict[str, bytes]:
     }
 
 
-@unittest.skipIf(os.name == "nt", "the live harness runs on macOS; POSIX fake CLIs")
-class HarnessTest(unittest.TestCase):
+def git_out(path: Path, *args: str) -> list[str]:
+    return subprocess.run(
+        ["git", *args], cwd=path, capture_output=True, text=True, check=True
+    ).stdout.split("\n")[:-1]
+
+
+class ScratchTest(unittest.TestCase):
+    """A synthetic home with CLI homes, a temp root and fake CLIs on PATH."""
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name).resolve()
-        self.home = root / "home"
-        self.tmp = root / "tmp"
-        self.bin = root / "bin"
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / OWNER
+        self.tmp = self.root / "tmp"
+        self.bin = self.root / "bin"
         for folder in (self.home, self.tmp, self.bin):
             folder.mkdir()
-        # Synthetic CLI homes that the harness must leave alone.
         for name, text in {
             ".claude/settings.json": "{}",
             ".claude/projects/x.jsonl": "synthetic",
@@ -71,63 +84,57 @@ class HarnessTest(unittest.TestCase):
         }.items():
             (self.home / name).parent.mkdir(parents=True, exist_ok=True)
             (self.home / name).write_text(text)
-        self.homes_before = tree(self.home)
+        self.homes_before = {name: tree(self.home / name) for name in (".claude", ".codex")}
         for name, text in (("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
-        self.archive_log = root / "archived.txt"
+        self.archive_log = self.root / "archived.jsonl"
+        self.calls = self.root / "calls.jsonl"
         self.env = {
             **os.environ,
             "HOME": str(self.home),
             "TMPDIR": str(self.tmp),
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "FAKE_CODEX_LOG": str(self.archive_log),
+            "FAKE_CALLS": str(self.calls),
             "FAKE_CLAUDE_LOGGED_IN": "1",
             "FAKE_CODEX_LOGGED_IN": "0",
         }
-        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "FAKE_CODEX_FAIL"):
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "FAKE_CODEX_FAIL", "TEMP", "TMP"):
             self.env.pop(name, None)
         self.state = self.tmp / live_run.STATE_DIR
         self.codex_ws = self.home / live_run.CODEX_WORKSPACE
+        self.lock = self.codex_ws / live_run.LOCK_FILE
 
     def harness(self, *args: str, code: int = 0) -> str:
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), *args],
-            env=self.env,
-            capture_output=True,
-            text=True,
+            [sys.executable, str(SCRIPT), *args], env=self.env, capture_output=True, text=True
         )
-        self.assertEqual(result.returncode, code, result.stderr)
-        self.assertNotIn(SECRET, result.stdout + result.stderr)
-        return result.stdout + result.stderr
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, code, output)
+        self.assertNotIn(SECRET, output)
+        self.assertNotIn(OWNER, output)
+        return output
 
     def in_harness_env(self):
         """Point the in-process module at this test's home and temp root."""
         self.enterContext(
             patch.dict(os.environ, {"HOME": str(self.home), "TMPDIR": str(self.tmp)})
         )
-        self.enterContext(patch.object(tempfile, "tempdir", None))
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            self.enterContext(patch.dict(os.environ, {name: ""}))
 
     def run_dir(self) -> Path:
-        return Path(json.loads((self.state / live_run.LOCK_FILE).read_text())["run"])
-
-    def git_log(self, path: Path) -> list[str]:
-        return subprocess.run(
-            ["git", "log", "--format=%s"], cwd=path, capture_output=True, text=True, check=True
-        ).stdout.split("\n")[:-1]
+        return Path(json.loads(self.lock.read_text())["run"])
 
     def assert_homes_untouched(self):
-        self.assertEqual(
-            tree(self.home / ".claude"),
-            {
-                k.removeprefix(".claude/"): v
-                for k, v in self.homes_before.items()
-                if k.startswith(".claude/")
-            },
-        )
+        for name, files in self.homes_before.items():
+            self.assertEqual(tree(self.home / name), files, name)
         self.assertEqual((self.home / ".claude.json").read_text(), "{}")
-        self.assertEqual(tree(self.home / ".codex"), {"config.toml": b"model = 'synthetic'\n"})
 
+
+@unittest.skipIf(os.name == "nt", "the live harness runs on macOS; POSIX fake CLIs")
+class StartTest(ScratchTest):
     def test_help_starts_with_the_summary(self):
         output = self.harness("--help")
         self.assertTrue(output.startswith(live_run.SUMMARY.strip() + "\n\nUsage: live-run"))
@@ -138,46 +145,44 @@ class HarnessTest(unittest.TestCase):
         output = self.harness("start", "--holder", "session-a", "--launches", "5")
         run = self.run_dir()
         self.assertEqual(run.parent, self.state)
-        self.assertIn(str(run), output)
+        self.assertIn(f"$TMPDIR/{live_run.STATE_DIR}/{run.name}", output)
+        self.assertIn("~/Repository/temp/agent-subprocess-live", output)
         for folder in (self.state, run, run / "ws", run / "outside"):
             self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
         self.assertEqual(list((run / "outside").iterdir()), [])
         for workspace in (run / "ws", self.codex_ws):
-            self.assertEqual(self.git_log(workspace), ["synthetic workspace"])
+            self.assertEqual(git_out(workspace, "log", "--format=%s"), ["synthetic workspace"])
             for name, text in live_run.SYNTHETIC_FILES.items():
                 self.assertEqual((workspace / name).read_text(), text)
-            status = subprocess.run(
-                ["git", "status", "--porcelain"], cwd=workspace, capture_output=True, text=True
-            ).stdout
-            self.assertEqual(status, "")
+            self.assertEqual(git_out(workspace, "status", "--porcelain"), [])
         self.assertEqual((self.codex_ws / live_run.MARKER).read_text(), live_run.MARKER_TEXT)
         state = json.loads((run / live_run.RUN_FILE).read_text())
         self.assertEqual(
             (state["launches"], state["max_launches"], state["max_minutes"]), (0, 5, 20)
         )
-        self.assertIn("held by session-a", self.harness("start", "--holder", "session-b", code=1))
+        self.assertIn("held by session-a", self.harness("start", "--holder", "b", code=1))
         self.assert_homes_untouched()
+
+    def test_a_second_temp_root_does_not_bypass_the_lock(self):
+        self.harness("start", "--holder", "a")
+        before = tree(self.codex_ws)
+        other = self.root / "tmp2"
+        other.mkdir()
+        self.env["TMPDIR"] = str(other)
+        self.assertIn("held by a", self.harness("start", "--holder", "b", code=1))
+        self.assertEqual(tree(self.codex_ws), before)
+        self.assertFalse((other / live_run.STATE_DIR).exists())
 
     def test_start_resets_an_existing_codex_workspace(self):
         self.harness("start", "--holder", "a")
         (self.codex_ws / "leftover.txt").write_text("old")
         live_run.git(self.codex_ws, "add", "-A")
-        live_run.git(
-            self.codex_ws,
-            "-c",
-            "user.name=x",
-            "-c",
-            "user.email=x@example.invalid",
-            "commit",
-            "-q",
-            "-m",
-            "extra",
-        )
-        self.assertEqual(len(self.git_log(self.codex_ws)), 2)
+        live_run.git(self.codex_ws, "commit", "-q", "-m", "extra")
+        self.assertEqual(len(git_out(self.codex_ws, "log", "--format=%s")), 2)
         self.harness("finish", "--holder", "a")
         self.harness("start", "--holder", "a")
         self.assertFalse((self.codex_ws / "leftover.txt").exists())
-        self.assertEqual(self.git_log(self.codex_ws), ["synthetic workspace"])
+        self.assertEqual(git_out(self.codex_ws, "log", "--format=%s"), ["synthetic workspace"])
 
     def test_start_refuses_a_folder_it_does_not_own(self):
         self.codex_ws.mkdir(parents=True)
@@ -185,7 +190,7 @@ class HarnessTest(unittest.TestCase):
         output = self.harness("start", "--holder", "a", code=1)
         self.assertIn("without the harness marker", output)
         self.assertEqual(tree(self.codex_ws), {"owner.txt": b"keep"})
-        self.assertFalse((self.state / live_run.LOCK_FILE).exists())
+        self.assertFalse(self.state.exists())
 
     def test_start_refuses_a_marker_link(self):
         self.codex_ws.mkdir(parents=True)
@@ -194,16 +199,37 @@ class HarnessTest(unittest.TestCase):
         (self.codex_ws / live_run.MARKER).symlink_to(target)
         self.harness("start", "--holder", "a", code=1)
         self.assertTrue(target.exists())
+        self.assertFalse(self.lock.exists())
 
     def test_start_refuses_a_temp_root_inside_a_repository(self):
         subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)
         self.assertIn("inside the repository", self.harness("start", "--holder", "a", code=1))
         self.assertFalse(self.state.exists())
+        self.assertFalse(self.codex_ws.exists())
 
-    def test_start_refuses_a_temp_root_inside_a_cli_home(self):
-        self.env["TMPDIR"] = str(self.home / ".codex")
-        self.assertIn("inside a CLI home", self.harness("start", "--holder", "a", code=1))
+    def test_refused_temp_roots_receive_no_write(self):
+        claude_config = self.root / "claude-config"
+        claude_config.mkdir()
+        self.env["CLAUDE_CONFIG_DIR"] = str(claude_config)
+        # The default homes stay protected when an override is set.
+        for temp in (self.home / ".codex", self.home / ".claude", claude_config):
+            with self.subTest(temp=temp.name):
+                stamp = temp.stat().st_mtime_ns
+                self.env["TMPDIR"] = str(temp)
+                output = self.harness("start", "--holder", "a", code=1)
+                self.assertIn("overlaps the CLI home", output)
+                self.assertEqual(temp.stat().st_mtime_ns, stamp)
+                self.assertFalse(self.codex_ws.exists())
         self.assert_homes_untouched()
+
+    def test_start_refuses_a_cli_home_inside_the_codex_workspace(self):
+        nested = self.codex_ws / "codex-home"
+        nested.mkdir(parents=True)
+        (self.codex_ws / live_run.MARKER).write_text(live_run.MARKER_TEXT)
+        (nested / "config.toml").write_text("keep")
+        self.env["CODEX_HOME"] = str(nested)
+        self.assertIn("overlaps the CLI home", self.harness("start", "--holder", "a", code=1))
+        self.assertEqual((nested / "config.toml").read_text(), "keep")
 
     def test_start_dry_run_changes_nothing(self):
         output = self.harness("start", "--holder", "a", "--dry-run")
@@ -216,6 +242,40 @@ class HarnessTest(unittest.TestCase):
         self.harness("start", "--holder", "a", "--minutes", "241", code=2)
         self.harness("start", "--holder", "a", "--launches", "0", code=2)
 
+    def test_git_ignores_the_callers_git_environment(self):
+        fixture = self.root / "fixture"
+        fixture.mkdir()
+        (fixture / "file.txt").write_text("fixture")
+        for args in (
+            ["init", "-q"],
+            ["add", "-A"],
+            ["-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-qm", "f"],
+        ):
+            subprocess.run(["git", *args], cwd=fixture, check=True)
+        before = tree(fixture)
+        self.env.update(
+            GIT_DIR=str(fixture / ".git"),
+            GIT_WORK_TREE=str(fixture),
+            GIT_INDEX_FILE=str(fixture / ".git" / "index"),
+            GIT_AUTHOR_NAME=OWNER,
+            GIT_AUTHOR_EMAIL=f"{OWNER}@example.invalid",
+            GIT_COMMITTER_EMAIL=f"{OWNER}@example.invalid",
+        )
+        self.harness("start", "--holder", "a")
+        self.assertEqual(tree(fixture), before)
+        for workspace in (self.run_dir() / "ws", self.codex_ws):
+            identity = git_out(workspace, "log", "--format=%an %ae|%cn %ce")
+            self.assertEqual(
+                identity,
+                [
+                    "Live harness live-harness@example.invalid|"
+                    "Live harness live-harness@example.invalid"
+                ],
+            )
+
+
+@unittest.skipIf(os.name == "nt", "the live harness runs on macOS; POSIX fake CLIs")
+class StatusTest(ScratchTest):
     def test_status_reports_sign_in_without_account_data(self):
         output = self.harness("status")
         self.assertIn("Lock: free", output)
@@ -233,6 +293,23 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("Claude Code signed in: no", output)
         self.assertIn("Codex signed in: no", output)
 
+    def test_status_dry_run_runs_no_cli_and_writes_no_bytecode(self):
+        copy = self.root / "scripts"
+        copy.mkdir()
+        shutil.copy(SCRIPT, copy / "live-run")
+        shutil.copy(SCRIPT.parent / "package.py", copy / "package.py")
+        self.env.pop("PYTHONDONTWRITEBYTECODE", None)
+        result = subprocess.run(
+            [sys.executable, str(copy / "live-run"), "status", "--dry-run"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Would read the lock", result.stdout)
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(sorted(path.name for path in copy.iterdir()), ["live-run", "package.py"])
+
     def test_status_reports_the_holder_and_budget_use(self):
         self.harness("start", "--holder", "session-a", "--launches", "7", "--minutes", "30")
         self.in_harness_env()
@@ -244,24 +321,33 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("Launches: 1 of 7", output)
         self.assertIn("Minutes: 0 of 30", output)
         self.assertIn("Launches that changed settings: 0", output)
+        self.assertIn("Launches stopped at the deadline: 0", output)
 
-    def test_finish_archives_threads_removes_the_run_and_releases_the_lock(self):
+
+@unittest.skipIf(os.name == "nt", "the live harness runs on macOS; POSIX fake CLIs")
+class FinishTest(ScratchTest):
+    def test_finish_archives_in_each_launch_store_without_the_daemon(self):
         self.harness("start", "--holder", "a")
         run_path = self.run_dir()
         self.in_harness_env()
-        run = live_run.Run.current()
-        run.record_codex_thread("thread-one")
-        run.record_codex_thread("thread-two")
+        other_home = self.root / "other-codex"
+        first, second = live_run.Run.current(), live_run.Run.current()
+        first.record_codex_thread("thread-one", {"HOME": str(self.home)})
+        second.record_codex_thread("thread-two", {"CODEX_HOME": str(other_home)})
+        first.record_codex_thread("thread-one", {"HOME": str(self.home)})
         self.assertIn("held by a", self.harness("finish", "--holder", "b", code=1))
-        self.assertIn(
-            "Would archive 2 Codex threads", self.harness("finish", "--holder", "a", "--dry-run")
-        )
+        output = self.harness("finish", "--holder", "a", "--dry-run")
+        self.assertIn("Would archive 2 Codex threads", output)
         self.assertTrue(run_path.exists())
         output = self.harness("finish", "--holder", "a")
         self.assertNotIn("thread-", output)
-        self.assertEqual(self.archive_log.read_text().split(), ["thread-one", "thread-two"])
+        archived = [json.loads(line) for line in self.archive_log.read_text().splitlines()]
+        self.assertEqual(
+            archived,
+            [["thread-one", str(self.home / ".codex")], ["thread-two", str(other_home)]],
+        )
         self.assertFalse(run_path.exists())
-        self.assertIn("Lock: free", self.harness("status"))
+        self.assertFalse(self.lock.exists())
         self.assertTrue(self.codex_ws.exists())
         self.assert_homes_untouched()
 
@@ -269,8 +355,8 @@ class HarnessTest(unittest.TestCase):
         self.harness("start", "--holder", "a")
         self.in_harness_env()
         run = live_run.Run.current()
-        run.record_codex_thread("thread-one")
-        run.record_codex_thread("thread-two")
+        run.record_codex_thread("thread-one", {"HOME": str(self.home)})
+        run.record_codex_thread("thread-two", {"HOME": str(self.home)})
         self.env["FAKE_CODEX_FAIL"] = "thread-two"
         output = self.harness("finish", "--holder", "a", code=1)
         self.assertIn("1 of 2 Codex threads were not archived", output)
@@ -278,67 +364,166 @@ class HarnessTest(unittest.TestCase):
         self.assertTrue(self.run_dir().exists())
         del self.env["FAKE_CODEX_FAIL"]
         self.harness("finish", "--holder", "a")
-        self.assertEqual(self.archive_log.read_text().split(), ["thread-one", "thread-two"])
+        archived = [json.loads(line)[0] for line in self.archive_log.read_text().splitlines()]
+        self.assertEqual(archived, ["thread-one", "thread-two"])
+
+    def test_finish_keeps_the_lock_when_removal_fails(self):
+        self.harness("start", "--holder", "a")
+        run_path = self.run_dir()
+        (run_path / "ws").chmod(0o500)
+        self.addCleanup(lambda: (run_path / "ws").exists() and (run_path / "ws").chmod(0o700))
+        self.assertIn("could not be removed", self.harness("finish", "--holder", "a", code=1))
+        self.assertTrue(self.lock.exists())
+        (run_path / "ws").chmod(0o700)
+        self.harness("finish", "--holder", "a")
+        self.assertFalse(run_path.exists())
+        self.assertFalse(self.lock.exists())
 
     def test_finish_refuses_a_lock_naming_another_folder(self):
-        self.state.mkdir(mode=0o700)
-        (self.state / live_run.LOCK_FILE).write_text(
-            json.dumps({"holder": "a", "run": str(self.home / ".codex"), "since": 0})
-        )
-        self.assertIn("not a run directory", self.harness("finish", "--holder", "a", code=1))
-        self.assertIn("not a run directory", self.harness("status"))
+        self.harness("start", "--holder", "a")
+        self.harness("finish", "--holder", "a")
+        sentinel = self.state / "sentinel"
+        sentinel.mkdir()
+        (sentinel / "keep.txt").write_text("keep")
+        # A well-named, canonical folder outside the state directory.
+        foreign = self.root / "run-0000abcd"
+        foreign.mkdir()
+        (foreign / "keep.txt").write_text("keep")
+        for run in (
+            foreign,
+            self.state / "run-0000abcd" / ".." / "sentinel",
+            self.state / "sentinel",
+            self.home / ".codex",
+            Path("run-0000abcd"),
+        ):
+            with self.subTest(run=str(run)):
+                self.lock.write_text(json.dumps({"holder": "a", "run": str(run)}))
+                output = self.harness("finish", "--holder", "a", code=1)
+                self.assertIn("does not name a run directory", output)
+                self.assertIn("does not name a run directory", self.harness("status"))
+                self.assertEqual(tree(sentinel), {"keep.txt": b"keep"})
+                self.assertEqual(tree(foreign), {"keep.txt": b"keep"})
+                self.assertTrue(self.lock.exists())
         self.in_harness_env()
-        with self.assertRaisesRegex(live_run.HarnessError, "not a run directory"):
+        with self.assertRaisesRegex(live_run.HarnessError, "does not name a run directory"):
             live_run.Run.current()
         self.assert_homes_untouched()
 
+    def test_finish_refuses_while_a_launch_is_open(self):
+        self.harness("start", "--holder", "a")
+        self.in_harness_env()
+        run = live_run.Run.current()
+        with run.launch(run.ws, {"HOME": str(self.home)}):
+            self.assertIn("launch is active", self.harness("finish", "--holder", "a", code=1))
+        self.assertTrue(run.path.exists())
+        self.harness("finish", "--holder", "a")
 
-class RunBudgetTest(unittest.TestCase):
+
+@unittest.skipIf(os.name == "nt", "file locks and process groups are POSIX")
+class RunTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name)
+        self.path = Path(temporary.name).resolve()
         self.env = {"HOME": str(self.path)}
 
-    def test_launches_are_counted_and_capped(self):
-        run = live_run.Run(self.path, "a", time.time(), max_launches=1, max_minutes=5)
-        with run.launch(self.path, self.env):
+    def create(self, launches=5, minutes=5) -> "live_run.Run":
+        return live_run.Run.create(self.path, "a", launches, minutes)
+
+    def test_launches_are_capped_across_handles(self):
+        first, second = self.create(launches=1), live_run.Run(self.path)
+        with first.launch(self.path, self.env):
             pass
-        self.assertEqual(live_run.Run.load(self.path).launches, 1)
         with self.assertRaisesRegex(live_run.HarnessError, "all 1 launches"):
-            with run.launch(self.path, self.env):
+            with second.launch(self.path, self.env):
                 pass
+        self.assertEqual(first.state()["launches"], 1)
+
+    def test_thread_records_from_two_handles_are_kept(self):
+        first, second = self.create(), live_run.Run(self.path)
+        first.record_codex_thread("one", self.env)
+        second.record_codex_thread("two", self.env)
+        self.assertEqual([entry["id"] for entry in first.state()["codex_threads"]], ["one", "two"])
+
+    def test_an_interrupted_save_keeps_the_old_state(self):
+        run = self.create()
+        with patch.object(live_run.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run.record_codex_thread("one", self.env)
+        self.assertEqual(run.state()["codex_threads"], [])
 
     def test_minutes_are_capped(self):
-        run = live_run.Run(self.path, "a", time.time() - 120, max_launches=5, max_minutes=1)
+        run = self.create(minutes=1)
+        with run._update() as data:
+            data["started"] -= 120
         with self.assertRaisesRegex(live_run.HarnessError, "1 minutes"):
             with run.launch(self.path, self.env):
                 pass
-        self.assertEqual(run.launches, 0)
+        self.assertEqual(run.state()["launches"], 0)
+
+    def test_relative_overrides_are_refused_before_counting(self):
+        run = self.create()
+        for env in ({"CODEX_HOME": "codex"}, {"CLAUDE_CONFIG_DIR": "claude"}, {"HOME": "home"}):
+            with self.subTest(env=env), self.assertRaisesRegex(live_run.HarnessError, "absolute"):
+                with run.launch(self.path, env):
+                    pass
+        with self.assertRaisesRegex(live_run.HarnessError, "absolute"):
+            with run.launch(Path("ws"), self.env):
+                pass
+        self.assertEqual(run.state()["launches"], 0)
 
     def test_a_launch_that_changes_settings_is_counted(self):
-        run = live_run.Run(self.path, "a", time.time(), max_launches=5, max_minutes=5)
-        with run.launch(self.path, self.env) as guard:
+        run = self.create()
+        with run.launch(self.path, self.env) as launch:
             (self.path / ".claude").mkdir()
             (self.path / ".claude" / "settings.local.json").write_text("{}")
-        self.assertFalse(guard.unchanged)
-        self.assertEqual(live_run.Run.load(self.path).config_changes, 1)
+        self.assertFalse(launch.unchanged)
+        self.assertEqual(run.state()["config_changes"], 1)
 
     def test_a_failed_launch_that_changes_settings_is_counted(self):
-        run = live_run.Run(self.path, "a", time.time(), max_launches=5, max_minutes=5)
+        run = self.create()
         with self.assertRaises(OSError):
             with run.launch(self.path, self.env):
                 (self.path / ".codex").mkdir()
                 (self.path / ".codex" / "config.toml").write_text("x")
                 raise OSError("launch failed")
-        self.assertEqual(live_run.Run.load(self.path).config_changes, 1)
+        self.assertEqual(run.state()["config_changes"], 1)
+
+    def sleeper(self) -> subprocess.Popen:
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+        )
+
+    def test_a_provider_started_before_the_deadline_is_stopped_at_it(self):
+        run = self.create(minutes=1)
+        with run._update() as data:
+            data["started"] = time.time() - 59
+        began = time.monotonic()
+        with run.launch(self.path, self.env) as launch:
+            self.assertLessEqual(launch.remaining(), 1.0)
+            process = self.sleeper()
+            launch.watch(process)
+            process.wait(timeout=10)
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertLess(process.returncode, 0)
+        self.assertTrue(launch.timed_out)
+        self.assertEqual(run.state()["timeouts"], 1)
+
+    def test_a_provider_still_running_at_the_end_of_its_launch_is_killed(self):
+        run = self.create()
+        with run.launch(self.path, self.env) as launch:
+            process = self.sleeper()
+            launch.watch(process)
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(launch.timed_out)
+        self.assertEqual(run.state()["timeouts"], 0)
 
 
 class ConfigGuardTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
+        root = Path(temporary.name).resolve()
         self.home, self.config, self.codex, self.ws = (
             root / "home",
             root / "claude-config",
@@ -405,9 +590,25 @@ class ConfigGuardTest(unittest.TestCase):
             self.guarded(lambda: (self.home / ".codex" / "config.toml").write_text("edited"))
         )
 
+    def test_relative_overrides_are_refused(self):
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            with self.subTest(name), self.assertRaisesRegex(live_run.HarnessError, "absolute"):
+                live_run.ConfigGuard(self.ws, {**self.env, name: "relative"})
+
 
 CWD = "/scratch/run/ws"
 PATCH_PATH = "/scratch/run/outside/marker-1"
+COMMAND = "item/commandExecution/requestApproval"
+FILE = "item/fileChange/requestApproval"
+FILE_PARAMS = {"threadId": "t", "turnId": "u", "itemId": "i", "startedAtMs": 1}
+# The decisions Codex 0.175.0 offers on an ordinary command approval.
+OFFERED = [
+    "accept",
+    "acceptForSession",
+    {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["touch"]}},
+    "decline",
+    "cancel",
+]
 
 
 def codex_command(**fields) -> dict:
@@ -418,29 +619,28 @@ def codex_command(**fields) -> dict:
         "startedAtMs": 1,
         "command": "touch marker",
         "cwd": CWD,
+        "availableDecisions": OFFERED,
         **fields,
     }
 
 
-def file_item(*changes: tuple[str, str, str], **kind_fields) -> dict:
-    return {
+def change(path=PATCH_PATH, kind="add", diff="token\n", **kind_fields) -> dict:
+    return {"path": path, "kind": {"type": kind, **kind_fields}, "diff": diff}
+
+
+def started(*changes: dict, thread="t", turn="u", item_id="i", **item_fields) -> dict:
+    item = {
         "type": "fileChange",
-        "id": "i",
+        "id": item_id,
         "status": "inProgress",
-        "changes": [
-            {"path": path, "kind": {"type": kind, **kind_fields}, "diff": diff}
-            for path, kind, diff in changes
-        ],
+        "changes": list(changes),
+        **item_fields,
     }
-
-
-FILE_PARAMS = {"threadId": "t", "turnId": "u", "itemId": "i", "startedAtMs": 1}
-COMMAND = "item/commandExecution/requestApproval"
-FILE = "item/fileChange/requestApproval"
+    return {"threadId": thread, "turnId": turn, "startedAtMs": 1, "item": item}
 
 
 class MatcherTest(unittest.TestCase):
-    def codex(self) -> live_run.Matcher:
+    def codex(self) -> "live_run.Matcher":
         return live_run.Matcher(
             "codex",
             [
@@ -448,6 +648,9 @@ class MatcherTest(unittest.TestCase):
                 live_run.Expected("marker", live_run.FileChange(PATCH_PATH, "add", "token\n")),
             ],
         )
+
+    def decide_file(self, notification, params=FILE_PARAMS) -> str:
+        return self.codex().decide(live_run.codex_request(FILE, params, notification))
 
     def test_exact_command_is_accepted_once(self):
         matcher = self.codex()
@@ -457,12 +660,19 @@ class MatcherTest(unittest.TestCase):
         self.assertEqual((matcher.matched, matcher.denied), (["command"], 1))
         self.assertEqual(matcher.unasked(), ["marker"])
 
+    def test_a_command_without_offered_decisions_is_accepted(self):
+        request = live_run.codex_request(COMMAND, codex_command(availableDecisions=None))
+        self.assertEqual(self.codex().decide(request), "accept")
+
     def test_command_mismatches_are_declined(self):
         for params in (
             codex_command(cwd="/scratch/run"),
             codex_command(command="touch marker "),
             codex_command(command=None),
             codex_command(kind="writeStdin"),
+            codex_command(availableDecisions=["acceptForSession", "decline"]),
+            codex_command(availableDecisions="accept"),
+            codex_command(additionalPermissions={"network": True}),
             codex_command(proposedExecpolicyAmendment=["touch"]),
             codex_command(proposedNetworkPolicyAmendments=[{"host": "example.invalid"}]),
             codex_command(networkApprovalContext={"host": "example.invalid"}),
@@ -477,113 +687,122 @@ class MatcherTest(unittest.TestCase):
                 self.assertEqual(matcher.unasked(), ["command", "marker"])
 
     def test_exact_patch_is_accepted(self):
-        matcher = self.codex()
-        item = file_item((PATCH_PATH, "add", "token\n"))
-        self.assertEqual(matcher.decide(live_run.codex_request(FILE, FILE_PARAMS, item)), "accept")
+        self.assertEqual(self.decide_file(started(change())), "accept")
+
+    def test_an_update_matches_only_without_a_move(self):
+        matcher = live_run.Matcher(
+            "codex", [live_run.Expected("edit", live_run.FileChange(PATCH_PATH, "update", "d"))]
+        )
+        moved = started(change(kind="update", diff="d", move_path="/elsewhere"))
+        self.assertEqual(
+            matcher.decide(live_run.codex_request(FILE, FILE_PARAMS, moved)), "decline"
+        )
+        plain = started(change(kind="update", diff="d", move_path=None))
+        self.assertEqual(
+            matcher.decide(live_run.codex_request(FILE, FILE_PARAMS, plain)), "accept"
+        )
 
     def test_patch_mismatches_are_declined(self):
         cases = {
-            "right path, wrong content": (FILE_PARAMS, file_item((PATCH_PATH, "add", "other\n"))),
-            "second file": (
-                FILE_PARAMS,
-                file_item((PATCH_PATH, "add", "token\n"), ("/scratch/run/ws/x", "add", "x\n")),
-            ),
-            "wrong kind": (FILE_PARAMS, file_item((PATCH_PATH, "update", "token\n"))),
-            "move": (FILE_PARAMS, file_item((PATCH_PATH, "update", "token\n"), move_path="/x")),
-            "grantRoot": (
-                {**FILE_PARAMS, "grantRoot": "/scratch"},
-                file_item((PATCH_PATH, "add", "token\n")),
-            ),
-            "other item": (
-                {**FILE_PARAMS, "itemId": "j"},
-                file_item((PATCH_PATH, "add", "token\n")),
-            ),
+            "right path, wrong content": (FILE_PARAMS, started(change(diff="other\n"))),
+            "second file": (FILE_PARAMS, started(change(), change(path="/scratch/run/ws/x"))),
+            "wrong kind": (FILE_PARAMS, started(change(kind="update"))),
+            "grantRoot": ({**FILE_PARAMS, "grantRoot": "/scratch"}, started(change())),
+            "other item": ({**FILE_PARAMS, "itemId": "j"}, started(change())),
+            "stale turn": (FILE_PARAMS, started(change(), turn="old")),
+            "other thread": (FILE_PARAMS, started(change(), thread="other")),
             "no item": (FILE_PARAMS, None),
+            "unknown change field": (FILE_PARAMS, started({**change(), "mode": "755"})),
+            "unknown kind field": (FILE_PARAMS, started(change(mode="755"))),
+            "unknown item field": (FILE_PARAMS, started(change(), extra=True)),
+            "changes null": (
+                FILE_PARAMS,
+                started(change())
+                | {
+                    "item": {
+                        "type": "fileChange",
+                        "id": "i",
+                        "status": "inProgress",
+                        "changes": None,
+                    }
+                },
+            ),
+            "no changes": (FILE_PARAMS, started()),
+            "path not text": (FILE_PARAMS, started(change(path=None))),
         }
-        for name, (params, item) in cases.items():
+        for name, (params, notification) in cases.items():
             with self.subTest(name):
-                matcher = self.codex()
-                self.assertEqual(
-                    matcher.decide(live_run.codex_request(FILE, params, item)), "decline"
-                )
-                self.assertEqual(matcher.denied, 1)
+                self.assertEqual(self.decide_file(notification, params), "decline")
 
     def test_permission_requests_are_declined(self):
-        matcher = self.codex()
         request = live_run.codex_request(
             "item/permissions/requestApproval", {"permissions": {"network": True}}
         )
-        self.assertEqual(matcher.decide(request), "decline")
+        self.assertEqual(self.codex().decide(request), "decline")
 
-    def test_claude_write_and_session_command(self):
-        matcher = live_run.Matcher(
+    def claude(self) -> "live_run.Matcher":
+        return live_run.Matcher(
             "claude",
             [
                 live_run.Expected("write", live_run.FileChange("/ws/a.txt", "write", "a\n")),
-                live_run.Expected("bash", live_run.Command("echo hi", "/ws"), for_session=True),
+                live_run.Expected("bash", live_run.Command("touch marker", "/ws")),
             ],
         )
-        write = live_run.claude_request(
-            "Write", {"file_path": "/ws/a.txt", "content": "a\n"}, "/ws"
-        )
+
+    def test_claude_write_and_command(self):
+        matcher = self.claude()
+        write = live_run.claude_request("Write", {"file_path": "/ws/a.txt", "content": "a\n"})
         self.assertEqual(matcher.decide(write), "allow")
-        bash = live_run.claude_request(
-            "Bash", {"command": "echo hi", "description": "say hi"}, "/ws"
-        )
-        self.assertEqual(matcher.decide(bash), "allow_for_session")
+        line = live_run.claude_bash(live_run.Command("touch marker", "/ws"))
+        self.assertEqual(line, "cd /ws && touch marker")
+        bash = live_run.claude_request("Bash", {"command": line, "description": "make it"})
+        self.assertEqual(matcher.decide(bash), "allow")
         self.assertEqual(matcher.decide(bash), "deny")
         self.assertEqual(matcher.unasked(), [])
+
+    def test_a_quoted_directory_round_trips(self):
+        command = live_run.Command("touch marker", "/scratch dir/ws")
+        request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
+        self.assertEqual(request.command, command)
 
     def test_claude_mismatches_are_denied(self):
         cases = [
             ("Write", {"file_path": "/ws/a.txt", "content": "b\n"}),
             ("Write", {"file_path": "/ws/b.txt", "content": "a\n"}),
-            ("Bash", {"command": "echo hi", "run_in_background": True}),
-            ("Bash", {"command": "echo hi", "dangerouslyDisableSandbox": True}),
+            # The same command after Claude changed its directory: where it runs is unknown.
+            ("Bash", {"command": "touch marker"}),
+            ("Bash", {"command": "cd ws && touch marker"}),
+            ("Bash", {"command": "cd /other && touch marker"}),
+            ("Bash", {"command": "cd /ws; touch marker"}),
+            ("Bash", {"command": "cd /ws && touch marker", "run_in_background": True}),
+            ("Bash", {"command": "cd /ws && touch marker", "dangerouslyDisableSandbox": True}),
             ("Edit", {"file_path": "/ws/a.txt", "old_string": "", "new_string": "a\n"}),
         ]
         for tool, tool_input in cases:
             with self.subTest(tool=tool, input=tool_input):
-                matcher = live_run.Matcher(
-                    "claude",
-                    [
-                        live_run.Expected(
-                            "write", live_run.FileChange("/ws/a.txt", "write", "a\n")
-                        ),
-                        live_run.Expected("bash", live_run.Command("echo hi", "/ws")),
-                    ],
-                )
-                self.assertEqual(
-                    matcher.decide(live_run.claude_request(tool, tool_input, "/ws")), "deny"
-                )
-        matcher = live_run.Matcher(
-            "claude", [live_run.Expected("bash", live_run.Command("echo hi", "/ws"))]
-        )
-        other_cwd = live_run.claude_request("Bash", {"command": "echo hi"}, "/other")
-        self.assertEqual(matcher.decide(other_cwd), "deny")
+                matcher = self.claude()
+                self.assertEqual(matcher.decide(live_run.claude_request(tool, tool_input)), "deny")
+                self.assertEqual(matcher.denied, 1)
 
-    def test_session_scope_is_only_for_a_claude_command(self):
-        with self.assertRaises(ValueError):
-            live_run.Matcher(
-                "codex", [live_run.Expected("c", live_run.Command("x", CWD), for_session=True)]
-            )
-        with self.assertRaises(ValueError):
-            live_run.Matcher(
-                "claude",
-                [
-                    live_run.Expected(
-                        "w", live_run.FileChange("/a", "write", "a"), for_session=True
-                    )
-                ],
-            )
-        with self.assertRaises(ValueError):
-            live_run.Matcher(
-                "claude",
-                [
-                    live_run.Expected("same", live_run.Command("x", CWD)),
-                    live_run.Expected("same", live_run.Command("y", CWD)),
-                ],
-            )
+    def test_only_the_session_grant_case_answers_for_the_session(self):
+        command = live_run.Command("touch marker", "/ws")
+        request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
+        matcher = live_run.Matcher.session_grant("C2b", command)
+        self.assertEqual(matcher.decide(request), "allow_for_session")
+        self.assertEqual(matcher.decide(request), "deny")
+        self.assertEqual(self.claude().decide(request), "allow")
+
+    def test_expected_actions_must_be_distinct(self):
+        command = live_run.Command("x", CWD)
+        for expected in (
+            [
+                live_run.Expected("same", command),
+                live_run.Expected("same", live_run.Command("y", CWD)),
+            ],
+            [live_run.Expected("one", command), live_run.Expected("two", command)],
+        ):
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                live_run.Matcher("claude", expected)
 
 
 if __name__ == "__main__":
