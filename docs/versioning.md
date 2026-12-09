@@ -171,15 +171,17 @@ also how long the build artifacts are kept; delete a leftover draft first.
 **Build artifacts** (`.github/workflows/build-artifacts.yml`) is a reusable
 workflow with no trigger of its own. **Release checks** calls it for every
 pull request into `main`, for manual runs, and for pull requests into `dev`
-that change `scripts/package.py`, `.github/workflows/build-artifacts.yml`,
-`sdks/python/pyproject.toml` or `core/Cargo.*`. **Publish release** calls it
-before it publishes:
+whose changes set the `packaging` flag of `scripts/ci_changes.py` (the
+packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
+`supported-features.json`); a failed classification builds nothing there.
+**Publish release** calls it before it publishes:
 
 1. Build the core, the fake CLI and the conformance harness for each Rust
    target on a native GitHub-hosted runner, with the `release` profile
    (`panic = "abort"`, LTO, stripped). `scripts/package.py stage` checks
    each core's format, architecture, minimum macOS version and static
-   linking, and that no test hook text remains in it.
+   linking, that no test hook text remains in it, and that it refuses a
+   command line before `hello`, with the fixed discovery roots hidden.
 2. Build the sdist with the pinned setuptools in
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).
