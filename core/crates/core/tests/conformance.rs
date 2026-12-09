@@ -802,8 +802,8 @@ impl Case<'_> {
             Some(INTERACTIVE) => vec![INTERACTIVE],
             _ => Vec::new(),
         };
-        // The reader stops at the frame cap itself, so a flood while the
-        // runner waits at a barrier cannot grow memory without bound.
+        // The reader stops at the frame and byte caps itself, so a flood
+        // while the runner waits at a barrier cannot grow memory without bound.
         let mut core = self.started(Core::start_capped(
             self.launch(),
             Cap {
@@ -812,18 +812,23 @@ impl Case<'_> {
             },
         ));
         let mut written = Vec::new();
-        let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
-            match core.next_line(remaining()) {
-                Some(Line::Frame(frame)) => {
-                    check_solicited(&frame, &opted)?;
-                    written.push(frame);
-                    Ok(true)
+        // The command IDs written so far: a result for any other command is
+        // an early reply, which a later barrier must never take as its own.
+        let mut sent: Vec<Value> = Vec::new();
+        let read =
+            |core: &Core, written: &mut Vec<Value>, sent: &[Value]| -> Result<bool, String> {
+                match core.next_line(remaining()) {
+                    Some(Line::Frame(frame)) => {
+                        check_solicited(&frame, &opted)?;
+                        check_reply_sent(&frame, sent)?;
+                        written.push(frame);
+                        Ok(true)
+                    }
+                    Some(Line::Eof) => Ok(false),
+                    Some(other) => Err(format!("core stdout: {other:?}")),
+                    None => Err("stdout did not end within the case budget".to_owned()),
                 }
-                Some(Line::Eof) => Ok(false),
-                Some(other) => Err(format!("core stdout: {other:?}")),
-                None => Err("stdout did not end within the case budget".to_owned()),
-            }
-        };
+            };
         let entries = std::iter::once(operation.clone())
             .chain(frames[1..].iter().map(|frame| substituted(frame, &names)));
         for entry in entries {
@@ -831,6 +836,10 @@ impl Case<'_> {
             if entry.get("type").is_some() {
                 let mut line = entry.to_string().into_bytes();
                 line.push(b'\n');
+                // Counted before the write: the core may answer before it returns.
+                if let Some(command) = entry.get("command_id") {
+                    sent.push(command.clone());
+                }
                 core.send_within(&line, remaining())
                     .map_err(|error| format!("write {}: {error}", entry["type"]))?;
             } else if let Some(wait) = entry.get("wait_for_file") {
@@ -839,13 +848,16 @@ impl Case<'_> {
                 // Any frame read so far counts: an earlier await may have
                 // read past this one's frame already.
                 while !written.iter().any(|frame| matches(frame, pattern)) {
-                    ensure!(read(&core, &mut written)?, "stdout ended before {pattern}");
+                    ensure!(
+                        read(&core, &mut written, &sent)?,
+                        "stdout ended before {pattern}"
+                    );
                 }
             } else if let Some(name) = entry["touch"].as_str() {
                 fs::write(self.case_path(name)?, b"").unwrap();
             }
         }
-        while read(&core, &mut written)? {}
+        while read(&core, &mut written, &sent)? {}
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
         let expect = self.expect();
@@ -1035,6 +1047,37 @@ fn raw_output_must_match_the_operation_variant() {
         problem.contains("event frame during open_session"),
         "{problem}"
     );
+}
+
+/// A `command_result` answers a command the runner has already written.
+fn check_reply_sent(frame: &Value, sent: &[Value]) -> Outcome {
+    if frame["kind"] != "command_result" {
+        return Ok(());
+    }
+    let command = &frame["data"]["command_id"];
+    ensure!(
+        sent.contains(command),
+        "a result for {command} before the runner sent it"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reply_before_its_command_fails() {
+    let reply = |command: &str| json!({ "type": "session_event", "kind": "command_result", "data": { "command_id": command } });
+    let sent = [json!("c1"), json!("c2")];
+    // close_beats_pending_interrupt: c3 and c4 replies before turn_started.
+    for early in ["c3", "c4"] {
+        assert!(
+            check_reply_sent(&reply(early), &sent).is_err(),
+            "{early} passed"
+        );
+    }
+    // Commands already sent may be answered in either order.
+    assert!(check_reply_sent(&reply("c2"), &sent).is_ok());
+    assert!(check_reply_sent(&reply("c1"), &sent).is_ok());
+    let event = json!({ "type": "session_event", "kind": "turn_started", "data": {} });
+    assert!(check_reply_sent(&event, &[]).is_ok());
 }
 
 /// The `finished`, `frames` and `commands` expectations of a frames case.

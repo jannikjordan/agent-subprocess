@@ -218,12 +218,14 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   case matches) and `touch`, with paths confined to the case directory.
   The runner keeps stdin open until the core's stdout ends, all within one
   case budget that also bounds every write, fails on a write error, and
-  stops reading at `MAX_RAW_FRAMES` frames, so a flood during a barrier
-  stays bounded. It first checks every frame the core wrote: a valid
+  stops reading past `MAX_RAW_FRAMES` frames or `MAX_RAW_BYTES` bytes, so
+  a flood during a barrier stays bounded. It first checks every frame the core wrote: a valid
   core-to-SDK frame of the operation's variant (`session_event` frames and
   a session `finished` for `open_session`, `event` frames and a run
   `finished` otherwise) and identity, sequences from 1 without gaps, at
-  most one `command_result` per command and exactly one `finished`, last.
+  most one `command_result` per command, never one for a command it has
+  not written yet (so an early reply cannot satisfy a later
+  `await_frame`), and exactly one `finished`, last.
   Then it checks `finished` (whose `type` is always `finished`) or
   `no_output`, `frames` (an ordered subsequence before `finished`),
   `commands`, `exit_status` and `observed`, and the discovery confinement
