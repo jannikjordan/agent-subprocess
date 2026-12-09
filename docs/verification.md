@@ -126,7 +126,13 @@ other path.
   `~/.agent-subprocess-live/`, outside every provider workspace, temp root
   and CLI home, so no provider can change what the harness locks, counts or
   archives, and runs under different temp roots exclude each other. The
-  folder must be a real directory of the user with mode 0700. Control files
+  folder must be a real directory of the user with mode 0700. `start` and
+  every launch refuse when it overlaps a folder a sandboxed provider may
+  write: the launch workspace and the provider's directory, the harness
+  temp root, the provider's `TMPDIR`, `TEMP` or `TMP`, `/tmp` and the
+  Codex workspace, compared by name and filesystem identity in both
+  directions. Folders added in the user's own Codex `writable_roots` are
+  not read; keep them away from `~/.agent-subprocess-live/`. Control files
   are never opened through a symbolic link, and each new file is written to
   an exclusively created staging file, then renamed or linked into place,
   so a reader never sees a partial record. A maintainer who uses the Orchestrator
@@ -189,15 +195,20 @@ loader.exec_module(live_run)
   `with run.launch(workspace, env) as launch:`. It counts the launch and
   refuses one beyond the budget; the state file is updated under a file
   lock and replaced atomically, so several handles or processes share one
-  budget. Start each provider with `launch.start(argv, cwd)`, which uses
-  the environment given to `run.launch` and returns a `Provider` with
-  `stdin`, `stdout`, `stderr` pipes, `wait(timeout)` and `poll()`. It runs
-  under a supervisor that leads its own process group and stays alive until
-  the group is killed, so the group ID cannot be reused while the harness
-  may signal it. At the run's deadline, or when the block ends, the group
-  is killed, including children that outlive the provider, and the pipes
-  close when the block ends. One lock serializes starting providers,
-  recording threads, the deadline and the end of the launch.
+  budget. Every state change first checks that the control state still
+  belongs to this run, so a handle kept from an ended run can neither
+  charge a launch nor record a thread in a later one. Start the launch's
+  one provider with `launch.start(argv, cwd)` before the deadline; a
+  second provider needs a launch of its own. It uses the environment given
+  to `run.launch` and returns a `Provider` with `stdin`, `stdout`, `stderr`
+  pipes, `wait(timeout)` and `poll()`. It runs under a supervisor that
+  leads its own process group and stays alive until the group is killed,
+  so the group ID cannot be reused while the harness may signal it. At the
+  run's deadline, or when the block ends, the group is killed, including
+  children that outlive the provider, and the pipes close when the block
+  ends. A provider that cannot start exits with 127 and ends its output at
+  once. One lock serializes starting providers, recording threads, the
+  deadline and the end of the launch.
   `launch.remaining()` gives the seconds left.
 - `launch.unchanged` then says whether the launch changed the effective
   Claude `settings.json` (`CLAUDE_CONFIG_DIR` from `env`, else

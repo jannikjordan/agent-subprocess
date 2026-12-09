@@ -3,6 +3,7 @@ import io
 import importlib.util
 import json
 import os
+import select
 import shutil
 import stat
 import subprocess
@@ -67,6 +68,16 @@ sys.exit(2)
 """
 
 
+def scratch_root(test: unittest.TestCase) -> Path:
+    """A fresh folder for a synthetic home, outside /tmp, which a sandboxed provider may write."""
+    base = None
+    if live_run.overlaps(Path(tempfile.gettempdir()), live_run.SHARED_TEMP):
+        base = "/var/tmp"
+    temporary = tempfile.TemporaryDirectory(dir=base)
+    test.addCleanup(temporary.cleanup)
+    return Path(temporary.name).resolve()
+
+
 def tree(path: Path) -> dict[str, bytes]:
     """Every file under `path` with its bytes, to prove a folder was not touched."""
     return {
@@ -86,9 +97,7 @@ class ScratchTest(unittest.TestCase):
     """A synthetic home with CLI homes, a temp root and fake CLIs on PATH."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        self.root = scratch_root(self)
         self.home = self.root / OWNER
         self.tmp = self.root / "tmp"
         self.bin = self.root / "bin"
@@ -286,6 +295,15 @@ class StartTest(ScratchTest):
         self.assertFalse(self.codex_ws.exists())
         self.control.chmod(0o700)
         self.harness("start", "--holder", "a")
+
+    def test_start_refuses_a_temp_root_that_holds_the_control_folder(self):
+        self.env["TMPDIR"] = str(self.home)
+        self.assertIn(
+            "control folder overlaps the harness temp root",
+            self.harness("start", "--holder", "a", code=1),
+        )
+        self.assertFalse(self.control.exists())
+        self.assertFalse(self.codex_ws.exists())
 
     def test_a_case_alias_of_a_cli_home_is_refused(self):
         self.require_case_insensitive()
@@ -655,13 +673,15 @@ class FinishTest(ScratchTest):
 @unittest.skipIf(os.name == "nt", "file locks and process groups are POSIX")
 class RunTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name).resolve()
+        root = scratch_root(self)
+        # The run's workspace, and the provider's home; the harness home is apart.
+        self.path, self.home, tmp = root / "ws", root / "home", root / "tmp"
+        for folder in (self.path, self.home, tmp):
+            folder.mkdir()
         self.env = {"HOME": str(self.path)}
-        home = self.path / "home"
-        home.mkdir()
-        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "TMPDIR": str(tmp)}))
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "TEMP", "TMP"):
+            self.enterContext(patch.dict(os.environ, {name: ""}))
 
     def create(self, launches=5, minutes=5) -> "live_run.Run":
         return live_run.Run.create(self.path, "a", launches, minutes)
@@ -855,6 +875,74 @@ class RunTest(unittest.TestCase):
         record.join()
         with self.assertRaisesRegex(live_run.HarnessError, "inside its launch"):
             launch.record_codex_thread(THREAD_TWO)
+
+    def test_a_launch_whose_writable_roots_hold_the_control_folder_is_refused(self):
+        run = self.create()
+        alias = self.path.parent / "alias"
+        alias.symlink_to(self.home)
+        for workspace, env in (
+            (self.path, {**self.env, "TMPDIR": str(self.home)}),
+            (self.path, {**self.env, "TMP": str(alias)}),
+            (self.home, self.env),
+            (self.path, {**self.env, "TMPDIR": str(self.home / live_run.CONTROL_DIR / "t")}),
+        ):
+            with self.subTest(workspace=workspace.name, env=env):
+                with self.assertRaisesRegex(live_run.HarnessError, "control folder overlaps"):
+                    with run.launch(workspace, env):
+                        pass
+        with patch.object(live_run, "SHARED_TEMP", self.home.parent):
+            with self.assertRaisesRegex(live_run.HarnessError, "shared temp folder"):
+                with run.launch(self.path, self.env):
+                    pass
+        self.assertEqual(run.state()["launches"], 0)
+        with run.launch(self.path, self.env) as launch:
+            with self.assertRaisesRegex(live_run.HarnessError, "provider directory"):
+                launch.start(self.SLEEPER, self.home)
+
+    def test_a_handle_of_an_ended_run_cannot_charge_or_record(self):
+        old = self.create()
+        with old.launch(self.path, self.env) as launch:
+            # A new run replaces the control state while the old handle is still held.
+            live_run.Run.create(self.path.parent / "run-0000abcd", "b", 5, 5)
+            with self.assertRaisesRegex(live_run.HarnessError, "another run"):
+                launch.record_codex_thread(THREAD_ONE)
+        with self.assertRaisesRegex(live_run.HarnessError, "another run"):
+            with old.launch(self.path, self.env):
+                pass
+        state = old.state()
+        self.assertEqual((state["launches"], state["codex_threads"]), (0, []))
+        (self.home / live_run.CONTROL_DIR / live_run.STATE_FILE).unlink()
+        with self.assertRaisesRegex(live_run.HarnessError, "run has ended"):
+            with old.launch(self.path, self.env):
+                pass
+
+    def test_no_provider_starts_after_the_deadline(self):
+        run = self.create(minutes=1)
+        with run._update() as data:
+            data["started"] = time.time() - 59.7
+        with run.launch(self.path, self.env) as launch:
+            time.sleep(0.6)
+            # The deadline passed with no provider to stop.
+            self.assertFalse(launch.timed_out)
+            with self.assertRaisesRegex(live_run.HarnessError, "ended"):
+                launch.start(self.SLEEPER, self.path)
+
+    def test_a_launch_starts_one_provider(self):
+        run = self.create()
+        with run.launch(self.path, self.env) as launch:
+            launch.start(self.SLEEPER, self.path)
+            with self.assertRaisesRegex(live_run.HarnessError, "one provider"):
+                launch.start(self.SLEEPER, self.path)
+        self.assertEqual(run.state()["launches"], 1)
+
+    def test_a_provider_that_cannot_start_ends_its_output(self):
+        run = self.create()
+        with run.launch(self.path, self.env) as launch:
+            provider = launch.start([str(self.path / "missing-provider")], self.path)
+            ready, _, _ = select.select([provider.stdout, provider.stderr], [], [], 10)
+            self.assertEqual(len(ready), 2)
+            self.assertEqual((provider.stdout.read(), provider.stderr.read()), (b"", b""))
+            self.assertEqual(provider.wait(timeout=10), 127)
 
     def test_a_provider_still_running_at_the_end_of_its_launch_is_killed(self):
         run = self.create()

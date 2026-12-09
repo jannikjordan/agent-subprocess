@@ -49,6 +49,8 @@ STATE_FILE = "state.json"
 STATE_LOCK = "state.lock"
 ACTIVE_LOCK = "active.lock"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# A sandboxed Codex may write /tmp besides its workspace and $TMPDIR.
+SHARED_TEMP = Path("/tmp")
 # The only cases that may answer a request for the whole session.
 SESSION_GRANT_CASES = ("S1 C2b", "I5 C2b repeat")
 SYNTHETIC_FILES = {
@@ -137,18 +139,44 @@ def check_disjoint(path: Path) -> None:
     Paths are compared by name and by filesystem identity, so an alias such
     as another letter case on a case-insensitive volume is caught too.
     """
-    path = path.resolve()
-    own, ancestors = identity(path), lineage(path)
     for name, home in protected_homes().items():
-        home = home.resolve()
-        if (
-            path == home
-            or home in path.parents
-            or path in home.parents
-            or identity(home) in ancestors
-            or own in lineage(home)
-        ):
+        if overlaps(path, home):
             raise HarnessError(f"{label(path)} overlaps {name}.")
+
+
+def overlaps(path: Path, other: Path) -> bool:
+    """Whether one path is or contains the other, by name or by filesystem identity."""
+    path, other = path.resolve(), other.resolve()
+    return (
+        path == other
+        or other in path.parents
+        or path in other.parents
+        or identity(other) in lineage(path)
+        or identity(path) in lineage(other)
+    )
+
+
+def writable_roots(env: dict[str, str]) -> dict[str, Path]:
+    """The folders a sandboxed provider with `env` may write besides its workspace, by name."""
+    roots = {
+        "the harness temp root": temp_root(),
+        "the shared temp folder": SHARED_TEMP,
+        "the Codex workspace": codex_workspace(),
+    }
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if env.get(name):
+            if not Path(env[name]).is_absolute():
+                raise HarnessError(f"{name} must be an absolute path.")
+            roots[f"the provider's {name}"] = Path(env[name])
+    return roots
+
+
+def check_control_apart(roots: dict[str, Path]) -> None:
+    """Refuse when the control folder and a provider-writable folder overlap."""
+    control = Path.home() / CONTROL_DIR
+    for name, root in roots.items():
+        if overlaps(control, root):
+            raise HarnessError(f"The control folder overlaps {name}.")
 
 
 def check_scratch(path: Path) -> None:
@@ -405,11 +433,10 @@ try:
     code = subprocess.Popen(sys.argv[2:]).wait()
 except OSError:
     code = 127
-else:
-    # Only the provider keeps the pipes, so the driver sees their end.
-    null = os.open(os.devnull, os.O_RDWR)
-    for fd in (0, 1, 2):
-        os.dup2(null, fd)
+# Drop the supervisor's copies of the pipes, so the driver sees their end.
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
 os.write(status, b"%d\\n" % code)
 os.close(status)
 while True:
@@ -511,10 +538,13 @@ class Launch:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) -> Provider:
-        """Start a provider with the launch's environment in its own process group."""
+        """Start the launch's one provider with its environment in its own process group."""
+        check_control_apart({"the provider directory": cwd})
         with self._lock:
-            if not self._open or self.timed_out:
+            if not self._open or self.timed_out or self.remaining() <= 0:
                 raise HarnessError("The launch has ended.")
+            if self._providers:
+                raise HarnessError("A launch starts one provider; count another launch.")
             status_read, status_write = os.pipe()
             try:
                 supervisor = subprocess.Popen(
@@ -616,7 +646,13 @@ class Run:
     def _update(self):
         """Read, change and publish the state as one step across processes."""
         with file_lock(control_dir() / STATE_LOCK, fcntl.LOCK_EX):
-            data = self.state()
+            try:
+                data = self.state()
+            except FileNotFoundError:
+                raise HarnessError("The run has ended.") from None
+            # A handle kept from an earlier run must not charge or record into a later one.
+            if data["run"] != str(self.path):
+                raise HarnessError("The control state belongs to another run.")
             yield data
             write_atomic(control_dir() / STATE_FILE, json.dumps(data))
 
@@ -655,6 +691,7 @@ class Run:
         refuses to run while any launch block is open.
         """
         guard = ConfigGuard(workspace, env)
+        check_control_apart({**writable_roots(env), "the workspace": workspace})
         with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_SH):
             with self._update() as data:
                 deadline = data["started"] + data["max_minutes"] * 60
@@ -958,6 +995,7 @@ def yes_no(value: bool) -> str:
 
 def start(holder: str, launches: int, minutes: int, dry_run: bool) -> None:
     """Take the lock, create the run directory and reset the Codex workspace."""
+    check_control_apart(writable_roots(dict(os.environ)))
     state = state_dir()
     workspace = codex_workspace()
     check_codex_workspace(workspace)
