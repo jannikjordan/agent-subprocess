@@ -1,4 +1,5 @@
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,12 +23,23 @@ LOADER.exec_module(live_run)
 SECRET = "person@example.invalid"
 # The synthetic owner's home folder name; it must never reach the output.
 OWNER = "owner-secret-name"
+THREAD_ONE = "0f8e3c62-3b1e-4c2a-9a59-1b0c2d3e4f50"
+THREAD_TWO = "9d1a7b44-6c5e-4f3a-8b2c-7e6f5a4b3c21"
+ORPHANING_PROVIDER = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+print(child.pid, flush=True)
+sys.stdin.readline()
+"""
 FAKE_CLAUDE = f"""#!{sys.executable}
 import json, os, sys
 with open(os.environ["FAKE_CALLS"], "a") as calls:
     calls.write(json.dumps(["claude", *sys.argv[1:]]) + "\\n")
 logged_in = os.environ.get("FAKE_CLAUDE_LOGGED_IN") == "1"
 if sys.argv[1:] == ["auth", "status", "--json"]:
+    if os.environ.get("FAKE_GARBAGE"):
+        sys.stdout.buffer.write(b"\\xff\\xfe")
+        sys.exit(0)
     print(json.dumps({{"loggedIn": logged_in, "email": "{SECRET}", "configDirectory": "/secret"}}))
     sys.exit(0 if logged_in else 1)
 sys.exit(2)
@@ -36,6 +49,10 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as calls:
     calls.write(json.dumps(["codex", *args]) + "\\n")
+if os.environ.get("FAKE_GARBAGE"):
+    sys.stdout.buffer.write(b"\\xff\\xfe")
+    sys.stderr.buffer.write(b"\\xff\\xfe")
+    sys.stdout.flush()
 if args == ["login", "status"]:
     print("Logged in as {SECRET}")
     sys.exit(0 if os.environ.get("FAKE_CODEX_LOGGED_IN") == "1" else 1)
@@ -100,11 +117,18 @@ class ScratchTest(unittest.TestCase):
             "FAKE_CLAUDE_LOGGED_IN": "1",
             "FAKE_CODEX_LOGGED_IN": "0",
         }
-        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "FAKE_CODEX_FAIL", "TEMP", "TMP"):
+        for name in (
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "FAKE_CODEX_FAIL",
+            "FAKE_GARBAGE",
+            "TEMP",
+            "TMP",
+        ):
             self.env.pop(name, None)
         self.state = self.tmp / live_run.STATE_DIR
         self.codex_ws = self.home / live_run.CODEX_WORKSPACE
-        self.lock = self.codex_ws / live_run.LOCK_FILE
+        self.lock = self.home / live_run.LOCK_DIR / live_run.LOCK_FILE
 
     def harness(self, *args: str, code: int = 0) -> str:
         result = subprocess.run(
@@ -173,6 +197,82 @@ class StartTest(ScratchTest):
         self.assertEqual(tree(self.codex_ws), before)
         self.assertFalse((other / live_run.STATE_DIR).exists())
 
+    def test_the_lock_lives_outside_every_workspace_and_cli_home(self):
+        self.harness("start", "--holder", "a")
+        run = self.run_dir()
+        for workspace in (self.codex_ws, run / "ws", run):
+            self.assertNotIn(workspace, self.lock.parents)
+        self.assertEqual(stat.S_IMODE(self.lock.parent.stat().st_mode), 0o700)
+        # A provider that empties its workspaces cannot release the lock.
+        for workspace in (self.codex_ws, run / "ws"):
+            for child in workspace.iterdir():
+                if child.name != live_run.MARKER:
+                    shutil.rmtree(child) if child.is_dir() else child.unlink()
+        self.assertIn("held by a", self.harness("start", "--holder", "b", code=1))
+        self.assertIn("Lock: held by a", self.harness("status"))
+
+    def test_the_lock_record_is_published_whole(self):
+        self.in_harness_env()
+        with patch.object(live_run.os, "link", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                live_run.take_lock("a", self.state / "run-0000abcd")
+        self.assertEqual(list(self.lock.parent.iterdir()), [])
+        live_run.take_lock("a", self.state / "run-0000abcd")
+        self.assertEqual(json.loads(self.lock.read_text())["holder"], "a")
+        self.assertEqual(list(self.lock.parent.iterdir()), [self.lock])
+        with self.assertRaisesRegex(live_run.HarnessError, "held by a"):
+            live_run.take_lock("b", self.state / "run-0000abce")
+        self.assertEqual(json.loads(self.lock.read_text())["holder"], "a")
+        self.assertEqual(list(self.lock.parent.iterdir()), [self.lock])
+
+    @unittest.skipUnless(
+        Path(tempfile.gettempdir().upper()).exists(), "needs a case-insensitive volume"
+    )
+    def test_a_case_alias_of_a_cli_home_is_refused(self):
+        for name, value in (("TMPDIR", ".CODEX"), ("TMPDIR", ".Claude/tmp")):
+            with self.subTest(value=value):
+                temp = self.home / value
+                stamp = (self.home / value.split("/")[0]).stat().st_mtime_ns
+                self.env[name] = str(temp)
+                self.assertIn("overlaps", self.harness("start", "--holder", "a", code=1))
+                self.assertEqual((self.home / value.split("/")[0]).stat().st_mtime_ns, stamp)
+        self.assert_homes_untouched()
+
+    @unittest.skipUnless(
+        Path(tempfile.gettempdir().upper()).exists(), "needs a case-insensitive volume"
+    )
+    def test_a_cli_home_inside_a_case_alias_of_the_state_is_refused(self):
+        nested = self.state / "codex"
+        nested.mkdir(parents=True)
+        self.env["CODEX_HOME"] = str(self.tmp / live_run.STATE_DIR.upper() / "codex")
+        self.assertIn("overlaps the Codex home", self.harness("start", "--holder", "a", code=1))
+        self.assertEqual(list(nested.iterdir()), [])
+
+    def test_a_path_outside_home_and_temp_root_is_withheld(self):
+        self.in_harness_env()
+        outside = self.root / f"volume-{OWNER}"
+        self.assertEqual(live_run.label(outside), "a path outside ~ and $TMPDIR")
+        self.assertEqual(live_run.label(self.home / "x"), "~/x")
+        self.assertEqual(live_run.label(self.tmp / "x"), "$TMPDIR/x")
+
+    def test_an_external_cli_home_is_never_printed(self):
+        external = self.root / f"volume-{OWNER}" / "claude"
+        external.mkdir(parents=True)
+        self.env["CLAUDE_CONFIG_DIR"] = str(external)
+        self.env["TMPDIR"] = str(external / "tmp")
+        output = self.harness("start", "--holder", "a", code=1)
+        self.assertIn("overlaps the Claude config directory", output)
+
+    def test_a_filesystem_error_prints_no_absolute_path(self):
+        temp = self.root / f"tmp-{OWNER}"
+        temp.mkdir(mode=0o500)
+        self.addCleanup(temp.chmod, 0o700)
+        self.env["TMPDIR"] = str(temp)
+        output = self.harness("start", "--holder", "a", code=1)
+        self.assertIn("Permission denied ($TMPDIR/", output)
+        self.assertNotIn("Traceback", output)
+        self.assertFalse(self.lock.exists())
+
     def test_start_resets_an_existing_codex_workspace(self):
         self.harness("start", "--holder", "a")
         (self.codex_ws / "leftover.txt").write_text("old")
@@ -217,7 +317,7 @@ class StartTest(ScratchTest):
                 stamp = temp.stat().st_mtime_ns
                 self.env["TMPDIR"] = str(temp)
                 output = self.harness("start", "--holder", "a", code=1)
-                self.assertIn("overlaps the CLI home", output)
+                self.assertIn("overlaps", output)
                 self.assertEqual(temp.stat().st_mtime_ns, stamp)
                 self.assertFalse(self.codex_ws.exists())
         self.assert_homes_untouched()
@@ -228,7 +328,7 @@ class StartTest(ScratchTest):
         (self.codex_ws / live_run.MARKER).write_text(live_run.MARKER_TEXT)
         (nested / "config.toml").write_text("keep")
         self.env["CODEX_HOME"] = str(nested)
-        self.assertIn("overlaps the CLI home", self.harness("start", "--holder", "a", code=1))
+        self.assertIn("overlaps", self.harness("start", "--holder", "a", code=1))
         self.assertEqual((nested / "config.toml").read_text(), "keep")
 
     def test_start_dry_run_changes_nothing(self):
@@ -326,25 +426,33 @@ class StatusTest(ScratchTest):
 
 @unittest.skipIf(os.name == "nt", "the live harness runs on macOS; POSIX fake CLIs")
 class FinishTest(ScratchTest):
+    def record(self, *thread_ids: str, env: dict | None = None) -> "live_run.Run":
+        """Record Codex threads the way a check driver does: inside a launch."""
+        self.in_harness_env()
+        run = live_run.Run.current()
+        with run.launch(run.codex_workspace, env or {"HOME": str(self.home)}) as launch:
+            for thread_id in thread_ids:
+                launch.record_codex_thread(thread_id)
+        return run
+
+    def archived(self) -> list:
+        return [json.loads(line) for line in self.archive_log.read_text().splitlines()]
+
     def test_finish_archives_in_each_launch_store_without_the_daemon(self):
         self.harness("start", "--holder", "a")
         run_path = self.run_dir()
-        self.in_harness_env()
         other_home = self.root / "other-codex"
-        first, second = live_run.Run.current(), live_run.Run.current()
-        first.record_codex_thread("thread-one", {"HOME": str(self.home)})
-        second.record_codex_thread("thread-two", {"CODEX_HOME": str(other_home)})
-        first.record_codex_thread("thread-one", {"HOME": str(self.home)})
+        self.record(THREAD_ONE, THREAD_ONE)
+        self.record(THREAD_TWO, env={"HOME": str(self.home), "CODEX_HOME": str(other_home)})
         self.assertIn("held by a", self.harness("finish", "--holder", "b", code=1))
         output = self.harness("finish", "--holder", "a", "--dry-run")
         self.assertIn("Would archive 2 Codex threads", output)
         self.assertTrue(run_path.exists())
         output = self.harness("finish", "--holder", "a")
-        self.assertNotIn("thread-", output)
-        archived = [json.loads(line) for line in self.archive_log.read_text().splitlines()]
+        self.assertNotIn(THREAD_ONE, output)
         self.assertEqual(
-            archived,
-            [["thread-one", str(self.home / ".codex")], ["thread-two", str(other_home)]],
+            self.archived(),
+            [[THREAD_ONE, str(self.home / ".codex")], [THREAD_TWO, str(other_home)]],
         )
         self.assertFalse(run_path.exists())
         self.assertFalse(self.lock.exists())
@@ -353,19 +461,67 @@ class FinishTest(ScratchTest):
 
     def test_finish_keeps_the_run_when_an_archive_fails(self):
         self.harness("start", "--holder", "a")
-        self.in_harness_env()
-        run = live_run.Run.current()
-        run.record_codex_thread("thread-one", {"HOME": str(self.home)})
-        run.record_codex_thread("thread-two", {"HOME": str(self.home)})
-        self.env["FAKE_CODEX_FAIL"] = "thread-two"
+        self.record(THREAD_ONE, THREAD_TWO)
+        self.env["FAKE_CODEX_FAIL"] = THREAD_TWO
         output = self.harness("finish", "--holder", "a", code=1)
         self.assertIn("1 of 2 Codex threads were not archived", output)
-        self.assertNotIn("thread-", output)
+        self.assertNotIn(THREAD_TWO, output)
         self.assertTrue(self.run_dir().exists())
         del self.env["FAKE_CODEX_FAIL"]
         self.harness("finish", "--holder", "a")
-        archived = [json.loads(line)[0] for line in self.archive_log.read_text().splitlines()]
-        self.assertEqual(archived, ["thread-one", "thread-two"])
+        self.assertEqual([entry[0] for entry in self.archived()], [THREAD_ONE, THREAD_TWO])
+
+    def test_finish_and_status_ignore_undecodable_cli_output(self):
+        self.harness("start", "--holder", "a")
+        self.record(THREAD_ONE)
+        self.env.update(FAKE_GARBAGE="1", FAKE_CODEX_LOGGED_IN="1")
+        output = self.harness("status")
+        self.assertIn("Claude Code signed in: no", output)
+        self.assertIn("Codex signed in: yes", output)
+        self.harness("finish", "--holder", "a")
+        self.assertEqual([entry[0] for entry in self.archived()], [THREAD_ONE])
+
+    def test_finish_reads_the_threads_after_taking_the_active_lock(self):
+        self.harness("start", "--holder", "a")
+        run = self.record(THREAD_ONE)
+        real_flock = live_run.fcntl.flock
+
+        def late_registration(handle, mode):
+            # A thread recorded just before finish takes the lock must still be archived.
+            if mode & live_run.fcntl.LOCK_EX and handle.name.endswith(live_run.ACTIVE_LOCK):
+                entry = {"id": THREAD_TWO, "codex_home": str(self.home / ".codex")}
+                state = run.state()
+                state["codex_threads"].append(entry)
+                (run.path / live_run.RUN_FILE).write_text(json.dumps(state))
+            real_flock(handle, mode)
+
+        environment = {key: self.env[key] for key in ("PATH", "FAKE_CODEX_LOG", "FAKE_CALLS")}
+        self.enterContext(patch.dict(os.environ, environment))
+        with patch.object(live_run.fcntl, "flock", late_registration):
+            with redirect_stdout(io.StringIO()):
+                live_run.finish("a", dry_run=False)
+        self.assertEqual([entry[0] for entry in self.archived()], [THREAD_ONE, THREAD_TWO])
+
+    def test_only_uuids_recorded_inside_a_launch_are_archived(self):
+        self.harness("start", "--holder", "a")
+        run = self.record(THREAD_ONE)
+        for bad in ("my-session", THREAD_ONE.upper(), "{" + THREAD_TWO + "}", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(live_run.HarnessError, "UUID"):
+                with run.launch(run.codex_workspace, {"HOME": str(self.home)}) as launch:
+                    launch.record_codex_thread(bad)
+        with run.launch(run.codex_workspace, {"HOME": str(self.home)}) as launch:
+            pass
+        with self.assertRaisesRegex(live_run.HarnessError, "inside its launch"):
+            launch.record_codex_thread(THREAD_TWO)
+        # A provider that can write the temp root may tamper with the run state.
+        with run._update() as data:
+            data["codex_threads"] += [
+                {"id": "my-session", "codex_home": str(self.home / ".codex")},
+                {"id": THREAD_TWO, "codex_home": "relative"},
+            ]
+        output = self.harness("finish", "--holder", "a")
+        self.assertIn("skipped invalid thread records: 2", output)
+        self.assertEqual([entry[0] for entry in self.archived()], [THREAD_ONE])
 
     def test_finish_keeps_the_lock_when_removal_fails(self):
         self.harness("start", "--holder", "a")
@@ -441,15 +597,18 @@ class RunTest(unittest.TestCase):
 
     def test_thread_records_from_two_handles_are_kept(self):
         first, second = self.create(), live_run.Run(self.path)
-        first.record_codex_thread("one", self.env)
-        second.record_codex_thread("two", self.env)
-        self.assertEqual([entry["id"] for entry in first.state()["codex_threads"]], ["one", "two"])
+        with first.launch(self.path, self.env) as one, second.launch(self.path, self.env) as two:
+            one.record_codex_thread(THREAD_ONE)
+            two.record_codex_thread(THREAD_TWO)
+        recorded = [entry["id"] for entry in first.state()["codex_threads"]]
+        self.assertEqual(recorded, [THREAD_ONE, THREAD_TWO])
 
     def test_an_interrupted_save_keeps_the_old_state(self):
         run = self.create()
-        with patch.object(live_run.os, "replace", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                run.record_codex_thread("one", self.env)
+        with run.launch(self.path, self.env) as launch:
+            with patch.object(live_run.os, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    launch.record_codex_thread(THREAD_ONE)
         self.assertEqual(run.state()["codex_threads"], [])
 
     def test_minutes_are_capped(self):
@@ -508,6 +667,56 @@ class RunTest(unittest.TestCase):
         self.assertLess(process.returncode, 0)
         self.assertTrue(launch.timed_out)
         self.assertEqual(run.state()["timeouts"], 1)
+
+    def orphaning_provider(self, launch) -> int:
+        """A watched provider that exits and leaves a child in its process group."""
+        process = subprocess.Popen(
+            [sys.executable, "-c", ORPHANING_PROVIDER],
+            start_new_session=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        launch.watch(process)
+        child = int(process.stdout.readline())
+        process.stdout.close()
+        process.stdin.close()
+        process.wait(timeout=10)
+        return child
+
+    def assert_gone(self, pid: int):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail(f"process {pid} survived its launch")
+
+    def test_a_child_that_outlives_its_provider_is_killed_with_the_launch(self):
+        run = self.create()
+        with run.launch(self.path, self.env) as launch:
+            child = self.orphaning_provider(launch)
+        self.assert_gone(child)
+        self.assertFalse(launch.timed_out)
+
+    def test_a_child_that_outlives_its_provider_is_killed_at_the_deadline(self):
+        run = self.create(minutes=1)
+        with run._update() as data:
+            data["started"] = time.time() - 59
+        with run.launch(self.path, self.env) as launch:
+            child = self.orphaning_provider(launch)
+            self.assert_gone(child)
+        self.assertTrue(launch.timed_out)
+
+    def test_watch_needs_a_process_group_of_its_own(self):
+        run = self.create()
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        with run.launch(self.path, self.env) as launch:
+            with self.assertRaisesRegex(live_run.HarnessError, "start_new_session"):
+                launch.watch(process)
 
     def test_a_provider_still_running_at_the_end_of_its_launch_is_killed(self):
         run = self.create()
@@ -729,6 +938,17 @@ class MatcherTest(unittest.TestCase):
             ),
             "no changes": (FILE_PARAMS, started()),
             "path not text": (FILE_PARAMS, started(change(path=None))),
+            "no correlation": (
+                {"startedAtMs": 1},
+                {"startedAtMs": 1, "item": started(change())["item"] | {"id": None}},
+            ),
+            "empty ids": (
+                {**FILE_PARAMS, "threadId": "", "turnId": ""},
+                started(change(), thread="", turn=""),
+            ),
+            "completed item": (FILE_PARAMS, started(change(), status="completed")),
+            "kind is a list": (FILE_PARAMS, started(change() | {"kind": {"type": ["add"]}})),
+            "move_path not text": (FILE_PARAMS, started(change(move_path=["/x"]))),
         }
         for name, (params, notification) in cases.items():
             with self.subTest(name):
@@ -760,6 +980,15 @@ class MatcherTest(unittest.TestCase):
         self.assertEqual(matcher.decide(bash), "deny")
         self.assertEqual(matcher.unasked(), [])
 
+    def test_a_directory_the_shell_would_expand_is_denied(self):
+        command = live_run.Command("touch marker", "/ws/$X")
+        matcher = live_run.Matcher("claude", [live_run.Expected("bash", command)])
+        expanding = live_run.claude_request("Bash", {"command": "cd /ws/$X && touch marker"})
+        self.assertEqual(matcher.decide(expanding), "deny")
+        literal = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
+        self.assertEqual(live_run.claude_bash(command), "cd '/ws/$X' && touch marker")
+        self.assertEqual(matcher.decide(literal), "allow")
+
     def test_a_quoted_directory_round_trips(self):
         command = live_run.Command("touch marker", "/scratch dir/ws")
         request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
@@ -774,6 +1003,8 @@ class MatcherTest(unittest.TestCase):
             ("Bash", {"command": "cd ws && touch marker"}),
             ("Bash", {"command": "cd /other && touch marker"}),
             ("Bash", {"command": "cd /ws; touch marker"}),
+            ("Bash", {"command": 'cd "/ws" && touch marker'}),
+            ("Bash", {"command": "cd  /ws && touch marker"}),
             ("Bash", {"command": "cd /ws && touch marker", "run_in_background": True}),
             ("Bash", {"command": "cd /ws && touch marker", "dangerouslyDisableSandbox": True}),
             ("Edit", {"file_path": "/ws/a.txt", "old_string": "", "new_string": "a\n"}),
@@ -787,7 +1018,10 @@ class MatcherTest(unittest.TestCase):
     def test_only_the_session_grant_case_answers_for_the_session(self):
         command = live_run.Command("touch marker", "/ws")
         request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
-        matcher = live_run.Matcher.session_grant("C2b", command)
+        for case in ("C2", "C2b", "any row"):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                live_run.Matcher.session_grant(case, command)
+        matcher = live_run.Matcher.session_grant("S1 C2b", command)
         self.assertEqual(matcher.decide(request), "allow_for_session")
         self.assertEqual(matcher.decide(request), "deny")
         self.assertEqual(self.claude().decide(request), "allow")

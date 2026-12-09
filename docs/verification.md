@@ -116,14 +116,18 @@ scripts/live-run finish --holder <session>
 ```
 
 Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
-`--help`. Output names paths relative to `$TMPDIR` or `~`.
+`--help`. Output names paths relative to `$TMPDIR` or `~` and withholds any
+other path.
 
 - `start` takes the `live-cli` lock and starts the launch and time budget
-  (at most 30 launches and 240 minutes). The lock is a file in the fixed
-  Codex workspace, so runs under different temp roots exclude each other.
-  A maintainer who uses the Orchestrator kit also takes the kit's
-  `live-cli` lock (`orch lock take live-cli`) before `start` and releases
-  it after `finish`.
+  (at most 30 launches and 240 minutes). The lock is a file in the private
+  folder `~/.agent-subprocess-live/` (mode 0700), outside every provider
+  workspace and CLI home, so no provider can remove or rewrite it and runs
+  under different temp roots exclude each other. Its record is written in
+  full and then linked into place. A maintainer who uses the Orchestrator
+  kit also takes the kit's lock before `start`
+  (`orch lock take live-cli --holder <session> --issue <ref>`) and releases
+  it after `finish` (`orch lock release live-cli --holder <session>`).
 - `start` creates a run directory (mode 0700) under
   `$TMPDIR/agent-subprocess-live-runs/` with `ws/`, a fresh Git repository
   with synthetic files, and `outside/`, the one disposable target outside
@@ -131,10 +135,12 @@ Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
   (else `/tmp`) and is checked before anything is written there. `start`
   refuses a location inside a repository or one that contains or lies in
   a CLI home: `~/.claude`, `~/.claude.json`, `~/.codex`, and
-  `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when set.
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when set. Paths are compared by name
+  and by filesystem identity, so an alias such as another letter case on a
+  case-insensitive volume is refused too.
 - `start` also resets the fixed Codex workspace
   `~/Repository/temp/agent-subprocess-live`: it deletes everything except
-  the marker file `.agent-subprocess-live` and the lock, then seeds the
+  the marker file `.agent-subprocess-live`, then seeds the
   synthetic files in a new Git repository with one commit. On first use it
   creates the folder and the marker. It refuses a folder that exists
   without the marker, or whose marker is not a regular file with the
@@ -155,7 +161,11 @@ Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
 - `finish` archives each recorded Codex thread with
   `codex --no-daemon archive <id>` in the Codex home of the launch that
   recorded it, removes the run directory and releases the lock. It refuses
-  while a launch is open. If an archive or the removal fails, it keeps the
+  while a launch is open and reads the thread list only after taking the
+  run's launch lock. It checks every record again and skips one that is not
+  a UUID with an absolute Codex home, since the run state lies under the
+  temp root a sandboxed provider may write. Status and archive calls
+  discard the CLIs' output. If an archive or the removal fails, it keeps the
   lock so `finish` can run again. The Codex workspace stays until the next
   `start`. Claude test transcripts stay in the user's history under the
   scratch project folder and age out by Claude's retention.
@@ -176,17 +186,20 @@ loader.exec_module(live_run)
   refuses one beyond the budget; the state file is updated under a file
   lock and replaced atomically, so several handles or processes share one
   budget. Start the provider with `start_new_session=True` and pass it to
-  `launch.watch(process)`: at the run's deadline, or when the block ends,
-  its process group is killed. `launch.remaining()` gives the seconds left.
+  `launch.watch(process)` right away: at the run's deadline, or when the
+  block ends, its process group is killed, including children that outlive
+  the provider. `launch.remaining()` gives the seconds left.
 - `launch.unchanged` then says whether the launch changed the effective
   Claude `settings.json` (`CLAUDE_CONFIG_DIR` from `env`, else
   `~/.claude`), the workspace's `.claude/settings.json` or
   `.claude/settings.local.json`, or the effective Codex `config.toml`
   (`CODEX_HOME`, else `~/.codex`). These overrides and the workspace must
   be absolute paths. The guard compares SHA-256 digests in memory and
-  keeps neither content nor digests. Call
-  `run.record_codex_thread(thread_id, env)` for every Codex thread so
-  `finish` archives it in that launch's store.
+  keeps neither content nor digests. Inside the block, call
+  `launch.record_codex_thread(thread_id)` for every Codex thread the launch
+  created, so `finish` archives it in that launch's Codex home. Only a
+  lowercase UUID is accepted, because `codex archive` also takes session
+  names, which could select one of the user's own sessions.
 - `Matcher(provider, expected)` answers approvals. Each `Expected` names a
   distinct synthetic action: a `Command` (exact command string and exact
   `cwd`) or one `FileChange` (exact path, kind and content; Claude `Write`
@@ -202,14 +215,17 @@ loader.exec_module(live_run)
   request, additional permissions, network context, a policy amendment, a
   move, an unknown or malformed field, or offered decisions without
   `accept` reject a request. A Codex file change matches only with the
-  `item/started` notification of the same thread, turn and item.
+  `item/started` notification of the same thread, turn and item, with
+  non-empty IDs and the item still in progress.
 - Claude keeps a directory change between Bash calls, so its session
   directory does not say where a command runs. A Claude row asks for the
-  line `claude_bash(command)` returns, `cd <cwd> && <command>`; a Bash
-  request in any other form is denied.
+  line `claude_bash(command)` returns, `cd <cwd> && <command>` with the
+  directory quoted for the shell; a Bash request that differs from that
+  line in any character is denied, so nothing in it can expand.
 - `Matcher.session_grant(label, command)` is the one matcher that answers
-  `allow_for_session`, for the Claude session grant case (S1 C2b and its
-  I5 repeat): one expected command, nothing else.
+  `allow_for_session`, for one expected command. It accepts only the
+  labels `S1 C2b` and `I5 C2b repeat`, the Claude session grant case and
+  its repeat.
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
