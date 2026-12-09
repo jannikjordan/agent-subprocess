@@ -12,6 +12,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Test-only input: a non-empty value replaces the pull request's base SHA in
+  # every classification, so one pushed commit can show the classifier's
+  # failure path (docs/sdk-conformance.md S10). It stays empty on dev and main.
+  CLASSIFIER_TEST_BASE: ''
+
 concurrency:
   # An ignored edit gets its own group, so it cancels no run.
   group: release-checks-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && github.base_ref != 'main' && '-edit' || '' }}
@@ -77,7 +83,7 @@ jobs:
         id: changes
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ env.CLASSIFIER_TEST_BASE || github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
@@ -122,7 +128,7 @@ jobs:
       - name: Classify the changes
         id: changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ env.CLASSIFIER_TEST_BASE || github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
@@ -151,8 +157,10 @@ jobs:
   artifacts:
     name: Build artifacts
     needs: artifacts-gate
-    # A pull request into main builds even if the gate failed.
+    # A pull request into main builds even if the gate failed; every other
+    # run builds only after the gate succeeded with the packaging flag set.
     if: >-
       !cancelled() && needs.artifacts-gate.result != 'skipped' &&
-      (github.base_ref == 'main' || needs.artifacts-gate.outputs.packaging == 'true')
+      (github.base_ref == 'main' ||
+       (needs.artifacts-gate.result == 'success' && needs.artifacts-gate.outputs.packaging == 'true'))
     uses: ./.github/workflows/build-artifacts.yml

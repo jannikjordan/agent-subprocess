@@ -134,9 +134,10 @@ class GitTest(unittest.TestCase):
 
     def test_names_git_would_quote_classify_as_they_are(self):
         self.git("checkout", "--quiet", "-b", "head")
-        names = ["core/caf\u00e9.rs", "core/tab\there.rs"]
+        names = ["core/caf\u00e9.rs"]
+        # Windows file names cannot hold a tab or a newline; Git can on POSIX.
         if os.name != "nt":
-            names.append("core/new\nline.rs")
+            names += ["core/tab\there.rs", "core/new\nline.rs"]
         self.commit(dict.fromkeys(names, "x"))
         changed = self.changed()
         self.assertEqual(sorted(changed), sorted(names))

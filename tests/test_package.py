@@ -531,14 +531,43 @@ class PackageTest(unittest.TestCase):
                 package.check_argument_gate(self.stand_in_core(*steps), _binaries.fake_cli())
 
     def test_argument_gate_rejects_a_descendant_that_holds_stdout(self):
-        # Its own directory: on Windows the descendant outlives the check briefly.
         directory = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 8000}]}}, {"exit": 2}, directory=directory)
         started = time.monotonic()
         with self.assertRaisesRegex(ValueError, "left stdout open"):
             package.check_argument_gate(core, _binaries.fake_cli())
-        self.assertLess(time.monotonic() - started, 2 * package.ARGUMENT_GATE_SECONDS + 2)
+        self.assertLess(time.monotonic() - started, package.ARGUMENT_GATE_SECONDS + 2)
+        # A live descendant would hold its executable open on Windows.
+        shutil.rmtree(directory)
+
+    def test_argument_gate_gives_exit_and_stdout_one_deadline(self):
+        # The core exits in time, but its descendant holds stdout past the deadline.
+        core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 7000}]}}, {"sleep_ms": 3000}, {"exit": 2})
+        with self.assertRaisesRegex(ValueError, "left stdout open"):
+            package.check_argument_gate(core, _binaries.fake_cli())
+
+    def test_argument_gate_raises_a_failed_stdout_read(self):
+        failure = OSError(5, "read failed")
+        with patch.object(package, "count_bytes", side_effect=failure), self.assertRaises(OSError) as raised:
+            package.check_argument_gate(self.stand_in_core({"exit": 2}), _binaries.fake_cli())
+        self.assertIs(raised.exception, failure)
+
+    @_binaries.needs_debug_core
+    def test_argument_gate_hides_the_fixed_discovery_roots(self):
+        if self.core_override:
+            package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
+        command = [str(_binaries.debug_core()), "--test-discover"]
+        if os.name == "nt":
+            self.assertEqual(package.hidden(command), command)
+            return
+        environment = {"HOME": str(self.root / "home"), "PATH": str(self.root / "empty")}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                run = subprocess.run(
+                    package.hidden([*command, provider]), env=environment, capture_output=True, text=True, check=True
+                )
+                found = json.loads(run.stdout)
+                self.assertEqual(found["kept"] + found["dropped"], [], run.stdout)
 
     def test_argument_gate_rejects_a_core_that_starts_the_provider(self):
         # The stand-in records into the file where the provider fake would.

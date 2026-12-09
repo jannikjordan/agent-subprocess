@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+import ctypes
 import hashlib
 import importlib.metadata
 import json
@@ -16,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import tomllib
 import venv
 import zipfile
@@ -47,6 +49,24 @@ DISCOVERY_ROOTS = (
 EXECUTABLE_MODE = stat.S_IFREG | 0o755
 REGULAR_MODE = stat.S_IFREG | 0o644
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+# The fixed roots core discovery reads besides the environment ones: the
+# system binary directories of discovery.rs `Host::current`, the npm module
+# directories beside them and the macOS applications directory. Windows has
+# none. The argument gate hides them, so a core that ran discovery anyway
+# could meet only the fake first on PATH.
+FIXED_ROOTS = {
+    "darwin": ("/opt/homebrew", "/usr/local", "/usr/bin", "/usr/lib/node_modules", "/Applications"),
+    "linux": ("/home/linuxbrew", "/usr/local", "/usr/lib/node_modules", "/lib/node_modules", "/bin", "/usr/bin"),
+}
+# The exit status of the Linux wrapper when the host refuses the namespaces.
+HIDE_FAILED = 125
+# Linux unshare(2) and mount(2) flags.
+CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
+MS_REC, MS_PRIVATE = 0x4000, 0x40000
+# Windows process creation and job object calls.
+CREATE_SUSPENDED = 0x4
+# How much of a core's stdout the gate reads at once; it keeps only the count.
+READ_CHUNK = 65536
 # The deployment override of the core (see agent_subprocess._core).
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
@@ -207,15 +227,13 @@ def check_core(triple: str, path: Path) -> None:
 def check_argument_gate(core: Path, fake: Path) -> None:
     """Check that a release core refuses a command line before it does anything.
 
-    Started with `--test-discover codex`, stdin open and a copy of the fake
-    CLI first on PATH, the core must exit with status 2 within the time
-    limit, leave stdout closed and empty (no hello) and start no provider:
-    the fake records every invocation. A release core ignores the hooks that
-    hide the fixed system directories, so those stay reachable; no request
-    frame is ever sent, and a core that ran discovery anyway would meet the
-    fake first. Stdout is read with the same deadline, so a descendant that
-    holds it fails the check instead of stalling it; on POSIX the core runs
-    in its own session, which is killed afterwards.
+    Started with `--test-discover codex`, stdin open, a copy of the fake CLI
+    first on PATH, the environment roots redirected and the fixed roots
+    hidden, the core must exit with status 2 within the time limit, leave
+    stdout closed and empty (no hello) and start no provider: the fake
+    records every invocation. Exit and stdout share one deadline, so a
+    descendant that holds stdout fails the check instead of stalling it, and
+    the core's process group (a job object on Windows) is killed afterwards.
     """
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
@@ -228,7 +246,9 @@ def check_argument_gate(core: Path, fake: Path) -> None:
         roots = {name.upper() for name in (*DISCOVERY_ROOTS, "PATH")}
         env = {key: value for key, value in os.environ.items() if key.upper() not in roots}
         env.update(dict.fromkeys(DISCOVERY_ROOTS, str(root / "elsewhere")), PATH=str(directory))
-        status, written, held = run_refused(core, env)
+        status, written, held = run_refused(hidden([str(core), "--test-discover", "codex"]), env)
+        if status == HIDE_FAILED and sys.platform == "linux":
+            raise ValueError("This host refuses the user and mount namespaces that hide the fixed discovery roots.")
         if status != ARGUMENT_GATE_EXIT:
             raise ValueError(
                 f"{core} must exit with {ARGUMENT_GATE_EXIT} within {ARGUMENT_GATE_SECONDS} s "
@@ -242,40 +262,128 @@ def check_argument_gate(core: Path, fake: Path) -> None:
             raise ValueError(f"{core} started a provider after a command line.")
 
 
-def run_refused(core: Path, env: dict[str, str]) -> tuple[int | None, int, bool]:
-    """Start `core --test-discover codex` with stdin open.
+def hidden(command: list[str]) -> list[str]:
+    """Wrap `command` so it runs with this platform's fixed discovery roots hidden."""
+    if sys.platform == "darwin":
+        paths = " ".join(f'(subpath "{root}")' for root in FIXED_ROOTS["darwin"])
+        profile = f"(version 1)(allow default)(deny file-read* {paths})"
+        return ["/usr/bin/sandbox-exec", "-p", profile, *command]
+    if sys.platform == "linux":
+        entry = "import sys; sys.path.insert(0, sys.argv.pop(1)); import package; package.exec_hidden(sys.argv[1:])"
+        return [sys.executable, "-I", "-c", entry, str(Path(__file__).resolve().parent), *command]
+    return command
+
+
+def exec_hidden(command: list[str]) -> None:
+    """Replace this process with `command` in Linux namespaces that hide the fixed roots.
+
+    An unprivileged user namespace maps this user to root inside, where an
+    empty tmpfs covers each fixed root. Exits with `HIDE_FAILED` when the
+    host refuses the namespaces or a mount.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    uid, gid = os.getuid(), os.getgid()
+
+    def check(result: int, action: str) -> None:
+        if result != 0:
+            print(f"cannot {action}: {os.strerror(ctypes.get_errno())}", file=sys.stderr)
+            os._exit(HIDE_FAILED)
+
+    check(libc.unshare(CLONE_NEWUSER | CLONE_NEWNS), "enter user and mount namespaces")
+    for name, value in (("setgroups", "deny"), ("uid_map", f"0 {uid} 1"), ("gid_map", f"0 {gid} 1")):
+        Path("/proc/self", name).write_text(value)
+    check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None), "make the mounts private")
+    for root in FIXED_ROOTS["linux"]:
+        if os.path.isdir(root):
+            check(libc.mount(b"tmpfs", root.encode(), b"tmpfs", 0, None), f"hide {root}")
+    os.execv(command[0], command)
+
+
+def run_refused(command: list[str], env: dict[str, str]) -> tuple[int | None, int, bool]:
+    """Start `command` with stdin open and give it one deadline to exit and close stdout.
 
     Returns its exit status (None past the deadline), the bytes it wrote to
-    stdout and whether stdout was still held open at the deadline.
+    stdout and whether stdout was still held open at the deadline. Stdout is
+    read in chunks and only counted; a failed read is raised.
     """
-    isolation = {} if os.name == "nt" else {"start_new_session": True}
+    deadline = time.monotonic() + ARGUMENT_GATE_SECONDS
+    if os.name == "nt":
+        options = {"creationflags": CREATE_SUSPENDED}
+    else:
+        options = {"start_new_session": True}
     process = subprocess.Popen(
-        [str(core), "--test-discover", "codex"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, **isolation,
-    )  # fmt: skip
-    written = []
-    reader = threading.Thread(target=lambda: written.append(len(process.stdout.read())), daemon=True)
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, **options
+    )
+    kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
+    written, failures = [], []
+
+    def read() -> None:
+        try:
+            written.append(count_bytes(process.stdout))
+        except OSError as error:
+            failures.append(error)
+
+    reader = threading.Thread(target=read, daemon=True)
     reader.start()
     try:
-        status = process.wait(timeout=ARGUMENT_GATE_SECONDS)
+        status = process.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         status = None
-    reader.join(timeout=0 if status is None else ARGUMENT_GATE_SECONDS)
+    reader.join(timeout=max(0, deadline - time.monotonic()))
     held = reader.is_alive()
-    # Whatever the core left behind goes with its session.
-    if os.name == "nt":
-        process.kill()
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    # Whatever the core left behind goes with its group or job.
+    kill()
     process.wait()
     reader.join(timeout=ARGUMENT_GATE_SECONDS)
     process.stdin.close()
     if not reader.is_alive():
         process.stdout.close()
+    if failures:
+        raise failures[0]
     return status, sum(written), held
+
+
+def count_bytes(stream) -> int:
+    """Read `stream` to its end in bounded chunks and return how many bytes it held."""
+    count = 0
+    while chunk := os.read(stream.fileno(), READ_CHUNK):
+        count += len(chunk)
+    return count
+
+
+def group_kill(process: subprocess.Popen) -> None:
+    """Kill the POSIX process group `process` leads."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def windows_job(process: subprocess.Popen):
+    """Put a suspended Windows process into a new job object, then resume it.
+
+    The process starts suspended so no descendant can escape the job. Returns
+    the function that kills everything in the job and closes it.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = (ctypes.c_void_p,)
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job or not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+        error = ctypes.get_last_error()
+        process.kill()
+        raise OSError(error, "cannot put the core into a job object")
+    ntdll.NtResumeProcess(int(process._handle))
+
+    def kill() -> None:
+        kernel32.TerminateJobObject(job, 1)
+        kernel32.CloseHandle(job)
+
+    return kill
 
 
 def harness_executable(messages: Path) -> Path:

@@ -150,6 +150,7 @@ class OutcomesTest(unittest.TestCase):
 
     def outcomes(self, passed=(), **skipped: set[str]) -> _case_outcomes.Outcomes:
         outcomes = _case_outcomes.Outcomes("test")
+        outcomes.whole_module = True
         outcomes.passed.update(passed)
         for reason, paths in skipped.items():
             outcomes.skipped[reason].update(paths)
@@ -174,13 +175,34 @@ class OutcomesTest(unittest.TestCase):
             with self.subTest(required=required), self.assertRaisesRegex(AssertionError, "did not pass"):
                 self.check(self.outcomes(), {"a": None}, required=required)
 
+    def test_only_a_whole_module_run_or_a_started_case_is_accounted(self):
+        for required in (True, False):
+            outcomes = _case_outcomes.Outcomes("test")
+            with self.subTest(required=required):
+                self.assertIn("no case selected, not accounted", self.check(outcomes, {"a": None, "b": None}, required))
+                asyncio.run(outcomes.record("a", asyncio.sleep(0)))
+                with self.assertRaisesRegex(AssertionError, r"did not pass: \['b'\]"):
+                    self.check(outcomes, {"a": None, "b": None}, required)
+
+    def test_a_focused_self_test_run_passes_its_teardown(self):
+        environment = {**os.environ, "PYTHONPATH": str(SDK_TESTS.parents[0] / "src")}
+        for target in ("test_conformance.CaseFilesTest", "test_sdk_conformance.FixtureSkipTest"):
+            with self.subTest(target=target):
+                run = subprocess.run(
+                    [sys.executable, "-m", "unittest", target],
+                    cwd=SDK_TESTS, env=environment, capture_output=True, text=True, check=False,
+                )  # fmt: skip
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("no case selected, not accounted", run.stderr)
+
     def test_run_time_skips_must_equal_the_rule(self):
         derived = {"a": None, "f": FEATURE_SKIPPED, "s": SCOPE_PENDING}
         for skipped in ({FEATURE_SKIPPED: set(), SCOPE_PENDING: {"s"}}, {FEATURE_SKIPPED: {"f", "a"}, SCOPE_PENDING: {"s"}},
                         {FEATURE_SKIPPED: {"f"}, SCOPE_PENDING: set()}):  # fmt: skip
             with self.subTest(skipped=skipped), self.assertRaisesRegex(AssertionError, "by the rule"):
                 self.check(self.outcomes({"a"}, **skipped), derived)
-        self.check(self.outcomes({"a"}, **{FEATURE_SKIPPED: {"f"}, SCOPE_PENDING: {"s"}}), derived)
+        report = self.check(self.outcomes({"a"}, **{FEATURE_SKIPPED: {"f"}, SCOPE_PENDING: {"s"}}), derived)
+        self.assertIn(f"  {FEATURE_SKIPPED}: f\n  {SCOPE_PENDING}: s\n", report)
 
     def test_a_fixture_skip_excuses_a_case_only_in_optional_mode(self):
         outcomes = self.outcomes({"a"})
@@ -188,6 +210,7 @@ class OutcomesTest(unittest.TestCase):
         self.assertEqual(outcomes.skipped[FIXTURE_SKIPPED], {"b"})
         report = self.check(outcomes, {"a": None, "b": None}, required=False)
         self.assertIn("not a sign-off run", report)
+        self.assertIn(f"  {FIXTURE_SKIPPED}: b\n", report)
         with self.assertRaisesRegex(AssertionError, r"fixture-skipped in required mode: \['b'\]"):
             self.check(outcomes, {"a": None, "b": None})
 

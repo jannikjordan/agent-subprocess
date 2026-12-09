@@ -2316,6 +2316,13 @@ class FixtureSkipTest(unittest.TestCase):
         self.assertEqual(counts, {scope: len(cases) for scope, cases in CASES.items()})
 
 
+def load_tests(loader, tests, pattern):
+    """Mark a whole-module run, which must account for every case."""
+    for outcomes in OUTCOMES.values():
+        outcomes.whole_module = True
+    return tests
+
+
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:

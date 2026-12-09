@@ -5,7 +5,7 @@ path only once the case's check passed, so a skip raised mid-test, a failure
 or a test that never ran all leave it out. At the end of a run each runner
 derives one exclusion reason per case and `Outcomes.check` requires the
 passed set to equal the rest exactly (docs/sdk-conformance.md S5), in
-every mode. Only outside required mode (CI and the release smoke) may a
+every mode, whenever the run loaded the whole runner or started a case. Only outside required mode (CI and the release smoke) may a
 missing fixture excuse a case, and the case is then named as fixture-skipped.
 """
 
@@ -74,15 +74,21 @@ class Outcomes:
     def __init__(self, label: str):
         self.label = label
         self.passed: set[str] = set()
+        self.started: set[str] = set()
+        # Set by the runner's load_tests, which unittest calls only when it
+        # loads the whole module, never for a test or class named on its own.
+        self.whole_module = False
         self.skipped: defaultdict[str, set[str]] = defaultdict(set)
 
     def skip(self, reason: str, path: str, message: str):
         """Record that the running case is skipped for `reason` and skip it."""
+        self.started.add(path)
         self.skipped[reason].add(path)
         raise unittest.SkipTest(message)
 
     async def record(self, path: str, check) -> None:
         """Await the case's check; record it as passed, or as fixture-skipped."""
+        self.started.add(path)
         try:
             await check
         except FixtureMissing:
@@ -96,10 +102,15 @@ class Outcomes:
         `derived` maps every case path of the tree to its exclusion reason,
         None when the case must pass. Skips recorded at run time must equal
         the derived ones; a fixture skip only excuses a case outside required
-        mode, where it is recorded by case ID.
+        mode, where it is recorded by case ID. A run that neither loaded the
+        whole runner module nor started a case, such as a focused run of a
+        self-test class, is not a conformance run and is not accounted.
         """
         if not derived:
             raise AssertionError(f"{self.label}: no cases")
+        if not self.whole_module and not self.started:
+            print(f"{self.label}: no case selected, not accounted", file=sys.stderr)
+            return
         fixture = self.skipped[FIXTURE_SKIPPED]
         by_reason = defaultdict(set)
         for path, reason in derived.items():
@@ -108,6 +119,12 @@ class Outcomes:
         counts = ", ".join(f"{reason or 'expected'} {len(by_reason[reason])}" for reason in sorted(by_reason, key=str))
         sign_off = "" if not fixture else f"; {len(fixture)} fixture-skipped: not a sign-off run"
         print(f"{self.label}: {counts}, passed {len(self.passed)}{sign_off}", file=sys.stderr)
+        # Even a quiet run names every case it excused, so a skip is never only a count.
+        affected = {reason: paths for reason, paths in by_reason.items() if reason not in (None, HOST_EXCLUDED)}
+        if fixture:
+            affected[FIXTURE_SKIPPED] = fixture
+        for reason in sorted(affected):
+            print(f"  {reason}: {', '.join(sorted(affected[reason]))}", file=sys.stderr)
         problems = [
             f"{reason} at run time {sorted(self.skipped[reason])}, by the rule {sorted(by_reason[reason])}"
             for reason in (FEATURE_SKIPPED, SCOPE_PENDING)
