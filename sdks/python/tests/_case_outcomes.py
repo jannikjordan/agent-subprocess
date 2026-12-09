@@ -2,22 +2,36 @@
 
 Both conformance runners name a test after its case path and record the
 path only once the case's check passed, so a skip raised mid-test, a failure
-or a test that never ran all leave it out. In required mode (CI and the
-release smoke) a runner whose passed set differs from the cases it must run
-fails, even when it ran none of them.
+or a test that never ran all leave it out. At the end of a run each runner
+derives one exclusion reason per case and `Outcomes.check` requires the
+passed set to equal the rest exactly (docs/sdk-conformance.md S5). In
+required mode (CI and the release smoke) that holds even when no case ran.
 """
 
 import json
 import os
+import sys
+import unittest
+from collections import defaultdict
 from pathlib import Path
 
-from _binaries import EXPECT_CORE
+from _binaries import REQUIRED, FixtureMissing
+from _repository import SUPPORTED_FEATURES_FILE
 
-REQUIRE_VARIABLE = "AGENT_SUBPROCESS_REQUIRE_CASES"
 # The release smoke names a file here; the process runner writes to it the
-# wire cases it did not pass, one case path a line, to compare with Rust's.
+# wire cases it did not pass, one `<case path>\t<reason>` a line.
 UNPASSED_VARIABLE = "AGENT_SUBPROCESS_UNPASSED_CASES"
-REQUIRED = EXPECT_CORE or os.environ.get(REQUIRE_VARIABLE) == "1"
+# The values `requires` may name: the opt-in features of `hello.features`.
+WIRE_FEATURES = frozenset({"output_schema", "session", "reports"})
+# The features whose public API this SDK has merged.
+SUPPORTED_FEATURES = frozenset(json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8")))
+# Exclusion reasons in precedence order: a case gets the first that applies.
+HOST_EXCLUDED = "host_excluded"
+RELEASE_SKIPPED = "release_skipped"
+FEATURE_SKIPPED = "feature_skipped"
+SCOPE_PENDING = "scope_pending"
+# Recorded at run time only, in optional mode, when a fixture is missing.
+FIXTURE_SKIPPED = "fixture_skipped"
 
 
 def load(root: Path) -> list[tuple[str, str, dict]]:
@@ -37,18 +51,83 @@ def load(root: Path) -> list[tuple[str, str, dict]]:
     return cases
 
 
-def check(label: str, expected: set[str], passed: set[str]) -> None:
-    """Fail when the passed cases differ from `expected`; outside required mode only if any ran."""
-    if not REQUIRED and not passed:
-        return
-    if passed != expected:
-        raise AssertionError(
-            f"{label} cases that did not pass: {sorted(expected - passed)}; "
-            f"unexpected: {sorted(passed - expected)}"
-        )
+def missing_features(case: dict) -> list[str]:
+    """The features the case requires that this SDK does not support yet.
+
+    Raises `ValueError` for a value outside the wire vocabulary, which no
+    SDK could ever support.
+    """
+    requires = set(case.get("requires", ()))
+    if unknown := requires - WIRE_FEATURES:
+        raise ValueError(f"unknown required features {sorted(unknown)}")
+    return sorted(requires - SUPPORTED_FEATURES)
 
 
-def write_unpassed(paths: set[str]) -> None:
-    """Record the case paths that did not pass, when the release smoke asks for them."""
-    if target := os.environ.get(UNPASSED_VARIABLE):
-        Path(target).write_text("".join(f"{path}\n" for path in sorted(paths)), "utf-8")
+class Outcomes:
+    """The case paths of one tree that passed, or were skipped while running."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.passed: set[str] = set()
+        self.skipped: defaultdict[str, set[str]] = defaultdict(set)
+
+    def skip(self, reason: str, path: str, message: str):
+        """Record that the running case is skipped for `reason` and skip it."""
+        self.skipped[reason].add(path)
+        raise unittest.SkipTest(message)
+
+    async def record(self, path: str, check) -> None:
+        """Await the case's check; record it as passed, or as fixture-skipped."""
+        try:
+            await check
+        except FixtureMissing:
+            self.skipped[FIXTURE_SKIPPED].add(path)
+            raise
+        self.passed.add(path)
+
+    def check(self, derived: dict[str, str | None]) -> None:
+        """Fail unless exactly the cases without an exclusion reason passed.
+
+        `derived` maps every case path of the tree to its exclusion reason,
+        None when the case must pass. Skips recorded at run time must equal
+        the derived ones; a fixture skip only excuses a case outside required
+        mode. Outside required mode a run where nothing passed is not judged.
+        """
+        if not derived:
+            raise AssertionError(f"{self.label}: no cases")
+        fixture = self.skipped[FIXTURE_SKIPPED]
+        by_reason = defaultdict(set)
+        for path, reason in derived.items():
+            by_reason[reason].add(path)
+        expected = by_reason[None] - fixture
+        counts = ", ".join(f"{reason or 'expected'} {len(by_reason[reason])}" for reason in sorted(by_reason, key=str))
+        sign_off = "" if not fixture else f"; {len(fixture)} fixture-skipped: not a sign-off run"
+        print(f"{self.label}: {counts}, passed {len(self.passed)}{sign_off}", file=sys.stderr)
+        if not REQUIRED and not self.passed:
+            return
+        problems = [
+            f"{reason} at run time {sorted(self.skipped[reason])}, by the rule {sorted(by_reason[reason])}"
+            for reason in (FEATURE_SKIPPED, SCOPE_PENDING)
+            if self.skipped[reason] != by_reason[reason]
+        ]
+        if REQUIRED and fixture:
+            problems.append(f"fixture-skipped in required mode: {sorted(fixture)}")
+        if self.passed != expected:
+            missing, unexpected = sorted(expected - self.passed), sorted(self.passed - expected)
+            problems.append(f"did not pass: {missing}; unexpected: {unexpected}")
+        if problems:
+            raise AssertionError(f"{self.label} cases: " + "; ".join(problems))
+
+    def write_unpassed(self, derived: dict[str, str | None]) -> None:
+        """Write the reason-coded manifest of the host's cases that did not pass, when asked.
+
+        A feature skip keeps its reason, so `package.py smoke --pre-feature`
+        can check it; every other case is `unpassed`.
+        """
+        if target := os.environ.get(UNPASSED_VARIABLE):
+            lines = (
+                f"{path}\t{'feature_skipped' if reason == FEATURE_SKIPPED else 'unpassed'}\n"
+                for path, reason in sorted(derived.items())
+                if reason != HOST_EXCLUDED and path not in self.passed
+            )
+            Path(target).write_text("".join(lines), "utf-8")

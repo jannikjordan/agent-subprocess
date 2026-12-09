@@ -5,11 +5,19 @@ Rust fake CLI from core/crates/fake-cli, located or built by _binaries, and
 the core the SDK resolves: the debug core in a checkout, the bundled release
 core in the release smoke. Discovery cases call the core's discovery code in
 process with a simulated host, so only the Rust harness runs them.
+
+Before a case that leaves a provider to discovery, the runner proves once
+that the core confines discovery to the case: the core is this job's debug
+core by the build identity manifest, and its debug-only discovery probe
+keeps a candidate inside the case and drops one outside it. Otherwise such
+cases fail before launch (docs/sdk-conformance.md S4).
 """
 
 import errno
+import functools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -18,10 +26,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import _binaries
 import _case_outcomes
-from _binaries import EXPECT_CORE, fake_cli, needs_debug_core, real_core
+from _binaries import EXPECT_CORE, fake_cli, identity_problem, needs_debug_core, real_core
+from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _process_fixture import lock_byte
-from _repository import CASES
+from _repository import CASES, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
 
@@ -52,21 +62,16 @@ DISCOVERY_ROOTS = (
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.
-SYSTEM_BIN_DIRS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS"
-APPLICATIONS_HOOK = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS"
-CONFINE_HOOK = "AGENT_SUBPROCESS_CORE_TEST_CONFINE"
+HOOK_PREFIX = "AGENT_SUBPROCESS_CORE_TEST_"
+SYSTEM_BIN_DIRS_HOOK = HOOK_PREFIX + "SYSTEM_BIN_DIRS"
+APPLICATIONS_HOOK = HOOK_PREFIX + "APPLICATIONS"
+CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
 # Left by a PATH entry that something ran through a shell.
 SHELL_RAN = "shell-ran"
 DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
-# The opt-in features (docs/protocol.md, Versioning) this SDK supports. A
-# case that requires another one is skipped and named until its bundle adds it.
-SUPPORTED_FEATURES: frozenset[str] = frozenset({"session"})
 # Request fields that opt into a feature, passed to RunRequest as given.
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
-# The case paths whose check passed in this process, and those skipped for a
-# feature this SDK does not support yet.
-PASSED: set[str] = set()
-FEATURE_SKIPPED: set[str] = set()
+OUTCOMES = _case_outcomes.Outcomes("process conformance")
 
 
 def load_cases() -> list[tuple[str, str, dict]]:
@@ -76,11 +81,6 @@ def load_cases() -> list[tuple[str, str, dict]]:
 
 def excluded_tags(case: dict) -> list[str]:
     return [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
-
-
-def missing_features(case: dict) -> list[str]:
-    """The features the case requires that this SDK does not support yet."""
-    return sorted(set(case.get("requires", ())) - SUPPORTED_FEATURES)
 
 
 def opt_in_fields(spec: dict) -> dict:
@@ -96,23 +96,91 @@ def needs_hooks(case: dict) -> bool:
     return case["operation"] != "discover" and ("path_executables" in setup or sets_hook)
 
 
-def feature_skip(case: dict) -> bool:
-    """Whether the runner skips the case for its features alone.
+def exclusion(case: dict) -> str | None:
+    """The case's exclusion reason on this host and core, None when it must pass.
 
-    A release core skips a case that needs hooks first, as the Rust harness
+    Discovery cases and other hosts' cases come first. A release core skips
+    a case that needs hooks before its features count, as the Rust harness
     does, so that case stays in the release skip set.
     """
-    return bool(missing_features(case)) and not (EXPECT_CORE and needs_hooks(case))
+    if case["operation"] == "discover" or excluded_tags(case):
+        return HOST_EXCLUDED
+    if EXPECT_CORE and needs_hooks(case):
+        return RELEASE_SKIPPED
+    if missing_features(case):
+        return FEATURE_SKIPPED
+    return None
 
 
-def runs_here(case: dict) -> bool:
-    """Whether this host and core run the case: wire cases only, hooks only on a debug core."""
-    return (
-        case["operation"] != "discover"
-        and not excluded_tags(case)
-        and not missing_features(case)
-        and not (EXPECT_CORE and needs_hooks(case))
-    )
+def confined_environment(host: dict[str, str], setup: dict, root: Path, path: str) -> dict[str, str]:
+    """The core's environment for a case under `root`: discovery confined to it.
+
+    Starts from `host` without its discovery roots, PATH and core test hooks
+    (case-insensitively on Windows, so `Path` cannot survive next to `PATH`),
+    then applies the case's `host_env`, points every root into the case, sets
+    PATH to `path` or there, and sets the hooks that replace the fixed system
+    and application directories and drop any candidate outside the case.
+    """
+    fold = str.upper if os.name == "nt" else str
+    replaced = {fold(key) for key in (*DISCOVERY_ROOTS, "PATH")}
+    environment = {
+        key: value
+        for key, value in host.items()
+        if fold(key) not in replaced and not fold(key).startswith(HOOK_PREFIX)
+    }
+    elsewhere = str(root / "elsewhere")
+    environment.update({
+        **setup.get("host_env", {}),
+        **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
+        "PATH": path or elsewhere,
+        SYSTEM_BIN_DIRS_HOOK: "",
+        APPLICATIONS_HOOK: str(root / "Applications"),
+        CONFINE_HOOK: str(root),
+    })  # fmt: skip
+    return environment
+
+
+def inert_candidate(directory: Path) -> Path:
+    """A regular executable file named like the Codex CLI that is no program."""
+    directory.mkdir(exist_ok=True)
+    candidate = directory / ("codex.exe" if os.name == "nt" else "codex")
+    candidate.write_bytes(b"not a program\n")
+    candidate.chmod(0o755)
+    return candidate
+
+
+def canary_problem(core: Path) -> str | None:
+    """Why the core's discovery probe does not confine discovery, or None.
+
+    The probe must keep exactly the candidate on a PATH entry inside the
+    confinement root and report the one on an entry outside it as dropped.
+    """
+    with tempfile.TemporaryDirectory() as inside, tempfile.TemporaryDirectory() as outside:
+        root = Path(inside).resolve()
+        kept, dropped = inert_candidate(root / "path-in"), inert_candidate(Path(outside).resolve())
+        path = os.pathsep.join((str(kept.parent), str(dropped.parent)))
+        try:
+            probe = subprocess.run(
+                [str(core), "--test-discover", "codex"],
+                env=confined_environment(dict(os.environ), {}, root, path),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            report = json.loads(probe.stdout)
+            found = [Path(entry) for entry in report["kept"]], [Path(entry) for entry in report["dropped"]]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+            return f"the discovery probe of {core} gave no report ({type(error).__name__})"
+        if probe.returncode != 0 or found != ([kept], [dropped]):
+            return f"the discovery probe kept {found[0]} and dropped {found[1]}; expected {[kept]} and {[dropped]}"
+    return None
+
+
+@functools.cache
+def discovery_problem(core: Path) -> str | None:
+    """Why discovery under `core` is not proven confined, checked once per run, or None."""
+    return identity_problem(core) or canary_problem(core)
 
 
 def json_equal(actual, expected) -> bool:
@@ -290,10 +358,13 @@ class _CaseMixin:
 class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """Run and inventory cases through the public API with the fake CLI."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fake = fake_cli()
-        real_core()
+    async def check(self, case):
+        """Run one case with its fixtures; refuse unproven discovery before any launch."""
+        self.fake = fake_cli()
+        core = real_core()
+        if "path_executables" in case.get("setup", {}) and (problem := discovery_problem(core)):
+            self.fail(f"refused before launch, discovery is not proven confined: {problem}")
+        await (self.check_run if case["operation"] == "run" else self.check_inventory)(case)
 
     def executables(self, case):
         """Overrides for every provider not left to discovery."""
@@ -320,16 +391,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         candidate on stderr, which the SDK discards; the Rust harness runs
         the same cases and asserts that report is absent.
         """
-        elsewhere = str(self.root / "elsewhere")
-        environment = {
-            **setup.get("host_env", {}),
-            **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
-            "PATH": self.path_directories(setup) or elsewhere,
-            SYSTEM_BIN_DIRS_HOOK: "",
-            APPLICATIONS_HOOK: str(self.root / "Applications"),
-            CONFINE_HOOK: str(self.root),
-        }
-        with patch.dict(os.environ, environment):
+        environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
+        with patch.dict(os.environ, environment, clear=True):
             yield
 
     def path_directories(self, setup):
@@ -515,18 +578,43 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}
         self.assertEqual(missing_features(case), sorted(case["requires"]))
-        self.assertTrue(feature_skip(case) and not runs_here(case))
-        with patch(f"{__name__}.SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
+        self.assertEqual(exclusion(case), FEATURE_SKIPPED)
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])
-            self.assertTrue(runs_here(case))
-        self.assertFalse(feature_skip({"operation": "run"}))
+            self.assertIsNone(exclusion(case))
+        self.assertIsNone(exclusion({"operation": "run"}))
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            missing_features({"requires": ["reports_resume"]})
 
-    def test_feature_skips_must_equal_the_rule(self):
-        with patch.object(_case_outcomes, "REQUIRED", True):
-            _case_outcomes.check("feature-skipped", {"a"}, {"a"})
-            for skipped in (set(), {"a", "b"}):
-                with self.assertRaises(AssertionError):
-                    _case_outcomes.check("feature-skipped", {"a"}, skipped)
+    def test_supported_features_come_from_the_production_file(self):
+        declared = json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8"))
+        self.assertEqual(_case_outcomes.SUPPORTED_FEATURES, frozenset(declared))
+
+    def test_a_hook_case_is_release_skipped_before_its_features_count(self):
+        case = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        self.assertEqual(exclusion(case), FEATURE_SKIPPED)
+        with patch(f"{__name__}.EXPECT_CORE", True):
+            self.assertEqual(exclusion(case), RELEASE_SKIPPED)
+        self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
+
+    def test_confined_environment_replaces_roots_path_and_hooks(self):
+        host = {"Path": "host-path", "PATH": "host-path", "home": "host-home", "KEEP": "1"}
+        host[HOOK_PREFIX + "GATE_DELAY"] = "x"
+        setup = {"host_env": {HOOK_PREFIX + "SPAWN_DELAY": "run:5"}}
+        environment = confined_environment(host, setup, self.root, "case-path")
+        folded = [key.upper() for key in environment]
+        self.assertEqual(environment["KEEP"], "1")
+        self.assertEqual(environment[HOOK_PREFIX + "SPAWN_DELAY"], "run:5")
+        self.assertNotIn(HOOK_PREFIX + "GATE_DELAY", environment)
+        self.assertEqual(environment[CONFINE_HOOK], str(self.root))
+        self.assertEqual(environment["HOME"], str(self.root / "elsewhere"))
+        if os.name == "nt":
+            self.assertEqual(folded.count("PATH"), 1)
+            self.assertEqual(folded.count("HOME"), 1)
+        else:
+            self.assertEqual((environment["Path"], environment["home"]), ("host-path", "host-home"))
+        self.assertEqual(environment["PATH"], "case-path")
+        self.assertEqual(confined_environment({}, {}, self.root, "")["PATH"], str(self.root / "elsewhere"))
 
     def test_opt_in_request_fields_are_projected(self):
         spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}
@@ -599,6 +687,65 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             self.assert_recorded_file("run", [{"file_arg": {"path": None, "content": None}}], {"absent_after": True})
 
 
+class DiscoveryProofTest(unittest.IsolatedAsyncioTestCase):
+    """Discovery-reaching cases run only under this job's debug core with a confining probe."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def manifest(self, core: Path, debug: bool = True) -> Path:
+        path = self.root / "fixtures.json"
+        entry = {"path": str(core), "sha256": _binaries.sha256(core), "debug_assertions": debug}
+        path.write_text(json.dumps({_binaries.DEBUG_CORE_VARIABLE: entry}), "utf-8")
+        return path
+
+    def test_the_identity_must_be_the_manifest_debug_core(self):
+        core, other = self.root / "core", self.root / "other"
+        core.write_bytes(b"core")
+        other.write_bytes(b"other")
+        with patch.dict(os.environ, {_binaries.MANIFEST_VARIABLE: str(self.manifest(core))}):
+            self.assertIsNone(identity_problem(core))
+            self.assertIn("not the core", identity_problem(other))
+        with patch.dict(os.environ, {_binaries.MANIFEST_VARIABLE: str(self.manifest(core, debug=False))}):
+            self.assertIn("no debug build", identity_problem(core))
+        with patch.dict(os.environ, {_binaries.MANIFEST_VARIABLE: str(self.root / "missing.json")}):
+            with patch.object(_binaries, "REQUIRED", True):
+                self.assertIn("no build identity manifest", identity_problem(core))
+            with patch.object(_binaries, "REQUIRED", False), self.assertRaises(_binaries.FixtureMissing):
+                identity_problem(core)
+
+    @needs_debug_core
+    def test_the_canary_passes_only_with_the_debug_core_probe(self):
+        self.assertIsNone(canary_problem(real_core()))
+        # fake-core stands in for a hook-free core: it has no discovery probe.
+        self.assertIn("discovery probe", canary_problem(_binaries.fake_core()))
+
+    @needs_debug_core
+    async def test_an_unproven_core_refuses_discovery_cases_before_launch(self):
+        # A case whose PATH entry is a fake that would record its launch.
+        name, path, case = next(
+            (name, path, case) for name, path, case in load_cases()
+            if exclusion(case) is None
+            and any("scenario" in entry for entry in case.get("setup", {}).get("path_executables", {}).get("entries", ()))
+        )  # fmt: skip
+        hook_free = _binaries.fake_core()
+        manifest = self.manifest(real_core())
+        runner = ProcessConformanceTest(name)
+        runner.setUp()
+        self.addCleanup(runner.doCleanups)
+        with (
+            patch.dict(os.environ, {_binaries.MANIFEST_VARIABLE: str(manifest)}),
+            patch(f"{__name__}.real_core", return_value=hook_free),
+        ):
+            discovery_problem.cache_clear()
+            self.addCleanup(discovery_problem.cache_clear)
+            with self.assertRaisesRegex(AssertionError, "refused before launch.*is not the core"):
+                await runner.check(case)
+        self.assertEqual(list(runner.root.iterdir()), [], f"{path}: something ran or was laid out")
+
+
 class CaseFilesTest(unittest.TestCase):
     def test_every_area_has_cases(self):
         areas = {path.split("/")[0] for _, path, _ in load_cases()}
@@ -608,31 +755,21 @@ class CaseFilesTest(unittest.TestCase):
 
 
 def tearDownModule():
-    """Every case this host and core can run passed; the smoke also gets the rest.
+    """Exactly the cases this host and core must run passed; the smoke also gets the rest.
 
-    The wire cases for this host that did not pass, except those skipped only
-    for features this SDK does not support yet, are exactly the release skip
-    set in the smoke, which compares them with the Rust harness's record. The
-    feature skips must be exactly the cases `feature_skip` names.
+    The wire cases for this host that did not pass go to the smoke's
+    reason-coded manifest, which it compares with the Rust harness's record.
     """
-    cases = load_cases()
-    wire = {path for _, path, case in cases if case["operation"] != "discover" and not excluded_tags(case)}
-    for_features = {path for _, path, case in cases if path in wire and feature_skip(case)}
-    _case_outcomes.write_unpassed(wire - for_features - PASSED)
-    expected = {path for _, path, case in cases if runs_here(case)}
-    _case_outcomes.check("process conformance", expected, PASSED)
-    _case_outcomes.check("feature-skipped", for_features, FEATURE_SKIPPED)
+    derived = {path: exclusion(case) for _, path, case in load_cases()}
+    OUTCOMES.write_unpassed(derived)
+    OUTCOMES.check(derived)
 
 
 def _case_test(name: str, path: str, case: dict):
-    check = "check_run" if case["operation"] == "run" else "check_inventory"
-
     async def test(self):
         if missing := missing_features(case):
-            FEATURE_SKIPPED.add(path)
-            raise unittest.SkipTest(f"needs features this SDK does not support yet: {', '.join(missing)}")
-        await getattr(self, check)(case)
-        PASSED.add(path)
+            OUTCOMES.skip(FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}")
+        await OUTCOMES.record(path, self.check(case))
 
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.

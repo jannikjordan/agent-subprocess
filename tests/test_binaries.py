@@ -1,0 +1,180 @@
+import asyncio
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+SDK_TESTS = Path(__file__).resolve().parents[1] / "sdks" / "python" / "tests"
+sys.path.insert(0, str(SDK_TESTS))
+import _binaries  # noqa: E402
+import _case_outcomes  # noqa: E402
+from _case_outcomes import FEATURE_SKIPPED, FIXTURE_SKIPPED, HOST_EXCLUDED, SCOPE_PENDING  # noqa: E402
+
+SCRIPT = SDK_TESTS / "_binaries.py"
+FIXTURE_VARIABLES = tuple(_binaries.FIXTURES)
+
+
+class FixtureExportTest(unittest.TestCase):
+    """`_binaries.py` exports the fixtures CI runs the SDK suites with."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def run_script(self, *arguments: str, **env: str) -> tuple[str, str]:
+        """Run the command line; return its stdout and what it exported."""
+        exports = self.root / "github-env"
+        exports.write_text("", "utf-8")
+        base = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in (*FIXTURE_VARIABLES, _binaries.MANIFEST_VARIABLE)
+        }
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), *arguments],
+            env={**base, "GITHUB_ENV": str(exports), **env},
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout, exports.read_text("utf-8")
+
+    def test_debug_core_prints_and_exports_only_the_core(self):
+        core = self.root / "core"
+        core.write_bytes(b"core")
+        stdout, exports = self.run_script(
+            "debug-core", "--github-env", **{_binaries.DEBUG_CORE_VARIABLE: str(core)}
+        )
+        self.assertEqual(stdout, f"{core.resolve()}\n")
+        self.assertEqual(exports, f"{_binaries.DEBUG_CORE_VARIABLE}={core.resolve()}\n")
+
+    @unittest.skipIf(shutil.which("cargo") is None, "fixtures builds with cargo")
+    def test_fixtures_exports_three_binaries_and_their_identity(self):
+        stdout, exports = self.run_script("fixtures", "--github-env")
+        printed = dict(line.split("=", 1) for line in stdout.splitlines())
+        self.assertEqual(list(printed), list(FIXTURE_VARIABLES))
+        exported = dict(line.split("=", 1) for line in exports.splitlines())
+        self.assertEqual(list(exported), [*FIXTURE_VARIABLES, _binaries.MANIFEST_VARIABLE])
+        manifest = json.loads(Path(exported[_binaries.MANIFEST_VARIABLE]).read_text("utf-8"))
+        self.assertEqual(list(manifest), list(FIXTURE_VARIABLES))
+        for variable, path in printed.items():
+            with self.subTest(variable=variable):
+                binary = Path(path)
+                self.assertTrue(binary.is_absolute() and binary.is_file())
+                self.assertEqual(exported[variable], path)
+                self.assertEqual(manifest[variable]["path"], path)
+                self.assertEqual(manifest[variable]["sha256"], _binaries.sha256(binary))
+        self.assertIs(manifest[_binaries.DEBUG_CORE_VARIABLE]["debug_assertions"], True)
+
+
+class FixtureModeTest(unittest.TestCase):
+    """Required mode never builds or skips; optional mode skips with the variable to set."""
+
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for variable in FIXTURE_VARIABLES:
+            os.environ.pop(variable, None)
+        cache = patch.dict(_binaries._built, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def test_required_mode_fails_on_a_missing_or_relative_fixture(self):
+        with patch.object(_binaries, "REQUIRED", True), patch.object(_binaries, "_build") as build:
+            with self.assertRaisesRegex(RuntimeError, f"set {_binaries.FAKE_CLI_VARIABLE}"):
+                _binaries.fake_cli()
+            os.environ[_binaries.FAKE_CORE_VARIABLE] = "relative/fake-core"
+            with self.assertRaisesRegex(RuntimeError, "existing absolute file"):
+                _binaries.fake_core()
+        build.assert_not_called()
+
+    def test_optional_mode_skips_a_missing_fixture_naming_its_variable(self):
+        with (
+            patch.object(_binaries, "REQUIRED", False),
+            patch.object(_binaries.shutil, "which", return_value=None),
+        ):
+            with self.assertRaisesRegex(
+                _binaries.FixtureMissing, f"set {_binaries.FAKE_CLI_VARIABLE} or install Rust"
+            ):
+                _binaries.fake_cli()
+        self.assertTrue(issubclass(_binaries.FixtureMissing, unittest.SkipTest))
+
+
+class OutcomesTest(unittest.TestCase):
+    """The exact accounting of docs/sdk-conformance.md S5."""
+
+    def outcomes(self, passed=(), **skipped: set[str]) -> _case_outcomes.Outcomes:
+        outcomes = _case_outcomes.Outcomes("test")
+        outcomes.passed.update(passed)
+        for reason, paths in skipped.items():
+            outcomes.skipped[reason].update(paths)
+        return outcomes
+
+    def check(self, outcomes, derived, required=True) -> str:
+        stderr = io.StringIO()
+        with patch.object(_case_outcomes, "REQUIRED", required), redirect_stderr(stderr):
+            outcomes.check(derived)
+        return stderr.getvalue()
+
+    def test_exactly_the_cases_without_a_reason_must_pass(self):
+        derived = {"a": None, "b": None, "h": HOST_EXCLUDED, "f": FEATURE_SKIPPED}
+        report = self.check(self.outcomes({"a", "b"}, **{FEATURE_SKIPPED: {"f"}}), derived)
+        self.assertIn("passed 2", report)
+        for passed, message in (({"a"}, r"did not pass: \['b'\]"), ({"a", "b", "h"}, r"unexpected: \['h'\]")):
+            with self.subTest(passed=passed), self.assertRaisesRegex(AssertionError, message):
+                self.check(self.outcomes(passed, **{FEATURE_SKIPPED: {"f"}}), derived)
+        with self.assertRaisesRegex(AssertionError, "no cases"):
+            self.check(self.outcomes(), {})
+        with self.assertRaisesRegex(AssertionError, "did not pass"):
+            self.check(self.outcomes(), {"a": None})
+
+    def test_run_time_skips_must_equal_the_rule(self):
+        derived = {"a": None, "f": FEATURE_SKIPPED, "s": SCOPE_PENDING}
+        for skipped in ({FEATURE_SKIPPED: set(), SCOPE_PENDING: {"s"}}, {FEATURE_SKIPPED: {"f", "a"}, SCOPE_PENDING: {"s"}},
+                        {FEATURE_SKIPPED: {"f"}, SCOPE_PENDING: set()}):  # fmt: skip
+            with self.subTest(skipped=skipped), self.assertRaisesRegex(AssertionError, "by the rule"):
+                self.check(self.outcomes({"a"}, **skipped), derived)
+        self.check(self.outcomes({"a"}, **{FEATURE_SKIPPED: {"f"}, SCOPE_PENDING: {"s"}}), derived)
+
+    def test_a_fixture_skip_excuses_a_case_only_in_optional_mode(self):
+        outcomes = self.outcomes({"a"})
+        asyncio.run(self.skip_for_fixture(outcomes, "b"))
+        self.assertEqual(outcomes.skipped[FIXTURE_SKIPPED], {"b"})
+        report = self.check(outcomes, {"a": None, "b": None}, required=False)
+        self.assertIn("not a sign-off run", report)
+        with self.assertRaisesRegex(AssertionError, r"fixture-skipped in required mode: \['b'\]"):
+            self.check(outcomes, {"a": None, "b": None})
+
+    async def skip_for_fixture(self, outcomes, path):
+        async def check():
+            raise _binaries.FixtureMissing("set X or install Rust")
+
+        with self.assertRaises(_binaries.FixtureMissing):
+            await outcomes.record(path, check())
+
+    def test_the_unpassed_manifest_is_reason_coded(self):
+        outcomes = self.outcomes({"a"})
+        derived = {
+            "a": None,
+            "b": None,
+            "f": FEATURE_SKIPPED,
+            "h": HOST_EXCLUDED,
+            "r": _case_outcomes.RELEASE_SKIPPED,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "unpassed"
+            with patch.dict(os.environ, {_case_outcomes.UNPASSED_VARIABLE: str(target)}):
+                outcomes.write_unpassed(derived)
+            self.assertEqual(target.read_text("utf-8"), "b\tunpassed\nf\tfeature_skipped\nr\tunpassed\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -134,8 +134,8 @@ SUPPORTED = {
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 # A `terminate` arm stands for the handshake cause the transport names.
 CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
-# The case paths whose check passed in this process, per scope.
-PASSED: dict[str, set[str]] = {"transport": set(), "public": set()}
+# The case outcomes of this process, per scope.
+OUTCOMES = {scope: _case_outcomes.Outcomes(f"{scope} SDK conformance") for scope in ("transport", "public")}
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
@@ -1807,14 +1807,12 @@ class CaseCoverageTest(unittest.TestCase):
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        expected = {path for _, path, _ in CASES[scope]}
-        _case_outcomes.check(f"{scope} SDK conformance", expected, PASSED[scope])
+        OUTCOMES[scope].check(dict.fromkeys((path for _, path, _ in CASES[scope]), None))
 
 
 def _case_test(scope: str, path: str, case: dict):
     async def test(self):
-        await self.check(case)
-        PASSED[scope].add(path)
+        await OUTCOMES[scope].record(path, self.check(case))
 
     test.__doc__ = case["description"]
     return test

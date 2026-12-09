@@ -2,14 +2,22 @@
 
 Usage:
   python sdks/python/tests/_binaries.py debug-core [--github-env]
+  python sdks/python/tests/_binaries.py fixtures [--github-env]
 
 debug-core prints the debug core's path, building it with cargo unless
 AGENT_SUBPROCESS_CORE_PATH names one. --github-env also exports that path
 as AGENT_SUBPROCESS_CORE_PATH to later GitHub Actions steps, so the SDK and
 example tests in CI start the core the tests resolve.
+
+fixtures builds the debug core, fake-cli and fake-core with cargo, writes
+their build identity manifest and prints one VARIABLE=path line per binary.
+--github-env exports those variables and AGENT_SUBPROCESS_FIXTURES_MANIFEST
+to later steps, which then run in required mode (docs/sdk-conformance.md
+S1).
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -22,13 +30,30 @@ from _repository import REPOSITORY
 FAKE_CLI_VARIABLE = "AGENT_SUBPROCESS_FAKE_CLI"
 FAKE_CORE_VARIABLE = "AGENT_SUBPROCESS_FAKE_CORE"
 DEBUG_CORE_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
+# The build identity manifest `fixtures` writes: per fixture variable, the
+# binary's path, SHA-256 and cargo profile. The trusted identity of this
+# job's debug core.
+MANIFEST_VARIABLE = "AGENT_SUBPROCESS_FIXTURES_MANIFEST"
+# Fixture variable, cargo target name.
+FIXTURES = {
+    DEBUG_CORE_VARIABLE: "agent-subprocess-core",
+    FAKE_CLI_VARIABLE: "fake-cli",
+    FAKE_CORE_VARIABLE: "fake-core",
+}
 # The release smoke names the tests it deselects in this file, one ID a line.
 DESELECTED_VARIABLE = "AGENT_SUBPROCESS_DESELECTED"
 NEEDS_DEBUG_CORE = "needs_debug_core: the release smoke has no core with test hooks"
 # Set by the release smoke tests, which install a platform wheel and have no
 # Rust: the test binaries must then be staged, never skipped.
 EXPECT_CORE = os.environ.get("AGENT_SUBPROCESS_EXPECT_CORE") == "1"
+# Required mode (CI and the release smoke): every fixture comes from its
+# variable; nothing is built or skipped.
+REQUIRED = EXPECT_CORE or os.environ.get("AGENT_SUBPROCESS_REQUIRE_CASES") == "1"
 _built: dict[str, Path] = {}
+
+
+class FixtureMissing(unittest.SkipTest):
+    """A fixture is unavailable in optional mode; the runners report it as FIXTURE_SKIPPED."""
 
 
 def fake_cli() -> Path:
@@ -86,8 +111,8 @@ def needs_debug_core(test):
 def _binary(name: str, variable: str) -> Path:
     """Use the absolute path in `variable`, or build the core and the fakes once.
 
-    Without either, the test is skipped, unless the release smoke expects the
-    binaries to be staged.
+    In required mode the variable must be set; in optional mode a missing
+    fixture without cargo skips the test.
     """
     # An override wins even after a build cached both binaries for the other.
     if configured := os.environ.get(variable):
@@ -97,22 +122,24 @@ def _binary(name: str, variable: str) -> Path:
         return path.resolve()
     if name in _built:
         return _built[name]
-    if EXPECT_CORE:
-        raise RuntimeError(f"The release smoke must stage {name} and set {variable}.")
+    if REQUIRED:
+        raise RuntimeError(f"Required mode: set {variable} to the {name} fixture.")
     cargo = shutil.which("cargo")
     if cargo is None:
-        raise unittest.SkipTest(
-            f"cargo is not on PATH. Install Rust or set {variable} "
-            f"to a built {name} binary to run the tests that need it."
-        )
+        raise FixtureMissing(f"{name} is missing: set {variable} or install Rust.")
     _build(cargo)
     if name not in _built:
         raise RuntimeError(f"cargo did not report the {name} executable.")
     return _built[name]
 
 
-def _build(cargo: str) -> None:
-    """Build the debug core and the fake-cli binaries and remember where they are."""
+def _build(cargo: str) -> Path:
+    """Build the debug core and the fake binaries, remember them and write their manifest.
+
+    Returns the manifest's path. When no core was configured, the built core
+    and its manifest are exported to this process, so `Client` runs that core
+    and the conformance runner can prove its identity.
+    """
     build = subprocess.run(
         [
             cargo, "build", "--locked", "--quiet", "--package", "agent-subprocess-core",
@@ -125,14 +152,58 @@ def _build(cargo: str) -> None:
     )
     if build.returncode != 0:
         raise RuntimeError(f"Building the test binaries failed:\n{build.stderr}")
+    profiles = {}
     for line in build.stdout.splitlines():
         message = json.loads(line)
         if message.get("reason") == "compiler-artifact" and message.get("executable"):
-            _built.setdefault(message["target"]["name"], Path(message["executable"]).resolve())
-    # The SDK under test, and every host process a test starts, resolve the
-    # core through the deployment override, so a checkout without a bundled
-    # core runs the debug core it just built.
-    os.environ.setdefault(DEBUG_CORE_VARIABLE, str(_built["agent-subprocess-core"]))
+            name = message["target"]["name"]
+            _built.setdefault(name, Path(message["executable"]).resolve())
+            profiles.setdefault(name, message["profile"])
+    manifest = _built["agent-subprocess-core"].parent / "fixtures.json"
+    manifest.write_text(json.dumps(identities(profiles), indent=2) + "\n", "utf-8")
+    if DEBUG_CORE_VARIABLE not in os.environ:
+        os.environ[DEBUG_CORE_VARIABLE] = str(_built["agent-subprocess-core"])
+        os.environ.setdefault(MANIFEST_VARIABLE, str(manifest))
+    return manifest
+
+
+def identities(profiles: dict[str, dict]) -> dict[str, dict]:
+    """The manifest entries of the built fixtures: path, SHA-256 and cargo profile."""
+    return {
+        variable: {
+            "path": str(_built[name]),
+            "sha256": sha256(_built[name]),
+            "debug_assertions": profiles[name]["debug_assertions"],
+            "opt_level": profiles[name]["opt_level"],
+        }
+        for variable, name in FIXTURES.items()
+    }
+
+
+def sha256(path: Path) -> str:
+    """Hex SHA-256 of a file."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def identity_problem(core: Path) -> str | None:
+    """Why `core` is not this job's debug core by the build identity manifest, or None.
+
+    A missing manifest raises `FixtureMissing` in optional mode; in required
+    mode it is a problem like any other.
+    """
+    configured = os.environ.get(MANIFEST_VARIABLE)
+    manifest = Path(configured) if configured else None
+    if manifest is None or not manifest.is_file():
+        reason = f"no build identity manifest: set {MANIFEST_VARIABLE} (run `_binaries.py fixtures`)"
+        if not REQUIRED:
+            raise FixtureMissing(reason)
+        return reason
+    entry = json.loads(manifest.read_text("utf-8")).get(DEBUG_CORE_VARIABLE, {})
+    if entry.get("debug_assertions") is not True:
+        return f"{manifest} records no debug build of the core"
+    if entry.get("sha256") != sha256(core):
+        return f"{core} is not the core {manifest} records"
+    return None
 
 
 def main() -> int:
@@ -145,15 +216,33 @@ def main() -> int:
 
     parser = Parser(prog="_binaries.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("debug-core", help="print the debug core's path, building it if needed")
-    command.add_argument("--github-env", action="store_true", help="also export it to later workflow steps")
+    for name, text in (
+        ("debug-core", "print the debug core's path, building it if needed"),
+        ("fixtures", "build the fixtures, write their manifest and print their variables"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--github-env", action="store_true", help="also export them to later workflow steps")
     args = parser.parse_args()
-    core = debug_core()
+    if args.command == "debug-core":
+        exports = {DEBUG_CORE_VARIABLE: debug_core()}
+        lines = [str(exports[DEBUG_CORE_VARIABLE])]
+    else:
+        exports = fixtures()
+        lines = [f"{variable}={exports[variable]}" for variable in FIXTURES]
     if args.github_env:
-        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as exports:
-            exports.write(f"{DEBUG_CORE_VARIABLE}={core}\n")
-    print(core)
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+            environment.writelines(f"{variable}={path}\n" for variable, path in exports.items())
+    print("\n".join(lines))
     return 0
+
+
+def fixtures() -> dict[str, Path]:
+    """Build every fixture with cargo and return the variables to export, the manifest included."""
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise RuntimeError("fixtures builds with cargo: install Rust.")
+    manifest = _build(cargo)
+    return {**{variable: _built[name] for variable, name in FIXTURES.items()}, MANIFEST_VARIABLE: manifest}
 
 
 if __name__ == "__main__":
