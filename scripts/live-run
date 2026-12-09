@@ -856,10 +856,13 @@ def claude_request(tool_name: str, tool_input: dict) -> Request:
     return Request(extras=("unsupported tool", *extras))
 
 
-# Fields codex-cli 0.175.0 adds that authorize nothing: where the command runs
-# (`environmentId`), an amendment that is only proposed (the matcher never
-# answers `acceptWithExecpolicyAmendment`, so it is never applied) and the
-# item timestamps. This is the one place that names them.
+# Fields codex-cli 0.175.0 adds that authorize nothing: `environmentId`, only
+# while it is the local environment (any other value runs the command
+# elsewhere, so the exact cwd would prove nothing), an amendment that is only
+# proposed (the matcher never answers `acceptWithExecpolicyAmendment`, so it
+# is never applied) and the item timestamps. This is the one place that names
+# them.
+CODEX_LOCAL_ENVIRONMENT = "local"
 CODEX_TOLERATED_COMMAND = {"environmentId", "proposedExecpolicyAmendment"}
 CODEX_TOLERATED_ITEM = {"startedAtMs", "completedAtMs"}
 CODEX_COMMAND_FIELDS = CODEX_TOLERATED_COMMAND | {
@@ -890,6 +893,8 @@ def codex_request(method: str, params: dict, started: dict | None = None) -> Req
         extras = _extra_fields(params, CODEX_COMMAND_FIELDS)
         if params.get("kind") not in (None, "command"):
             extras += ("kind",)
+        if params.get("environmentId") not in (None, CODEX_LOCAL_ENVIRONMENT):
+            extras += ("environmentId",)
         offered = params.get("availableDecisions")
         if offered is not None and (not isinstance(offered, list) or "accept" not in offered):
             extras += ("accept not offered",)

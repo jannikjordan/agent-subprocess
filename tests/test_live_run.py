@@ -1149,6 +1149,8 @@ class MatcherTest(unittest.TestCase):
             codex_command(additionalPermissions={"network": True}),
             codex_command(proposedNetworkPolicyAmendments=[{"host": "example.invalid"}]),
             codex_command(networkApprovalContext={"host": "example.invalid"}),
+            codex_command(environmentId="remote"),
+            codex_command(environmentId="local", proposedExecpolicyAmendment=["touch"], extra=1),
             codex_command(somethingNew=True),
         ):
             with self.subTest(params=params):
