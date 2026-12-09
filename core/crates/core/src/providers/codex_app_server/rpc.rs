@@ -221,13 +221,10 @@ impl Writer {
         }
     }
 
-    async fn send_and_flush(&mut self, message: Value) -> io::Result<()> {
+    fn enqueue_for_flush(&self, message: Value) -> io::Result<oneshot::Receiver<()>> {
         let (flushed, confirmation) = oneshot::channel();
         self.enqueue(message, Some(flushed))?;
-        match confirmation.await {
-            Ok(()) => Ok(()),
-            Err(_) => Err(self.failure().await),
-        }
+        Ok(confirmation)
     }
 
     fn request_with(&mut self, frame: impl FnOnce(i64) -> Value) -> io::Result<RequestId> {
@@ -361,6 +358,19 @@ impl InitializeResult {
     }
 }
 
+fn dispatch_startup_event(
+    event: Received,
+    on_event: &mut impl FnMut(Received),
+) -> Result<(), ExchangeError> {
+    match event {
+        Received::Message(Message::Notification { .. }) | Received::UnsupportedRequest { .. } => {
+            on_event(event);
+            Ok(())
+        }
+        _ => Err(ExchangeError::UnexpectedResponse),
+    }
+}
+
 /// Complete the handshake within the startup deadline and the RPC time limit.
 /// A failed or cancelled handshake drops both pipes, including after a partial write.
 pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
@@ -382,21 +392,35 @@ pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
                 Some(Received::Message(Message::Error { id, error })) if id == init_id => {
                     return Err(ExchangeError::InitializeRejected(error.code));
                 }
-                Some(
-                    event @ (Received::Message(Message::Notification { .. })
-                    | Received::UnsupportedRequest { .. }),
-                ) => on_event(event),
-                Some(_) => return Err(ExchangeError::UnexpectedResponse),
+                Some(event) => dispatch_startup_event(event, &mut on_event)?,
                 None => return Err(ExchangeError::Eof),
             }
         };
         let result =
             InitializeResult::decode(&result).ok_or(ExchangeError::InvalidInitializeResult)?;
-        writer
-            .send_and_flush(initialized_notification())
-            .await
+        let mut flushed = writer
+            .enqueue_for_flush(initialized_notification())
             .map_err(ExchangeError::Write)?;
-        Ok(result)
+        // The server can finish writing stdout before it reads stdin. Keep
+        // draining while earlier replies and initialized wait on the write pipe.
+        let mut stdout_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                confirmation = &mut flushed => {
+                    if confirmation.is_err() {
+                        return Err(ExchangeError::Write(writer.failure().await));
+                    }
+                    return Ok(result);
+                }
+                incoming = receive(&mut reader, &mut writer, &[]), if stdout_open => {
+                    match incoming? {
+                        Some(event) => dispatch_startup_event(event, &mut on_event)?,
+                        None => stdout_open = false,
+                    }
+                }
+            }
+        }
     })
     .await
     .map_err(|_| ExchangeError::Timeout)??;

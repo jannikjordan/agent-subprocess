@@ -45,14 +45,15 @@ impl Sandbox {
         let Some(fields) = policy.as_object() else {
             return false;
         };
-        if policy["type"].as_str() != Some(self.result_name()) {
+        if policy["type"].as_str() != Some(self.result_name())
+            || (self == Self::WorkspaceWrite
+                && policy["excludeTmpdirEnvVar"].as_bool() != Some(true))
+        {
             return false;
         }
-        // The request selects a workspace and mode with no additional roots
-        // or network access. Codex adds cwd and its implicit temp roots
-        // separately from writableRoots, subject to the exclusion flags.
-        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/protocol.rs#L1312-L1322
-        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/protocol.rs#L1343-L1409
+        // Codex grants implicit workspace writes and may include fixed /tmp.
+        // Requiring the TMPDIR exclusion keeps environment paths out of that policy.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/permissions.rs#L819-L839
         fields.iter().all(|(key, value)| match key.as_str() {
             "type" => true,
             "networkAccess" => value.as_bool() == Some(false),
@@ -61,9 +62,8 @@ impl Sandbox {
                     .iter()
                     .all(|root| self == Self::WorkspaceWrite && matches_cwd(root, cwd))
             }),
-            "excludeTmpdirEnvVar" | "excludeSlashTmp" => {
-                self == Self::WorkspaceWrite && value.is_boolean()
-            }
+            "excludeTmpdirEnvVar" => self == Self::WorkspaceWrite,
+            "excludeSlashTmp" => self == Self::WorkspaceWrite && value.is_boolean(),
             _ => false,
         })
     }
@@ -150,7 +150,11 @@ impl<'a> ThreadSettings<'a> {
             params["model"] = json!(model);
         }
         if let Some(effort) = effort {
-            params["config"] = json!({ "model_reasoning_effort": effort });
+            params["config"]["model_reasoning_effort"] = json!(effort);
+        }
+        if self.sandbox == Sandbox::WorkspaceWrite {
+            // Override the single setting so Codex preserves other restrictions.
+            params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = json!(true);
         }
         if let Some(id) = self.resume_id {
             params["threadId"] = json!(id);

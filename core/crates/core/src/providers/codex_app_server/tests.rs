@@ -68,6 +68,49 @@ fn app_server_argv_uses_stdio_and_only_the_five_shared_telemetry_overrides() {
 }
 
 #[test]
+fn workspace_write_requests_exclude_inherited_tmpdir_on_start_and_resume() {
+    for (resume, expected_method) in [(None, "thread/start"), (Some(TEST_THREAD), "thread/resume")]
+    {
+        let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, resume).unwrap();
+        let (method, params) = settings.request(None, Some("low"));
+        assert_eq!(method, expected_method);
+        assert_eq!(
+            params["config"],
+            json!({
+                "model_reasoning_effort": "low",
+                "sandbox_workspace_write.exclude_tmpdir_env_var": true
+            })
+        );
+    }
+}
+
+#[test]
+fn workspace_write_attestation_requires_tmpdir_exclusion() {
+    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let inherited_tmpdir = workspace().with_file_name("external-temp");
+    for policy in [
+        json!({"type": "workspaceWrite", "writableRoots": []}),
+        json!({"type": "workspaceWrite", "writableRoots": [], "excludeTmpdirEnvVar": false}),
+        json!({"type": "workspaceWrite", "writableRoots": [], "excludeTmpdirEnvVar": null}),
+        json!({"type": "workspaceWrite", "writableRoots": [inherited_tmpdir], "excludeTmpdirEnvVar": true}),
+    ] {
+        assert_eq!(
+            settings.attest(&thread_result(policy)),
+            Err(AttestationRefusal::Sandbox)
+        );
+    }
+    for exclude_slash_tmp in [false, true] {
+        let policy = json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": exclude_slash_tmp,
+        });
+        assert_eq!(settings.attest(&thread_result(policy)), Ok(()));
+    }
+}
+
+#[test]
 fn opening_params_pin_policy_and_resume_excludes_turn_history() {
     let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
     let (method, params) = settings.request(Some("model"), Some("low"));
@@ -80,7 +123,10 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
             "model": "model",
-            "config": {"model_reasoning_effort": "low"},
+            "config": {
+                "model_reasoning_effort": "low",
+                "sandbox_workspace_write.exclude_tmpdir_env_var": true
+            },
         })
     );
 
@@ -105,7 +151,7 @@ fn attestation_accepts_both_requested_sandbox_shapes() {
     for (sandbox, policy) in [
         (
             Sandbox::WorkspaceWrite,
-            json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": []}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": false, "writableRoots": []}),
         ),
         (
             Sandbox::ReadOnly,
@@ -121,7 +167,7 @@ fn attestation_accepts_both_requested_sandbox_shapes() {
 fn attestation_refuses_each_mismatched_or_missing_field() {
     let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
     let good = thread_result(
-        json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": []}),
+        json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": false, "writableRoots": []}),
     );
     let other = workspace().join("other");
     for (pointer, value, refusal, code) in [
@@ -173,7 +219,7 @@ fn attestation_refuses_each_mismatched_or_missing_field() {
 
 #[test]
 fn start_and_resume_use_their_own_workspace_failure_codes() {
-    let mut result = thread_result(json!({"type": "workspaceWrite"}));
+    let mut result = thread_result(json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true}));
     let foreign = json!(workspace().join("foreign"));
     result["cwd"] = foreign.clone();
     result["thread"]["cwd"] = foreign;
@@ -196,11 +242,14 @@ fn sandbox_attestation_checks_effective_write_and_network_scope() {
     let write = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
     let read = ThreadSettings::new(workspace(), Sandbox::ReadOnly, None).unwrap();
     for (settings, policy) in [
-        (&write, json!({"type": "workspaceWrite"})),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true}),
+        ),
         (
             &write,
             json!({"type": "workspaceWrite", "writableRoots": [workspace()],
-            "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}),
+            "excludeTmpdirEnvVar": true, "excludeSlashTmp": false}),
         ),
         (
             &write,
@@ -214,23 +263,23 @@ fn sandbox_attestation_checks_effective_write_and_network_scope() {
     for (settings, policy) in [
         (
             &write,
-            json!({"type": "workspaceWrite", "networkAccess": true}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": true}),
         ),
         (
             &write,
-            json!({"type": "workspaceWrite", "writableRoots": [workspace().join("..")]}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "writableRoots": [workspace().join("..")]}),
         ),
         (
             &write,
-            json!({"type": "workspaceWrite", "writableRoots": [workspace().join(".git")]}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "writableRoots": [workspace().join(".git")]}),
         ),
         (
             &write,
-            json!({"type": "workspaceWrite", "writableRoots": ["relative"]}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "writableRoots": ["relative"]}),
         ),
         (
             &write,
-            json!({"type": "workspaceWrite", "networkAccess": null}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": null}),
         ),
         (&read, json!({"type": "readOnly", "networkAccess": true})),
         (
@@ -247,14 +296,14 @@ fn sandbox_attestation_checks_effective_write_and_network_scope() {
 
 #[test]
 fn duplicate_settings_invalidate_the_rpc_reply_in_both_orders() {
-    let permitted = json!({"type": "workspaceWrite"});
+    let permitted = json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true});
     let base = thread_result(permitted.clone());
     for (key, unsafe_value) in [
         ("approvalPolicy", json!("never")),
         ("cwd", json!(workspace().join("foreign"))),
         (
             "sandbox",
-            json!({"type": "workspaceWrite", "networkAccess": true}),
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": true}),
         ),
     ] {
         let mut result = base.clone();

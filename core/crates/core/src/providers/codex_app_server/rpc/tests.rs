@@ -248,7 +248,7 @@ async fn cancelled_read_preserves_partial_frame_for_the_next_poll() {
 
 #[tokio::test]
 async fn initialize_times_out_with_a_silent_peer() {
-    let (_silent_peer, input) = duplex(128);
+    let (mut silent_peer, input) = duplex(128);
     let (writer, mut peer) = outgoing(4096);
     let (result, ()) = tokio::join!(
         initialize(
@@ -262,6 +262,15 @@ async fn initialize_times_out_with_a_silent_peer() {
         }
     );
     assert!(matches!(result, Err(ExchangeError::Timeout)));
+    let mut later = Vec::new();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, peer.read_to_end(&mut later))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(silent_peer.write_all(b"{}\n").await.is_err());
 }
 
 #[tokio::test]
@@ -317,6 +326,55 @@ async fn initialize_times_out_if_the_final_notification_cannot_flush() {
         .unwrap()
         .unwrap();
     assert_eq!(partial.len(), 8);
+}
+
+#[tokio::test]
+async fn initialize_dispatches_stdout_before_finishing_a_blocked_flush() {
+    let (writer, mut peer) = outgoing(8);
+    let (mut fake_stdout, stdout) = duplex(16);
+    let (notification_seen, wait_for_notification) = oneshot::channel();
+    let mut notification_seen = Some(notification_seen);
+    let mut observed = Vec::new();
+    let (handshake, replies) = tokio::join!(
+        initialize(
+            Reader::new(BufReader::new(stdout)),
+            writer,
+            deadline(),
+            |event| match event {
+                Received::UnsupportedRequest { method } => observed.push(method),
+                Received::Message(Message::Notification { method, .. }) => {
+                    observed.push(method);
+                    notification_seen.take().unwrap().send(()).unwrap();
+                }
+                _ => panic!("unexpected handshake event"),
+            },
+        ),
+        async {
+            assert_eq!(frames(&mut peer, 1).await[0]["method"], "initialize");
+            fake_stdout
+                .write_all(b"{\"id\":\"blocked\",\"method\":\"future/request\"}\n")
+                .await?;
+            fake_stdout.write_all(INITIALIZE_RESULT.as_bytes()).await?;
+            fake_stdout.write_all(b"\n").await?;
+            fake_stdout
+                .write_all(b"{\"method\":\"ready\",\"params\":{\"state\":\"pending reply\"}}\n")
+                .await?;
+            timeout(TEST_TIMEOUT, wait_for_notification)
+                .await
+                .expect("notification blocked while the initialized flush was pending")
+                .expect("startup dropped its notification callback");
+            Ok::<_, io::Error>(frames(&mut peer, 2).await)
+        },
+    );
+    let (_, _writer, _) = handshake.unwrap();
+    assert_eq!(observed, ["future/request", "ready"]);
+    assert_eq!(
+        replies.unwrap(),
+        [
+            json!({"id": "blocked", "error": {"code": -32601, "message": "Method not found"}}),
+            json!({"method": "initialized"}),
+        ]
+    );
 }
 
 #[tokio::test]
