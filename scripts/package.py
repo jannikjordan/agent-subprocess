@@ -67,6 +67,8 @@ CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
 WIRE_CASES = ROOT / "protocol/conformance/cases"
+# The shared runner constants (docs/sdk-conformance.md S7).
+RUNNER_CONSTANTS = ROOT / "protocol/conformance/runner.json"
 # The reasons of a runner's unpassed-case manifest (docs/sdk-conformance.md S5).
 UNPASSED, FEATURE_SKIPPED = "unpassed", "feature_skipped"
 # The SDKs whose packaged smoke this script runs.
@@ -768,8 +770,7 @@ def feature_skips(sdk: str) -> set[str]:
     requires a feature outside `sdks/<sdk>/supported-features.json`.
     """
     supported = supported_features(sdk)
-    runner = json.loads((ROOT / "protocol/conformance/runner.json").read_text("utf-8"))
-    rust_only = set(runner["rust_only_operations"])
+    rust_only = set(json.loads(RUNNER_CONSTANTS.read_text("utf-8"))["rust_only_operations"])
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))

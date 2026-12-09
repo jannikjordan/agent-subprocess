@@ -348,9 +348,6 @@ class PackageTest(unittest.TestCase):
         root, cases = self.root / "repository", self.root / "repository" / "cases"
         (root / "sdks" / "python").mkdir(parents=True)
         (root / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
-        (root / "protocol" / "conformance").mkdir(parents=True)
-        runner = {"rust_only_operations": ["discover", "frames"]}
-        (root / "protocol" / "conformance" / "runner.json").write_text(json.dumps(runner), "utf-8")
         other_host = "windows_only" if os.name == "posix" else "posix_only"
         HOOK = "AGENT_SUBPROCESS_CORE_TEST_X"
         files = {
