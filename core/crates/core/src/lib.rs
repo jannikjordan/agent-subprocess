@@ -18,6 +18,7 @@ pub mod platform;
 mod process;
 mod protocol;
 pub mod providers;
+mod session;
 mod time;
 
 use process::{StopReason, stop_channel};
@@ -59,7 +60,7 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
         return STARTUP_EXIT;
     }
-    let (sender, mut frames) = mpsc::unbounded_channel();
+    let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE);
     if protocol::spawn_reader(sender).is_err() {
         return STARTUP_EXIT;
     }
@@ -68,6 +69,13 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     // the receipt of the complete request frame and only pipe transit stays
     // uncounted (docs/protocol.md "Deadlines").
     let start = Instant::now();
+    let first = match first {
+        Inbound::OpenSession(id, request) => {
+            session::run(id, request, writer, frames, start).await;
+            return 0;
+        }
+        other => other,
+    };
     let (stop_handle, stop) = stop_channel();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
@@ -100,7 +108,7 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
         }
         Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),
         Inbound::Eof => writer.close(),
-        Inbound::Cancel | Inbound::Invalid => return INVALID_FRAME_EXIT,
+        _ => return INVALID_FRAME_EXIT,
     }
     0
 }

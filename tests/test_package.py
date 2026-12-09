@@ -110,6 +110,7 @@ class PackageTest(unittest.TestCase):
             ("aarch64-pc-windows-msvc", pe(0x8664), "machine"),
             ("x86_64-pc-windows-msvc", pe(0x8664, b"AGENT_SUBPROCESS_CORE_TEST_X"), "test hook"),
             ("x86_64-pc-windows-msvc", pe(0x8664, b"--test-discover"), "test hook"),
+            ("x86_64-pc-windows-msvc", pe(0x8664, b"x_test_interactive"), "test hook"),
             ("x86_64-unknown-linux-musl", elf(62, interpreter=True), "dynamically"),
             ("aarch64-apple-darwin", macho(0x0100000C, (12, 0)), "macOS 12.0"),
             ("x86_64-pc-windows-msvc", macho(0x01000007, (10, 12)), "Mach-O"),

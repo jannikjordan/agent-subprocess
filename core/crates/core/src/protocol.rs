@@ -15,7 +15,11 @@ use tokio::sync::mpsc;
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
-pub const FEATURES: &[&str] = &["session"];
+pub const FEATURES: &[&str] = &[
+    "session",
+    #[cfg(debug_assertions)]
+    "x_test_interactive",
+];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
 /// Largest core frame, newline included.
@@ -30,8 +34,7 @@ pub struct RunFrame {
     pub provider: Provider,
     pub cwd: String,
     pub prompt: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
+    pub selection: ModelSelection,
     pub permissions: String,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -54,6 +57,8 @@ pub struct InventoryFrame {
 pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
+    OpenSession(RunIdentity, Option<Map<String, Value>>),
+    Command(Map<String, Value>),
     Cancel,
     /// A `run` frame that broke its schema but names a valid run and provider.
     InvalidRun {
@@ -67,7 +72,7 @@ pub enum Inbound {
     Eof,
 }
 
-fn is_run_id(value: &str) -> bool {
+pub(crate) fn is_wire_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -82,9 +87,27 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ModelSelection {
+    pub fn parse(frame: &Map<String, Value>) -> Result<Self, ()> {
+        Ok(Self {
+            model: optional_string(frame, "model")?,
+            effort: optional_string(frame, "effort")?,
+        })
+    }
+}
+
 /// A member that, when present, must be a string: unlike `model`, null is
 /// not absence.
-fn string_if_present(frame: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+pub(crate) fn string_if_present(
+    frame: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
     match frame.get(key) {
         None => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -107,7 +130,7 @@ fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
     }
 }
 
-fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
+pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
     let Some(value) = value else { return Ok(None) };
     let items = value.as_array().ok_or(())?;
     let argv = items
@@ -121,20 +144,12 @@ fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
 }
 
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
-    let run_id = frame
-        .get("run_id")
-        .and_then(Value::as_str)
-        .filter(|id| is_run_id(id));
-    let provider = frame
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(Provider::parse);
-    let (Some(run_id), Some(provider)) = (run_id, provider) else {
+    let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
     let parsed = (|| {
         Ok::<_, ()>(RunFrame {
-            run_id: run_id.to_owned(),
+            run_id: run_id.clone(),
             provider,
             cwd: frame
                 .get("cwd")
@@ -146,8 +161,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .and_then(Value::as_str)
                 .ok_or(())?
                 .to_owned(),
-            model: optional_string(frame, "model")?,
-            effort: optional_string(frame, "effort")?,
+            selection: ModelSelection::parse(frame)?,
             permissions: frame
                 .get("permissions")
                 .and_then(Value::as_str)
@@ -161,11 +175,17 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
-        Err(()) => Inbound::InvalidRun {
-            run_id: run_id.to_owned(),
-            provider,
-        },
+        Err(()) => Inbound::InvalidRun { run_id, provider },
     }
+}
+
+fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
+    let id = frame.get(key)?.as_str()?.to_owned();
+    let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
+    is_wire_id(&id).then_some(RunIdentity {
+        run_id: id,
+        provider,
+    })
 }
 
 fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
@@ -258,6 +278,36 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
 }
 
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
+const OPEN_SESSION: &[Field] = &[
+    plain("cwd"),
+    plain("permissions"),
+    plain("workspace_trusted"),
+    plain("approval_mode"),
+    plain("model"),
+    plain("effort"),
+    plain("resume_session_id"),
+    plain("title"),
+    plain("startup_timeout_seconds"),
+    plain("turn_deadline_seconds"),
+    plain("idle_close_seconds"),
+    plain("approval_timeout_seconds"),
+    plain("executable"),
+    plain("env_passthrough"),
+    plain("trust_workspace"),
+];
+const COMMAND: &[Field] = &[
+    plain("type"),
+    plain("command_id"),
+    plain("text"),
+    plain("approval_mode"),
+    plain("title"),
+    plain("request_id"),
+    plain("decision"),
+    plain("message"),
+    plain("answers"),
+    plain("next_mode"),
+];
 const RUN: &[Field] = &[
     plain("type"),
     plain("run_id"),
@@ -287,6 +337,10 @@ const INVENTORY: &[Field] = &[
 /// The frame type and run identity are read first, so a malformed request
 /// member can still be attributed to its run.
 pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
+    parse_operation_frame(line, first, false)
+}
+
+fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
     let Ok(text) = std::str::from_utf8(line) else {
         return Inbound::Invalid;
     };
@@ -299,7 +353,16 @@ pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
         (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("open_session"), true) => members(text, SESSION_IDENTITY)
+            .and_then(|header| identity(&header, "session_ref"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::OpenSession(id, members(text, OPEN_SESSION))
+            }),
         (Some("cancel"), false) => Inbound::Cancel,
+        (
+            Some("send" | "interrupt" | "set_mode" | "set_title" | "approval_reply" | "close"),
+            false,
+        ) if session => members(text, COMMAND).map_or(Inbound::Invalid, Inbound::Command),
         _ => Inbound::Invalid,
     }
 }
@@ -326,20 +389,23 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
 /// no effect on the operation.
-pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
+pub fn spawn_reader(sender: mpsc::Sender<Inbound>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
         .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             let mut first = true;
+            let mut session = false;
             loop {
                 let frame = match read_line(&mut input) {
+                    Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
                     Ok(Some(line)) => parse_frame(&line, first),
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
                 first = false;
+                session |= matches!(frame, Inbound::OpenSession(..));
                 let last = matches!(
                     frame,
                     Inbound::Eof
@@ -347,7 +413,7 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
                         | Inbound::InvalidRun { .. }
                         | Inbound::InvalidInventory
                 );
-                if sender.send(frame).is_err() || last {
+                if sender.blocking_send(frame).is_err() || last {
                     return;
                 }
             }
@@ -358,6 +424,7 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
 /// A frame waiting for the writer.
 enum Pending {
     Hello,
+    Session(Value),
     Event {
         kind: EventKind,
         value: Option<String>,
@@ -396,7 +463,7 @@ impl Queue {
 }
 
 /// Run identity echoed in every event frame.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RunIdentity {
     pub run_id: String,
     pub provider: Provider,
@@ -470,6 +537,31 @@ impl Writer {
         });
     }
 
+    /// Keep session frames in FIFO order until the writer assigns a sequence.
+    pub(crate) fn session_event(&self, frame: Value, lifecycle: bool) -> bool {
+        let mut queued = false;
+        self.with_queue(|queue| {
+            // Leave room for command results and terminal turn events when
+            // provider output fills the ordinary event budget.
+            let limit = if lifecycle {
+                WRITER_QUEUE * 2
+            } else {
+                WRITER_QUEUE
+            };
+            if queue.frames.len() < limit {
+                queue.frames.push_back(Pending::Session(frame));
+                queued = true;
+            }
+        });
+        queued
+    }
+
+    pub(crate) fn finish_session(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(json!({ "type": "finished", "session": result }));
+        });
+    }
+
     /// Stop after the queued frames without a `finished` frame.
     pub fn close(&self) {
         self.with_queue(|queue| queue.closed = true);
@@ -522,6 +614,11 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         };
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
+            (Some(Pending::Session(mut frame)), _) => {
+                sequence += 1;
+                frame["sequence"] = json!(sequence);
+                frame
+            }
             (Some(Pending::Event { kind, value }), _) => {
                 let Some(run) = identity
                     .lock()
@@ -592,6 +689,7 @@ mod tests {
             kinds.push(match frame {
                 Pending::Hello => "hello",
                 Pending::Event { kind, .. } => kind.name(),
+                Pending::Session(_) => "session_event",
             });
         }
         (kinds, queue.truncated)

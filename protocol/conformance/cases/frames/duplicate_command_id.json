@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A command that reuses a command_id is a frame error: the session drains and finishes failed with invalid_request; the first command keeps its one result.",
+  "description": "A command that reuses a command_id before the adapter reports readiness is a frame error. The first command keeps its accepted result and the session ends with invalid_request.",
   "requires": ["x_test_interactive"],
   "operation": "frames",
   "request": {
@@ -18,7 +18,7 @@
       {"type": "interrupt", "command_id": "c1"}
     ]
   },
-  "adapter": {"start": [{"report": {}}], "turns": [[{"await_interrupt": {}}]]},
+  "adapter": {"start": [{"sleep_ms": 120000}]},
   "expect": {
     "commands": {"c1": {"outcome": "accepted"}},
     "finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}

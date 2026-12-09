@@ -92,10 +92,12 @@ bundle (I5), C# from D5i, Node.js from N5i.
 - `interactive` gates every interactive case on a provider CLI.
   `x_test_interactive` is the seam feature of the session loop: a debug
   core advertises it, so provider-neutral session cases run against a
-  scripted adapter instead of a provider CLI. A seam case requires only
-  `x_test_interactive`, never `interactive`, so a build that ships the
-  seam selects it before the production feature exists; a raw (`frames`)
-  seam case opens with `open_session`.
+  scripted adapter instead of a provider CLI. Seam cases require
+  `x_test_interactive` and run before the production feature exists.
+  A raw (`frames`) seam case opens with `open_session`.
+- `x_test_interactive_approvals` is an additional debug-only requirement
+  for the two approval cases. I1b enables it when approval handling and
+  draining land.
 - The Rust harness runs every case whose `requires` its build ships
   (`core-features.json`) and reports the others as skipped by feature.
 

@@ -770,12 +770,6 @@ impl Case<'_> {
     /// the core wrote until stdout ended, and its exit status, all within
     /// one case budget.
     fn frames(&self) -> Outcome {
-        ensure!(
-            self.case.get("adapter").is_none(),
-            "adapter handoff missing: the debug seam takes the adapter with the session loop (I1a)"
-        );
-        let budget = Instant::now() + Duration::from_secs_f64(run_deadline()) + GIVE_UP;
-        let remaining = || budget.saturating_duration_since(Instant::now());
         let workspace = self.root.path.join("workspace");
         fs::create_dir(&workspace).unwrap();
         let names = [
@@ -790,7 +784,34 @@ impl Case<'_> {
             frames.iter().all(|frame| frame["type"] != "list_providers"),
             "a raw case sends list_providers; inventory cases use the list_providers operation"
         );
-        let mut operation = substituted(&frames[0], &names);
+        let operation = substituted(&frames[0], &names);
+        let entries = frames[1..].iter().map(|frame| substituted(frame, &names));
+        let (written, _) = self.exchange(operation, entries)?;
+        check_frames(&written, self.expect())?;
+        self.observed(&workspace)
+    }
+
+    fn adapter_launch(&self) -> Result<Launch, String> {
+        let mut launch = self.launch();
+        if let Some(adapter) = self.case.get("adapter") {
+            ensure!(!hooks_ignored(), "the adapter needs the debug core");
+            let path = self.root.path.join("adapter.json");
+            let handoff = json!({"adapter": adapter, "case_dir": self.root.path});
+            fs::write(&path, handoff.to_string()).map_err(|error| error.to_string())?;
+            launch
+                .native_env
+                .push((hooks::ADAPTER.into(), path.into_os_string()));
+        }
+        Ok(launch)
+    }
+
+    fn exchange(
+        &self,
+        mut operation: Value,
+        entries: impl Iterator<Item = Value>,
+    ) -> Result<(Vec<Value>, Map<String, Value>), String> {
+        let budget = Instant::now() + Duration::from_secs_f64(run_deadline()) + GIVE_UP;
+        let remaining = || budget.saturating_duration_since(Instant::now());
         if let Some(executable) = self
             .executables()
             .remove(operation["provider"].as_str().unwrap_or_default())
@@ -805,7 +826,7 @@ impl Case<'_> {
         // The reader stops at the frame and byte caps itself, so a flood
         // while the runner waits at a barrier cannot grow memory without bound.
         let mut core = self.started(Core::start_capped(
-            self.launch(),
+            self.adapter_launch()?,
             Cap {
                 frames: MAX_RAW_FRAMES,
                 bytes: MAX_RAW_BYTES,
@@ -829,9 +850,8 @@ impl Case<'_> {
                     None => Err("stdout did not end within the case budget".to_owned()),
                 }
             };
-        let entries = std::iter::once(operation.clone())
-            .chain(frames[1..].iter().map(|frame| substituted(frame, &names)));
-        for entry in entries {
+        let mut aliases = Map::new();
+        for entry in std::iter::once(operation.clone()).chain(entries) {
             // An entry without a type is a runner step, never a frame.
             if entry.get("type").is_some() {
                 let mut line = entry.to_string().into_bytes();
@@ -844,10 +864,26 @@ impl Case<'_> {
                     .map_err(|error| format!("write {}: {error}", entry["type"]))?;
             } else if let Some(wait) = entry.get("wait_for_file") {
                 self.wait_for_file(wait, remaining())?;
-            } else if let Some(pattern) = entry.get("await_frame") {
+            } else if let Some((pattern, is_event)) = entry
+                .get("await_frame")
+                .map(|value| (value, false))
+                .or_else(|| entry.get("await_event").map(|value| (value, true)))
+            {
                 // Any frame read so far counts: an earlier await may have
                 // read past this one's frame already.
-                while !written.iter().any(|frame| matches(frame, pattern)) {
+                loop {
+                    if let Some(frame) = written.iter().find(|frame| {
+                        if is_event {
+                            matches_event(frame, pattern, &aliases)
+                        } else {
+                            matches(frame, pattern)
+                        }
+                    }) {
+                        if is_event {
+                            bind_turn(frame, pattern, &mut aliases);
+                        }
+                        break;
+                    }
                     ensure!(
                         read(&core, &mut written, &sent)?,
                         "stdout ended before {pattern}"
@@ -855,20 +891,92 @@ impl Case<'_> {
                 }
             } else if let Some(name) = entry["touch"].as_str() {
                 fs::write(self.case_path(name)?, b"").unwrap();
+            } else {
+                return Err(format!("unsupported runner step: {entry}"));
             }
         }
         while read(&core, &mut written, &sent)? {}
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
-        let expect = self.expect();
-        let expected_status = expect["exit_status"].as_i64().unwrap_or(0);
+        let expected_status = self.expect()["exit_status"].as_i64().unwrap_or(0);
         ensure!(
             status.code() == Some(expected_status as i32),
             "the core exited with {status}, expected {expected_status}"
         );
         self.check_confined(&core)?;
         check_written(&written, &operation)?;
-        check_frames(&written, expect)?;
+        Ok((written, aliases))
+    }
+
+    fn session(&self) -> Outcome {
+        let workspace = self.root.path.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let mut request = self.case["request"].clone();
+        let request_map = request.as_object_mut().unwrap();
+        request_map.insert("type".to_owned(), json!(INTERACTIVE));
+        request_map.insert("session_ref".to_owned(), json!(run_id()));
+        request_map.insert("cwd".to_owned(), json!(workspace));
+        request_map.insert("permissions".to_owned(), json!("user_cli"));
+        request_map
+            .entry("workspace_trusted")
+            .or_insert(json!(true));
+        let mut entries = Vec::new();
+        for (index, step) in self.case["script"].as_array().unwrap().iter().enumerate() {
+            let command = ["send", "interrupt", "set_mode", "set_title", "close"]
+                .into_iter()
+                .find(|key| step.get(key).is_some());
+            if let Some(command) = command {
+                let id = step["as"]
+                    .as_str()
+                    .map_or_else(|| format!("c{index}"), str::to_owned);
+                let mut frame = json!({"type": command, "command_id": id});
+                match command {
+                    "send" => frame["text"] = step[command].clone(),
+                    "set_mode" => frame["approval_mode"] = step[command].clone(),
+                    "set_title" => frame["title"] = step[command].clone(),
+                    _ => {}
+                }
+                entries.push(frame);
+                if step["wait"] != false {
+                    entries.push(await_command(&id));
+                }
+            } else if let Some(id) = step["await_command"].as_str() {
+                entries.push(await_command(id));
+            } else if step.get("cancel").is_some() {
+                entries.push(json!({"type": "cancel"}));
+            } else {
+                entries.push(step.clone());
+            }
+        }
+        let (written, mut aliases) = self.exchange(request, entries.into_iter())?;
+        let expect = self.expect();
+        for id in expect["commands"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| id)
+        {
+            aliases.insert(id.clone(), json!(id));
+        }
+        check_frames(
+            &written,
+            &json!({
+                "finished": {"type":"finished", "session":expect["result"]},
+                "commands": expect["commands"],
+            }),
+        )?;
+        check_session_events(&written, &expect["events"], &mut aliases)?;
+        if let Some(expected) = expect.get("adapter") {
+            let observed: Value = serde_json::from_slice(
+                &fs::read(self.root.path.join("adapter-observed.json"))
+                    .map_err(|err| err.to_string())?,
+            )
+            .map_err(|err| err.to_string())?;
+            ensure!(
+                matches(&observed, expected),
+                "adapter observation {observed} did not match {expected}"
+            );
+        }
         self.observed(&workspace)
     }
 
@@ -963,12 +1071,103 @@ fn substituted(value: &Value, names: &[(&str, String)]) -> Value {
 
 /// Whether `actual` holds every member of `expected`, recursively.
 fn matches(actual: &Value, expected: &Value) -> bool {
-    match expected {
-        Value::Object(members) => members
-            .iter()
-            .all(|(key, item)| actual.get(key).is_some_and(|value| matches(value, item))),
-        _ => values_equal(actual, expected),
+    matches_pattern(actual, expected, None)
+}
+
+fn await_command(id: &str) -> Value {
+    json!({"await_frame": {"kind": "command_result", "data": {"command_id": id}}})
+}
+
+fn bind_turn(frame: &Value, pattern: &Value, aliases: &mut Map<String, Value>) {
+    if let Some(turn) = pattern["turn"].as_str() {
+        aliases
+            .entry(turn)
+            .or_insert_with(|| frame["turn_id"].clone());
     }
+}
+
+fn matches_event(frame: &Value, pattern: &Value, aliases: &Map<String, Value>) -> bool {
+    let kind = if frame["type"] == "finished" {
+        &frame["type"]
+    } else {
+        &frame["kind"]
+    };
+    if kind != &pattern["kind"] {
+        return false;
+    }
+    if let Some(turn) = pattern["turn"].as_str() {
+        let id = &frame["turn_id"];
+        if id.is_null()
+            || !aliases.get(turn).map_or_else(
+                || !aliases.values().any(|alias| alias == id),
+                |known| known == id,
+            )
+        {
+            return false;
+        }
+    }
+    pattern
+        .get("data")
+        .is_none_or(|data| matches_pattern(&frame["data"], data, Some(aliases)))
+}
+
+fn matches_pattern(actual: &Value, expected: &Value, aliases: Option<&Map<String, Value>>) -> bool {
+    if let Some(aliases) = aliases
+        && let Some(name) = expected["$alias"].as_str()
+    {
+        return aliases.get(name) == Some(actual);
+    }
+    if let Some(members) = expected.as_object() {
+        return members.iter().all(|(key, value)| {
+            actual
+                .get(key)
+                .is_some_and(|actual| matches_pattern(actual, value, aliases))
+        });
+    }
+    values_equal(actual, expected)
+}
+
+fn check_session_events(
+    written: &[Value],
+    expect: &Value,
+    aliases: &mut Map<String, Value>,
+) -> Outcome {
+    let kinds: Vec<&Value> = written
+        .iter()
+        .map(|frame| frame.get("kind").unwrap_or(&frame["type"]))
+        .collect();
+    if let Some(expected) = expect["kinds"].as_array() {
+        ensure!(
+            kinds.iter().copied().eq(expected),
+            "session event kinds: {kinds:?}"
+        );
+    }
+    for (kind, count) in expect["counts"].as_object().into_iter().flatten() {
+        let actual = kinds
+            .iter()
+            .filter(|item| item.as_str() == Some(kind.as_str()))
+            .count();
+        ensure!(
+            json!(actual) == *count,
+            "{kind}: expected {count}, got {actual}"
+        );
+    }
+    let mut remaining = written.iter();
+    for pattern in expect["in_order"].as_array().into_iter().flatten() {
+        let frame = remaining
+            .find(|frame| matches_event(frame, pattern, aliases))
+            .ok_or_else(|| format!("no event matches {pattern} in order"))?;
+        bind_turn(frame, pattern, aliases);
+    }
+    for pattern in expect["absent"].as_array().into_iter().flatten() {
+        ensure!(
+            !written
+                .iter()
+                .any(|frame| matches_event(frame, pattern, aliases)),
+            "unexpected event {pattern}"
+        );
+    }
+    Ok(())
 }
 
 /// Check what a raw case's core wrote, before any expectation: each frame
@@ -985,6 +1184,8 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
     let identity = &operation[key];
     let mut sequence = 0;
     let mut answered = Vec::new();
+    let mut turns = std::collections::HashSet::new();
+    let mut active_turn = None;
     for (index, frame) in written.iter().enumerate() {
         let problems: Vec<String> = common::message_validator()
             .iter_errors(frame)
@@ -1002,6 +1203,25 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
             ensure!(!answered.contains(&command), "two results for {command}");
             answered.push(command);
         }
+        let turn = frame["turn_id"].as_str();
+        match frame["kind"].as_str() {
+            Some("turn_started") => {
+                ensure!(
+                    active_turn.is_none() && turns.insert(turn),
+                    "overlapping or reused turn {frame}"
+                );
+                active_turn = turn;
+            }
+            Some("turn_finished") => {
+                ensure!(
+                    turn == active_turn && turn.is_some(),
+                    "unmatched turn finish {frame}"
+                );
+                active_turn = None;
+            }
+            _ if turn.is_some() => ensure!(turn == active_turn, "event outside its turn {frame}"),
+            _ => {}
+        }
         let own = if kind == "finished" {
             frame
                 .get(payload)
@@ -1016,6 +1236,7 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
             own["provider"]
         );
         if kind == "finished" {
+            ensure!(active_turn.is_none(), "finished while a turn is active");
             ensure!(
                 index + 1 == written.len(),
                 "frames after finished: {written:?}"
@@ -1433,8 +1654,7 @@ fn run_case(case: &Value, release: bool) -> Verdict {
                 "run" => case.run(),
                 "frames" => case.frames(),
                 "list_providers" => case.inventory(),
-                // Only a core that lists `interactive` reaches this; the
-                // session driver arrives with the session loop (I1a).
+                "session" => case.session(),
                 other => Err(format!("no driver for {other} cases yet")),
             }
         }
@@ -1459,6 +1679,22 @@ fn the_core_lists_the_features_of_its_build() {
             .all(|feature| !seam.contains(feature)),
         "a release build lists a debug-only feature"
     );
+}
+
+#[test]
+fn an_old_sdk_can_run_with_the_interactive_seam_present() {
+    let path = repository().join("protocol/conformance/cases/argv/codex_inline_prompt.json");
+    let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let root = TempDir::new("old-sdk");
+    // An ordinary run never reads the adapter file, including on a debug core.
+    case["setup"]["host_env"][hooks::ADAPTER] = json!(root.path.join("missing.json"));
+    assert_eq!(
+        core_features()
+            .iter()
+            .any(|feature| feature == "x_test_interactive"),
+        !hooks_ignored()
+    );
+    Case { case: &case, root }.run().unwrap();
 }
 
 /// A seam case joins the release skip set like a hook case, while a case
