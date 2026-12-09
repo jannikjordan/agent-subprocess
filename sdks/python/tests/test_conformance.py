@@ -610,10 +610,11 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
 
     def test_a_hook_case_is_release_skipped_before_its_features_count(self):
         case = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
-        self.assertEqual(exclusion(case), FEATURE_SKIPPED)
-        with patch(f"{__name__}.EXPECT_CORE", True):
-            self.assertEqual(exclusion(case), RELEASE_SKIPPED)
-        self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
+        # Both core kinds, whichever this run expects: the release smoke sets EXPECT_CORE.
+        for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
+            with self.subTest(release=release), patch(f"{__name__}.EXPECT_CORE", release):
+                self.assertEqual(exclusion(case), reason)
+                self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
 
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (
