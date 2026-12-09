@@ -243,6 +243,8 @@ class TestBinaryLookupTest(unittest.TestCase):
                 patch.dict(os.environ, environment, clear=True),
                 patch.dict(_binaries._built, {}, clear=True),
                 patch.object(_binaries, "EXPECT_CORE", False),
+                # Building is the optional mode's path; CI runs in required mode.
+                patch.object(_binaries, "REQUIRED", False),
                 patch.object(_binaries.shutil, "which", return_value="cargo"),
                 patch.object(_binaries, "_build", build),
             ):

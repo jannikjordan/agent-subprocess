@@ -82,7 +82,7 @@ class PackageTest(unittest.TestCase):
         environment = patch.dict(package.os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        package.os.environ.pop(package.CORE_PATH_VARIABLE, None)
+        self.core_override = package.os.environ.pop(package.CORE_PATH_VARIABLE, None)
 
     def write(self, name: str, data: bytes) -> Path:
         path = self.root / name
@@ -464,6 +464,9 @@ class PackageTest(unittest.TestCase):
 
     @_binaries.needs_debug_core
     def test_argument_gate_rejects_the_debug_core_and_its_probe(self):
+        # Required mode takes the debug core only from the override setUp hid.
+        if self.core_override:
+            package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
         with self.assertRaisesRegex(ValueError, r"exit with 2 .* got 0"):
             package.check_argument_gate(_binaries.debug_core(), _binaries.fake_cli())
 
