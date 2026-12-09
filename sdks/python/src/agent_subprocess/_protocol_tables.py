@@ -1,4 +1,4 @@
-"""Wire tables generated from protocol/schema. Do not edit.
+"""Generated from the protocol schemas and runner settings. Do not edit.
 
 Regenerate with `python scripts/gen_protocol_tables.py write`.
 """
@@ -37,5 +37,38 @@ NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "unsu
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
+APPROVAL_DECISIONS = {
+    "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
+    "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
+    "permissions": frozenset({"deny", "grant"}),
+    "plan_exit": frozenset({"accept", "deny"}),
+    "question": frozenset({"answer", "deny"}),
+    "tool": frozenset({"allow", "allow_for_session", "cancel", "deny"}),
+}
+APPROVAL_REQUIRED_ACTION = {
+    "command": frozenset({"command", "cwd"}),
+    "file_change": frozenset({"changes", "grant_root"}),
+    "permissions": frozenset({"permissions"}),
+    "plan_exit": frozenset({"next_modes", "plan"}),
+    "question": frozenset({"questions"}),
+    "tool": frozenset({"input", "paths", "tool"}),
+}
+INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
+REQUIRED_TURN_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
+    "approval_resolved", "tool_call", "turn_finished", "turn_started"})
+NULL_TURN_KINDS = frozenset({"command_result", "session"})
+TOOL_DATA_BYTES = 1048576
+TOOL_DATA_FIELDS = {
+    "approval_request": frozenset({"action.changes.*.diff", "action.command", "action.command_actions", "action.input", "action.network.host", "action.network.protocol", "action.permissions", "action.plan", "action.questions.*.header", "action.questions.*.options.*.description", "action.questions.*.options.*.label", "action.questions.*.question", "action.reason", "action.rule.text"}),
+    "tool_call": frozenset({"command", "diff", "input", "output"}),
+}
+ERROR_REASONS_BY_CODE = {
+    "cancelled": frozenset({"event_backlog_full"}),
+    "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending", "wrong_kind"}),
+    "unsupported_setting": frozenset({"workspace_untrusted"}),
+}
+INVENTORY_PROVIDERS = ("codex", "claude",)
+SESSION_QUEUE_FRAMES = 256
+CONTROL_RESERVE_BYTES = 34603008
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated")})
