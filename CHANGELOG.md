@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+The Rust core now runs every operation. Consuming projects have to adapt:
+
+- Install the release wheel for your platform. It bundles the core.
+- A source, Git or sdist install has no core. Operations return `core_error`
+  until `AGENT_SUBPROCESS_CORE_PATH` names a built one.
+- Handle the `core_error` code.
+- To roll back, pin `v0.3.0`, the last pure Python release.
 
 ### Changed
 
