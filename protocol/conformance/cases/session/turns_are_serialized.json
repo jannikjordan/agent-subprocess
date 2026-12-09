@@ -1,0 +1,51 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Each command gets one command_result; send and set_mode during a turn are rejected with turn_active; each turn starts and finishes exactly once and carries its turn_id.",
+  "requires": ["x_test_interactive"],
+  "operation": "session",
+  "request": {"provider": "claude", "approval_mode": "ask"},
+  "adapter": {
+    "start": [{"report": {}}],
+    "turns": [
+      [
+        {"event": {"kind": "answer_delta", "data": {"text": "Wor"}}},
+        {"wait_for_file": {"path": "turn-1"}},
+        {"event": {"kind": "answer_snapshot", "data": {"text": "Working."}}},
+        {"finish": "completed"}
+      ],
+      [{"finish": "completed"}]
+    ]
+  },
+  "script": [
+    {"send": "First synthetic task.", "as": "first"},
+    {"await_event": {"kind": "turn_started", "turn": "one"}},
+    {"send": "Second synthetic task.", "as": "early"},
+    {"set_mode": "plan", "as": "mode"},
+    {"touch": "turn-1"},
+    {"await_event": {"kind": "turn_finished", "turn": "one", "data": {"outcome": "completed"}}},
+    {"send": "Second synthetic task.", "as": "second"},
+    {"await_event": {"kind": "turn_finished", "turn": "two", "data": {"outcome": "completed"}}},
+    {"close": {}, "as": "bye"}
+  ],
+  "expect": {
+    "result": {"status": "closed", "error": null},
+    "commands": {
+      "first": {"outcome": "accepted"},
+      "early": {"outcome": "rejected", "code": "turn_active"},
+      "mode": {"outcome": "rejected", "code": "turn_active"},
+      "second": {"outcome": "accepted"},
+      "bye": {"outcome": "accepted"}
+    },
+    "events": {
+      "in_order": [
+        {"kind": "turn_started", "turn": "one", "data": {"command_id": {"$alias": "first"}}},
+        {"kind": "answer_snapshot", "turn": "one", "data": {"text": "Working."}},
+        {"kind": "turn_finished", "turn": "one"},
+        {"kind": "turn_started", "turn": "two", "data": {"command_id": {"$alias": "second"}}},
+        {"kind": "turn_finished", "turn": "two"},
+        {"kind": "finished"}
+      ]
+    },
+    "adapter": {"turns": 2}
+  }
+}

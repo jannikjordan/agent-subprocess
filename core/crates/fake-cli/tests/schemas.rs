@@ -271,6 +271,51 @@ fn session_frames_follow_their_schemas() {
 }
 
 #[test]
+fn session_cases_follow_the_case_format() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |changes: Value| {
+        let mut case = json!({
+            "description": "Synthetic session case.",
+            "requires": ["x_test_interactive"],
+            "operation": "session",
+            "request": { "provider": "claude", "approval_mode": "ask" },
+            "adapter": { "start": [{ "report": {} }] },
+            "script": [{ "send": "Hi", "as": "first" }, { "close": {} }],
+            "expect": { "result": { "status": "closed", "error": null } },
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            if value.is_null() {
+                case.as_object_mut().unwrap().remove(key);
+            } else {
+                case[key] = value.clone();
+            }
+        }
+        case
+    };
+    let valid = case(json!({}));
+    let problems = errors(&validator, &valid);
+    assert!(problems.is_empty(), "{valid}\n{}", problems.join("\n"));
+    let invalid = [
+        case(json!({ "requires": null })),
+        case(json!({ "requires": ["session"] })),
+        case(json!({ "script": null })),
+        case(json!({ "script": [{ "send": "Hi", "close": {} }] })),
+        case(json!({ "script": [{ "await_event": { "kind": "plan" }, "as": "a" }] })),
+        case(json!({ "script": [{ "touch": "f", "capture": "a" }] })),
+        case(json!({ "script": [{ "reply": { "decision": "allow" } }] })),
+        case(json!({ "adapter": { "turns": [[{ "finish": "completed", "exit": {} }]] } })),
+        case(json!({ "fake": { "claude": {} } })),
+        case(json!({ "requires": ["interactive"] })),
+        case(json!({ "control": { "consume": "stream" } })),
+        case(json!({ "operation": "run" })),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+}
+
+#[test]
 fn invalid_cases_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");

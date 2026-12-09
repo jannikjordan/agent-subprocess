@@ -15,8 +15,10 @@
 //! run logs that set and can record it or compare it with a recorded one
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
 //!
-//! The harness runs every case whatever features it `requires`, and checks
-//! that the core sends an opt-in value only for a request that opted in.
+//! The harness runs every case whose `requires` the core under test lists
+//! in `hello.features` and skips the others, and checks that the core sends
+//! an opt-in value only for a request that opted in. `frames` cases write
+//! raw frames, for the wire rules no SDK can produce through its public API.
 
 mod common;
 
@@ -58,9 +60,16 @@ const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
 const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+/// The pseudo field for an interactive session: its operation frame opts
+/// into every interactive value at once.
+const INTERACTIVE: &str = "open_session";
+const OPT_IN_ERROR_CODES: [(&str, &str); 6] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
+    ("session_busy", INTERACTIVE),
+    ("turn_active", INTERACTIVE),
+    ("session_closing", INTERACTIVE),
+    ("unsupported_operation", INTERACTIVE),
 ];
 
 type Outcome = Result<(), String>;
@@ -229,6 +238,12 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .map(|entry| &entry["error"]),
     );
     let mut used: Vec<(String, &str)> = Vec::new();
+    if frame["type"] == "session_event" || frame.get("session").is_some() {
+        used.push(("a session frame".to_owned(), INTERACTIVE));
+    }
+    if errors.iter().any(|error| error.get("reason").is_some()) {
+        used.push(("an error reason".to_owned(), INTERACTIVE));
+    }
     if frame["type"] == "event" {
         used.extend(
             find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
@@ -650,6 +665,68 @@ impl Case<'_> {
         Ok(())
     }
 
+    /// Write the case's raw frames, keep stdin open and judge every frame
+    /// the core wrote until stdout ended, and its exit status.
+    fn frames(&self) -> Outcome {
+        let workspace = self.root.path.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let names = [
+            ("{run_id}", run_id()),
+            ("{session_ref}", run_id()),
+            ("{cwd}", workspace.to_string_lossy().into_owned()),
+        ];
+        let mut executables = self.executables();
+        let mut opted = Vec::new();
+        let mut core = self.start_core();
+        for (index, frame) in self.case["request"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let mut frame = substituted(frame, &names);
+            if index == 0 {
+                if frame["type"] == "run" {
+                    opted = opt_ins(&frame);
+                } else if frame["type"] == INTERACTIVE {
+                    opted.push(INTERACTIVE);
+                }
+                let provider = frame["provider"].as_str().unwrap_or_default();
+                if let Some(executable) = executables.remove(provider) {
+                    frame["executable"] = executable;
+                }
+            }
+            core.send(&frame);
+        }
+        let limit = Duration::from_secs_f64(DEFAULT_RUN_DEADLINE) + SLACK;
+        let mut written = Vec::new();
+        loop {
+            match core.next_line(limit) {
+                Some(Line::Frame(frame)) => {
+                    check_solicited(&frame, &opted)?;
+                    written.push(frame);
+                }
+                Some(Line::Eof) => break,
+                other => return Err(format!("core stdout: {other:?}")),
+            }
+        }
+        core.close_stdin();
+        let status = core
+            .wait_exit(Duration::from_secs(10))
+            .ok_or("the core did not exit")?;
+        let expect = self.expect();
+        let expected_status = expect["exit_status"].as_i64().unwrap_or(0);
+        ensure!(
+            status.code() == Some(expected_status as i32),
+            "the core exited with {status}, expected {expected_status}"
+        );
+        if expect.get("frames").is_none() {
+            ensure!(written.is_empty(), "frames after hello: {written:?}");
+        }
+        check_frames(&written, expect)?;
+        self.observed(&workspace)
+    }
+
     fn inventory(&self) -> Outcome {
         let request = &self.case["request"];
         let frame = json!({
@@ -700,6 +777,77 @@ impl Case<'_> {
         ensure_eq(&json!(providers), &json!(PROVIDERS), "provider order")?;
         self.check_redacted(&json!(views), &core.stderr_text())
     }
+}
+
+/// `value` with every string equal to a placeholder replaced by its value.
+fn substituted(value: &Value, names: &[(&str, String)]) -> Value {
+    match value {
+        Value::String(text) => names
+            .iter()
+            .find(|(name, _)| name == text)
+            .map_or_else(|| value.clone(), |(_, replacement)| json!(replacement)),
+        Value::Array(items) => items.iter().map(|item| substituted(item, names)).collect(),
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(key, item)| (key.clone(), substituted(item, names)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Whether `actual` holds every member of `expected`, recursively.
+fn matches(actual: &Value, expected: &Value) -> bool {
+    match expected {
+        Value::Object(members) => members
+            .iter()
+            .all(|(key, item)| actual.get(key).is_some_and(|value| matches(value, item))),
+        _ => values_equal(actual, expected),
+    }
+}
+
+/// The `frames` and `commands` expectations of a frames case.
+fn check_frames(written: &[Value], expect: &Value) -> Outcome {
+    let expected = expect["frames"].as_array().cloned().unwrap_or_default();
+    let mut rest = written.iter();
+    for (index, pattern) in expected.iter().enumerate() {
+        ensure!(
+            rest.any(|frame| matches(frame, pattern)),
+            "no frame matches {pattern} in order: {written:?}"
+        );
+        if index + 1 == expected.len() {
+            ensure!(
+                rest.next().is_none(),
+                "frames follow {pattern}: {written:?}"
+            );
+        }
+    }
+    for (command, outcome) in expect["commands"].as_object().into_iter().flatten() {
+        let results: Vec<&Value> = written
+            .iter()
+            .filter(|frame| {
+                frame["kind"] == "command_result" && frame["data"]["command_id"] == *command
+            })
+            .collect();
+        ensure!(
+            results.len() == 1,
+            "{command}: {} command results",
+            results.len()
+        );
+        let data = &results[0]["data"];
+        ensure_eq(
+            &data["outcome"],
+            &outcome["outcome"],
+            &format!("{command} outcome"),
+        )?;
+        for key in ["code", "reason"] {
+            if let Some(value) = outcome.get(key) {
+                ensure_eq(&data["error"][key], value, &format!("{command} {key}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
@@ -920,7 +1068,38 @@ fn expected_skip(case: &Value, release: bool) -> Option<String> {
     if !excluded.is_empty() {
         return Some(format!("not for this host ({})", excluded.join(", ")));
     }
+    let missing: Vec<&str> = case["requires"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|feature| !core_features().iter().any(|listed| listed == feature))
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!("the core does not list {}", missing.join(", ")));
+    }
     (release && needs_debug_core(case)).then(|| NEEDS_DEBUG_CORE.to_owned())
+}
+
+/// The features the core under test lists in `hello.features`, read once.
+fn core_features() -> &'static [String] {
+    static FEATURES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FEATURES.get_or_init(|| {
+        let root = TempDir::new("features");
+        let core = Core::start(Launch {
+            env: confined_env(&root.path, None, &[]),
+            native_env: Vec::new(),
+            gate: None,
+            inherit: None,
+        });
+        let hello = core.hello();
+        hello["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|feature| feature.as_str().map(str::to_owned))
+            .collect()
+    })
 }
 
 /// Compare every observed skip and its reason with the expected ones.
@@ -952,10 +1131,13 @@ fn run_case(case: &Value, release: bool) -> Verdict {
                 case,
                 root: TempDir::new("case"),
             };
-            if operation == "run" {
-                case.run()
-            } else {
-                case.inventory()
+            match operation {
+                "run" => case.run(),
+                "frames" => case.frames(),
+                "list_providers" => case.inventory(),
+                // Only a core that lists `interactive` reaches this; the
+                // session driver arrives with the session loop (I1a).
+                other => Err(format!("no driver for {other} cases yet")),
             }
         }
         None => Err("case without operation".to_owned()),

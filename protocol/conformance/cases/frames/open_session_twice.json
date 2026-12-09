@@ -1,0 +1,30 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An open_session after the operation frame is a frame error: the session finishes failed with invalid_request.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      }
+    ]
+  },
+  "adapter": {"start": [{"report": {}}]},
+  "expect": {"frames": [{"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}]}
+}

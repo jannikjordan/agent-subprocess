@@ -1,0 +1,28 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A command that reuses a command_id is a frame error: the session drains and finishes failed with invalid_request; the first command keeps its one result.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Hi"},
+      {"type": "interrupt", "command_id": "c1"}
+    ]
+  },
+  "adapter": {"start": [{"report": {}}], "turns": [[{"await_interrupt": {}}]]},
+  "expect": {
+    "frames": [
+      {"type": "session_event", "kind": "command_result", "data": {"command_id": "c1", "outcome": "accepted"}},
+      {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}
+    ]
+  }
+}

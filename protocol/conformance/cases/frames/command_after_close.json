@@ -1,0 +1,31 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Commands after close are rejected with session_closing while the session drains; close keeps its accepted result and finished is last.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "close", "command_id": "c1"},
+      {"type": "send", "command_id": "c2", "text": "Hi"},
+      {"type": "set_title", "command_id": "c3", "title": "T"}
+    ]
+  },
+  "adapter": {"start": [{"report": {}}]},
+  "expect": {
+    "commands": {
+      "c1": {"outcome": "accepted"},
+      "c2": {"outcome": "rejected", "code": "session_closing"},
+      "c3": {"outcome": "rejected", "code": "session_closing"}
+    },
+    "frames": [{"type": "finished", "session": {"status": "closed", "error": null}}]
+  }
+}

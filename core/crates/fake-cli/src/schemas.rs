@@ -21,7 +21,7 @@ macro_rules! embed {
 }
 
 /// Every schema file, by file name.
-pub const SCHEMAS: [(&str, &str); 15] = embed!(
+pub const SCHEMAS: [(&str, &str); 16] = embed!(
     "cancel.schema.json",
     "common.schema.json",
     "conformance-case.schema.json",
@@ -35,6 +35,7 @@ pub const SCHEMAS: [(&str, &str); 15] = embed!(
     "open-session.schema.json",
     "run.schema.json",
     "sdk-case.schema.json",
+    "session-case.schema.json",
     "session-command.schema.json",
     "session-event.schema.json",
 );

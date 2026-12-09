@@ -45,7 +45,9 @@
       "enum": [
         "run",
         "list_providers",
-        "discover"
+        "discover",
+        "session",
+        "frames"
       ]
     },
     "setup": {
@@ -72,6 +74,14 @@
     },
     "expect": {
       "type": "object"
+    },
+    "script": {
+      "description": "session only: the steps the runner performs (S14).",
+      "$ref": "session-case.schema.json#/$defs/script"
+    },
+    "adapter": {
+      "description": "session and frames cases of the debug seam (requires x_test_interactive): the scripted adapter that stands in for the provider CLI.",
+      "$ref": "session-case.schema.json#/$defs/adapter"
     }
   },
   "allOf": [
@@ -153,6 +163,106 @@
           "expect": {
             "$ref": "#/$defs/discover_expect"
           }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "session"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires",
+          "script"
+        ],
+        "not": {
+          "required": [
+            "control"
+          ]
+        },
+        "properties": {
+          "requires": {
+            "contains": {
+              "enum": [
+                "interactive",
+                "x_test_interactive"
+              ]
+            }
+          },
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/session_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/session_expect"
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "script"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "control"
+              ]
+            },
+            {
+              "required": [
+                "setup"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/frames_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/frames_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "adapter"
+        ]
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "x_test_interactive"
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "fake"
+          ]
         }
       }
     },
@@ -952,8 +1062,11 @@
       "enum": [
         "output_schema",
         "session",
-        "reports"
-      ]
+        "reports",
+        "interactive",
+        "x_test_interactive"
+      ],
+      "description": "Wire features of hello.features. x_test_interactive is test-only: a debug core advertises it through the S6 seam to run provider-neutral session cases with a scripted adapter; no production core or SDK feature set contains it."
     }
   }
 }
