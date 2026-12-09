@@ -1,0 +1,57 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "With nobody reading, a non-droppable event that does not fit the full event lane ends the turn failed with cancelled and event_backlog_full; a send while that turn_finished is queued but unwritten is rejected the same way and starts no turn.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "hold_reading": true,
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Synthetic task."},
+      {"wait_for_file": {"path": "ended"}},
+      {"type": "send", "command_id": "c2", "text": "Second synthetic task."},
+      {"wait_for_file": {"path": "classified"}},
+      {"release_reading": true},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c2"}}},
+      {"type": "close", "command_id": "c3"}
+    ]
+  },
+  "adapter": {
+    "start": [{"report": {}}],
+    "turns": [
+      [
+        {"snapshots": {"count": 2000, "text_bytes": 16384}},
+        {"await_interrupt": {}},
+        {"await_core": {"turn_finished": true}},
+        {"touch": "ended"},
+        {"await_core": {"command_result": "c2"}},
+        {"touch": "classified"}
+      ],
+      [{"finish": "completed"}]
+    ]
+  },
+  "expect": {
+    "commands": {
+      "c1": {"outcome": "accepted"},
+      "c2": {"outcome": "rejected", "code": "cancelled", "reason": "event_backlog_full"},
+      "c3": {"outcome": "accepted"}
+    },
+    "frames": [
+      {
+        "type": "session_event",
+        "kind": "turn_finished",
+        "data": {"outcome": "failed", "error": {"code": "cancelled", "reason": "event_backlog_full"}}
+      }
+    ],
+    "counts": {"turn_started": 1, "turn_finished": 1},
+    "finished": {"type": "finished", "session": {"status": "closed", "error": null}}
+  }
+}

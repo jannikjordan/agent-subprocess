@@ -164,6 +164,23 @@
           "required": ["count"],
           "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
         },
+        "snapshots": {
+          "description": "Emits count answer_snapshot events of the current turn, each text text_bytes ASCII bytes long, as fast as the core takes them: non-droppable frames for backpressure cases.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["count", "text_bytes"],
+          "properties": {
+            "count": {"type": "integer", "minimum": 1, "maximum": 100000},
+            "text_bytes": {"type": "integer", "minimum": 1, "maximum": 262144}
+          }
+        },
+        "await_core": {
+          "description": "Seam barrier: waits until the core has queued the current turn's turn_finished or the command_result of a command_id.",
+          "oneOf": [
+            {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
+            {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"type": "string"}}}
+          ]
+        },
         "await_interrupt_request": {"description": "Waits until the core asks to interrupt the turn, without answering yet.", "const": {}},
         "ack_interrupt": {"description": "Answers the pending interrupt request: the turn ends interrupted.", "const": {}},
         "approval": {
@@ -188,6 +205,8 @@
         {"required": ["report"]},
         {"required": ["event"]},
         {"required": ["updates"]},
+        {"required": ["snapshots"]},
+        {"required": ["await_core"]},
         {"required": ["await_interrupt_request"]},
         {"required": ["ack_interrupt"]},
         {"required": ["approval"]},
@@ -324,6 +343,10 @@
       "additionalProperties": false,
       "required": ["frames"],
       "properties": {
+        "hold_reading": {
+          "description": "The runner stops reading core output after hello, so the core's writes block and its event lane fills, until a release_reading step or the last step.",
+          "const": true
+        },
         "frames": {
           "description": "Raw frames in order, the first one the operation frame, with runner steps between them: an entry without type is a step. The runner replaces {run_id}, {session_ref} and {cwd} in string values. Step paths stay inside the case directory.",
           "type": "array",
@@ -364,6 +387,13 @@
                 "additionalProperties": false,
                 "required": ["touch"],
                 "properties": {"touch": {"type": "string"}}
+              },
+              {
+                "description": "Resumes reading core output held by hold_reading.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["release_reading"],
+                "properties": {"release_reading": {"const": true}}
               }
             ]
           }
@@ -389,12 +419,18 @@
           "items": {"type": "object"}
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
+        "counts": {
+          "description": "Exactly how many session_event frames of each listed kind the core wrote.",
+          "type": "object",
+          "propertyNames": {"$ref": "session-event.schema.json#/properties/kind"},
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
         "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/wire_command_match"}},
         "observed": {"$ref": "conformance-case.schema.json#/$defs/observed"}
       },
       "oneOf": [
         {"required": ["finished"], "not": {"required": ["no_output"]}},
-        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}]}}
+        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}, {"required": ["counts"]}]}}
       ]
     }
   }
