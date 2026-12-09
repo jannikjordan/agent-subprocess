@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Replies to a request that is not pending, with a decision not offered or a field of another kind, are rejected and never forwarded; the provider receives exactly the one valid decision.",
+  "description": "Replies to a request that is not pending, with a decision of another kind, a decision not offered or a field of another kind, are rejected and never forwarded; the provider receives exactly the one valid decision.",
   "requires": ["x_test_interactive"],
   "operation": "session",
   "request": {"provider": "codex", "approval_mode": "ask"},
@@ -36,7 +36,8 @@
     {"await_event": {"kind": "approval_request", "data": {"kind": "command"}}, "capture": "one"},
     {"await_event": {"kind": "approval_request", "data": {"kind": "command"}}, "capture": "two"},
     {"reply": {"request_id": "never-issued", "decision": "accept"}, "as": "unknown"},
-    {"reply": {"request": "one", "decision": "allow"}, "as": "not_offered"},
+    {"reply": {"request": "one", "decision": "allow"}, "as": "other_kind"},
+    {"reply": {"request": "one", "decision": "accept_for_session"}, "as": "not_offered"},
     {"reply": {"request": "one", "decision": "accept", "answers": {"q": "a"}}, "as": "foreign_field"},
     {"touch": "withdraw"},
     {"await_event": {"kind": "approval_resolved", "data": {"request_id": {"$alias": "two"}, "reason": "provider_withdrawn"}}},
@@ -50,6 +51,7 @@
     "result": {"status": "closed", "error": null},
     "commands": {
       "unknown": {"outcome": "rejected", "code": "invalid_request", "reason": "request_not_pending"},
+      "other_kind": {"outcome": "rejected", "code": "invalid_request", "reason": "wrong_kind"},
       "not_offered": {"outcome": "rejected", "code": "invalid_request", "reason": "decision_not_offered"},
       "foreign_field": {"outcome": "rejected", "code": "invalid_request", "reason": "field_not_allowed"},
       "withdrawn": {"outcome": "rejected", "code": "invalid_request", "reason": "request_not_pending"},
