@@ -1,12 +1,31 @@
 use super::*;
-use tokio::io::BufReader;
+use tokio::io::{BufReader, DuplexStream, duplex, split};
+use tokio::time::timeout;
 
-fn lines(output: &[u8]) -> Vec<Value> {
-    assert_eq!(output.last(), Some(&b'\n'));
-    output[..output.len() - 1]
-        .split(|&byte| byte == b'\n')
-        .map(|line| serde_json::from_slice(line).unwrap())
-        .collect()
+const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn outgoing(capacity: usize) -> (Writer, BufReader<DuplexStream>) {
+    let (output, peer) = duplex(capacity);
+    (Writer::new(output), BufReader::new(peer))
+}
+
+async fn frames(peer: &mut BufReader<DuplexStream>, count: usize) -> Vec<Value> {
+    timeout(TEST_TIMEOUT, async {
+        let mut frames = Vec::new();
+        for _ in 0..count {
+            let mut line = Vec::new();
+            assert!(peer.read_until(b'\n', &mut line).await.unwrap() > 0);
+            assert_eq!(line.last(), Some(&b'\n'));
+            frames.push(serde_json::from_slice(&line).unwrap());
+        }
+        frames
+    })
+    .await
+    .expect("timed out waiting for outbound RPC frames")
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TEST_TIMEOUT
 }
 
 const INITIALIZE_RESULT: &str = r#"{"id":1,"result":{"userAgent":"fake","codexHome":"/scratch/codex","platformFamily":"unix","platformOs":"linux"}}"#;
@@ -16,10 +35,12 @@ async fn initialize_waits_for_matching_reply_and_negotiates_only_stable_rpc() {
     let input = format!(
         "{{\"method\":\"remoteControl/status/changed\",\"params\":{{\"status\":\"disabled\"}}}}\n{INITIALIZE_RESULT}\n"
     );
-    let mut reader = Reader::new(input.as_bytes());
-    let mut writer = Writer::new(Vec::new());
+    let (writer, mut peer) = outgoing(4096);
     let mut observed = Vec::new();
-    let result = initialize(&mut reader, &mut writer, |event| observed.push(event))
+    let (_, _writer, result) =
+        initialize(Reader::new(input.as_bytes()), writer, deadline(), |event| {
+            observed.push(event)
+        })
         .await
         .unwrap();
     assert_eq!(result.codex_home, "/scratch/codex");
@@ -31,7 +52,7 @@ async fn initialize_waits_for_matching_reply_and_negotiates_only_stable_rpc() {
     );
 
     assert_eq!(
-        lines(&writer.output),
+        frames(&mut peer, 2).await,
         [
             json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent_subprocess", "version": env!("CARGO_PKG_VERSION")}}}),
             json!({"method": "initialized"}),
@@ -48,12 +69,31 @@ async fn bad_or_missing_initialize_response_never_sends_initialized() {
         "{\"id\":1,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}\n".into(),
         String::new(),
     ] {
-        let mut reader = Reader::new(input.as_bytes());
-        let mut writer = Writer::new(Vec::new());
-        assert!(initialize(&mut reader, &mut writer, |_| {}).await.is_err());
-        let messages = lines(&writer.output);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["method"], "initialize");
+        let (client, peer) = duplex(4096);
+        let (input_pipe, output_pipe) = split(client);
+        let mut peer = BufReader::new(peer);
+        let (result, ()) = tokio::join!(
+            initialize(
+                Reader::new(BufReader::new(input_pipe)),
+                Writer::new(output_pipe),
+                deadline(),
+                |_| {}
+            ),
+            async {
+                assert_eq!(frames(&mut peer, 1).await[0]["method"], "initialize");
+                peer.write_all(input.as_bytes()).await.unwrap();
+                peer.shutdown().await.unwrap();
+                let mut later = Vec::new();
+                assert_eq!(
+                    timeout(TEST_TIMEOUT, peer.read_to_end(&mut later))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            }
+        );
+        assert!(result.is_err());
     }
 }
 
@@ -64,14 +104,12 @@ async fn dispatch_preserves_rpc_kinds_and_ids_with_interleaved_messages() {
                   {\"id\":2,\"error\":{\"code\":-32600,\"message\":\"refused\",\"data\":{\"retry\":false}}}\n\
                   {\"id\":1,\"result\":null}\n";
     let mut reader = Reader::new(input.as_slice());
-    let mut writer = Writer::new(Vec::new());
+    let (mut writer, mut peer) = outgoing(4096);
     let first = writer
         .request("config/read", json!({"cwd": "/work"}))
-        .await
         .unwrap();
     let second = writer
         .request("thread/resume", json!({"threadId": "thread"}))
-        .await
         .unwrap();
     assert_eq!(first, RequestId::Number(1));
     assert_eq!(second, RequestId::Number(2));
@@ -87,7 +125,7 @@ async fn dispatch_preserves_rpc_kinds_and_ids_with_interleaved_messages() {
     assert_eq!(id, RequestId::Text("1".into()));
     assert_eq!(method, handler[0]);
     assert_eq!(params, Some(json!({"questions": []})));
-    writer.respond(&id, json!({"answers": {}})).await.unwrap();
+    writer.respond(&id, json!({"answers": {}})).unwrap();
 
     let Some(Message::Notification { method, params }) = reader.next().await.unwrap() else {
         panic!("expected notification");
@@ -107,7 +145,7 @@ async fn dispatch_preserves_rpc_kinds_and_ids_with_interleaved_messages() {
     assert!(reader.next().await.unwrap().is_none());
 
     assert_eq!(
-        lines(&writer.output),
+        frames(&mut peer, 3).await,
         [
             json!({"id": 1, "method": "config/read", "params": {"cwd": "/work"}}),
             json!({"id": 2, "method": "thread/resume", "params": {"threadId": "thread"}}),
@@ -118,11 +156,12 @@ async fn dispatch_preserves_rpc_kinds_and_ids_with_interleaved_messages() {
 
 #[tokio::test]
 async fn unknown_requests_get_method_not_found_with_original_ids() {
-    let input = b"{\"method\":\"attestation/generate\",\"id\":-2}\n\
+    let input =
+        b"{\"method\":\"attestation/generate\",\"id\":-2,\"extension\":{\"marker\":true}}\n\
                   {\"method\":\"account/chatgptAuthTokens/refresh\",\"id\":\"refresh\"}\n\
                   {\"method\":\"future/notification\"}\n";
     let mut reader = Reader::new(input.as_slice());
-    let mut writer = Writer::new(Vec::new());
+    let (mut writer, mut peer) = outgoing(4096);
     for (name, id) in [
         ("attestation/generate", json!(-2)),
         ("account/chatgptAuthTokens/refresh", json!("refresh")),
@@ -132,7 +171,7 @@ async fn unknown_requests_get_method_not_found_with_original_ids() {
             Some(Received::UnsupportedRequest { method }) if method == name
         ));
         assert_eq!(
-            lines(&writer.output).pop().unwrap(),
+            frames(&mut peer, 1).await.pop().unwrap(),
             json!({
                 "id": id, "error": {"code": -32601, "message": "Method not found"}
             })
@@ -142,7 +181,7 @@ async fn unknown_requests_get_method_not_found_with_original_ids() {
         receive(&mut reader, &mut writer, &[]).await.unwrap(),
         Some(Received::Message(Message::Notification { .. }))
     ));
-    assert_eq!(lines(&writer.output).len(), 2);
+    assert!(reader.next().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -156,6 +195,8 @@ async fn malformed_or_ambiguous_envelopes_are_refused() {
         b"{\"id\":1,\"id\":2,\"result\":{}}\n",
         b"{\"id\":1,\"result\":{},\"error\":{\"code\":1,\"message\":\"ambiguous\"}}\n",
         b"{\"id\":1,\"method\":\"ambiguous\",\"result\":{}}\n",
+        b"{\"id\":1,\"method\":\"ambiguous\",\"error\":{}}\n",
+        b"{\"id\":1,\"method\":\"ambiguous\",\"extension\":true,\"extension\":false}\n",
         b"{\"id\":1,\"error\":{\"code\":1}}\n",
         b"{\"id\":1,\"error\":{\"code\":1,\"code\":2,\"message\":\"ambiguous\"}}\n",
     ] {
@@ -203,4 +244,102 @@ async fn cancelled_read_preserves_partial_frame_for_the_next_poll() {
     assert!(
         matches!(reader.next().await.unwrap(), Some(Message::Notification { method, .. }) if method == "ready")
     );
+}
+
+#[tokio::test]
+async fn initialize_times_out_with_a_silent_peer() {
+    let (_silent_peer, input) = duplex(128);
+    let (writer, mut peer) = outgoing(4096);
+    let (result, ()) = tokio::join!(
+        initialize(
+            Reader::new(BufReader::new(input)),
+            writer,
+            Instant::now() + Duration::from_millis(100),
+            |_| {},
+        ),
+        async {
+            assert_eq!(frames(&mut peer, 1).await[0]["method"], "initialize");
+        }
+    );
+    assert!(matches!(result, Err(ExchangeError::Timeout)));
+}
+
+#[tokio::test]
+async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
+    let (mut silent_peer, input) = duplex(128);
+    let (writer, mut peer) = outgoing(8);
+    let result = timeout(
+        TEST_TIMEOUT,
+        initialize(
+            Reader::new(BufReader::new(input)),
+            writer,
+            Instant::now() + Duration::from_millis(100),
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ExchangeError::Timeout)));
+    let mut partial = Vec::new();
+    timeout(TEST_TIMEOUT, peer.read_to_end(&mut partial))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial.len(), 8);
+    assert!(!partial.ends_with(b"\n"));
+    assert!(silent_peer.write_all(b"{}\n").await.is_err());
+}
+
+#[tokio::test]
+async fn initialize_times_out_if_the_final_notification_cannot_flush() {
+    let (writer, mut peer) = outgoing(8);
+    let (mut fake_stdout, stdout) = duplex(256);
+    let (result, ()) = tokio::join!(
+        initialize(
+            Reader::new(BufReader::new(stdout)),
+            writer,
+            Instant::now() + Duration::from_millis(100),
+            |_| {},
+        ),
+        async {
+            assert_eq!(frames(&mut peer, 1).await[0]["method"], "initialize");
+            fake_stdout
+                .write_all(INITIALIZE_RESULT.as_bytes())
+                .await
+                .unwrap();
+            fake_stdout.write_all(b"\n").await.unwrap();
+        },
+    );
+    assert!(matches!(result, Err(ExchangeError::Timeout)));
+    let mut partial = Vec::new();
+    timeout(TEST_TIMEOUT, peer.read_to_end(&mut partial))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial.len(), 8);
+}
+
+#[tokio::test]
+async fn reads_progress_while_a_method_not_found_reply_is_blocked() {
+    let (mut fake_stdout, stdout) = duplex(128);
+    let mut reader = Reader::new(BufReader::new(stdout));
+    let (mut writer, mut peer) = outgoing(1);
+    fake_stdout
+        .write_all(b"{\"id\":\"unknown\",\"method\":\"future/request\"}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, receive(&mut reader, &mut writer, &[])).await.unwrap().unwrap(),
+        Some(Received::UnsupportedRequest { method }) if method == "future/request",
+    ));
+    tokio::task::yield_now().await;
+    fake_stdout
+        .write_all(b"{\"method\":\"ready\"}\n")
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, receive(&mut reader, &mut writer, &[])).await.unwrap().unwrap(),
+        Some(Received::Message(Message::Notification { method, .. })) if method == "ready",
+    ));
+    assert_eq!(frames(&mut peer, 1).await[0]["error"]["code"], -32601);
 }

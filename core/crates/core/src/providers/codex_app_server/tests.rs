@@ -69,8 +69,8 @@ fn app_server_argv_uses_stdio_and_only_the_five_shared_telemetry_overrides() {
 
 #[test]
 fn opening_params_pin_policy_and_resume_excludes_turn_history() {
-    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite).unwrap();
-    let (method, params) = settings.request(Some("model"), Some("low"), None);
+    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let (method, params) = settings.request(Some("model"), Some("low"));
     assert_eq!(method, "thread/start");
     assert_eq!(
         params,
@@ -84,8 +84,8 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
         })
     );
 
-    let settings = ThreadSettings::new(workspace(), Sandbox::ReadOnly).unwrap();
-    let (method, params) = settings.request(None, None, Some(TEST_THREAD));
+    let settings = ThreadSettings::new(workspace(), Sandbox::ReadOnly, Some(TEST_THREAD)).unwrap();
+    let (method, params) = settings.request(None, None);
     assert_eq!(method, "thread/resume");
     assert_eq!(
         params,
@@ -112,14 +112,14 @@ fn attestation_accepts_both_requested_sandbox_shapes() {
             json!({"type": "readOnly", "networkAccess": false}),
         ),
     ] {
-        let settings = ThreadSettings::new(workspace(), sandbox).unwrap();
+        let settings = ThreadSettings::new(workspace(), sandbox, None).unwrap();
         assert_eq!(settings.attest(&thread_result(policy)), Ok(()));
     }
 }
 
 #[test]
 fn attestation_refuses_each_mismatched_or_missing_field() {
-    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite).unwrap();
+    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
     let good = thread_result(
         json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": []}),
     );
@@ -152,8 +152,8 @@ fn attestation_refuses_each_mismatched_or_missing_field() {
         (
             "/thread/cwd",
             json!(other),
-            AttestationRefusal::ThreadCwd,
-            "permission_denied",
+            AttestationRefusal::EffectiveCwd,
+            "unsupported_setting",
         ),
     ] {
         let mut mismatch = good.clone();
@@ -168,5 +168,103 @@ fn attestation_refuses_each_mismatched_or_missing_field() {
             .remove(field);
         assert_eq!(settings.attest(&mismatch), Err(refusal));
         assert_eq!(refusal.failure().code, code);
+    }
+}
+
+#[test]
+fn start_and_resume_use_their_own_workspace_failure_codes() {
+    let mut result = thread_result(json!({"type": "workspaceWrite"}));
+    let foreign = json!(workspace().join("foreign"));
+    result["cwd"] = foreign.clone();
+    result["thread"]["cwd"] = foreign;
+    let start = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let resume =
+        ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, Some(TEST_THREAD)).unwrap();
+    assert_eq!(
+        start.attest(&result).unwrap_err().failure().code,
+        "unsupported_setting"
+    );
+    result["cwd"] = json!(workspace());
+    assert_eq!(
+        resume.attest(&result).unwrap_err().failure().code,
+        "permission_denied"
+    );
+}
+
+#[test]
+fn sandbox_attestation_checks_effective_write_and_network_scope() {
+    let write = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let read = ThreadSettings::new(workspace(), Sandbox::ReadOnly, None).unwrap();
+    for (settings, policy) in [
+        (&write, json!({"type": "workspaceWrite"})),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "writableRoots": [workspace()],
+            "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}),
+        ),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "excludeSlashTmp": true}),
+        ),
+        (&read, json!({"type": "readOnly", "writableRoots": []})),
+    ] {
+        assert_eq!(settings.attest(&thread_result(policy)), Ok(()));
+    }
+
+    for (settings, policy) in [
+        (
+            &write,
+            json!({"type": "workspaceWrite", "networkAccess": true}),
+        ),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "writableRoots": [workspace().join("..")]}),
+        ),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "writableRoots": [workspace().join(".git")]}),
+        ),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "writableRoots": ["relative"]}),
+        ),
+        (
+            &write,
+            json!({"type": "workspaceWrite", "networkAccess": null}),
+        ),
+        (&read, json!({"type": "readOnly", "networkAccess": true})),
+        (
+            &read,
+            json!({"type": "readOnly", "writableRoots": [workspace()]}),
+        ),
+    ] {
+        assert_eq!(
+            settings.attest(&thread_result(policy)),
+            Err(AttestationRefusal::Sandbox)
+        );
+    }
+}
+
+#[test]
+fn duplicate_settings_invalidate_the_rpc_reply_in_both_orders() {
+    let permitted = json!({"type": "workspaceWrite"});
+    let base = thread_result(permitted.clone());
+    for (key, unsafe_value) in [
+        ("approvalPolicy", json!("never")),
+        ("cwd", json!(workspace().join("foreign"))),
+        (
+            "sandbox",
+            json!({"type": "workspaceWrite", "networkAccess": true}),
+        ),
+    ] {
+        let mut result = base.clone();
+        let safe_value = result.as_object_mut().unwrap().remove(key).unwrap();
+        let rest = result.to_string();
+        let rest = &rest[1..rest.len() - 1];
+        for (first, last) in [(&unsafe_value, &safe_value), (&safe_value, &unsafe_value)] {
+            let frame = format!(r#"{{"id":1,"result":{{{rest},"{key}":{first},"{key}":{last}}}}}"#);
+            assert!(serde_json::from_str::<Value>(&frame).is_ok());
+            assert!(rpc::Message::decode(frame.as_bytes()).is_none());
+        }
     }
 }

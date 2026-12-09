@@ -599,6 +599,8 @@ fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
 /// large or deeply nested metadata the core ignores cannot fail a run or a
 /// probe.
 pub enum Shape {
+    /// Keep each member and reject duplicate keys at every depth.
+    Unique,
     /// A scalar. A nested value here becomes an empty one of the same kind.
     Leaf,
     /// A token count, read from its exact JSON text: a whole number from 0
@@ -665,6 +667,7 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
 impl Shape {
     fn member(&self, name: &str) -> Option<&'static Shape> {
         match self {
+            Self::Unique => Some(&Self::Unique),
             Self::Object(members) => members
                 .iter()
                 .find(|(member, _)| *member == name)
@@ -722,13 +725,17 @@ impl<'de> Visitor<'de> for &'static Shape {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut kept = Vec::new();
-        match self {
-            Shape::Array(item) => {
-                while let Some(value) = items.next_element_seed(*item)? {
-                    kept.push(value);
-                }
+        let shape = match self {
+            Shape::Array(item) => Some(*item),
+            Shape::Unique => Some(self),
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            while let Some(value) = items.next_element_seed(shape)? {
+                kept.push(value);
             }
-            _ => while items.next_element::<IgnoredAny>()?.is_some() {},
+        } else {
+            while items.next_element::<IgnoredAny>()?.is_some() {}
         }
         Ok(Value::Array(kept))
     }
@@ -738,6 +745,9 @@ impl<'de> Visitor<'de> for &'static Shape {
         while let Some(name) = members.next_key::<String>()? {
             match self.member(&name) {
                 Some(shape) => {
+                    if matches!(self, Shape::Unique) && kept.contains_key(&name) {
+                        return Err(serde::de::Error::custom("duplicate JSON field"));
+                    }
                     kept.insert(name, members.next_value_seed(shape)?);
                 }
                 None => {

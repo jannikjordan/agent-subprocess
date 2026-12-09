@@ -3,6 +3,8 @@
 use crate::failure::Failure;
 use crate::platform;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -51,6 +53,7 @@ pub(crate) fn config_read(canonical_cwd: &Path) -> Result<(&'static str, Value),
 pub(crate) fn resolve(
     result: &Value,
     canonical_cwd: &Path,
+    launch_environment: &[(OsString, OsString)],
 ) -> Result<WorkspaceTrust, TrustReadError> {
     // Config layers alone miss directories without a project .codex folder.
     let config = result["config"]
@@ -68,13 +71,18 @@ pub(crate) fn resolve(
     // authorize a trust write without the app's opt-in.
     // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/config_toml.rs#L861-L877
     // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1462-L1477
-    if let Some(decision) = project_decision(projects, canonical_cwd)? {
+    let wsl = detect_wsl(launch_environment);
+    let lookup = |directory: &Path| {
+        let canonical = directory.canonicalize().ok();
+        project_decision(projects, directory, canonical.as_deref(), wsl)
+    };
+    if let Some(decision) = lookup(canonical_cwd)? {
         return Ok(decision);
     }
     let Some(root) = git_root(canonical_cwd)? else {
         return Ok(WorkspaceTrust::Undecided);
     };
-    Ok(project_decision(projects, &root)?.unwrap_or(WorkspaceTrust::Undecided))
+    Ok(lookup(&root)?.unwrap_or(WorkspaceTrust::Undecided))
 }
 
 fn git_root(cwd: &Path) -> Result<Option<PathBuf>, TrustReadError> {
@@ -198,22 +206,60 @@ fn git_metadata_path(directory: &Path, target: &[u8]) -> Option<PathBuf> {
 fn project_decision(
     projects: &Map<String, Value>,
     directory: &Path,
+    canonical: Option<&Path>,
+    wsl: Option<bool>,
 ) -> Result<Option<WorkspaceTrust>, TrustReadError> {
-    // Codex tries the filesystem's canonical spelling first, including its Windows prefix.
-    let canonical = directory
-        .canonicalize()
-        .map_err(TrustReadError::InspectRoot)?;
-    if let Some(decision) = saved_decision(projects, &canonical)? {
+    let Some(key) = canonical.and_then(|path| canonical_key(path, wsl)) else {
+        return Ok(Some(WorkspaceTrust::Undecided));
+    };
+    if let Some(decision) = saved_decision(projects, &key)? {
         return Ok(Some(decision));
     }
-    saved_decision(projects, directory)
+    let Some(original) = directory.to_str() else {
+        return Ok(Some(WorkspaceTrust::Undecided));
+    };
+    saved_decision(projects, original)
+}
+
+fn detect_wsl(launch_environment: &[(OsString, OsString)]) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return Some(false);
+    }
+    // Codex sees the child environment. The kernel is the fallback when the
+    // launch allowlist omits WSL_DISTRO_NAME.
+    if launch_environment
+        .iter()
+        .any(|(key, _)| key == "WSL_DISTRO_NAME")
+    {
+        return Some(true);
+    }
+    std::fs::read_to_string("/proc/version")
+        .ok()
+        .map(|release| release.to_ascii_lowercase().contains("microsoft"))
+}
+
+fn canonical_key(path: &Path, wsl: Option<bool>) -> Option<Cow<'_, str>> {
+    let spelling = path.to_str()?;
+    let mut parts = path.components();
+    // Codex folds the canonical spelling of mounted drive paths before
+    // considering the original, case-preserving spelling.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/path-utils/src/lib.rs#L173-L230
+    let drive_mount = matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Component::RootDir), Some(Component::Normal(mnt)), Some(Component::Normal(drive)))
+            if mnt.eq_ignore_ascii_case("mnt")
+                && matches!(drive.as_encoded_bytes(), [letter] if letter.is_ascii_alphabetic())
+    );
+    if drive_mount && wsl? {
+        return Some(Cow::Owned(spelling.to_ascii_lowercase()));
+    }
+    Some(Cow::Borrowed(spelling))
 }
 
 fn saved_decision(
     projects: &Map<String, Value>,
-    directory: &Path,
+    directory: &str,
 ) -> Result<Option<WorkspaceTrust>, TrustReadError> {
-    let directory = directory.to_str().ok_or(TrustReadError::InvalidWorkspace)?;
     let folded;
     let key = if cfg!(windows) {
         folded = directory.to_ascii_lowercase();
@@ -251,6 +297,56 @@ mod tests {
     use super::*;
     use crate::platform::TemporaryDirectory;
     use std::{fs, path::PathBuf};
+
+    fn resolve(result: &Value, cwd: &Path) -> Result<WorkspaceTrust, TrustReadError> {
+        super::resolve(result, cwd, &[])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_canonical_keys_precede_original_cwd_and_repository_spellings() {
+        for directory in [Path::new("/mnt/C/Repo/Sub"), Path::new("/mnt/C/Repo")] {
+            let folded = directory.to_str().unwrap().to_ascii_lowercase();
+            let original = directory.to_str().unwrap();
+            let mut projects = Map::new();
+            projects.insert(original.to_owned(), json!({"trust_level": "trusted"}));
+            projects.insert(folded.clone(), json!({}));
+            let decide = |projects: &Map<_, _>, wsl| {
+                project_decision(projects, directory, Some(directory), wsl)
+                    .unwrap()
+                    .unwrap()
+            };
+            for wsl in [Some(true), None] {
+                assert_eq!(
+                    decide(&projects, wsl).authorize(false),
+                    Err(WorkspaceUntrusted::Undecided)
+                );
+            }
+            assert_eq!(decide(&projects, Some(false)), WorkspaceTrust::Trusted);
+            projects.insert(folded.clone(), json!({"trust_level": "untrusted"}));
+            assert_eq!(decide(&projects, Some(true)), WorkspaceTrust::Untrusted);
+            projects.remove(&folded);
+            assert_eq!(decide(&projects, Some(true)), WorkspaceTrust::Trusted);
+        }
+    }
+
+    #[test]
+    fn duplicate_project_trust_invalidates_the_rpc_reply_in_both_orders() {
+        let (_tmp, _, _, cwd) = workspace();
+        let key = json!(cwd);
+        for (first, last) in [("trusted", "untrusted"), ("untrusted", "trusted")] {
+            let frame = format!(
+                r#"{{"id":1,"result":{{"config":{{"projects":{{{key}:{{"trust_level":"{first}"}},{key}:{{"trust_level":"{last}"}}}}}},"origins":{{}}}}}}"#
+            );
+            assert!(serde_json::from_str::<Value>(&frame).is_ok());
+            assert!(super::super::rpc::Message::decode(frame.as_bytes()).is_none());
+            let frame = format!(
+                r#"{{"id":1,"result":{{"config":{{"projects":{{{key}:{{"trust_level":"{first}","trust_level":"{last}"}}}}}},"origins":{{}}}}}}"#
+            );
+            assert!(serde_json::from_str::<Value>(&frame).is_ok());
+            assert!(super::super::rpc::Message::decode(frame.as_bytes()).is_none());
+        }
+    }
 
     fn workspace() -> (TemporaryDirectory, PathBuf, PathBuf, PathBuf) {
         let tmp = TemporaryDirectory::new_unicode().unwrap();

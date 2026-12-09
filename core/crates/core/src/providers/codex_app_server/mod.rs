@@ -40,6 +40,39 @@ impl Sandbox {
             Self::ReadOnly => "readOnly",
         }
     }
+
+    fn attests(self, policy: &Value, cwd: &Path) -> bool {
+        let Some(fields) = policy.as_object() else {
+            return false;
+        };
+        if policy["type"].as_str() != Some(self.result_name()) {
+            return false;
+        }
+        // The request selects a workspace and mode with no additional roots
+        // or network access. Codex adds cwd and its implicit temp roots
+        // separately from writableRoots, subject to the exclusion flags.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/protocol.rs#L1312-L1322
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/protocol.rs#L1343-L1409
+        fields.iter().all(|(key, value)| match key.as_str() {
+            "type" => true,
+            "networkAccess" => value.as_bool() == Some(false),
+            "writableRoots" => value.as_array().is_some_and(|roots| {
+                roots
+                    .iter()
+                    .all(|root| self == Self::WorkspaceWrite && matches_cwd(root, cwd))
+            }),
+            "excludeTmpdirEnvVar" | "excludeSlashTmp" => {
+                self == Self::WorkspaceWrite && value.is_boolean()
+            }
+            _ => false,
+        })
+    }
+}
+
+fn matches_cwd(value: &Value, cwd: &Path) -> bool {
+    value
+        .as_str()
+        .is_some_and(|reported| platform::simplify(reported.into()) == cwd)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,7 +98,7 @@ impl AttestationRefusal {
             ),
             Self::Sandbox => (
                 "unsupported_setting",
-                "Codex returned a different sandbox type.",
+                "Codex returned a sandbox outside the requested settings.",
             ),
             Self::EffectiveCwd => (
                 "unsupported_setting",
@@ -84,14 +117,20 @@ impl AttestationRefusal {
 pub(crate) struct ThreadSettings<'a> {
     cwd: &'a str,
     sandbox: Sandbox,
+    resume_id: Option<&'a str>,
 }
 
 impl<'a> ThreadSettings<'a> {
     /// Bind the sandbox to the canonical working directory selected by the core.
-    pub(crate) fn new(canonical_cwd: &'a Path, sandbox: Sandbox) -> Result<Self, Failure> {
+    pub(crate) fn new(
+        canonical_cwd: &'a Path,
+        sandbox: Sandbox,
+        resume_id: Option<&'a str>,
+    ) -> Result<Self, Failure> {
         Ok(Self {
             cwd: config_path(canonical_cwd)?,
             sandbox,
+            resume_id,
         })
     }
 
@@ -100,7 +139,6 @@ impl<'a> ThreadSettings<'a> {
         &self,
         model: Option<&str>,
         effort: Option<&str>,
-        resume_id: Option<&str>,
     ) -> (&'static str, Value) {
         let mut params = json!({
             "approvalPolicy": APPROVAL_POLICY,
@@ -114,7 +152,7 @@ impl<'a> ThreadSettings<'a> {
         if let Some(effort) = effort {
             params["config"] = json!({ "model_reasoning_effort": effort });
         }
-        if let Some(id) = resume_id {
+        if let Some(id) = self.resume_id {
             params["threadId"] = json!(id);
             params["excludeTurns"] = json!(true);
             ("thread/resume", params)
@@ -125,15 +163,12 @@ impl<'a> ThreadSettings<'a> {
 
     /// Attest effective settings and the thread's captured workspace before a prompt.
     pub(crate) fn attest(&self, result: &Value) -> Result<(), AttestationRefusal> {
-        let matches_cwd = |value: &Value| {
-            value
-                .as_str()
-                .is_some_and(|cwd| platform::simplify(cwd.into()) == Path::new(self.cwd))
-        };
-        if !matches_cwd(&result["thread"]["cwd"]) {
+        let cwd = Path::new(self.cwd);
+        let captured_cwd_matches = matches_cwd(&result["thread"]["cwd"], cwd);
+        if self.resume_id.is_some() && !captured_cwd_matches {
             return Err(AttestationRefusal::ThreadCwd);
         }
-        if !matches_cwd(&result["cwd"]) {
+        if !captured_cwd_matches || !matches_cwd(&result["cwd"], cwd) {
             return Err(AttestationRefusal::EffectiveCwd);
         }
         if result["approvalPolicy"].as_str() != Some(APPROVAL_POLICY) {
@@ -142,7 +177,7 @@ impl<'a> ThreadSettings<'a> {
         if result["approvalsReviewer"].as_str() != Some(APPROVALS_REVIEWER) {
             return Err(AttestationRefusal::ApprovalsReviewer);
         }
-        if result["sandbox"]["type"].as_str() != Some(self.sandbox.result_name()) {
+        if !self.sandbox.attests(&result["sandbox"], cwd) {
             return Err(AttestationRefusal::Sandbox);
         }
         Ok(())
