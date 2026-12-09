@@ -21,11 +21,11 @@
 //! merge patch, RFC 7396, so `null` removes a key).
 
 use crate::scenario::Observer;
-use crate::steps::{StepResult, common_step, count, status, stdout, write_bytes};
+use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -95,7 +95,22 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
     let stop_reading = Arc::new(AtomicBool::new(false));
     let buffered = Arc::new(AtomicU64::new(0));
     let finished = Arc::new(Mutex::new(false));
-    let publish_delay = count(spec, "reader_publish_delay_ms")?.unwrap_or(0);
+    let barrier = match spec.get("reader_barrier") {
+        None => None,
+        Some(barrier) => Some((
+            count(
+                barrier
+                    .as_object()
+                    .ok_or("reader_barrier must be an object")?,
+                "frame",
+            )?
+            .ok_or("reader_barrier needs a frame number")?,
+            barrier["file"]
+                .as_str()
+                .ok_or("reader_barrier needs a file")?
+                .to_owned(),
+        )),
+    };
     let mut vars = default_vars();
     if let Some(Value::Object(extra)) = spec.get("vars") {
         vars.extend(extra.clone());
@@ -105,7 +120,8 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         stop: stop_reading.clone(),
         buffered: buffered.clone(),
         finished: finished.clone(),
-        publish_delay: Duration::from_millis(publish_delay),
+        base: base.to_path_buf(),
+        barrier,
     });
     let mut session = Session {
         base,
@@ -135,12 +151,13 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
 /// script sleeps or writes is recorded at once, never lost. Recording and
 /// passing on a line happen under `finished`, which `complete` holds while it
 /// checks the input, so a frame is either seen by that check or never
-/// recorded after the script ended. `publish_delay` widens the window
-/// between the two for tests.
+/// recorded after the script ended. A `barrier` holds one frame between the
+/// two until a file exists, so a test can widen exactly that window.
 fn start_reader(reader: Reader) -> Receiver<Inbound> {
     let (sender, inbox) = mpsc::channel();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
+        let mut received = 0;
         loop {
             let (inbound, record) = read_line(&mut input);
             let finished = lock(&reader.finished);
@@ -161,7 +178,19 @@ fn start_reader(reader: Reader) -> Receiver<Inbound> {
                     inbound => inbound,
                 },
             };
-            thread::sleep(reader.publish_delay);
+            received += u64::from(matches!(inbound, Inbound::Frame(..)));
+            let inbound = match &reader.barrier {
+                Some((frame, file))
+                    if *frame == received && matches!(inbound, Inbound::Frame(..)) =>
+                {
+                    match wait_for_file(&reader.base, file, Duration::from_millis(DEFAULT_WAIT_MS))
+                    {
+                        Ok(_) => inbound,
+                        Err(error) => Inbound::Invalid(error),
+                    }
+                }
+                _ => inbound,
+            };
             let last = !matches!(inbound, Inbound::Frame(..));
             if sender.send(inbound).is_err() || last {
                 return;
@@ -185,7 +214,9 @@ struct Reader {
     stop: Arc<AtomicBool>,
     buffered: Arc<AtomicU64>,
     finished: Arc<Mutex<bool>>,
-    publish_delay: Duration,
+    base: PathBuf,
+    /// The received frame number (from 1) to hold, and the file that releases it.
+    barrier: Option<(u64, String)>,
 }
 
 fn lock(finished: &Mutex<bool>) -> MutexGuard<'_, bool> {
@@ -333,6 +364,7 @@ impl Session<'_> {
     /// Finish after checking the input that already arrived, then record
     /// that the script ran to its end.
     fn complete(&mut self, code: i32) -> Result<i32, String> {
+        self.observer.record(json!({ "completing": code }))?;
         // Held to the end: the reader cannot record a frame this check misses.
         let finished = self.finished.clone();
         let mut finished = lock(&finished);

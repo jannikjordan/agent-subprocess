@@ -1026,26 +1026,42 @@ fn a_provider_can_ask_for_approval_while_closing() {
         script.extend(end);
         script
     };
-    let drain = |end: Vec<Value>, replies: usize, publish_delay_ms: u64| {
+    let drain = |end: Vec<Value>, replies: usize, barrier: Option<Value>| {
         let mut scenario = claude_session(script(end), json!({}));
-        scenario["session"]["reader_publish_delay_ms"] = json!(publish_delay_ms);
+        if let Some(barrier) = barrier {
+            scenario["session"]["reader_barrier"] = barrier;
+        }
         let mut conversation = Conversation::start(scenario, &CLAUDE_ARGS);
-        conversation.send(&control("init-1", "initialize"));
-        conversation.read();
-        conversation.send(&control("drain", "interrupt"));
-        conversation.read();
+        conversation.send_all(&[
+            control("init-1", "initialize"),
+            control("drain", "interrupt"),
+        ]);
+        conversation.read_many(2);
         assert_eq!(conversation.read()["request"]["subtype"], "can_use_tool");
         conversation.send_all(&vec![deny.clone(); replies]);
         conversation
     };
     let closing = vec![json!({ "expect_eof": true, "timeout_ms": 5000 })];
-    drain(closing, 1, 0).finish_ok();
+    drain(closing, 1, None).finish_ok();
     // A duplicate reply that arrived before a scripted exit fails the run.
-    let exit = || vec![json!({ "sleep_ms": 100 }), json!({ "exit": 0 })];
-    assert_failed(drain(exit(), 2, 0).settle(false), "unexpected frame");
-    // The reader records the duplicate at once but publishes it only 300 ms
-    // later, after the exit step began: completion must wait for it.
-    let (code, observations) = drain(exit(), 2, 300).settle(false);
+    let exit = vec![json!({ "sleep_ms": 100 }), json!({ "exit": 0 })];
+    assert_failed(drain(exit, 2, None).settle(false), "unexpected frame");
+    // The reader records the duplicate (frame 4) and holds it before passing
+    // it on; the test releases it only once completion has begun. Without the
+    // completion lock the fake would finish with the duplicate recorded.
+    let barrier = json!({ "frame": 4, "file": "release" });
+    let held = drain(vec![json!({ "exit": 0 })], 2, Some(barrier));
+    let started = Instant::now();
+    while !held
+        .observations()
+        .iter()
+        .any(|entry| entry.get("completing").is_some())
+    {
+        assert!(started.elapsed() < LIMIT, "completion never began");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(held.directory.join("release"), "").unwrap();
+    let (code, observations) = held.settle(false);
     let denies = received(&observations)
         .into_iter()
         .filter(|frame| **frame == deny)
@@ -1131,9 +1147,10 @@ fn scenario_mistakes_fail_with_an_assertion() {
     let registry = registry();
     assert!(!validator(&registry, "fake-cli-scenario.schema.json").is_valid(&loose));
     let mut loose = Conversation::spawn(&loose, &CLAUDE_ARGS, true);
-    loose.send(&control("init-1", "initialize"));
-    loose.read();
-    loose.send(&json!({ "type": "user", "extra": true }));
+    loose.send_all(&[
+        control("init-1", "initialize"),
+        json!({ "type": "user", "extra": true }),
+    ]);
     assert_failed(loose.finish(), "exact must be a boolean");
     let unknown = start_claude(vec![template("claude.nothing")], json!({}));
     assert_failed(unknown.finish(), "no template");

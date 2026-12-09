@@ -239,10 +239,24 @@
           "type": "integer",
           "minimum": 0
         },
-        "reader_publish_delay_ms": {
-          "description": "Test hook: delay between recording a received frame and passing it to the script. Completion still sees every recorded frame.",
-          "type": "integer",
-          "minimum": 0
+        "reader_barrier": {
+          "description": "Test hook: hold the received frame number `frame` (from 1) after recording it and before passing it to the script, until `file` exists. Completion still sees every recorded frame.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frame",
+            "file"
+          ],
+          "properties": {
+            "frame": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "file": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       },
       "required": [

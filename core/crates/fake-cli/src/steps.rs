@@ -136,7 +136,8 @@ fn touch(base: &Path, name: &str) -> StepResult {
     Ok(None)
 }
 
-fn wait_for_file(base: &Path, name: &str, limit: Duration) -> StepResult {
+/// Wait until the scenario file `name` exists.
+pub fn wait_for_file(base: &Path, name: &str, limit: Duration) -> StepResult {
     let path = resolve(base, name)?;
     let started = Instant::now();
     while !path.exists() {
