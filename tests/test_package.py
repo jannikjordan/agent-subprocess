@@ -367,7 +367,8 @@ class PackageTest(unittest.TestCase):
         with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
             self.assertEqual(package.feature_skips("python"), {"skipped"})
             # A hook or seam case that also requires an unsupported feature stays a release skip.
-            record = self.write("record", b"discovery/release\nhooked\nseam\n")
+            # The Rust record also lists a raw seam case, which no SDK runner takes.
+            record = self.write("record", b"discovery/release\nframes\nhooked\nseam\n")
             reasons = {"discovery/release": "unpassed", "hooked": "unpassed", "seam": "unpassed"}
             with redirect_stdout(io.StringIO()):
                 package.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record, pre_feature=True)
