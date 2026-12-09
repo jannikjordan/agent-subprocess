@@ -4,6 +4,7 @@ use super::{Adapter, Control, OpenSession, ProviderEvent, Result, Transport};
 use crate::failure::Failure;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +19,7 @@ pub(super) struct Script {
     report: Value,
     turns_started: u64,
     stop_reading: bool,
+    environment: Vec<(OsString, OsString)>,
 }
 
 #[derive(Default)]
@@ -122,17 +124,22 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         report: Value::Null,
         turns_started: 0,
         stop_reading: false,
+        environment: crate::platform::environment().into_iter().collect(),
     })
 }
 
 impl Adapter for Script {
+    fn environment(&self) -> &[(OsString, OsString)] {
+        &self.environment
+    }
+
     fn start(
         mut self: Box<Self>,
         request: &OpenSession,
         events: mpsc::Sender<ProviderEvent>,
     ) -> Transport {
         self.report = json!({
-            "native_session_id": null, "state": "attested", "approval_mode": request.mode,
+            "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
             "title_source": if request.title.is_some() { "set" } else { "unknown" },
         });

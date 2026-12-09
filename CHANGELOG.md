@@ -4,12 +4,16 @@
 
 ### Added
 
+- Persistent resumes and interactive sessions share a per-user writer claim
+  keyed by provider, canonical store and native session ID. A competing
+  library operation receives `session_busy`. Cleanup releases the claim
+  before `finished`.
 - Protocol 1 defines the opt-in `interactive` feature on the wire (no core
   or SDK implements it yet): the `open_session` frame, the session commands
   with one `command_result` each, `session_event` kinds with per-kind
   approval rules, a session `finished`, session error codes with a typed
   `reason`, and the backpressure and draining rules in `docs/protocol.md`.
-  Run and inventory errors never carry the new codes or `reason`.
+  Run and inventory errors omit `reason`.
   `protocol/conformance/codec` holds the first common codec vectors (S8
   format), and `scripts/gen_protocol_tables.py` generates the Python SDK's
   wire tables from the schemas, with a drift test.

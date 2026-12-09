@@ -155,7 +155,7 @@ fn windows_home_text(var: Lookup) -> Option<OsString> {
 
 /// The account's home directory from the user database.
 #[cfg(unix)]
-fn account_home() -> Option<OsString> {
+pub(crate) fn account_home() -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let mut buffer: Vec<libc::c_char> = vec![0; 4096];
     loop {
@@ -191,6 +191,41 @@ fn account_home() -> Option<OsString> {
 #[cfg(not(unix))]
 fn account_home() -> Option<OsString> {
     None
+}
+
+/// Read a folder from the current Windows user profile.
+#[cfg(windows)]
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+    let mut path = std::ptr::null_mut();
+    // SAFETY: the ID and out pointer are valid. A null token means the current user.
+    let status = unsafe {
+        SHGetKnownFolderPath(
+            id,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut path,
+        )
+    };
+    let directory = if status >= 0 && !path.is_null() {
+        // SAFETY: success returned a NUL-terminated UTF-16 allocation.
+        let wide = unsafe {
+            let mut end = path;
+            while *end != 0 {
+                end = end.add(1);
+            }
+            std::slice::from_raw_parts(path, end.offset_from(path) as usize)
+        };
+        Some(PathBuf::from(OsString::from_wide(wide)))
+    } else {
+        None
+    };
+    // SAFETY: the API requires freeing the returned allocation even on failure.
+    unsafe { CoTaskMemFree(path.cast()) };
+    directory
 }
 
 /// Where temporary directories may go, in the order Python's `tempfile`
@@ -277,13 +312,13 @@ fn holds_files(base: &Path) -> bool {
 /// and on Windows the protected ACL Python 3.13's `os.mkdir(path, 0o700)`
 /// sets, instead of the parent's inherited one.
 #[cfg(unix)]
-fn create_private_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
 #[cfg(windows)]
-fn create_private_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -514,24 +549,40 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolve the longest existing ancestor and keep the missing remainder.
 pub fn resolve_lenient(path: &Path) -> PathBuf {
-    let Ok(absolute) = std::path::absolute(path) else {
-        return path.to_path_buf();
-    };
+    resolve_ancestors(path, true).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolve the path even when its final components do not yet exist.
+pub(crate) fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
+    resolve_ancestors(path, false)
+}
+
+fn resolve_ancestors(path: &Path, lenient: bool) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
     let mut existing = absolute.as_path();
     let mut missing = Vec::new();
     loop {
-        if let Ok(resolved) = resolve(existing) {
-            return missing
-                .iter()
-                .rev()
-                .fold(resolved, |path, name| path.join(name));
+        let error = match resolve(existing) {
+            Ok(resolved) => {
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, name| path.join(name)));
+            }
+            Err(error) if lenient || error.kind() == io::ErrorKind::NotFound => error,
+            Err(error) => return Err(error),
+        };
+        // A dangling link can later resolve somewhere other than the lexical path.
+        if !lenient && std::fs::symlink_metadata(existing).is_ok() {
+            return Err(error);
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_os_string());
                 existing = parent;
             }
-            _ => return absolute,
+            _ if lenient => return Ok(absolute),
+            _ => return Err(error),
         }
     }
 }

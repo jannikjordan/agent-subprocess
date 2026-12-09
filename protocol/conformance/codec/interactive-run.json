@@ -1,6 +1,6 @@
 {
   "$schema": "../../schema/codec-vectors.schema.json",
-  "description": "Interactive values a run never carries: session codes, an error reason and session frames are unsolicited opt-in values and frame errors.",
+  "description": "A fresh run rejects resume-only or interactive error codes, interactive reasons and session frames.",
   "context": {"operation": "run", "run_id": "r1", "provider": "codex"},
   "vectors": [
     {
@@ -10,7 +10,7 @@
       "expect": {"accept": true, "fields": {"result.error.code": "provider_error"}}
     },
     {
-      "name": "run error code session_busy",
+      "name": "unsolicited session_busy in a fresh run",
       "direction": "inbound",
       "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"session_busy\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}

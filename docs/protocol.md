@@ -81,15 +81,15 @@ rows guard against SDK defects and protect the provider processes.
   the core sends an opt-in value only for a request that carried its field:
   the `report` event kind and the `report` member on any event (`reports`),
   `structured_output` and the `output_invalid` code (`output_schema`), and
-  the `session_not_found` code (`resume_session_id`; a fresh `session`
-  request never gets it). An SDK treats an unsolicited opt-in value as a
+  the `session_not_found` and `session_busy` codes (`resume_session_id`).
+  An SDK treats an unsolicited opt-in value as a
   frame error. Two additions are
   always on: `hello.features` and the inventory entry's `features`.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
-  result of `finished`, the codes `session_busy`, `turn_active`,
+  result of `finished`, the codes `turn_active`,
   `session_closing` and `unsupported_operation`, and the error `reason`
   member appear only in a session the SDK opened. The schemas keep them
   apart: a run or an inventory error uses `error_code` without `reason`,
@@ -201,6 +201,30 @@ A cancelled run whose core writer queue overflowed:
 {"type":"cancel"}
 {"type":"finished","result":{"run_id":"6f1c2a9e","provider":"codex","status":"cancelled","text":null,"error":{"code":"cancelled","message":"The run was cancelled."},"native_session_id":null,"actual_model":null,"usage":null},"truncated":true}
 ```
+
+#### Session writer claims
+
+The core claims a native session before launching a persistent resume.
+Interactive sessions use the same claim on resume and take it as soon as
+the provider reports a fresh native ID. A conflicting library operation
+finishes with `session_busy`. The core releases the claim after provider
+cleanup and before it sends `finished`, even when the operation fails.
+
+The key hashes the provider, canonical store path and native ID. The
+store comes from the effective launch environment. Claude uses
+`CLAUDE_CONFIG_DIR` or `.claude` in its default home. Codex uses
+`CODEX_HOME` or `.codex` in its default home. Restricted launches omit
+the store overrides and use the provider's default. Aliases that
+resolve to the same store compete for the same claim.
+
+Empty lock files stay in the OS account's claim directory. That directory
+is `Library/Application Support/agent-subprocess/claims` under the account
+home on macOS, `.local/state/agent-subprocess/claims` under the account
+home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
+known folder. The core takes an exclusive, non-blocking OS lock on the
+file. If it cannot establish a claim, it fails with `core_error`.
+Claims coordinate library processes running as the same OS user. Native
+CLI writers and writers under other OS accounts are outside this lock.
 
 ### Provider inventory
 
@@ -747,7 +771,7 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
 | `session_not_found` | Opt-in (`resume_session_id`). The CLI found no session with the requested ID. |
-| `session_busy` | Opt-in (`interactive`). Another writer holds the native session. Planned: a persistent resume run (`resume_session_id`) gets it too once the writer claim covers runs; until then the run schema rejects it. |
+| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the writer claim for the native session. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |

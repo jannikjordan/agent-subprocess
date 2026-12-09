@@ -633,6 +633,14 @@ impl ReferenceCodec<'_> {
         };
         match kind {
             "finished" if frame.get(member).is_some() && identity(&frame[member]) => {
+                if member == "result"
+                    && matches!(
+                        frame[member]["error"]["code"].as_str(),
+                        Some("session_busy" | "session_not_found")
+                    )
+                {
+                    return Err("resume error without a resume request".into());
+                }
                 self.finished = true;
                 Ok(frame)
             }

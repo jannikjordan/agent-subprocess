@@ -40,7 +40,8 @@ The application is the authorization boundary for resumes:
 - The CLI looks the ID up in its own store. Claude Code finds a session
   from any project directory, so a resume from another workspace continues
   the stored history there. An ID unknown to the selected provider ends
-  `failed` with `session_not_found`.
+  `failed` with `session_not_found`. A resume that conflicts with another
+  library writer returns `failed` with `session_busy`.
 - Each resumed run gets the request's permission profile again and is
   checked like a fresh run. For Codex, this was verified for sessions the
   library created. Whether the re-sent restrictions override a wider
@@ -177,7 +178,7 @@ Expected codes include `cli_missing`, `invalid_request`,
 `unsupported_setting`, `permission_denied`, `auth_required`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
 `protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
-sessions only, `session_not_found`. `core_error`
+sessions only, `session_not_found` and `session_busy`. `core_error`
 means the core is missing, failed the protocol, or missed the watchdog.
 Provider
 completion and a usable result are both required for success. Missing or

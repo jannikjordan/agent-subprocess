@@ -3,6 +3,7 @@
 #[cfg(debug_assertions)]
 mod scripted;
 
+use crate::claims::{Claim, Store};
 use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
@@ -10,6 +11,7 @@ use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacit
 use crate::providers::{NONESSENTIAL_ENV, is_session_id, validate_model_effort};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
@@ -29,6 +31,7 @@ struct OpenSession {
     mode: String,
     selection: ModelSelection,
     title: Option<String>,
+    resume: Option<String>,
     startup: f64,
     turn: Option<f64>,
     idle: Option<f64>,
@@ -89,10 +92,9 @@ impl OpenSession {
         }
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
+        let resume = optional("resume_session_id")?;
         if title.as_ref().is_some_and(String::is_empty)
-            || optional("resume_session_id")?
-                .as_deref()
-                .is_some_and(|id| !is_session_id(id))
+            || resume.as_deref().is_some_and(|id| !is_session_id(id))
         {
             return Err(invalid());
         }
@@ -116,6 +118,7 @@ impl OpenSession {
             mode: mode(frame.get("approval_mode").ok_or_else(invalid)?)?.to_owned(),
             selection,
             title,
+            resume,
             startup: seconds(&frame, "startup_timeout_seconds")?.unwrap_or(120.0),
             turn: seconds(&frame, "turn_deadline_seconds")?,
             idle: seconds(&frame, "idle_close_seconds")?,
@@ -172,6 +175,9 @@ enum ProviderEvent {
 // The control sender reaches the adapter's input directly. Acceptance
 // commits only when dispatch to that input succeeds.
 trait Adapter {
+    /// The environment this adapter will pass to its provider.
+    fn environment(&self) -> &[(OsString, OsString)];
+
     fn start(
         self: Box<Self>,
         request: &OpenSession,
@@ -220,11 +226,20 @@ pub(crate) async fn run(
             adapter = adapter(startup) => adapter?,
             () = stop.wait() => return Err(input_stop(stop, &mut frames, &HashSet::new())),
         };
-        Ok((adapter, request, startup))
+        let path = id
+            .provider
+            .store(adapter.environment(), Path::new(&request.cwd));
+        let store = Store::new(id.provider, path);
+        let claim = request
+            .resume
+            .as_deref()
+            .map(|id| store.acquire(id))
+            .transpose()?;
+        Ok((adapter, request, startup, store, claim))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok((adapter, request, startup)) => {
+        Ok((adapter, request, startup, store, claim)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let transport = adapter.start(&request, events_tx);
             let (arm, deadlines) = watch::channel(None);
@@ -235,6 +250,8 @@ pub(crate) async fn run(
                 writer,
                 control: transport.control,
                 request: &request,
+                store,
+                claim,
                 #[cfg(debug_assertions)]
                 observations: transport.observations,
                 commands: HashSet::new(),
@@ -270,6 +287,8 @@ pub(crate) async fn run(
                 task.abort();
                 let _ = task.await;
             }
+            crate::process::settle_orphans().await;
+            drop(session.claim);
             #[cfg(debug_assertions)]
             let outcome = outcome.and(scripted::record_admitted(
                 &transport.admission_dir,
@@ -314,6 +333,8 @@ struct Session<'a> {
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
+    store: Store,
+    claim: Option<Claim>,
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     turn: Option<Turn>,
@@ -678,7 +699,12 @@ impl Session<'_> {
                     self.startup_controls.remove(&id);
                 }
             }
-            ProviderEvent::Ready(report) if self.closing.is_none() => {
+            ProviderEvent::Ready(report) => {
+                self.store
+                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
+                if self.closing.is_some() {
+                    return Ok(());
+                }
                 if report["approval_mode"] != self.request.mode || report["cwd"] != self.request.cwd
                 {
                     return Err(Failure::new(

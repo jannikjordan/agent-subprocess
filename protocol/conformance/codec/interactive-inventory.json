@@ -1,6 +1,6 @@
 {
   "$schema": "../../schema/codec-vectors.schema.json",
-  "description": "Interactive values an inventory never carries.",
+  "description": "An inventory rejects resume-only errors and interactive error reasons.",
   "context": {"operation": "list_providers"},
   "vectors": [
     {

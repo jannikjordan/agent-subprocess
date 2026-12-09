@@ -9,7 +9,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,50 @@ impl Provider {
             Self::Codex => "codex",
             Self::Claude => "claude",
         }
+    }
+
+    /// Locate the native store from the environment and cwd used to launch the CLI.
+    pub(crate) fn store(self, env: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
+        let (variable, directory) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Self::Codex => ("CODEX_HOME", ".codex"),
+        };
+        let get = |name: &str| {
+            env.iter()
+                .rfind(|(key, _)| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(OsStr::new(name))
+                    } else {
+                        key == name
+                    }
+                })
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.is_empty())
+        };
+        let path = match get(variable) {
+            Some(path) => path.into(),
+            None => self.store_home(&get)?.join(directory),
+        };
+        Some(cwd.join(path))
+    }
+
+    #[cfg(unix)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        let _ = self;
+        get("HOME")
+            .or_else(platform::account_home)
+            .map(PathBuf::from)
+    }
+
+    #[cfg(windows)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Profile;
+        // Codex uses the profile folder even when USERPROFILE is overridden.
+        let home = match self {
+            Self::Claude => get("USERPROFILE").map(PathBuf::from),
+            Self::Codex => None,
+        };
+        home.or_else(|| platform::known_folder(&FOLDERID_Profile))
     }
 }
 

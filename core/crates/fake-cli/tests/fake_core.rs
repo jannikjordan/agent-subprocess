@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::{errors, link_directory, private_directory, registry, validator};
+use common::{errors, private_directory, registry, validator};
+use fake_cli::executable::link_directory;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
