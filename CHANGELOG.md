@@ -13,6 +13,17 @@
   `protocol/conformance/codec` holds the first common codec vectors (S8
   format), and `scripts/gen_protocol_tables.py` generates the Python SDK's
   wire tables from the schemas, with a drift test.
+- The conformance suite gains the interactive case format
+  (`session-case.schema.json`): `session` cases driven through the public
+  session API against a scripted adapter, raw `frames` cases for the wire
+  rules, and the first cases for turns, approvals and close, all skipped
+  until a core lists their features.
+  `docs/sdk-conformance.md` starts the SDK runner contract,
+  `protocol/conformance/runner.json` holds the shared runner constants the
+  runners read, and `protocol/conformance/core-features.json` lists the
+  features each core build must advertise, so a core cannot skip a
+  shipped feature's cases by no longer listing it; its test seam features
+  put a case in the release skip set, as test hooks do.
 - Protocol 1 gains opt-in feature gating: the core lists the request
   features it implements in `hello.features`, the Python SDK fails a
   request that opts into a feature the core does not list with

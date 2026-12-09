@@ -22,19 +22,28 @@ pub use agent_subprocess_core::hooks;
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
+/// The shared runner constants (docs/sdk-conformance.md, S7), read once.
+pub fn runner_constants() -> &'static Value {
+    static CONSTANTS: OnceLock<Value> = OnceLock::new();
+    CONSTANTS.get_or_init(|| read_json(&repository().join("protocol/conformance/runner.json")))
+}
+
 /// Discovery roots besides PATH. Every process test points them into its own
 /// directory so an installed CLI is never a candidate.
-pub const DISCOVERY_ROOTS: [&str; 9] = [
-    "HOME",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PROGRAMFILES",
-    "PROGRAMW6432",
-    "NPM_CONFIG_PREFIX",
-    "HOMEBREW_PREFIX",
-    "CODEX_INSTALL_DIR",
-];
+pub fn discovery_roots() -> impl Iterator<Item = &'static str> {
+    runner_constants()["discovery_roots"]
+        .as_array()
+        .expect("discovery_roots")
+        .iter()
+        .map(|root| root.as_str().expect("a discovery root"))
+}
+
+/// A number of seconds from the shared runner constants.
+pub fn runner_seconds(key: &str) -> f64 {
+    runner_constants()[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("runner.json has no {key}"))
+}
 
 /// Names a prebuilt release core to test instead of the one cargo built.
 /// Release smoke tests run the shipped core this way on hosts without Rust.
@@ -250,16 +259,23 @@ fn parse_line(line: &[u8]) -> Line {
 }
 
 /// Read core stdout into lines. Reads only when data is ready, so the read
-/// handle closes promptly once `abandon` is set.
+/// handle closes promptly once `abandon` is set. With a [`Cap`] it reports
+/// the excess and stops reading once the core wrote more frames after
+/// `hello`, or more bytes in all, than the cap allows, so a core that never
+/// stops writing cannot grow the channel while the runner waits. Bytes are
+/// counted as they are read, before any buffering or parsing.
 fn read_lines(
     mut stdout: ChildStdout,
     sender: &std::sync::mpsc::Sender<Line>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
+    cap: Option<Cap>,
 ) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 65_536];
     let mut delivered = false;
+    let mut lines = 0usize;
+    let mut received = 0usize;
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
@@ -277,10 +293,27 @@ fn read_lines(
             }
             Ok(size) => size,
         };
+        received += size;
+        if let Some(cap) = cap.filter(|cap| received > cap.bytes) {
+            let _ = sender.send(Line::Invalid(format!(
+                "more than {} bytes of output",
+                cap.bytes
+            )));
+            return;
+        }
         pending.extend_from_slice(&chunk[..size]);
         while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=end).collect();
             delivered = true;
+            // The first line is hello, which the limit does not count.
+            if let Some(cap) = cap.filter(|cap| lines > cap.frames) {
+                let _ = sender.send(Line::Invalid(format!(
+                    "more than {} frames after hello",
+                    cap.frames
+                )));
+                return;
+            }
+            lines += 1;
             if sender.send(parse_line(&line)).is_err() {
                 return;
             }
@@ -336,8 +369,51 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     }
 }
 
+/// How much output a capped core's reader takes: `frames` after `hello`,
+/// and `bytes` in all.
+#[derive(Clone, Copy, Debug)]
+pub struct Cap {
+    pub frames: usize,
+    pub bytes: usize,
+}
+
+/// Write `data` to `sink` on a helper thread and wait at most `limit`.
+/// Returns the sink when the write finished in time; on a timeout the
+/// helper keeps it until the write fails, which killing the core causes.
+pub fn write_within<W: Write + Send + 'static>(
+    mut sink: W,
+    data: Vec<u8>,
+    limit: Duration,
+) -> (Option<W>, std::io::Result<()>) {
+    let (sender, done) = channel();
+    std::thread::spawn(move || {
+        let written = sink.write_all(&data).and_then(|()| sink.flush());
+        let _ = sender.send((sink, written));
+    });
+    match done.recv_timeout(limit) {
+        Ok((sink, written)) => (Some(sink), written),
+        Err(_) => (
+            None,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the core did not take the frame in time",
+            )),
+        ),
+    }
+}
+
 impl Core {
     pub fn start(launch: Launch) -> Self {
+        Self::spawn(launch, None)
+    }
+
+    /// Start a core whose stdout reader stops past `cap` and reports the
+    /// excess as an invalid line.
+    pub fn start_capped(launch: Launch, cap: Cap) -> Self {
+        Self::spawn(launch, Some(cap))
+    }
+
+    fn spawn(launch: Launch, cap: Option<Cap>) -> Self {
         // The core counts a request's budget from its hello, so the slow,
         // once-per-process setup (building the fake CLI, compiling the
         // schemas) must not fall between the hello and the request.
@@ -374,7 +450,8 @@ impl Core {
         let gate = launch.gate;
         let abandon = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abandon);
-        let reader = std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag));
+        let reader =
+            std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag, cap));
         Self {
             child,
             stdin,
@@ -412,6 +489,16 @@ impl Core {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         stdin.write_all(data)?;
         stdin.flush()
+    }
+
+    /// Write `data` to stdin within `limit`; a core that stops reading
+    /// stdin fails the write instead of blocking the caller. After a
+    /// timeout stdin counts as closed.
+    pub fn send_within(&mut self, data: &[u8], limit: Duration) -> std::io::Result<()> {
+        let stdin = self.stdin.take().expect("stdin is open");
+        let (stdin, written) = write_within(stdin, data.to_vec(), limit);
+        self.stdin = stdin;
+        written
     }
 
     pub fn send(&mut self, frame: &Value) {
@@ -469,9 +556,8 @@ pub fn confined_env(
     host_env: &[(String, String)],
 ) -> Vec<(String, String)> {
     let elsewhere = root.join("elsewhere").to_string_lossy().into_owned();
-    let mut env: Vec<(String, String)> = DISCOVERY_ROOTS
-        .iter()
-        .map(|key| ((*key).to_owned(), elsewhere.clone()))
+    let mut env: Vec<(String, String)> = discovery_roots()
+        .map(|key| (key.to_owned(), elsewhere.clone()))
         .collect();
     env.push(("PATH".to_owned(), path.unwrap_or_else(|| elsewhere.clone())));
     env.extend(host_env.iter().cloned());

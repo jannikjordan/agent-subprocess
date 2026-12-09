@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/session-case.schema.json",
+  "title": "Interactive case parts",
+  "description": "The session and frames operations of conformance cases (docs/sdk-conformance.md, S14). conformance-case.schema.json applies these definitions.",
+  "$defs": {
+    "alias": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+    "session_request": {
+      "description": "SessionRequest of the public API. The runner opens the session in the case's workspace with permissions user_cli.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "approval_mode"],
+      "properties": {
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "approval_mode": {"type": "string"},
+        "workspace_trusted": {"description": "Defaults to true.", "type": "boolean"},
+        "model": {"type": "string"},
+        "effort": {"type": "string"},
+        "resume_session_id": {"type": "string"},
+        "title": {"type": "string"},
+        "startup_timeout_seconds": {"type": "number"},
+        "turn_deadline_seconds": {"type": "number"},
+        "approval_timeout_seconds": {"type": "number"},
+        "idle_close_seconds": {"type": "number"},
+        "env_passthrough": {"type": "array", "items": {"type": "string"}},
+        "trust_workspace": {"type": "boolean"}
+      }
+    },
+    "script": {
+      "description": "Steps the runner performs in order through the public session API.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/step"}
+    },
+    "step": {
+      "description": "One runner action: exactly one action key. Command keys (send, interrupt, set_mode, set_title, close, reply) call the public session method; as names the command, and wait false sends it without awaiting its result.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "send": {"description": "Sends a user message.", "type": "string"},
+        "as": {"description": "Names the command so expect.commands and await_command can refer to it.", "$ref": "#/$defs/alias"},
+        "wait": {"description": "Await the command's result before the next step. Defaults to true.", "type": "boolean"},
+        "interrupt": {"description": "Interrupts the running turn.", "const": {}},
+        "set_mode": {"description": "Changes the approval mode.", "type": "string"},
+        "set_title": {"description": "Sets the title.", "type": "string"},
+        "close": {"description": "Closes the session.", "const": {}},
+        "reply": {
+          "description": "Answers an approval request.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision"],
+          "properties": {
+            "request": {"description": "Alias of a captured approval_request.", "$ref": "#/$defs/alias"},
+            "request_id": {"description": "A literal request ID, for a request that never existed.", "type": "string"},
+            "decision": {"type": "string"},
+            "message": {"type": "string"},
+            "answers": {"type": "object", "additionalProperties": {"type": "string"}},
+            "next_mode": {"type": "string"}
+          },
+          "oneOf": [{"required": ["request"]}, {"required": ["request_id"]}]
+        },
+        "await_event": {
+          "description": "Reads events until one matches; every event read is part of the recorded stream.",
+          "$ref": "#/$defs/event_match"
+        },
+        "capture": {"description": "Binds the event's request_id, call_id or turn_id to this alias.", "$ref": "#/$defs/alias"},
+        "await_command": {"description": "Awaits the result of a command sent with wait false.", "$ref": "#/$defs/alias"},
+        "consume": {"description": "Stops or resumes reading the public event stream, for backpressure cases.", "enum": ["stop", "resume"]},
+        "cancel": {"description": "Cancels with the language's idiom (S12).", "const": {}},
+        "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
+        "wait_for_file": {
+          "description": "Waits until the file, relative to the case directory, exists.",
+          "$ref": "#/$defs/file_wait"
+        }
+      },
+      "oneOf": [
+        {"required": ["send"]},
+        {"required": ["interrupt"]},
+        {"required": ["set_mode"]},
+        {"required": ["set_title"]},
+        {"required": ["close"]},
+        {"required": ["reply"]},
+        {"required": ["await_event"]},
+        {"required": ["await_command"]},
+        {"required": ["consume"]},
+        {"required": ["cancel"]},
+        {"required": ["touch"]},
+        {"required": ["wait_for_file"]}
+      ],
+      "allOf": [
+        {
+          "if": {"anyOf": [{"required": ["as"]}, {"required": ["wait"]}]},
+          "then": {
+            "anyOf": [
+              {"required": ["send"]},
+              {"required": ["interrupt"]},
+              {"required": ["set_mode"]},
+              {"required": ["set_title"]},
+              {"required": ["close"]},
+              {"required": ["reply"]}
+            ]
+          }
+        },
+        {"if": {"required": ["capture"]}, "then": {"required": ["await_event"]}}
+      ]
+    },
+    "event_match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "description": "A session_event kind, or finished for the public stream's terminal item.",
+          "anyOf": [{"$ref": "session-event.schema.json#/properties/kind"}, {"const": "finished"}]
+        },
+        "turn": {
+          "description": "Alias of the turn, bound by the first matched event that carries a turn_id under this alias.",
+          "$ref": "#/$defs/alias"
+        },
+        "data": {
+          "description": "Members the event's data must contain with these values, recursively; a member that names a captured alias as {\"$alias\": name} matches that capture's ID.",
+          "type": "object"
+        }
+      }
+    },
+    "adapter": {
+      "description": "The scripted adapter of the debug seam (x_test_interactive), in place of a provider CLI. Handoff (S14): the runner writes {\"adapter\": ..., \"case_dir\": ...} to adapter.json in the case directory and names that file in AGENT_SUBPROCESS_CORE_TEST_ADAPTER for a debug core; a runner without that handoff fails the case.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
+        "turns": {
+          "description": "Actions per accepted send, in order; a turn without an entry completes at once.",
+          "type": "array",
+          "items": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}}
+        }
+      }
+    },
+    "adapter_action": {
+      "description": "One adapter action: exactly one action key. The adapter runs start at launch, then one entry of turns per accepted send.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "report": {
+          "description": "Reports the provider's mode and workspace for attestation; omitted members equal the request.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "native_session_id": {"$ref": "common.schema.json#/$defs/optional_string"},
+            "approval_mode": {"type": "string"},
+            "cwd": {"enum": ["workspace", "elsewhere"]}
+          }
+        },
+        "event": {
+          "description": "Emits one provider-neutral event of the current turn.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "data"],
+          "properties": {"kind": {"type": "string"}, "data": {"type": "object"}}
+        },
+        "updates": {
+          "description": "Emits droppable frames as fast as the core takes them.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["count"],
+          "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
+        },
+        "await_interrupt_request": {"description": "Waits until the core asks to interrupt the turn, without answering yet.", "const": {}},
+        "ack_interrupt": {"description": "Answers the pending interrupt request: the turn ends interrupted.", "const": {}},
+        "approval": {
+          "description": "Asks for an approval, under the per-kind rules of the wire's approval_request; as names it.",
+          "$ref": "session-event.schema.json#/$defs/approval"
+        },
+        "as": {"$ref": "#/$defs/alias"},
+        "await_reply": {"description": "Waits until the core answers that approval.", "$ref": "#/$defs/alias"},
+        "withdraw": {"description": "Withdraws that approval.", "$ref": "#/$defs/alias"},
+        "finish": {"description": "Ends the current turn.", "enum": ["completed", "interrupted", "failed"]},
+        "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted (await_interrupt_request then ack_interrupt); later actions of the entry still run.", "const": {}},
+        "stop_reading": {"description": "Stops reading the core's control input.", "const": {}},
+        "exit": {"description": "The provider process exits.", "const": {}},
+        "sleep_ms": {"type": "integer", "minimum": 0},
+        "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
+        "wait_for_file": {
+          "description": "Waits until the file, relative to the case directory, exists.",
+          "$ref": "#/$defs/file_wait"
+        }
+      },
+      "oneOf": [
+        {"required": ["report"]},
+        {"required": ["event"]},
+        {"required": ["updates"]},
+        {"required": ["await_interrupt_request"]},
+        {"required": ["ack_interrupt"]},
+        {"required": ["approval"]},
+        {"required": ["await_reply"]},
+        {"required": ["withdraw"]},
+        {"required": ["finish"]},
+        {"required": ["await_interrupt"]},
+        {"required": ["stop_reading"]},
+        {"required": ["exit"]},
+        {"required": ["sleep_ms"]},
+        {"required": ["touch"]},
+        {"required": ["wait_for_file"]}
+      ],
+      "allOf": [{"if": {"required": ["as"]}, "then": {"required": ["approval"]}}]
+    },
+    "wire_command_match": {
+      "description": "The command_result the core wrote: accepted without an error, or rejected with its code and optional reason.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome"],
+          "properties": {"outcome": {"const": "accepted"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome", "code"],
+          "properties": {
+            "outcome": {"const": "rejected"},
+            "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
+            "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
+          }
+        }
+      ]
+    },
+    "command_match": {
+      "description": "How a public command call ended: its command_result, or local_error when the SDK failed it without one (consumer_stalled).",
+      "oneOf": [
+        {"$ref": "#/$defs/wire_command_match"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome", "code"],
+          "properties": {"outcome": {"const": "local_error"}, "code": {"$ref": "common.schema.json#/$defs/sdk_error_code"}}
+        }
+      ]
+    },
+    "session_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": {"$ref": "common.schema.json#/$defs/session_status"},
+            "error": {
+              "oneOf": [
+                {"type": "null"},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["code"],
+                  "properties": {
+                    "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
+                    "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
+                  }
+                }
+              ]
+            },
+            "native_session_id": {"$ref": "common.schema.json#/$defs/optional_string"}
+          }
+        },
+        "events": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kinds": {
+              "description": "The exact kind sequence of the public stream, finished included.",
+              "type": "array",
+              "items": {"$ref": "#/$defs/event_match/properties/kind"}
+            },
+            "in_order": {
+              "description": "Events that occur in this order, others between them allowed.",
+              "type": "array",
+              "items": {"$ref": "#/$defs/event_match"}
+            },
+            "absent": {"description": "Kinds that never occur.", "type": "array", "items": {"$ref": "#/$defs/event_match/properties/kind"}},
+            "counts": {
+              "description": "Exactly how many events of each listed kind occur.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/event_match/properties/kind"},
+              "additionalProperties": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "core_stdin_closed": {
+          "description": "Whether the SDK closed the core's stdin before the session settled, as it does after consumer_stalled.",
+          "type": "boolean"
+        },
+        "commands": {
+          "description": "The command_result of each named command.",
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/command_match"}
+        },
+        "adapter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "replies": {
+              "description": "Decisions the adapter received, in order, per approval alias.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["approval", "decision"],
+                "properties": {"approval": {"$ref": "#/$defs/alias"}, "decision": {"type": "string"}}
+              }
+            },
+            "interrupted": {"type": "boolean"},
+            "turns": {"description": "Turns the adapter started.", "type": "integer", "minimum": 0}
+          }
+        },
+        "observed": {"$ref": "conformance-case.schema.json#/$defs/observed"},
+        "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
+        "redacted": {"$ref": "conformance-case.schema.json#/$defs/redacted"}
+      }
+    },
+    "frames_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frames"],
+      "properties": {
+        "frames": {
+          "description": "Raw frames in order, the first one the operation frame, with runner steps between them: an entry without type is a step. The runner replaces {run_id}, {session_ref} and {cwd} in string values. Step paths stay inside the case directory.",
+          "type": "array",
+          "minItems": 1,
+          "prefixItems": [
+            {
+              "description": "The operation frame, or a command for the frame-error cases; inventory cases use the list_providers operation, which confines discovery.",
+              "type": "object",
+              "required": ["type"],
+              "properties": {"type": {"enum": ["run", "open_session", "send", "approval_reply", "interrupt", "set_mode", "set_title", "close"]}}
+            }
+          ],
+          "items": {
+            "oneOf": [
+              {
+                "description": "A frame. Never list_providers at any position: inventory cases use the list_providers operation, which confines discovery.",
+                "type": "object",
+                "required": ["type"],
+                "not": {"properties": {"type": {"const": "list_providers"}}}
+              },
+              {
+                "description": "Holds the next frame until the file, relative to the case directory, exists.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["wait_for_file"],
+                "properties": {"wait_for_file": {"$ref": "#/$defs/file_wait"}}
+              },
+              {
+                "description": "Reads core output until a frame read so far in the case matches these members, recursively.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["await_frame"],
+                "properties": {"await_frame": {"type": "object"}}
+              },
+              {
+                "description": "Creates the file, relative to the case directory.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["touch"],
+                "properties": {"touch": {"type": "string"}}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "file_wait": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
+    },
+    "frames_expect": {
+      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's variant and identity (session events and a session result for open_session, run events and a run result for run), that sequences have no gaps, that each command has at most one result and that exactly one finished comes last.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"], "properties": {"type": {"const": "finished"}}},
+        "no_output": {"description": "The core writes nothing after hello.", "const": true},
+        "frames": {
+          "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",
+          "type": "array",
+          "items": {"type": "object"}
+        },
+        "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
+        "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/wire_command_match"}},
+        "observed": {"$ref": "conformance-case.schema.json#/$defs/observed"}
+      },
+      "oneOf": [
+        {"required": ["finished"], "not": {"required": ["no_output"]}},
+        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}]}}
+      ]
+    }
+  }
+}

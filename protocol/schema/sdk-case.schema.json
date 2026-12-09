@@ -13,7 +13,13 @@
       "description": "transport needs only the SDK's core process layer: handshake, frames, watchdog and settling, judged by the settled result and what fake-core saw. public needs the public queue and models too, and also judges the public events.",
       "enum": ["transport", "public"]
     },
-    "operation": {"enum": ["run", "list_providers"]},
+    "operation": {"enum": ["run", "list_providers", "session"]},
+    "requires": {
+      "description": "Opt-in features the case needs, as in conformance cases. A runner whose supported set lacks one skips the case and names it (S5).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "conformance-case.schema.json#/$defs/feature"}
+    },
     "request": {"type": "object"},
     "core": {"$ref": "#/$defs/core"},
     "fake": {
@@ -45,6 +51,18 @@
       }
     },
     {
+      "if": {"properties": {"operation": {"const": "session"}}},
+      "then": {
+        "required": ["requires"],
+        "properties": {
+          "scope": {"const": "public"},
+          "requires": {"contains": {"const": "interactive"}},
+          "request": {"$ref": "session-case.schema.json#/$defs/session_request"},
+          "expect": {"$ref": "#/$defs/session_expect"}
+        }
+      }
+    },
+    {
       "if": {"properties": {"scope": {"const": "transport"}}},
       "then": {
         "properties": {"expect": {"not": {"anyOf": [{"required": ["events"]}, {"required": ["truncation"]}]}}}
@@ -61,7 +79,7 @@
     {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "codex"}}},
           "expect": {"required": ["provider_launched"]}
         }
@@ -71,7 +89,7 @@
     {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "claude"}}},
           "expect": {"required": ["provider_launched"]}
         }
@@ -86,6 +104,17 @@
     }
   ],
   "$defs": {
+    "session_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": {"$ref": "session-case.schema.json#/$defs/session_expect/properties/result"},
+        "core": {"$ref": "#/$defs/core_expect"},
+        "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
+        "provider_launched": {"$ref": "#/$defs/provider_launched"}
+      }
+    },
     "core": {
       "description": "What the SDK starts as the core: a fake-core scenario, a path with nothing behind it, or a regular file that cannot be executed.",
       "oneOf": [

@@ -755,6 +755,153 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
 }
 
 #[test]
+fn session_cases_follow_the_case_format() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |changes: Value| {
+        let mut case = json!({
+            "description": "Synthetic session case.",
+            "requires": ["x_test_interactive"],
+            "operation": "session",
+            "request": { "provider": "claude", "approval_mode": "ask" },
+            "adapter": { "start": [{ "report": {} }] },
+            "script": [{ "send": "Hi", "as": "first" }, { "close": {} }],
+            "expect": { "result": { "status": "closed", "error": null } },
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            if value.is_null() {
+                case.as_object_mut().unwrap().remove(key);
+            } else {
+                case[key] = value.clone();
+            }
+        }
+        case
+    };
+    let valid = case(json!({}));
+    let problems = errors(&validator, &valid);
+    assert!(problems.is_empty(), "{valid}\n{}", problems.join("\n"));
+    let invalid = [
+        case(json!({ "requires": null })),
+        case(json!({ "requires": ["session"] })),
+        case(json!({ "script": null })),
+        case(json!({ "script": [{ "send": "Hi", "close": {} }] })),
+        case(json!({ "script": [{ "await_event": { "kind": "plan" }, "as": "a" }] })),
+        case(json!({ "script": [{ "touch": "f", "capture": "a" }] })),
+        case(json!({ "script": [{ "reply": { "decision": "allow" } }] })),
+        case(json!({ "adapter": { "turns": [[{ "finish": "completed", "exit": {} }]] } })),
+        case(json!({ "fake": { "claude": {} } })),
+        case(json!({ "requires": ["interactive"] })),
+        case(json!({ "control": { "consume": "stream" } })),
+        case(json!({ "operation": "run" })),
+        // A raw seam case opens a session, never a run.
+        case(
+            json!({ "operation": "frames", "script": null, "expect": { "finished": { "type": "finished" } },
+            "request": { "frames": [{ "type": "run", "run_id": "{run_id}" }] } }),
+        ),
+        // Seam routing: a seam case needs its adapter and never the production feature.
+        case(json!({ "adapter": null })),
+        case(json!({ "requires": ["x_test_interactive", "interactive"] })),
+        // Adapter approvals follow the wire's per-kind rules.
+        case(json!({ "adapter": { "turns": [[{
+            "approval": { "kind": "tool", "preview_complete": true, "decisions": ["accept"], "action": {} }
+        }]] } })),
+        // Outcomes and errors go together.
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "accepted", "code": "turn_active" } } } })),
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "rejected" } } } })),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+    let raw_seam = case(json!({ "operation": "frames", "script": null,
+        "expect": { "finished": { "type": "finished" } },
+        "request": { "frames": [{ "type": "open_session", "session_ref": "{session_ref}" }] } }));
+    assert!(
+        validator.is_valid(&raw_seam),
+        "{}",
+        errors(&validator, &raw_seam).join("\n")
+    );
+    let stalled = case(json!({ "expect": { "result": { "status": "failed" },
+        "commands": { "a": { "outcome": "local_error", "code": "consumer_stalled" } },
+        "core_stdin_closed": true } }));
+    assert!(
+        validator.is_valid(&stalled),
+        "{}",
+        errors(&validator, &stalled).join("\n")
+    );
+}
+
+#[test]
+fn frames_cases_need_a_terminal_expectation() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |frames: Value, expect: Value| {
+        json!({
+            "description": "Synthetic frames case.",
+            "operation": "frames",
+            "request": { "frames": frames },
+            "expect": expect,
+        })
+    };
+    let send = json!([{ "type": "send", "command_id": "c1", "text": "Hi" }]);
+    for valid in [
+        case(send.clone(), json!({ "no_output": true, "exit_status": 2 })),
+        case(send.clone(), json!({ "finished": { "type": "finished" } })),
+    ] {
+        assert!(
+            validator.is_valid(&valid),
+            "{}",
+            errors(&validator, &valid).join("\n")
+        );
+    }
+    for invalid in [
+        case(send.clone(), json!({})),
+        case(send.clone(), json!({ "exit_status": 0 })),
+        case(
+            send.clone(),
+            json!({ "no_output": true, "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([{ "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        // Inventory frames are banned at every position, not only first.
+        case(
+            json!([send[0], { "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        // The terminal matcher only ever meets a finished frame.
+        case(send.clone(), json!({ "finished": { "type": "run" } })),
+        case(
+            json!([{ "touch": "x" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([send[0], { "touch": "x", "type": "send" }, { "touch": "x", "extra": 1 }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+    ] {
+        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn runner_constants_match_their_schema() {
+    let registry = registry();
+    let validator = validator(&registry, "runner.schema.json");
+    let constants = read_json(&repository().join("protocol/conformance/runner.json"));
+    let problems = errors(&validator, &constants);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let mut small_reserve = constants.clone();
+    small_reserve["control_reserve_bytes"] = json!(32 * 1024 * 1024);
+    assert!(
+        !validator.is_valid(&small_reserve),
+        "a reserve below one frame plus 1 MiB"
+    );
+}
+
+#[test]
 fn invalid_cases_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");

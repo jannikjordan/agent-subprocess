@@ -358,18 +358,25 @@ class PackageTest(unittest.TestCase):
             "discovery/release": {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}},
             "hooked": {"operation": "run", "requires": ["reports"], "setup": {"host_env": {HOOK: "1"}}},
             "discover": {"operation": "discover", "requires": ["reports"]},
+            "frames": {"operation": "frames", "requires": ["x_test_interactive"]},
+            "seam": {"operation": "session", "requires": ["session", "x_test_interactive"]},
         }
         for name, case in files.items():
             (cases / name).parent.mkdir(parents=True, exist_ok=True)
             (cases / f"{name}.json").write_text(json.dumps(case), "utf-8")
         with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
             self.assertEqual(package.feature_skips("python"), {"skipped"})
-            # A hook case that also requires an unsupported feature stays a release skip.
-            record = self.write("record", b"discovery/release\nhooked\n")
-            reasons = {"skipped": "feature_skipped", "discovery/release": "unpassed", "hooked": "unpassed"}
-            manifest = self.unpassed(**reasons)
+            # A hook or seam case that also requires an unsupported feature stays a release skip.
+            # The Rust record also lists a raw seam case, which no SDK runner takes.
+            record = self.write("record", b"discovery/release\nframes\nhooked\nseam\n")
+            reasons = {"discovery/release": "unpassed", "hooked": "unpassed", "seam": "unpassed"}
             with redirect_stdout(io.StringIO()):
-                package.check_unpassed("python", manifest, record, pre_feature=True)
+                package.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record, pre_feature=True)
+                # A strict release comparison accepts the seam cases as release skips.
+                package.check_unpassed("python", self.unpassed(**reasons), record)
+            # It still rejects a production feature the SDK skips.
+            with self.assertRaisesRegex(ValueError, "admits no feature skip"):
+                package.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record)
 
     def test_python_declares_wire_features_only(self):
         self.assertTrue(package.supported_features("python") <= {"output_schema", "session", "reports"})

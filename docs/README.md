@@ -14,6 +14,7 @@ your Python and core setup before signing in to a provider.
 | Embed Claude Code or Codex as an interactive chat (planned, not shipped) | Embedding guide, `integration.md`, written when the feature lands. The [architecture plan](architecture.md#interactive-sessions-planned) records the decision. |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
+| Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |
 
 ## For integration agents
 
