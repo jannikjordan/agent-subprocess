@@ -17,7 +17,7 @@
     {"ack_interrupt":{}}
   ]]},
   "expect":{
-    "adapter":{"turns":1,"interrupted":true,"replies":[{"approval":"open","decision":"deny"},{"approval":"late","decision":"deny"}]},
+    "adapter":{"turns":1,"interrupted":true,"replies":[{"approval":"open","decision":"deny","fields":{}},{"approval":"late","decision":"deny","fields":{}}]},
     "counts":{"approval_request":1,"approval_resolved":1,"turn_finished":1},
     "frames":[
       {"kind":"approval_resolved","data":{"reason":"draining","decision":"deny"}},

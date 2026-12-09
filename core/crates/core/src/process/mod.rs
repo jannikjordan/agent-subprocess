@@ -96,6 +96,11 @@ impl Stop {
         *self.0.borrow()
     }
 
+    pub(crate) fn with_reason<T>(&self, read: impl FnOnce(Option<StopReason>) -> T) -> T {
+        let reason = self.0.borrow();
+        read(*reason)
+    }
+
     /// Resolve once a stop is requested. Never resolves if none can arrive.
     pub async fn wait(&self) {
         let mut receiver = self.0.clone();

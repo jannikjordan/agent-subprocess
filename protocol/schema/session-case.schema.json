@@ -360,7 +360,7 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["approval", "decision"],
-                "properties": {"approval": {"$ref": "#/$defs/alias"}, "decision": {"type": "string"}}
+                "properties": {"approval": {"$ref": "#/$defs/alias"}, "decision": {"type": "string"}, "fields": {"type": "object"}}
               }
             },
             "interrupted": {"type": "boolean"},
@@ -479,7 +479,7 @@
         "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
         "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
         "result_prefix_max_bytes": {
-          "description": "Maximum output bytes after hello and before each named command result.",
+          "description": "Maximum re-encoded JSON-lines bytes after hello and before each named command result.",
           "type": "object",
           "additionalProperties": {"type": "integer", "minimum": 1}
         },

@@ -1,7 +1,8 @@
 //! Run S14 scripts in-process so the seam exercises the real session driver.
 
 use super::{
-    Adapter, CONTROL_QUEUE, Control, OpenSession, ProviderEvent, Result, Transport, approval,
+    Adapter, CONTROL_QUEUE, Control, OpenSession, ProviderEvent, ProviderEvents, Result, Transport,
+    approval,
 };
 use crate::failure::Failure;
 use serde_json::{Value, json};
@@ -139,11 +140,7 @@ pub(super) fn load(path: &Path) -> Result<Script> {
 }
 
 impl Adapter for Script {
-    fn start(
-        mut self: Box<Self>,
-        request: &OpenSession,
-        events: mpsc::Sender<ProviderEvent>,
-    ) -> Transport {
+    fn start(mut self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport {
         self.report = json!({
             "native_session_id": null, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
@@ -213,7 +210,7 @@ impl Adapter for Script {
 impl Script {
     async fn run(
         &mut self,
-        events: &mpsc::Sender<ProviderEvent>,
+        events: &ProviderEvents,
         controls: &mut mpsc::Receiver<Control>,
         observed: &mut watch::Receiver<Observations>,
     ) -> Result<()> {
@@ -248,7 +245,10 @@ impl Script {
                 Control::Approval(reply) => {
                     self.record_reply(reply)?;
                 }
-                Control::Close => break,
+                Control::Close => {
+                    publish(events, ProviderEvent::InputClosed).await?;
+                    break;
+                }
             }
         }
         Ok(())
@@ -258,7 +258,7 @@ impl Script {
         &mut self,
         actions: Vec<Value>,
         turn: u64,
-        events: &mpsc::Sender<ProviderEvent>,
+        events: &ProviderEvents,
         controls: &mut mpsc::Receiver<Control>,
         observed: &mut watch::Receiver<Observations>,
     ) -> Result<bool> {
@@ -326,6 +326,7 @@ impl Script {
                     ProviderEvent::Approval(approval::Request {
                         key,
                         preview: data.clone(),
+                        credit: None,
                     })
                 }
                 "withdraw" => {
@@ -403,7 +404,7 @@ impl Script {
                     if !matches!(controls.recv().await, Some(Control::Close)) {
                         return Err(bad_script());
                     }
-                    continue;
+                    ProviderEvent::InputClosed
                 }
                 "exit" => return Ok(false),
                 "stop_reading" => {
@@ -505,6 +506,6 @@ impl Script {
     }
 }
 
-async fn publish(events: &mpsc::Sender<ProviderEvent>, event: ProviderEvent) -> Result<()> {
+async fn publish(events: &ProviderEvents, event: ProviderEvent) -> Result<()> {
     events.send(event).await.map_err(|_| bad_script())
 }

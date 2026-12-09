@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
 pub const PROTOCOL: u32 = 1;
@@ -414,7 +414,11 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
 /// no effect on the operation.
-pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Result<()> {
+pub fn spawn_reader(
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
         .spawn(move || {
@@ -440,6 +444,18 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Resu
                     if let Some(reason) = reason {
                         stop.request(reason);
                         return;
+                    }
+                    if let Inbound::Command(id, command) = &frame
+                        && command["type"] == "close"
+                        && close.send_if_modified(|first| {
+                            if first.is_some() {
+                                return false;
+                            }
+                            *first = Some(id.clone());
+                            true
+                        })
+                    {
+                        continue;
                     }
                     // This is the sole producer. The final slot is reserved
                     // for the overflow marker, so neither write can block.
@@ -486,10 +502,12 @@ enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    DrainEvent,
     Command(OwnedSemaphorePermit),
     // The turn's terminal permit also covers its one start frame.
     TurnStart,
     TurnEnd(OwnedSemaphorePermit),
+    ApprovalEnd(OwnedSemaphorePermit),
 }
 
 #[derive(Default)]
@@ -526,8 +544,13 @@ impl Queue {
             let mut retained = VecDeque::new();
             while let Some(pending) = self.frames.pop_front() {
                 match pending {
-                    Pending::Session(frame, SessionCapacity::Event | SessionCapacity::Report) => {
-                        self.count(&frame);
+                    Pending::Session(
+                        frame,
+                        SessionCapacity::Event
+                        | SessionCapacity::Report
+                        | SessionCapacity::DrainEvent,
+                    ) => {
+                        self.count(&frame, false);
                     }
                     pending => retained.push_back(pending),
                 }
@@ -554,8 +577,8 @@ impl Queue {
         })
     }
 
-    fn count(&mut self, frame: &Value) {
-        let index = usize::from(droppable(frame));
+    fn count(&mut self, frame: &Value, updates: bool) {
+        let index = usize::from(updates);
         self.counts[index] = self.counts[index].saturating_add(1);
         self.notice.get_or_insert_with(|| {
             json!({
@@ -567,8 +590,11 @@ impl Queue {
 }
 
 fn droppable(frame: &Value) -> bool {
-    frame["kind"] == "answer_delta"
-        || (frame["kind"] == "tool_call" && frame["data"]["status"] == "updated")
+    droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
+}
+
+pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
+    kind == "answer_delta" || (kind == "tool_call" && data["status"] == "updated")
 }
 
 /// Run identity echoed in every event frame.
@@ -590,14 +616,31 @@ pub struct Writer {
     shared: Arc<(Mutex<Queue>, Condvar)>,
     command_slots: Arc<Semaphore>,
     turn_slots: Arc<Semaphore>,
+    approval_slots: Arc<Semaphore>,
+    close_slot: Arc<Semaphore>,
 }
 
 impl Writer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
             command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             turn_slots: Arc::new(Semaphore::new(1)),
+            approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            close_slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_slots_for_test(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.command_slots).try_acquire_owned().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_session_event(&self) -> Option<Value> {
+        match self.shared.0.lock().unwrap().next()? {
+            Pending::Session(frame, _) => Some(frame),
+            _ => panic!("expected session event"),
         }
     }
 
@@ -667,12 +710,22 @@ impl Writer {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
     }
 
+    pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.approval_slots).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn close_slot(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.close_slot)
+            .try_acquire_owned()
+            .expect("only the first close uses this slot")
+    }
+
     pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
         let mut delivered = true;
         self.with_queue(|queue| {
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
-                    queue.count(&frame);
+                    queue.count(&frame, droppable(&frame));
                     delivered = droppable(&frame);
                     return;
                 }
@@ -696,7 +749,7 @@ impl Writer {
     }
 
     pub(crate) fn count_session_discard(&self, frame: &Value) {
-        self.with_queue(|queue| queue.count(frame));
+        self.with_queue(|queue| queue.count(frame, droppable(frame)));
     }
 
     pub(crate) fn finish_session(&self, result: Value) {
@@ -759,8 +812,9 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Session(mut frame, capacity)), _) => {
-                if let SessionCapacity::Command(permit) | SessionCapacity::TurnEnd(permit) =
-                    capacity
+                if let SessionCapacity::Command(permit)
+                | SessionCapacity::TurnEnd(permit)
+                | SessionCapacity::ApprovalEnd(permit) = capacity
                 {
                     reservation = Some(permit);
                 }
@@ -847,6 +901,60 @@ mod tests {
 
     fn idle_writer() -> Writer {
         Writer::new()
+    }
+
+    #[test]
+    fn session_queue_policy_matches_the_wire_contract() {
+        let runner: Value =
+            serde_json::from_str(include_str!("../../../../protocol/conformance/runner.json"))
+                .unwrap();
+        assert_eq!(
+            runner["close_grace_seconds"].as_f64(),
+            Some(crate::session::CLOSE_GRACE.as_secs_f64())
+        );
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/schema/session-event.schema.json"
+        ))
+        .unwrap();
+        let statuses = [
+            Value::Null,
+            json!("updated"),
+            json!("started"),
+            json!("completed"),
+            json!("declined"),
+            json!("failed"),
+        ];
+        for kind in schema["properties"]["kind"]["enum"].as_array().unwrap() {
+            for status in &statuses {
+                let allowed = schema["x-droppable"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        &entry["kind"] == kind
+                            && (entry["status"].is_null() || &entry["status"] == status)
+                    });
+                assert_eq!(
+                    droppable_kind(kind.as_str().unwrap(), &json!({"status":status})),
+                    allowed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn close_counts_protected_and_progress_discards_together() {
+        let writer = idle_writer();
+        for kind in ["answer_delta", "answer_snapshot", "answer_delta"] {
+            writer.session_event(json!({"kind":kind}), SessionCapacity::Event);
+        }
+        writer.discard_session_events_after(Instant::now());
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":3})
+        );
+        assert!(writer.take_session_event().is_none());
     }
 
     #[tokio::test]

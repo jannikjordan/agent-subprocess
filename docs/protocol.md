@@ -615,10 +615,10 @@ keeps two outbound lanes for the SDK and one writer that drains them:
   priority: each is written ahead of queued events, after the frame being
   written. The core reserves a result slot before admitting each command
   and returns it after writing the result. It admits at most
-  `session_queue_frames` commands ahead of their written results.
-  The bounded stdin queue reserves one slot for an overflow marker. On
-  overflow the reader scans for `cancel`, EOF, and frame errors without
-  admitting further commands. These triggers bypass command admission.
+  `session_queue_frames` ordinary commands ahead of their written results.
+  The first `close` has its own admission and result slots. The bounded
+  stdin queue reserves a slot for an overflow marker. After overflow the
+  reader still recognizes the first `close`, `cancel`, EOF, and frame errors.
   If the driver reaches the overflow marker first, it ends the session
   with `core_error`. An earlier frame error takes precedence over a stop.
   Turn boundaries use independent capacity reserved before accepting a
@@ -626,11 +626,10 @@ keeps two outbound lanes for the SDK and one writer that drains them:
 - The event lane holds every other `session_event` in the order the core
   produced it, so each turn's events stay in order and its `turn_finished`
   is never written ahead of them. It has `session_queue_frames` slots
-  (`runner.json`) for ordinary events and a reserved capacity that only
-  terminal and accounting frames may use: one `turn_finished`, one
-  `session` event and one discard `notice`. Reserved frames take their
-  place at the tail like any other, so the reserve changes capacity, not
-  order.
+  (`runner.json`) for ordinary events. It also reserves one
+  `turn_finished`, one `session` event, a discard `notice`, and one
+  `approval_resolved` for each published approval. The writer emits
+  these frames in event order.
 
 When the event lane is full the core keeps reading and parsing provider
 output:
@@ -667,13 +666,17 @@ every known and newly arriving approval request. The core asks the
 provider to interrupt an active turn and closes stdin when the provider
 acknowledges it or halfway through `close_grace_seconds`. It closes
 stdin immediately when idle. At the end of the grace period the core
-uses the same process-tree cleanup as a run.
+uses the same process-tree cleanup as a run. If a provider disconnects
+during explicit close before acknowledging interrupt or closing its
+input, the session reports `provider_error`.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),
-  the `turn_finished` of a running turn, and `finished`.
-- On an ordinary end (provider exit, end of turn, stdin EOF) every queued
-  non-droppable event is written before `finished`.
+  the `turn_finished` of a running turn, each published approval's
+  `approval_resolved`, and `finished`.
+- On an ordinary end (provider exit, end of turn, stdin EOF) buffered
+  non-droppable provider events and turn completion are written before
+  `finished`.
 - On `close` or `cancel` the core may discard queued events other than
   protected frames that it cannot deliver within `close_grace_seconds`;
   it counts them and reports the count in one `notice` with reason

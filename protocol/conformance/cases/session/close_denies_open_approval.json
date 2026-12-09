@@ -32,6 +32,6 @@
         {"kind": "finished"}
       ]
     },
-    "adapter": {"replies": [{"approval": "write", "decision": "deny"}], "interrupted": true}
+    "adapter": {"replies": [{"approval": "write", "decision": "deny","fields":{}}], "interrupted": true}
   }
 }

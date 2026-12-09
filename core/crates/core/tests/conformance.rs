@@ -22,8 +22,6 @@
 //! raw frames, for the wire rules no SDK can produce through its public API.
 
 mod common;
-#[path = "conformance/sdk_control.rs"]
-mod sdk_control;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
@@ -1148,12 +1146,6 @@ impl Case<'_> {
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|err| err.to_string())?;
-            let mut observed = observed;
-            if let Some(replies) = observed["replies"].as_array_mut() {
-                for reply in replies {
-                    reply.as_object_mut().unwrap().remove("fields");
-                }
-            }
             ensure!(
                 matches(&observed, expected),
                 "adapter observation {observed} did not match {expected}"
@@ -1769,20 +1761,25 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
 
 #[test]
 fn cancel_and_eof_bypass_saturated_session_queues() {
-    stop_with_saturated_session_queues(false);
+    stop_with_saturated_session_queues(false, false);
 }
 
 #[test]
 fn malformed_command_precedes_cancel_and_eof() {
-    stop_with_saturated_session_queues(true);
+    stop_with_saturated_session_queues(true, false);
 }
 
-fn stop_with_saturated_session_queues(malformed: bool) {
+#[test]
+fn close_bypasses_occupied_result_slots() {
+    stop_with_saturated_session_queues(false, true);
+}
+
+fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
     if hooks_ignored() {
         return;
     }
     let slots = common::runner_seconds("session_queue_frames") as usize;
-    for eof in [false, true] {
+    for eof in [false, true].into_iter().filter(|eof| !close || !eof) {
         let case = json!({"adapter":{
             "start":[{"report":{}}],
             "turns":[[
@@ -1820,7 +1817,9 @@ fn stop_with_saturated_session_queues(malformed: bool) {
         if malformed {
             tail.push_str("{\"type\":\"interrupt\"}\n");
         }
-        if !eof {
+        if close {
+            tail.push_str("{\"type\":\"close\",\"command_id\":\"close\"}\n");
+        } else if !eof {
             tail.push_str("{\"type\":\"cancel\"}\n");
         }
         core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
@@ -1834,9 +1833,12 @@ fn stop_with_saturated_session_queues(malformed: bool) {
         }
         let (status, error, turn) = if malformed {
             ("failed", "invalid_request", "failed")
+        } else if close {
+            ("closed", "provider_error", "interrupted")
         } else {
             ("cancelled", "cancelled", "interrupted")
         };
+        let mut close_accepted = false;
         let mut rejected = HashSet::new();
         let mut interrupted = 0;
         loop {
@@ -1847,10 +1849,18 @@ fn stop_with_saturated_session_queues(malformed: bool) {
             };
             if frame["type"] == "finished" {
                 assert_eq!(frame["session"]["status"], status, "{frame}");
-                assert_eq!(frame["session"]["error"]["code"], error, "{frame}");
+                if close {
+                    assert!(close_accepted);
+                    assert!(frame["session"]["error"].is_null());
+                } else {
+                    assert_eq!(frame["session"]["error"]["code"], error, "{frame}");
+                }
                 break;
             }
-            if frame["kind"] == "command_result" && frame["data"]["command_id"] != "work" {
+            if frame["kind"] == "command_result" && frame["data"]["command_id"] == "close" {
+                assert_eq!(frame["data"]["outcome"], "accepted");
+                close_accepted = true;
+            } else if frame["kind"] == "command_result" && frame["data"]["command_id"] != "work" {
                 assert_eq!(frame["data"]["outcome"], "rejected");
                 assert_eq!(frame["data"]["error"]["code"], error);
                 assert!(rejected.insert(frame["data"]["command_id"].as_str().unwrap().to_owned()));

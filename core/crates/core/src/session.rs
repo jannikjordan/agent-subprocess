@@ -14,13 +14,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 1024 * 1024;
 const COMMAND_LIMIT: usize = 16_384;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
@@ -182,17 +183,37 @@ enum ProviderEvent {
     Withdraw(approval::Key),
     Finished(u64, &'static str),
     Interrupted(u64),
+    InputClosed,
     Failed(Failure),
 }
 
-// The control sender reaches the adapter's input directly. Acceptance
-// commits only when dispatch to that input succeeds.
+// Publication and control commit share a gate. A queued native withdrawal
+// or replacement is applied before the core can commit a reply or EOF.
+struct ProviderEvents {
+    events: mpsc::Sender<ProviderEvent>,
+    gate: Arc<Mutex<()>>,
+    approvals: Arc<Semaphore>,
+}
+
+impl ProviderEvents {
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+        if let ProviderEvent::Approval(request) = &mut event {
+            request.credit = Some(
+                Arc::clone(&self.approvals)
+                    .try_acquire_owned()
+                    .map_err(|_| Failure::protocol("The provider has too many live approvals."))?,
+            );
+        }
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let _publication = self.gate.lock().unwrap();
+        permit.send(event);
+        Ok(())
+    }
+}
+
 trait Adapter {
-    fn start(
-        self: Box<Self>,
-        request: &OpenSession,
-        events: mpsc::Sender<ProviderEvent>,
-    ) -> Transport;
+    fn start(self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport;
 }
 
 struct Transport {
@@ -228,6 +249,7 @@ pub(crate) async fn run(
     frame: Option<Map<String, Value>>,
     writer: &Writer,
     mut frames: mpsc::Receiver<Inbound>,
+    mut close: watch::Receiver<Option<String>>,
     stop: &Stop,
     start: Instant,
 ) {
@@ -244,36 +266,38 @@ pub(crate) async fn run(
     let (outcome, native_id) = match prepared {
         Ok((adapter, request, startup)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
-            let transport = adapter.start(&request, events_tx);
+            let gate = Arc::new(Mutex::new(()));
+            let transport = adapter.start(
+                &request,
+                ProviderEvents {
+                    events: events_tx,
+                    gate: gate.clone(),
+                    approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
+                },
+            );
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session {
-                id: &id,
-                writer,
-                control: transport.control,
-                request: &request,
-                #[cfg(debug_assertions)]
-                observations: transport.observations,
-                commands: HashSet::new(),
-                pending_send: None,
-                turn: None,
-                turn_count: 0,
-                interrupt: None,
-                native_id: Value::Null,
-                startup: Some(startup),
-                startup_controls: HashMap::new(),
-                idle: None,
-                closing: false,
-                approvals: Vec::new(),
-                approval_count: 0,
-                approval_scope: RandomState::new().hash_one(&id.run_id),
-                backlog: false,
-            };
+            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup);
             let outcome = session
-                .drive(&mut frames, &mut events, &arm, &mut alarms, stop)
+                .drive(
+                    &mut frames,
+                    &mut close,
+                    &mut events,
+                    &arm,
+                    &mut alarms,
+                    stop,
+                )
                 .await;
-            let outcome = session.drain(outcome, &mut frames, &mut events, stop).await;
+            let outcome = session
+                .drain(outcome, &mut frames, &close, &mut events, stop)
+                .await;
+            for task in transport.tasks.into_iter().chain([timer]) {
+                task.abort();
+                let _ = task.await;
+            }
+            session.settle_approvals(&close);
+            session.finish_turn();
             let pending_error = outcome
                 .as_ref()
                 .err()
@@ -289,10 +313,6 @@ pub(crate) async fn run(
                 "interrupted"
             };
             session.end_turn(turn_outcome, Some(&pending_error));
-            for task in transport.tasks.into_iter().chain([timer]) {
-                task.abort();
-                let _ = task.await;
-            }
             if let Some(cleanup) = transport.cleanup {
                 cleanup.await;
             }
@@ -336,17 +356,25 @@ struct Turn {
     id: u64,
     terminal: OwnedSemaphorePermit,
     deadline: Option<Instant>,
+    end: Option<(&'static str, Option<Failure>)>,
 }
 
 struct Interrupt {
     commands: Vec<Command>,
     deadline: Instant,
+    sent: bool,
 }
 
 struct Session<'a> {
     id: &'a RunIdentity,
     writer: &'a Writer,
     control: mpsc::Sender<Control>,
+    gate: Arc<Mutex<()>>,
+    stop: &'a Stop,
+    input_closing: bool,
+    input_closed: bool,
+    interrupt_ack: bool,
+    buffered_at_drain: usize,
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
@@ -457,22 +485,69 @@ fn queued_duplicate_precedes_cancel() {
     }
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    fn new(
+        id: &'a RunIdentity,
+        writer: &'a Writer,
+        request: &'a OpenSession,
+        transport: &Transport,
+        gate: Arc<Mutex<()>>,
+        stop: &'a Stop,
+        startup: Instant,
+    ) -> Self {
+        Self {
+            id,
+            writer,
+            control: transport.control.clone(),
+            gate,
+            stop,
+            input_closing: false,
+            input_closed: false,
+            interrupt_ack: false,
+            buffered_at_drain: 0,
+            request,
+            #[cfg(debug_assertions)]
+            observations: transport.observations.clone(),
+            commands: HashSet::new(),
+            pending_send: None,
+            turn: None,
+            turn_count: 0,
+            interrupt: None,
+            native_id: Value::Null,
+            startup: Some(startup),
+            startup_controls: HashMap::new(),
+            idle: None,
+            closing: false,
+            approvals: Vec::new(),
+            approval_count: 0,
+            approval_scope: RandomState::new().hash_one(&id.run_id),
+            backlog: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &mut self,
         frames: &mut mpsc::Receiver<Inbound>,
+        close: &mut watch::Receiver<Option<String>>,
         events: &mut mpsc::Receiver<ProviderEvent>,
         arm: &watch::Sender<Option<Instant>>,
         alarms: &mut mpsc::Receiver<Instant>,
         stop: &Stop,
     ) -> Result<()> {
+        let control = self.control.clone();
         while !self.closing {
+            if stop.is_set() {
+                return Err(input_stop(stop, frames, &self.commands));
+            }
+            self.pump(events, close, false)?;
             let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
             let interrupt = self.interrupt.as_ref().map(|pending| pending.deadline);
             let startup_reply = self.startup_controls.values().copied().min();
             let approval = self
                 .approvals
                 .iter()
+                .filter(|pending| pending.terminal.is_none())
                 .filter_map(|pending| pending.deadline)
                 .min();
             let deadline = [
@@ -494,7 +569,12 @@ impl Session<'_> {
                 true
             });
             tokio::select! {
+                biased;
                 () = stop.wait() => return Err(input_stop(stop, frames, &self.commands)),
+                Ok(()) = close.changed() => {
+                    let id = close.borrow_and_update().clone().expect("close is set once");
+                    self.command(id, json!({"type":"close"}).as_object().unwrap().clone(), self.writer.close_slot())?;
+                }
                 alarm = alarms.recv() => {
                     if alarm != deadline || alarm.is_none() { continue; }
                     if deadline == self.startup { return Err(startup_timeout()); }
@@ -506,9 +586,10 @@ impl Session<'_> {
                     } else if deadline == turn {
                         self.interrupt(None)?;
                     } else {
-                        self.deny("timed_out", |pending| pending.deadline.is_some_and(|at| at <= Instant::now()))?;
+                        self.deny("timed_out", |pending| pending.deadline.is_some_and(|at| at <= Instant::now()));
                     }
                 }
+                _ = control.reserve(), if !control.is_closed() && self.control_pending() => {},
                 input = receive(frames, self.writer) => match input? {
                     (Some(Inbound::Command(id, frame)), slot) => self.command(id, frame, slot)?,
                     (Some(Inbound::SessionOverflow), _) if !stop.is_set() => {
@@ -523,7 +604,7 @@ impl Session<'_> {
                     Some(event) => self.provider_event(event)?,
                     None => return Err(provider_exit()),
                 },
-                () = self.control.closed() => {
+                () = control.closed() => {
                     while let Ok(event) = events.try_recv() {
                         self.provider_event(event)?;
                     }
@@ -557,10 +638,6 @@ impl Session<'_> {
         });
     }
 
-    fn write(&self, control: Control) -> Result<()> {
-        self.control.try_send(control).map_err(|_| provider_exit())
-    }
-
     fn command(
         &mut self,
         id: String,
@@ -592,7 +669,7 @@ impl Session<'_> {
                 if let Some(text) = text {
                     self.pending_send = Some((command, text.to_owned()));
                     self.idle = None;
-                    return self.begin_turn();
+                    return Ok(());
                 }
                 invalid()
             }
@@ -623,23 +700,15 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn begin_turn(&mut self) -> Result<()> {
-        if self.startup.is_some() {
-            return Ok(());
-        }
-        let Some((command, text)) = self.pending_send.take() else {
-            return Ok(());
-        };
+    fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>) {
+        let (command, text) = self.pending_send.take().expect("send is pending");
         let Some(terminal) = self.writer.turn_slot() else {
             self.result(command, Some(&event_backlog()));
             self.reset_idle();
-            return Ok(());
+            return;
         };
         let id = self.turn_count + 1;
-        if let Err(failure) = self.write(Control::Send { turn: id, text }) {
-            self.result(command, Some(&failure));
-            return Err(failure);
-        }
+        permit.send(Control::Send { turn: id, text });
         let command_id = command.id.clone();
         self.result(command, None);
         self.emit(
@@ -656,8 +725,8 @@ impl Session<'_> {
                 .request
                 .turn
                 .map(|seconds| deadline_after(seconds, Instant::now())),
+            end: None,
         });
-        Ok(())
     }
 
     fn reset_idle(&mut self) {
@@ -689,25 +758,19 @@ impl Session<'_> {
             return Ok(());
         };
         turn.deadline = None;
-        let id = turn.id;
         if self.interrupt.is_none() {
-            let reason = if self.closing {
-                "draining"
-            } else {
-                "turn_ended"
-            };
-            if let Err(failure) = self
-                .deny(reason, |_| true)
-                .and_then(|()| self.write(Control::Interrupt(id)))
-            {
-                if let Some(command) = command {
-                    self.result(command, Some(&failure));
-                }
-                return Err(failure);
-            }
+            self.deny(
+                if self.closing {
+                    "draining"
+                } else {
+                    "turn_ended"
+                },
+                |_| true,
+            );
             self.interrupt = Some(Interrupt {
                 commands: Vec::new(),
                 deadline: Instant::now() + CONTROL_TIMEOUT,
+                sent: false,
             });
         }
         self.interrupt.as_mut().unwrap().commands.extend(command);
@@ -718,12 +781,12 @@ impl Session<'_> {
         &mut self,
         mut outcome: Result<()>,
         frames: &mut mpsc::Receiver<Inbound>,
+        close: &watch::Receiver<Option<String>>,
         events: &mut mpsc::Receiver<ProviderEvent>,
         stop: &Stop,
     ) -> Result<()> {
-        let start = Instant::now();
-        let until = start + CLOSE_GRACE;
-        let close_input_by = start + CLOSE_GRACE / 2;
+        let until = Instant::now() + CLOSE_GRACE;
+        let close_input_by = until - CLOSE_GRACE / 2;
         if stop.reason() == Some(StopReason::Cancel)
             && outcome
                 .as_ref()
@@ -733,55 +796,107 @@ impl Session<'_> {
         }
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
+        // Buffered provider events need their own bounded space on ordinary EOF.
+        self.buffered_at_drain = events.len();
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
-        let _ = self.deny("draining", |_| true);
-        let _ = self.interrupt(None);
-        let mut waiting_for_interrupt = self.interrupt.is_some();
-        let mut input_closing = false;
+        self.deny("draining", |_| true);
         let control = self.control.clone();
         loop {
+            let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
+            let polled = self.pump(events, close, eof);
+            outcome = outcome.and(polled);
+            if events.is_closed() && events.is_empty() {
+                if !self.input_closed && !self.interrupt_ack {
+                    outcome = outcome.and(Err(provider_exit()));
+                }
+                break;
+            }
+            if self.turn.as_ref().is_some_and(|turn| turn.end.is_none()) && self.interrupt.is_none()
+            {
+                self.interrupt(None)?;
+                continue;
+            }
             tokio::select! {
                 biased;
                 () = sleep_until(until) => break,
-                // Leave time for late refusals and for EOF to settle a provider
-                // that never acknowledges the interrupt.
-                () = sleep_until(close_input_by), if waiting_for_interrupt => {
-                    waiting_for_interrupt = false;
-                }
-                permit = control.reserve(), if !waiting_for_interrupt && !input_closing => {
-                    if let Ok(permit) = permit {
-                        permit.send(Control::Close);
-                    }
-                    input_closing = true;
-                }
+                () = sleep_until(close_input_by), if !eof => {},
                 () = stop.wait(), if accept_commands => accept_commands = false,
-                event = events.recv() => match event {
-                    Some(ProviderEvent::Approval(request)) => {
-                        let _ = self.write(Control::Approval(request.refusal()));
-                    }
-                    Some(ProviderEvent::Interrupted(turn)) if self.is_current(turn) => {
-                        waiting_for_interrupt = false;
-                        if outcome.is_ok() && stop.reason() != Some(StopReason::Invalid) {
-                            self.settle_interrupt();
-                        }
-                    }
-                    Some(ProviderEvent::Failed(error)) => outcome = outcome.and(Err(error)),
-                    Some(_) => {},
-                    None => break,
+                event = events.recv() => if let Some(event) = event {
+                    outcome = outcome.and(self.provider_event(event));
                 },
+                _ = control.reserve(), if !control.is_closed()
+                    && (self.control_pending() || eof && !self.input_closing) => {},
                 input = receive(frames, self.writer), if accept_commands => match input {
                     Ok((Some(Inbound::Command(id, frame)), permit)) => self.command(id, frame, permit)?,
                     _ => accept_commands = false,
                 },
             }
         }
-        if stop.reason() == Some(StopReason::Invalid) {
-            return Err(invalid());
+        outcome
+    }
+
+    fn control_pending(&self) -> bool {
+        self.approvals
+            .iter()
+            .any(|approval| approval.terminal.is_some())
+            || self
+                .interrupt
+                .as_ref()
+                .is_some_and(|interrupt| !interrupt.sent)
+            || !self.closing && self.startup.is_none() && self.pending_send.is_some()
+    }
+
+    fn pump(
+        &mut self,
+        events: &mut mpsc::Receiver<ProviderEvent>,
+        close: &watch::Receiver<Option<String>>,
+        eof: bool,
+    ) -> Result<()> {
+        let gate = self.gate.clone();
+        let _publication = gate.lock().unwrap();
+        let mut outcome = Ok(());
+        while let Ok(event) = events.try_recv() {
+            outcome = outcome.and(self.provider_event(event));
+            if outcome.is_err() && !self.closing {
+                return outcome;
+            }
+        }
+        self.settle_approvals(close);
+        self.finish_turn();
+
+        let control = self.control.clone();
+        if self
+            .approvals
+            .iter()
+            .all(|approval| approval.terminal.is_none())
+            && let Ok(permit) = control.try_reserve()
+        {
+            if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent)
+                && let Some(turn) = &self.turn
+            {
+                permit.send(Control::Interrupt(turn.id));
+                interrupt.sent = true;
+            } else if self.closing
+                && (eof || self.turn.is_none() || self.interrupt_ack)
+                && !self.input_closing
+            {
+                permit.send(Control::Close);
+                self.input_closing = true;
+            } else if !self.closing
+                && self.startup.is_none()
+                && self.pending_send.is_some()
+                && !self.stop.is_set()
+                && close.borrow().is_none()
+            {
+                self.begin_turn(permit);
+            }
         }
         outcome
     }
 
     fn provider_event(&mut self, event: ProviderEvent) -> Result<()> {
+        let buffered = self.buffered_at_drain > 0;
+        self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
@@ -804,14 +919,25 @@ impl Session<'_> {
                 self.emit("session", None, report, SessionCapacity::Report);
                 self.startup = None;
                 self.startup_controls.clear();
-                self.begin_turn()?;
                 self.reset_idle();
             }
-            ProviderEvent::Event(turn, kind, data) if self.is_current(turn) => {
+            ProviderEvent::Event(turn, kind, data) if self.is_active_turn(turn) => {
+                if self.closing && protocol::droppable_kind(&kind, &data) {
+                    return Ok(());
+                }
                 if self.backlog {
                     self.writer
                         .count_session_discard(&self.event_frame(&kind, Some(turn), data));
-                } else if !self.emit(&kind, Some(turn), data, SessionCapacity::Event) {
+                } else if !self.emit(
+                    &kind,
+                    Some(turn),
+                    data,
+                    if buffered {
+                        SessionCapacity::DrainEvent
+                    } else {
+                        SessionCapacity::Event
+                    },
+                ) {
                     self.backlog = true;
                     self.interrupt(None)?;
                 }
@@ -823,22 +949,42 @@ impl Session<'_> {
                     .iter()
                     .position(|pending| pending.request.key == key)
                 {
-                    self.resolve(index, "provider_withdrawn", None);
+                    self.approvals[index].terminal = Some("provider_withdrawn");
                 }
             }
-            ProviderEvent::Finished(turn, outcome)
-                if self.is_current(turn) && self.interrupt.is_none() =>
-            {
-                self.deny("turn_ended", |_| true)?;
-                let error = (outcome == "failed")
-                    .then(|| Failure::new("provider_error", "The turn failed."));
-                self.end_turn(outcome, error.as_ref());
+            ProviderEvent::Finished(turn, outcome) if self.is_active_turn(turn) => {
+                self.deny("turn_ended", |_| true);
+                let (outcome, error) = if self.backlog {
+                    ("failed", Some(event_backlog()))
+                } else {
+                    (
+                        outcome,
+                        (outcome == "failed")
+                            .then(|| Failure::new("provider_error", "The turn failed.")),
+                    )
+                };
+                self.turn.as_mut().unwrap().end = Some((outcome, error));
             }
             ProviderEvent::Interrupted(turn)
-                if self.is_current(turn) && self.interrupt.is_some() =>
+                if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
-                self.settle_interrupt();
+                self.interrupt_ack = true;
+                let error = self.stop.reason().map(|reason| {
+                    if reason == StopReason::Invalid {
+                        invalid()
+                    } else {
+                        cancelled()
+                    }
+                });
+                self.resolve_interrupt(error.as_ref());
+                let end = if self.backlog {
+                    ("failed", Some(event_backlog()))
+                } else {
+                    ("interrupted", None)
+                };
+                self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
+            ProviderEvent::InputClosed => self.input_closed = true,
             ProviderEvent::Failed(error) => return Err(error),
             _ => {}
         }
@@ -849,126 +995,174 @@ impl Session<'_> {
         self.turn.as_ref().is_some_and(|turn| turn.id == id)
     }
 
-    fn approval(&mut self, mut request: approval::Request) -> Result<()> {
+    fn is_active_turn(&self, id: u64) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.id == id && turn.end.is_none())
+    }
+
+    fn approval(&mut self, request: approval::Request) -> Result<()> {
+        for old in &mut self.approvals {
+            if old.request.key.generation == request.key.generation
+                && old.request.key.request == request.key.request
+            {
+                old.terminal = Some("provider_withdrawn");
+            }
+        }
         let turn = request.key.turn;
-        if !self.is_current(turn) || self.interrupt.is_some() {
-            return self.write(Control::Approval(request.refusal()));
-        }
-        if self
-            .approvals
-            .iter()
-            .any(|pending| pending.request.key == request.key)
-        {
-            return Err(Failure::protocol("The provider repeated an open approval."));
-        }
-        if let Err(failure) = request.normalize() {
-            let _ = self.write(Control::Approval(request.refusal()));
-            return Err(failure);
-        }
-        self.approval_count += 1;
-        let id = format!("a{:016x}-{}", self.approval_scope, self.approval_count);
-        let mut frame = request.preview.clone();
-        frame["request_id"] = json!(id);
-        let full = self.approvals.len() == protocol::WRITER_QUEUE;
-        if full {
-            self.writer.count_session_discard(&self.event_frame(
-                "approval_request",
-                Some(turn),
-                frame.clone(),
-            ));
-        }
-        if full
-            || !self.emit(
-                "approval_request",
-                Some(turn),
-                frame,
-                SessionCapacity::Event,
-            )
-        {
-            self.backlog = true;
-            self.write(Control::Approval(request.refusal()))?;
-            return self.interrupt(None);
-        }
-        self.approvals.push(approval::Pending {
-            id,
-            request,
+        let mut pending = approval::Pending {
+            visible: None,
             deadline: self
                 .request
                 .approval_timeout
                 .map(|seconds| deadline_after(seconds, Instant::now())),
-        });
+            terminal: None,
+            answer: None,
+            request,
+        };
+        if self.closing || self.interrupt.is_some() || !self.is_active_turn(turn) {
+            pending.terminal = Some(if self.closing {
+                "draining"
+            } else {
+                "turn_ended"
+            });
+            self.approvals.push(pending);
+            return Ok(());
+        }
+        if let Err(error) = pending.request.normalize() {
+            pending.terminal = Some("draining");
+            self.approvals.push(pending);
+            return Err(error);
+        }
+        self.approval_count += 1;
+        let id = format!("a{:016x}-{}", self.approval_scope, self.approval_count);
+        let mut frame = pending.request.preview.clone();
+        frame["request_id"] = json!(id);
+        let frame = self.event_frame("approval_request", Some(turn), frame);
+        if let Some(slot) = self.writer.approval_slot() {
+            if self.writer.session_event(frame, SessionCapacity::Event) {
+                pending.visible = Some((id, slot));
+            }
+        } else {
+            self.writer.count_session_discard(&frame);
+        }
+        if pending.visible.is_none() {
+            pending.terminal = Some("turn_ended");
+            self.approvals.push(pending);
+            self.backlog = true;
+            return self.interrupt(None);
+        }
+        self.approvals.push(pending);
         Ok(())
     }
 
     fn approval_reply(&mut self, command: Command, frame: &Map<String, Value>) -> Result<()> {
-        let dispatch = (|| {
+        let result = (|| {
             let id = approval::reply_id(frame)?;
             let index = self
                 .approvals
                 .iter()
-                .position(|pending| pending.id == id)
+                .position(|pending| {
+                    pending.terminal.is_none()
+                        && pending
+                            .visible
+                            .as_ref()
+                            .is_some_and(|(issued, _)| issued == id)
+                })
                 .ok_or_else(|| approval::rejected("request_not_pending"))?;
-            let reply = self.approvals[index].validate_reply(frame)?;
-            // Reopening after an accepted plan is implemented with the live adapter.
-            if reply.fields.contains_key("next_mode") {
-                return Err(unsupported());
-            }
-            Ok((index, reply))
+            Ok((index, self.approvals[index].validate_reply(frame)?))
         })();
-        let (index, reply) = match dispatch {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.result(command, Some(&error));
-                return Ok(());
+        match result {
+            Ok((index, reply)) => {
+                self.approvals[index].terminal = Some("answered");
+                self.approvals[index].answer = Some((command, reply));
             }
-        };
-        let decision = reply.decision.clone();
-        let sent = self.write(Control::Approval(reply));
-        self.result(command, sent.as_ref().err());
-        sent?;
-        self.resolve(index, "answered", Some(&decision));
-        if decision == "cancel" {
-            self.interrupt(None)?;
+            Err(error) => self.result(command, Some(&error)),
         }
         Ok(())
     }
 
-    fn resolve(&mut self, index: usize, reason: &str, decision: Option<&str>) {
-        let pending = self.approvals.remove(index);
-        self.emit(
-            "approval_resolved",
-            Some(pending.request.key.turn),
-            json!({
-                "request_id": pending.id, "reason": reason, "decision": decision,
-            }),
-            SessionCapacity::Event,
-        );
-    }
-
-    fn deny(&mut self, reason: &str, when: impl Fn(&approval::Pending) -> bool) -> Result<()> {
-        let mut result = Ok(());
-        let mut index = 0;
-        while let Some(pending) = self.approvals.get(index) {
-            if !when(pending) {
-                index += 1;
-                continue;
+    fn settle_approvals(&mut self, close: &watch::Receiver<Option<String>>) {
+        let control = self.control.clone();
+        let close_before_commit = close.borrow();
+        self.stop.with_reason(|stop| {
+            let mut index = 0;
+            while let Some(pending) = self.approvals.get(index) {
+                let reason = match pending.terminal {
+                    Some("provider_withdrawn") => "provider_withdrawn",
+                    _ if self.closing || stop.is_some() || close_before_commit.is_some() => {
+                        "draining"
+                    }
+                    _ if pending.deadline.is_some_and(|at| Instant::now() >= at) => "timed_out",
+                    Some(reason) => reason,
+                    None => {
+                        index += 1;
+                        continue;
+                    }
+                };
+                let permit = if reason == "provider_withdrawn" || self.input_closing {
+                    None
+                } else {
+                    match control.try_reserve() {
+                        Ok(permit) => Some(permit),
+                        Err(mpsc::error::TrySendError::Closed(())) => None,
+                        Err(mpsc::error::TrySendError::Full(())) => {
+                            index += 1;
+                            continue;
+                        }
+                    }
+                };
+                let mut pending = self.approvals.remove(index);
+                let (command, reply) = match pending.answer {
+                    Some((command, reply)) if reason == "answered" => (Some(command), reply),
+                    answer => (
+                        answer.map(|(command, _)| command),
+                        pending.request.refusal(),
+                    ),
+                };
+                let decision = permit.map(|permit| {
+                    let mut reply = reply;
+                    let decision = reply.decision.clone();
+                    reply.credit = pending.request.credit.take();
+                    permit.send(Control::Approval(reply));
+                    decision
+                });
+                if let Some((id, slot)) = pending.visible {
+                    self.emit(
+                        "approval_resolved",
+                        Some(pending.request.key.turn),
+                        json!({"request_id": id, "reason": reason, "decision": decision}),
+                        SessionCapacity::ApprovalEnd(slot),
+                    );
+                }
+                if let Some(command) = command {
+                    let error = if reason != "answered" {
+                        Some(approval::rejected("request_not_pending"))
+                    } else {
+                        decision.is_none().then(provider_exit)
+                    };
+                    self.result(command, error.as_ref());
+                }
+                if decision.as_deref() == Some("cancel") {
+                    let _ = self.interrupt(None);
+                }
             }
-            let reply = pending.request.refusal();
-            let decision = reply.decision.clone();
-            let sent = self.write(Control::Approval(reply));
-            self.resolve(index, reason, sent.is_ok().then_some(decision.as_str()));
-            result = result.and(sent);
-        }
-        result
+        });
     }
 
-    fn settle_interrupt(&mut self) {
-        if self.backlog {
-            // The provider acknowledged the interrupt even though the turn lost events.
-            self.resolve_interrupt(None);
-            self.end_turn("failed", Some(&event_backlog()));
-        } else {
-            self.end_turn("interrupted", None);
+    fn deny(&mut self, reason: &'static str, when: impl Fn(&approval::Pending) -> bool) {
+        for pending in &mut self.approvals {
+            if pending.terminal != Some("provider_withdrawn") && when(pending) {
+                pending.terminal = Some(reason);
+            }
+        }
+    }
+
+    fn finish_turn(&mut self) {
+        if self.approvals.is_empty()
+            && let Some((outcome, error)) = self.turn.as_mut().and_then(|turn| turn.end.take())
+        {
+            self.end_turn(outcome, error.as_ref());
         }
     }
 
@@ -983,6 +1177,9 @@ impl Session<'_> {
     fn end_turn(&mut self, outcome: &str, error: Option<&Failure>) {
         self.resolve_interrupt(error);
         self.backlog = false;
+        if !self.closing {
+            self.interrupt_ack = false;
+        }
         if let Some(turn) = self.turn.take() {
             self.emit("turn_finished", Some(turn.id), json!({
                 "outcome": outcome, "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
@@ -1038,4 +1235,254 @@ fn unsupported() -> Failure {
 
 fn session_closing() -> Failure {
     Failure::new("session_closing", "The session is closing.")
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::process::stop_channel;
+    use crate::providers::Provider;
+
+    fn with_turn(
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::process::StopHandle,
+        ),
+    ) {
+        let (signal, stop) = stop_channel();
+        let writer = Writer::new();
+        let id = RunIdentity {
+            run_id: "s".into(),
+            provider: Provider::Codex,
+        };
+        let request = OpenSession {
+            cwd: ".".into(),
+            executable: None,
+            mode: "ask".into(),
+            selection: ModelSelection {
+                model: None,
+                effort: None,
+            },
+            title: None,
+            startup: 120.0,
+            turn: None,
+            approval_timeout: None,
+            idle: None,
+        };
+        let (control, controls) = mpsc::channel(1);
+        let transport = Transport {
+            control,
+            tasks: Vec::new(),
+            cleanup: None,
+            observations: watch::channel(scripted::Observations::default()).0,
+            admission_dir: Default::default(),
+        };
+        let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
+        let gate = Arc::new(Mutex::new(()));
+        let provider = ProviderEvents {
+            events,
+            gate: gate.clone(),
+            approvals: Arc::new(Semaphore::new(4)),
+        };
+        let mut session = Session::new(
+            &id,
+            &writer,
+            &request,
+            &transport,
+            gate,
+            &stop,
+            Instant::now(),
+        );
+        session.startup = None;
+        session.turn = Some(Turn {
+            id: 1,
+            terminal: writer.turn_slot().unwrap(),
+            deadline: None,
+            end: None,
+        });
+        test(session, controls, provider, rx, signal);
+    }
+
+    fn request(name: &str) -> approval::Request {
+        approval::Request {
+            key: approval::Key {
+                generation: 1,
+                turn: 1,
+                request: name.into(),
+                item: None,
+            },
+            credit: None,
+            preview: json!({"kind":"tool","preview_complete":true,
+                "decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_commit_checks_ready_invalidators_and_reserves_resolution() {
+        for trigger in ["deadline", "eof", "cancel", "withdraw", "replace"] {
+            with_turn(|mut session, mut controls, provider, mut events, stop| {
+                let (_, close) = watch::channel(None);
+                session.approval(request("native")).unwrap();
+                let issued = session.writer.take_session_event().unwrap();
+                for _ in 0..protocol::WRITER_QUEUE {
+                    assert!(session.emit(
+                        "answer_snapshot",
+                        Some(1),
+                        json!({"text":"full"}),
+                        SessionCapacity::Event
+                    ));
+                }
+                let slot = session.writer.command_slots_for_test();
+                session
+                    .approval_reply(
+                        Command {
+                            id: "grant".into(),
+                            result: slot,
+                        },
+                        json!({
+                            "request_id":issued["data"]["request_id"], "decision":"allow"
+                        })
+                        .as_object()
+                        .unwrap(),
+                    )
+                    .unwrap();
+                match trigger {
+                    "deadline" => session.approvals[0].deadline = Some(Instant::now()),
+                    "eof" => stop.request(StopReason::Eof),
+                    "cancel" => stop.request(StopReason::Cancel),
+                    "withdraw" => provider
+                        .events
+                        .try_send(ProviderEvent::Withdraw(request("native").key))
+                        .unwrap_or_else(|_| panic!("queue withdrawal")),
+                    _ => provider
+                        .events
+                        .try_send(ProviderEvent::Approval(request("native")))
+                        .unwrap_or_else(|_| panic!("queue replacement")),
+                }
+                session.pump(&mut events, &close, false).unwrap();
+                let output: Vec<_> =
+                    std::iter::from_fn(|| session.writer.take_session_event()).collect();
+                assert!(
+                    output.iter().any(|frame| frame["kind"] == "command_result"
+                        && frame["data"]["outcome"] == "rejected"),
+                    "{trigger}"
+                );
+                assert_eq!(
+                    output
+                        .iter()
+                        .filter(|frame| frame["kind"] == "approval_resolved"
+                            && frame["data"]["request_id"] == issued["data"]["request_id"])
+                        .count(),
+                    1,
+                    "{trigger}"
+                );
+                if let Ok(Control::Approval(reply)) = controls.try_recv() {
+                    assert_eq!(reply.decision, "deny", "{trigger}");
+                } else {
+                    assert!(matches!(trigger, "withdraw" | "replace"), "{trigger}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn sdk_eof_flushes_already_queued_provider_completion() {
+        with_turn(|mut session, _controls, provider, mut events, stop| {
+            let (_, mut frames) = mpsc::channel(1);
+            let (_, close) = watch::channel(None);
+            provider
+                .events
+                .try_send(ProviderEvent::Event(
+                    1,
+                    "answer_snapshot".into(),
+                    json!({"text":"final"}),
+                ))
+                .ok()
+                .unwrap();
+            provider
+                .events
+                .try_send(ProviderEvent::Finished(1, "completed"))
+                .ok()
+                .unwrap();
+            for event in [
+                ProviderEvent::Event(1, "answer_snapshot".into(), json!({"text":"late"})),
+                ProviderEvent::Finished(1, "failed"),
+            ] {
+                assert!(provider.events.try_send(event).is_ok());
+            }
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit(
+                    "answer_snapshot",
+                    Some(1),
+                    json!({"text":"full"}),
+                    SessionCapacity::Event
+                ));
+            }
+            stop.request(StopReason::Eof);
+            drop(provider);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .block_on(session.drain(
+                        Err(cancelled()),
+                        &mut frames,
+                        &close,
+                        &mut events,
+                        session.stop
+                    ))
+                    .unwrap_err()
+                    .code,
+                "cancelled"
+            );
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert_eq!(
+                    session.writer.take_session_event().unwrap()["data"]["text"],
+                    "full"
+                );
+            }
+            let snapshot = session.writer.take_session_event().unwrap();
+            let terminal = session.writer.take_session_event().unwrap();
+            assert_eq!(snapshot["data"]["text"], "final");
+            assert_eq!(terminal["data"]["outcome"], "completed");
+            assert!(session.writer.take_session_event().is_none());
+        });
+    }
+
+    #[test]
+    fn saturated_control_and_queued_late_approval_precede_provider_eof() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            let (_, close) = watch::channel(None);
+            session.interrupt(None).unwrap();
+            session.pump(&mut events, &close, false).unwrap();
+            session.closing = true;
+            provider
+                .events
+                .try_send(ProviderEvent::Interrupted(1))
+                .ok()
+                .unwrap();
+            for name in ["first", "late"] {
+                provider
+                    .events
+                    .try_send(ProviderEvent::Approval(request(name)))
+                    .ok()
+                    .unwrap();
+            }
+            session.pump(&mut events, &close, false).unwrap();
+            assert!(matches!(controls.try_recv(), Ok(Control::Interrupt(1))));
+            for name in ["first", "late"] {
+                session.pump(&mut events, &close, false).unwrap();
+                assert!(
+                    matches!(controls.try_recv(), Ok(Control::Approval(reply)) if reply.key.request == name && reply.decision == "deny")
+                );
+            }
+            session.pump(&mut events, &close, false).unwrap();
+            assert!(matches!(controls.try_recv(), Ok(Control::Close)));
+        });
+    }
 }

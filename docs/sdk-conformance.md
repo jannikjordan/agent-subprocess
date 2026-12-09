@@ -171,9 +171,9 @@ confirms them when its interactive surface lands.
 
 The debug core advertises `x_test_interactive_control` for approval and
 shutdown cases. The Rust driver can pause wire reads until the adapter
-acknowledges an interrupt or a fake provider releases an OS lock. The
-fake SDK checks both reserve bounds across accepted turns and combines
-the core and SDK discard counts after reading the close result.
+acknowledges an interrupt or a fake provider releases an OS lock.
+I1d adds wire-byte bounds through settlement and drives reserve and
+discard accounting through the SDK queue before the public API lands.
 
 Session cases live in `protocol/conformance/cases/session/` (operation
 `session`) and raw wire cases in `protocol/conformance/cases/frames/`

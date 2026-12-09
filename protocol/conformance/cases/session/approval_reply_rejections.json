@@ -77,6 +77,6 @@
       "counts":{"approval_request":3,"approval_resolved":3,"tool_call":1},
       "in_order": [{"kind": "tool_call"}, {"kind": "approval_resolved", "data": {"request_id": {"$alias": "one"}, "reason": "answered", "decision": "decline"}}]
     },
-    "adapter": {"replies": [{"approval": "first", "decision": "decline"},{"approval":"first","decision":"decline"}]}
+    "adapter": {"replies": [{"approval": "first", "decision": "decline","fields":{"message":"Synthetic refusal."}},{"approval":"first","decision":"decline","fields":{}}]}
   }
 }

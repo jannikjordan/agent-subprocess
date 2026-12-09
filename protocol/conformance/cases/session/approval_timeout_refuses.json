@@ -12,7 +12,7 @@
   "script":[{"send":"Synthetic task."},{"await_event":{"kind":"turn_finished"}},{"close":{}}],
   "expect":{
     "result":{"status":"closed","error":null},
-    "adapter":{"replies":[{"approval":"pending","decision":"deny"}]},
+    "adapter":{"replies":[{"approval":"pending","decision":"deny","fields":{}}]},
     "events":{"in_order":[{"kind":"approval_request"},{"kind":"approval_resolved","data":{"reason":"timed_out","decision":"deny"}},{"kind":"turn_finished","data":{"outcome":"completed"}}]}
   }
 }
