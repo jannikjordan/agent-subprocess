@@ -87,6 +87,19 @@ def tree(path: Path) -> dict[str, bytes]:
     }
 
 
+def repository_state(path: Path) -> dict[str, bytes]:
+    """The work tree, refs, index and config of a repository: what a stray
+    Git call would change. Objects and locks are left out, since Git may
+    write those on its own."""
+    def kept(name: str) -> bool:
+        parts = Path(name).parts
+        if parts[0] != ".git":
+            return True
+        return parts[1] in {"HEAD", "index", "config", "packed-refs", "refs"}
+
+    return {name: data for name, data in tree(path).items() if kept(name)}
+
+
 def git_out(path: Path, *args: str) -> list[str]:
     return subprocess.run(
         ["git", *args], cwd=path, capture_output=True, text=True, check=True
@@ -422,13 +435,18 @@ class StartTest(ScratchTest):
         fixture = self.root / "fixture"
         fixture.mkdir()
         (fixture / "file.txt").write_text("fixture")
+        # Auto maintenance and gc stay off in the decoy, so a detached
+        # background run cannot write objects or locks between the snapshots.
+        quiet = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
         for args in (
             ["init", "-q"],
+            ["config", "maintenance.auto", "false"],
+            ["config", "gc.auto", "0"],
             ["add", "-A"],
             ["-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-qm", "f"],
         ):
-            subprocess.run(["git", *args], cwd=fixture, check=True)
-        before = tree(fixture)
+            subprocess.run(["git", *quiet, *args], cwd=fixture, check=True)
+        before = repository_state(fixture)
         self.env.update(
             GIT_DIR=str(fixture / ".git"),
             GIT_WORK_TREE=str(fixture),
@@ -438,7 +456,7 @@ class StartTest(ScratchTest):
             GIT_COMMITTER_EMAIL=f"{OWNER}@example.invalid",
         )
         self.harness("start", "--holder", "a")
-        self.assertEqual(tree(fixture), before)
+        self.assertEqual(repository_state(fixture), before)
         for workspace in (self.run_dir() / "ws", self.codex_ws):
             identity = git_out(workspace, "log", "--format=%an %ae|%cn %ce")
             self.assertEqual(

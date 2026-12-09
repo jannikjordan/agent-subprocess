@@ -253,7 +253,10 @@ def git(path: Path, *args: str) -> None:
         GIT_CEILING_DIRECTORIES=str(path.parent),
     )
     subprocess.run(
-        ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false", *args],
+        # No auto maintenance or gc: a detached background run would outlive
+        # the command and write into the repository later.
+        ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
+         "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=path,
         env=env,
         check=True,
