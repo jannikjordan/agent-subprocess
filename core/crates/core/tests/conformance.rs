@@ -43,7 +43,8 @@ const SHELL_RAN: &str = "shell-ran";
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
-const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override or a test hook";
+const NEEDS_DEBUG_CORE: &str =
+    "needs a debug core: discovery without an override, a test hook or a debug-only feature";
 /// The prefix of the core's test hook variables, which a release core ignores.
 const TEST_HOOK_PREFIX: &str = "AGENT_SUBPROCESS_CORE_TEST_";
 /// A file that receives the release skip set, one case name a line.
@@ -162,11 +163,6 @@ fn excluded_tags(case: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The release rule of docs/protocol.md: a wire case that leaves a provider
-/// to discovery needs the debug core's hooks to keep that search inside the
-/// case. Every other wire case names an absolute executable for each
-/// provider, so a release core never reaches an installed CLI. Discovery
-/// cases call the library in process and run on every build.
 /// Whether the core under test ignores the test hooks: a prebuilt release
 /// core, or this release build's own core. The hooks exist only in builds
 /// with debug assertions.
@@ -174,12 +170,27 @@ fn hooks_ignored() -> bool {
     release_core().is_some() || !cfg!(debug_assertions)
 }
 
+/// The release rule of docs/protocol.md: a wire case that leaves a provider
+/// to discovery needs the debug core's hooks to keep that search inside the
+/// case, and a case that requires a feature only debug builds list (the
+/// test seam) cannot run on a release build at all. Every other wire case
+/// names an absolute executable for each provider, so a release core never
+/// reaches an installed CLI. Discovery cases call the library in process
+/// and run on every build.
 fn needs_debug_core(case: &Value) -> bool {
     let setup = &case["setup"];
     let sets_hook = setup["host_env"]
         .as_object()
         .is_some_and(|env| env.keys().any(|key| key.starts_with(TEST_HOOK_PREFIX)));
-    case["operation"] != "discover" && (setup.get("path_executables").is_some() || sets_hook)
+    let debug_only = debug_only_features();
+    let needs_seam = case["requires"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|feature| debug_only.iter().any(|listed| listed == feature));
+    case["operation"] != "discover"
+        && (setup.get("path_executables").is_some() || sets_hook || needs_seam)
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -296,6 +307,43 @@ fn session_only_codes() -> &'static [String] {
             .filter_map(|code| code.as_str().map(str::to_owned))
             .collect()
     })
+}
+
+/// The S7 timing of a run that timed out: the core counts the deadline from
+/// the request frame, so the result arrives no earlier than the deadline
+/// (less `epsilon_seconds`) and no later than the deadline plus
+/// `slack_seconds`. `GIVE_UP` only keeps a hung core from blocking the run.
+fn check_deadline_timing(result: &Value, deadline: f64, settled: Duration) -> Outcome {
+    if result["status"] != "timed_out" {
+        return Ok(());
+    }
+    let (slack, epsilon) = (
+        common::runner_seconds("slack_seconds"),
+        common::runner_seconds("epsilon_seconds"),
+    );
+    let elapsed = settled.as_secs_f64();
+    if elapsed < deadline - epsilon {
+        return Err(format!(
+            "timed out after {elapsed:.3} s, before the {deadline} s deadline"
+        ));
+    }
+    if elapsed > deadline + slack {
+        return Err(format!(
+            "timed out after {elapsed:.3} s, beyond the {deadline} s deadline plus {slack} s slack"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_or_early_timeout_fails() {
+    let timed_out = json!({ "status": "timed_out" });
+    let slack = common::runner_seconds("slack_seconds");
+    let at = |seconds: f64| Duration::from_secs_f64(seconds);
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.2)).is_ok());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.0 + slack + 0.1)).is_err());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(2.0)).is_err());
+    assert!(check_deadline_timing(&json!({ "status": "succeeded" }), 3.0, at(1.0)).is_ok());
 }
 
 /// The default deadlines of run and inventory cases (S7).
@@ -419,12 +467,19 @@ impl Case<'_> {
     }
 
     fn start_core(&self) -> Core {
-        let core = Core::start(Launch {
+        self.started(Core::start(self.launch()))
+    }
+
+    fn launch(&self) -> Launch {
+        Launch {
             env: self.core_env(),
             native_env: Vec::new(),
             gate: None,
             inherit: None,
-        });
+        }
+    }
+
+    fn started(&self, core: Core) -> Core {
         core.hello();
         core
     }
@@ -516,6 +571,7 @@ impl Case<'_> {
         let deadline = frame["deadline_seconds"].as_f64().unwrap_or(0.0).max(0.0);
         let mut core = self.start_core();
         core.send(&frame);
+        let sent = Instant::now();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
         let cancel_after = control["cancel_after_events"]
@@ -571,7 +627,9 @@ impl Case<'_> {
                 other => return Err(format!("unexpected frame type {other:?}")),
             }
         };
+        let settled = sent.elapsed();
         let result = &result["result"];
+        check_deadline_timing(result, deadline, settled)?;
         ensure!(result["provider"] == provider, "result provider");
         ensure!(result["run_id"] == run_id.as_str(), "result run id");
         if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
@@ -723,6 +781,12 @@ impl Case<'_> {
             ("{cwd}", workspace.to_string_lossy().into_owned()),
         ];
         let frames = self.case["request"]["frames"].as_array().unwrap();
+        // Checked before launch as well as by the schema: an inventory frame
+        // would leave discovery unconfined on a release core.
+        ensure!(
+            frames.iter().all(|frame| frame["type"] != "list_providers"),
+            "a raw case sends list_providers; inventory cases use the list_providers operation"
+        );
         let mut operation = substituted(&frames[0], &names);
         if let Some(executable) = self
             .executables()
@@ -735,17 +799,15 @@ impl Case<'_> {
             Some(INTERACTIVE) => vec![INTERACTIVE],
             _ => Vec::new(),
         };
-        let mut core = self.start_core();
+        // The reader stops at the frame cap itself, so a flood while the
+        // runner waits at a barrier cannot grow memory without bound.
+        let mut core = self.started(Core::start_capped(self.launch(), MAX_RAW_FRAMES));
         let mut written = Vec::new();
         let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
             match core.next_line(remaining()) {
                 Some(Line::Frame(frame)) => {
                     check_solicited(&frame, &opted)?;
                     written.push(frame);
-                    ensure!(
-                        written.len() <= MAX_RAW_FRAMES,
-                        "more than {MAX_RAW_FRAMES} frames"
-                    );
                     Ok(true)
                 }
                 Some(Line::Eof) => Ok(false),
@@ -760,13 +822,14 @@ impl Case<'_> {
             if entry.get("type").is_some() {
                 let mut line = entry.to_string().into_bytes();
                 line.push(b'\n');
-                core.send_raw(&line)
+                core.send_within(&line, remaining())
                     .map_err(|error| format!("write {}: {error}", entry["type"]))?;
             } else if let Some(wait) = entry.get("wait_for_file") {
                 self.wait_for_file(wait, remaining())?;
             } else if let Some(pattern) = entry.get("await_frame") {
-                let from = written.len();
-                while !written[from..].iter().any(|frame| matches(frame, pattern)) {
+                // Any frame read so far counts: an earlier await may have
+                // read past this one's frame already.
+                while !written.iter().any(|frame| matches(frame, pattern)) {
                     ensure!(read(&core, &mut written)?, "stdout ended before {pattern}");
                 }
             } else if let Some(name) = entry["touch"].as_str() {
@@ -888,22 +951,20 @@ fn matches(actual: &Value, expected: &Value) -> bool {
 }
 
 /// Check what a raw case's core wrote, before any expectation: each frame
-/// is a valid core-to-SDK frame of the operation's identity, sequences run
-/// from 1 without gaps, and exactly one `finished` comes last.
+/// is a valid core-to-SDK frame of the operation's variant (session events
+/// and a session result for `open_session`, run events and a run result
+/// otherwise) and identity, sequences run from 1 without gaps, each command
+/// has at most one result, and exactly one `finished` comes last.
 fn check_written(written: &[Value], operation: &Value) -> Outcome {
-    let (identity, key) = if operation["type"] == INTERACTIVE {
-        (&operation["session_ref"], "session_ref")
+    let (event, payload, key) = if operation["type"] == INTERACTIVE {
+        ("session_event", "session", "session_ref")
     } else {
-        (&operation["run_id"], "run_id")
+        ("event", "result", "run_id")
     };
+    let identity = &operation[key];
     let mut sequence = 0;
     let mut answered = Vec::new();
     for (index, frame) in written.iter().enumerate() {
-        if frame["kind"] == "command_result" {
-            let command = &frame["data"]["command_id"];
-            ensure!(!answered.contains(&command), "two results for {command}");
-            answered.push(command);
-        }
         let problems: Vec<String> = common::message_validator()
             .iter_errors(frame)
             .map(|error| error.to_string())
@@ -911,14 +972,19 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
         ensure!(problems.is_empty(), "invalid frame {frame}: {problems:?}");
         let kind = frame["type"].as_str().unwrap_or_default();
         ensure!(
-            ["event", "session_event", "finished"].contains(&kind),
-            "the core wrote a {kind} frame"
+            kind == event || kind == "finished",
+            "the core wrote a {kind} frame during {}",
+            operation["type"].as_str().unwrap_or_default()
         );
+        if frame["kind"] == "command_result" {
+            let command = &frame["data"]["command_id"];
+            ensure!(!answered.contains(&command), "two results for {command}");
+            answered.push(command);
+        }
         let own = if kind == "finished" {
             frame
-                .get("session")
-                .or(frame.get("result"))
-                .unwrap_or(&Value::Null)
+                .get(payload)
+                .ok_or_else(|| format!("finished without a {payload}: {frame}"))?
         } else {
             frame
         };
@@ -943,6 +1009,23 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
         }
     }
     Ok(())
+}
+
+#[test]
+fn raw_output_must_match_the_operation_variant() {
+    let open = json!({"type": INTERACTIVE, "session_ref": "s1", "provider": "codex"});
+    let run = json!({"type": "run", "run_id": "s1", "provider": "codex"});
+    // A run event that also carries the session's identity as an extension.
+    let event = json!({
+        "type": "event", "run_id": "s1", "session_ref": "s1", "provider": "codex",
+        "sequence": 1, "kind": "started", "text": null, "activity": null,
+    });
+    assert!(check_written(std::slice::from_ref(&event), &run).is_ok());
+    let problem = check_written(std::slice::from_ref(&event), &open).unwrap_err();
+    assert!(
+        problem.contains("event frame during open_session"),
+        "{problem}"
+    );
 }
 
 /// The `finished`, `frames` and `commands` expectations of a frames case.
@@ -1230,9 +1313,18 @@ fn expected_skip(case: &Value, release: bool) -> Option<String> {
 /// The features a build of this kind must list, from the shared list
 /// rather than the core under test.
 fn expected_features(release: bool) -> Vec<String> {
+    expected_features_of(if release { "release" } else { "debug" })
+}
+
+fn expected_features_of(key: &str) -> Vec<String> {
     let path = repository().join("protocol/conformance/core-features.json");
     let listed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    serde_json::from_value(listed[if release { "release" } else { "debug" }].clone()).unwrap()
+    serde_json::from_value(listed[key].clone()).unwrap()
+}
+
+/// The test seam features only debug builds list (`debug_only`).
+fn debug_only_features() -> Vec<String> {
+    expected_features_of("debug_only")
 }
 
 /// The features the core under test lists in `hello.features`, read once.
@@ -1307,6 +1399,32 @@ fn run_case(case: &Value, release: bool) -> Verdict {
 #[test]
 fn the_core_lists_the_features_of_its_build() {
     assert_eq!(core_features(), expected_features(hooks_ignored()));
+    let seam = debug_only_features();
+    assert!(!seam.is_empty(), "the debug-only list names the test seam");
+    assert!(
+        expected_features(true)
+            .iter()
+            .all(|feature| !seam.contains(feature)),
+        "a release build lists a debug-only feature"
+    );
+}
+
+/// A seam case joins the release skip set like a hook case, while a case
+/// that only needs a production feature the build lacks stays a feature
+/// skip, which a strict release comparison rejects.
+#[test]
+fn a_seam_case_needs_the_debug_core() {
+    let seam = json!({"operation": "session", "requires": ["session", "x_test_interactive"]});
+    assert_eq!(
+        expected_skip(&seam, true).as_deref(),
+        Some(NEEDS_DEBUG_CORE)
+    );
+    let production = json!({"operation": "session", "requires": ["no_such_production_feature"]});
+    assert!(!needs_debug_core(&production));
+    assert_eq!(
+        expected_skip(&production, true).as_deref(),
+        Some("the build does not ship no_such_production_feature")
+    );
 }
 
 #[test]
@@ -1512,6 +1630,68 @@ fn sdk_cases_are_never_wire_cases() {
             "{name} is read from outside the cases area"
         );
     }
+}
+
+/// A raw case's writes and reads stay within its budget: a core that stops
+/// reading stdin fails the write in time, and a flood stops at the cap.
+#[test]
+fn raw_io_stays_bounded() {
+    struct Stuck;
+    impl std::io::Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(3600));
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let started = Instant::now();
+    let (sink, written) = common::write_within(Stuck, b"{}\n".to_vec(), Duration::from_millis(200));
+    assert!(sink.is_none() && written.is_err(), "a blocked write passed");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the write held the runner"
+    );
+
+    let flood = json!({ "fake": { "codex": {
+        "version": "codex-cli 0.171.0",
+        "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            { "emit": { "type": "turn.started" }, "repeat": 2000 },
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
+        ] },
+    } } });
+    let case = Case {
+        case: &flood,
+        root: TempDir::new("flood"),
+    };
+    let workspace = case.root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut core = case.started(Core::start_capped(case.launch(), 50));
+    core.send(&json!({
+        "type": "run", "run_id": run_id(), "provider": "codex",
+        "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only", "deadline_seconds": 30,
+        "executable": case.executables()["codex"],
+    }));
+    let mut frames = 0;
+    let excess = loop {
+        match core.next_line(GIVE_UP) {
+            Some(Line::Frame(_)) => frames += 1,
+            other => break other,
+        }
+    };
+    assert_eq!(frames, 50, "frames before the cap");
+    assert!(
+        matches!(&excess, Some(Line::Invalid(text)) if text.contains("more than 50 frames")),
+        "{excess:?}"
+    );
+    assert!(
+        matches!(core.next_line(Duration::from_secs(1)), Some(Line::Eof)),
+        "the reader kept reading past the cap"
+    );
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt

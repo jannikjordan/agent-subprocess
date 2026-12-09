@@ -25,15 +25,20 @@ disagree, the protocol page wins and this page is fixed.
   `supported-features.json`, never compared with a production core's
   `hello.features`, and a runner admits such a case only through an
   internal test seam and counts it in its own `SEAM_CASES`. Until its
-  seam exists a runner reports such a case as `FEATURE_SKIPPED`.
+  seam exists a runner reports such a case as `FEATURE_SKIPPED`. Against
+  a release core such a case is not a feature skip: it needs the debug
+  core, like a hook case, and joins the release skip set (protocol.md,
+  release rule), so a strict release comparison still admits no feature
+  skip of a production feature.
 - [`protocol/conformance/core-features.json`](../protocol/conformance/core-features.json)
-  lists the features each core build (`release`, `debug`) must advertise.
+  lists the features each core build (`release`, `debug`) must advertise,
+  and in `debug_only` the test seam features no release build lists.
   Runners check the core under test against it and skip by it, never by
   the core's own `hello.features`, so a core that stops listing a shipped
   feature fails instead of skipping that feature's cases.
-- A missing feature defers only the obligations it gates: the runner
-  still checks every other member of the case and refuses one it cannot
-  exercise.
+- A missing feature defers only the obligations it gates for the case's
+  scope and operation: the runner still checks every other member of the
+  case and refuses one it cannot exercise.
 
 ## S7 Runner constants
 
@@ -84,10 +89,13 @@ bundle (I5), C# from D5i, Node.js from N5i.
 
 ### S6 additions
 
-- `interactive` gates every interactive case. `x_test_interactive` is the
-  seam feature of the session loop: a debug core advertises it, so
-  provider-neutral session cases run against a scripted adapter instead of
-  a provider CLI.
+- `interactive` gates every interactive case on a provider CLI.
+  `x_test_interactive` is the seam feature of the session loop: a debug
+  core advertises it, so provider-neutral session cases run against a
+  scripted adapter instead of a provider CLI. A seam case requires only
+  `x_test_interactive`, never `interactive`, so a build that ships the
+  seam selects it before the production feature exists; a raw (`frames`)
+  seam case opens with `open_session`.
 - The Rust harness runs every case whose `requires` its build ships
   (`core-features.json`) and reports the others as skipped by feature.
 
@@ -106,27 +114,36 @@ passed through unchanged).
 ### S9 session rows
 
 Each SDK proves these with an open session on the scripted adapter or a
-fake provider tree, taking the same four observations in every row:
+fake provider tree. The runner is the observer that always survives: it
+starts the SDK host (for host death, as a child process it can kill) and
+reads the provider tree's records and the core's process ID that the host
+reports at start. Every row takes the same observations, each measured
+from the row's trigger:
 
-- (a) the public result, read through the API, and when it settled,
-  measured from the triggering step;
-- (b) the core's exit, observed apart from stdout EOF, within
-  `close_bound_seconds` of the trigger;
-- (c) the provider tree's end: every lock the case lists is released and
-  no recorded provider process is alive at (b);
-- (d) the transport: stdin closed by the SDK where the row says so, and
-  stdout drained to EOF or abandoned at watchdog expiry, never killed
-  on POSIX.
+- (a) settlement: the public result, read through the API, and when it
+  settled. In the host-death row no public result exists; the runner
+  records the moment it killed the host instead.
+- (b) cleanup at settlement: at the moment (a) settles, every lock the
+  case lists is released and no recorded provider process is alive. The
+  core confirms cleanup before it writes `finished`, so a result that
+  settles while the core still owes cleanup fails, even when the tree
+  ends later.
+- (c) core exit: the core process exits, observed apart from stdout EOF,
+  within `close_bound_seconds` plus `slack_seconds` of the trigger.
+- (d) transport: stdin closed by the SDK where the row says so, and
+  stdout drained to EOF, or abandoned once the SDK watchdog expires (no
+  earlier than the watchdog less `epsilon_seconds`, no later than the
+  watchdog plus `slack_seconds`); never killed on POSIX.
 
 Timings use `slack_seconds` and `epsilon_seconds` from S7.
 
-| Situation | Observable outcome |
-| --- | --- |
-| Host death with an open approval | Stdin EOF reaches the core, which denies the request (`approval_resolved` with `draining` where the provider can still be written to), ends the tree and exits within `close_bound_seconds`. |
-| `close` during a turn | One accepted `command_result`, the turn ends `interrupted`, `finished` with `closed` is last, no provider left. |
-| Cancellation before the session is ready | The session settles `cancelled` before any `send`; no provider left. |
-| Stalled consumer with only non-droppable frames queued | The SDK stops reading the core; an awaited command still gets its result from the reserve, or fails with `consumer_stalled` once the reserve is full; `close()` returns and `finished` arrives. |
-| Provider exit while draining | No deny is sent to a provider that is gone; `finished` is last and the result names the failure. |
+| Situation | Trigger | Observable outcome |
+| --- | --- | --- |
+| Host death with an open approval | The runner kills the SDK host while the adapter holds an approval request. | (a) is the kill. Stdin EOF reaches the core, which denies the request (`approval_resolved` with `draining` where the provider can still be written to, in the adapter's records); (b) holds at (c): the tree has ended and the locks are released when the core exits within the bound. |
+| `close` during a turn | `close()` while the adapter runs a turn. | One accepted `command_result`, the turn ends `interrupted`, `finished` with `closed` is last; (b) at settlement. |
+| Cancellation before the session is ready | Cancel while the adapter delays its report. | The session settles `cancelled` before any `send`; (b) at settlement. |
+| Stalled consumer with only non-droppable frames queued | The consumer stops reading events. | The SDK stops reading the core; an awaited command still gets its result from the reserve, or fails with `consumer_stalled` once the reserve is full; `close()` returns and `finished` arrives; (b) at settlement. |
+| Provider exit while draining | The adapter exits after `close`. | No deny is sent to a provider that is gone (adapter records); `finished` is last and the result names the failure; (b) at settlement. |
 
 ### S12 additions
 
@@ -193,19 +210,29 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   interrupted, how many turns it started), `observed`, `released_locks`
   and `redacted`, as for runs.
 - A `frames` case writes its `request.frames` as raw lines, the first one
-  the operation frame (never `list_providers`, whose cases confine
-  discovery through the inventory operation), replacing `{run_id}`,
+  the operation frame. No frame at any position is `list_providers`, whose
+  cases confine discovery through the inventory operation; the runner
+  refuses one before it starts the core. It replaces `{run_id}`,
   `{session_ref}` and `{cwd}`. Entries without `type` are runner steps:
-  `wait_for_file`, `await_frame` (read until a frame matches) and
-  `touch`, with paths confined to the case directory. The runner keeps
-  stdin open until the core's stdout ends, all within one case budget,
-  fails on a write error, and first checks every frame the core wrote:
-  a valid core-to-SDK frame of the operation's identity, sequences from 1
-  without gaps, at most one `command_result` per command and exactly one
-  `finished`, last. Then it checks `finished` (or `no_output`), `frames`
-  (an ordered subsequence before `finished`), `commands`, `exit_status`
-  and `observed`, and the discovery confinement checks of run cases. Only the Rust harness runs them; SDK
-  runners route them like `discover` and count them in `HOST_EXCLUDED`.
+  `wait_for_file`, `await_frame` (read until a frame read so far in the
+  case matches) and `touch`, with paths confined to the case directory.
+  The runner keeps stdin open until the core's stdout ends, all within one
+  case budget that also bounds every write, fails on a write error, and
+  stops reading at `MAX_RAW_FRAMES` frames, so a flood during a barrier
+  stays bounded. It first checks every frame the core wrote: a valid
+  core-to-SDK frame of the operation's variant (`session_event` frames and
+  a session `finished` for `open_session`, `event` frames and a run
+  `finished` otherwise) and identity, sequences from 1 without gaps, at
+  most one `command_result` per command and exactly one `finished`, last.
+  Then it checks `finished` (whose `type` is always `finished`) or
+  `no_output`, `frames` (an ordered subsequence before `finished`),
+  `commands`, `exit_status` and `observed`, and the discovery confinement
+  checks of run cases. Only the Rust harness runs them; SDK runners route
+  them like `discover` and count them in `HOST_EXCLUDED`.
+- A run case whose result is `timed_out` settles no earlier than its
+  deadline less `epsilon_seconds` and no later than the deadline plus
+  `slack_seconds`, measured from the request write; the harness's own
+  give-up budget only stops a hung core.
 
 ### SI2 session rules in every SDK
 

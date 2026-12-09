@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Commands after close are rejected with session_closing while the session drains, which the adapter holds open until the runner has read both rejections; close keeps its accepted result and finished is last.",
+  "description": "Commands after close are rejected with session_closing while the session drains: the adapter stops reading and signals its drain barrier before close is sent, and holds it until the runner has read both rejections; close keeps its accepted result and finished is last.",
   "requires": ["x_test_interactive"],
   "operation": "frames",
   "request": {
@@ -14,14 +14,18 @@
         "workspace_trusted": true,
         "approval_mode": "ask"
       },
+      {"wait_for_file": {"path": "holding"}},
       {"type": "close", "command_id": "c1"},
       {"type": "send", "command_id": "c2", "text": "Hi"},
       {"type": "set_title", "command_id": "c3", "title": "T"},
-      {"await_frame": {"kind": "command_result", "data": {"command_id": "c3"}}},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c2", "outcome": "rejected"}}},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c3", "outcome": "rejected"}}},
       {"touch": "drained"}
     ]
   },
-  "adapter": {"start": [{"report": {}}, {"stop_reading": {}}, {"wait_for_file": {"path": "drained"}}]},
+  "adapter": {
+    "start": [{"report": {}}, {"stop_reading": {}}, {"touch": "holding"}, {"wait_for_file": {"path": "drained"}}]
+  },
   "expect": {
     "commands": {
       "c1": {"outcome": "accepted"},

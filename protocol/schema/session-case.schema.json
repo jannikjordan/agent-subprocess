@@ -164,6 +164,8 @@
           "required": ["count"],
           "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
         },
+        "await_interrupt_request": {"description": "Waits until the core asks to interrupt the turn, without answering yet.", "const": {}},
+        "ack_interrupt": {"description": "Answers the pending interrupt request: the turn ends interrupted.", "const": {}},
         "approval": {
           "description": "Asks for an approval, under the per-kind rules of the wire's approval_request; as names it.",
           "$ref": "session-event.schema.json#/$defs/approval"
@@ -172,7 +174,7 @@
         "await_reply": {"description": "Waits until the core answers that approval.", "$ref": "#/$defs/alias"},
         "withdraw": {"description": "Withdraws that approval.", "$ref": "#/$defs/alias"},
         "finish": {"description": "Ends the current turn.", "enum": ["completed", "interrupted", "failed"]},
-        "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted.", "const": {}},
+        "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted (await_interrupt_request then ack_interrupt); later actions of the entry still run.", "const": {}},
         "stop_reading": {"description": "Stops reading the core's control input.", "const": {}},
         "exit": {"description": "The provider process exits.", "const": {}},
         "sleep_ms": {"type": "integer", "minimum": 0},
@@ -186,6 +188,8 @@
         {"required": ["report"]},
         {"required": ["event"]},
         {"required": ["updates"]},
+        {"required": ["await_interrupt_request"]},
+        {"required": ["ack_interrupt"]},
         {"required": ["approval"]},
         {"required": ["await_reply"]},
         {"required": ["withdraw"]},
@@ -334,7 +338,12 @@
           ],
           "items": {
             "oneOf": [
-              {"type": "object", "required": ["type"]},
+              {
+                "description": "A frame. Never list_providers at any position: inventory cases use the list_providers operation, which confines discovery.",
+                "type": "object",
+                "required": ["type"],
+                "not": {"properties": {"type": {"const": "list_providers"}}}
+              },
               {
                 "description": "Holds the next frame until the file, relative to the case directory, exists.",
                 "type": "object",
@@ -343,7 +352,7 @@
                 "properties": {"wait_for_file": {"$ref": "#/$defs/file_wait"}}
               },
               {
-                "description": "Reads core output until a frame matches these members, recursively.",
+                "description": "Reads core output until a frame read so far in the case matches these members, recursively.",
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["await_frame"],
@@ -368,11 +377,11 @@
       "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
     },
     "frames_expect": {
-      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's identity, that sequences have no gaps and that exactly one finished comes last.",
+      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's variant and identity (session events and a session result for open_session, run events and a run result for run), that sequences have no gaps, that each command has at most one result and that exactly one finished comes last.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"]},
+        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"], "properties": {"type": {"const": "finished"}}},
         "no_output": {"description": "The core writes nothing after hello.", "const": true},
         "frames": {
           "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",

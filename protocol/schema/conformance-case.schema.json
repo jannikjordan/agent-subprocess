@@ -278,6 +278,38 @@
       }
     },
     {
+      "$comment": "A raw seam case drives the session loop: its operation frame is open_session, never a run.",
+      "if": {
+        "required": [
+          "adapter"
+        ],
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "properties": {
+              "frames": {
+                "prefixItems": [
+                  {
+                    "properties": {
+                      "type": {
+                        "const": "open_session"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": {
         "required": [
           "request"
