@@ -21,8 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from . import _protocol_tables
 from ._models import (
     Prompt,
     Provider,
@@ -32,6 +33,7 @@ from ._models import (
     RunEvent,
     RunRequest,
     RunResult,
+    _ModelSelection,
 )
 
 PROTOCOL_VERSION = 1
@@ -41,21 +43,13 @@ MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
 MAX_COUNT = 2**64 - 1
 CANCEL_FRAME = b'{"type":"cancel"}\n'
 
-_PROVIDERS = ("codex", "claude")
+_PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
 _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
-_ERROR_CODES = frozenset(
-    {
-        "cli_missing", "invalid_request", "unsupported_setting",
-        "permission_denied", "auth_required", "subscription_required",
-        "auth_check_failed", "quota_exceeded", "provider_error",
-        "protocol_error", "timeout", "cancelled", "core_error",
-    }
-)  # fmt: skip
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
@@ -158,10 +152,19 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     return fields
 
 
-def _provider(value: object) -> Provider:
-    if value not in _PROVIDERS or not isinstance(value, str):
+def _provider(value: object, *, launch: bool = False) -> Provider:
+    if not isinstance(value, str) or value not in _PROVIDERS:
+        if launch:
+            raise WireError("unsupported_setting", "Choose the codex or claude provider.")
         raise _bad_request("The provider must be codex or claude.")
     return value  # type: ignore[return-value]
+
+
+def _model_fields(request: _ModelSelection) -> dict[str, str | None]:
+    return {
+        "model": _optional_text(request.model, "model"),
+        "effort": _optional_text(request.effort, "effort"),
+    }
 
 
 def _encode(frame: dict[str, Any]) -> bytes:
@@ -193,16 +196,13 @@ def encode_run(run_id: str, request: RunRequest, executable: object = None) -> b
     # is a setting the SDK does not support, as before the core existed.
     if not isinstance(request.permissions, str):
         raise WireError("unsupported_setting", "Unknown permission profile.")
-    if request.provider not in _PROVIDERS or not isinstance(request.provider, str):
-        raise WireError("unsupported_setting", "Choose the codex or claude provider.")
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
-        "provider": request.provider,
+        "provider": _provider(request.provider, launch=True),
         "cwd": _working_directory(request.cwd),
         "prompt": prompt.content,
-        "model": _optional_text(request.model, "model"),
-        "effort": _optional_text(request.effort, "effort"),
+        **_model_fields(request),
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
         **run_opt_ins(request),
@@ -400,12 +400,29 @@ def _check_text(value: Any) -> None:
     """Reject lone surrogates, which no UTF-8 consumer can encode."""
     if isinstance(value, str):
         value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, member in value.items():
+            _check_text(key)
+            _check_text(member)
+    elif isinstance(value, list):
+        for member in value:
+            _check_text(member)
 
 
 Check = Callable[[object], bool]
-# What a known member holds: an object with known members, or an array of
-# such objects, or of scalars (None).
-Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class ByMember:
+    """Top-level field whose shape depends on another frame member."""
+
+    name: str
+    fields: Mapping[str, "Field"]
+
+
+# A field can hold a shaped object, an array of shaped objects or scalars,
+# or arbitrary JSON (True).
+Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | Literal[True]
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,7 +450,7 @@ def _value(text: str, pos: int, field: Field) -> tuple[Any, int]:
         return _members(text, pos, inner)
     if isinstance(inner, tuple) and text.startswith("[", pos):
         return _items(text, pos, inner[0])
-    if text.startswith(("{", "["), pos):
+    if inner is not True and text.startswith(("{", "["), pos):
         return _OPAQUE, _skip_value(text, pos)
     value, end = _DECODER.raw_decode(text, pos)
     _check_text(value)
@@ -513,6 +530,15 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
     never changes the outcome. The members of other frame types are unknown.
     """
     members: dict[str, Any] = {}
+    deferred: dict[str, tuple[int, ByMember]] = {}
+
+    def store(key: str, pos: int, field: Field | None) -> int:
+        if field is not None and isinstance(field.inner, ByMember):
+            start = _skip_space(text, pos)
+            deferred[key] = (start, field.inner)
+            return _skip_value(text, start)
+        return _store(text, pos, key, field, members)
+
     try:
         _, pos = _expect(text, _skip_space(text, 0), "{")
         fields: Mapping[str, Field] | None = None  # None until `type` is read
@@ -524,7 +550,7 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
                 kind = members["type"]
                 fields = tables.get(kind, {}) if isinstance(kind, str) else {}
                 for name, start in before:
-                    _store(text, start, name, fields.get(name), members)
+                    store(name, start, fields.get(name))
             elif fields is None:
                 start = _skip_space(text, pos)
                 pos = _skip_value(text, start)
@@ -532,12 +558,16 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
             elif key == "type":
                 raise _Syntax  # two types
             else:
-                pos = _store(text, pos, key, fields.get(key), members)
+                pos = store(key, pos, fields.get(key))
             token, pos = _expect(text, pos, ",", "}")
             if token == "}":
                 break
         if "type" not in members or _skip_space(text, pos) != len(text):
             return None
+        for name, (start, choice) in deferred.items():
+            key = members.get(choice.name)
+            field = choice.fields.get(key) if isinstance(key, str) else None
+            _store(text, start, name, field, members)
     except (_Syntax, ValueError, RecursionError):
         return None
     return members
@@ -626,8 +656,9 @@ _FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
 _SCALAR = Field(lambda value: True)  # an array item, checked by its array
 
 _ERROR = {
-    "code": Field(_one_of(*_ERROR_CODES, *_OPT_IN_ERROR_CODES)),
+    "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _OPT_IN_ERROR_CODES.keys()))),
     "message": Field(_is_nonempty_str),
+    "reason": _FORBIDDEN,
 }
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
 _RESULT = {
@@ -684,10 +715,12 @@ _FINISHED = {
         "result": Field(_is_object, inner=_RESULT),
         "truncated": Field(_is_bool, required=False),
         "providers": _FORBIDDEN,
+        "session": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
+        "session": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -710,7 +743,9 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
         if field is None:
             continue
         if not field.check(value):
-            raise _bad_frame(f"The core sent an invalid {label} ({name}).")
+            # Free member names, such as usage keys, came from the frame.
+            member = f" ({name})" if name in fields else ""
+            raise _bad_frame(f"The core sent an invalid {label}{member}.")
         if isinstance(field.inner, Mapping) and isinstance(value, dict):
             _validate(value, name, field.inner)
         elif isinstance(field.inner, tuple) and field.inner[0] and isinstance(value, list):
@@ -718,17 +753,25 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
                 _validate(item, name, field.inner[0])
 
 
-def parse_frame(line: bytes | bytearray, operation: str = "run") -> dict[str, Any]:
+def parse_frame(
+    line: bytes | bytearray,
+    operation: str = "run",
+    *,
+    tables: Mapping[str, Mapping[str, Field]] | None = None,
+) -> dict[str, Any]:
     """Decode one line: strict UTF-8 JSON object with a string `type`.
 
-    The result holds the members that the frame's type knows in `operation`
-    ("run" or "inventory"). Their values are decoded but not yet validated.
+    Decode the frame type's known members from the operation's tables.
+    An additional operation may supply its own tables. This step checks
+    syntax; the caller checks field values.
     """
+    if len(line) + 1 > MAX_INBOUND_FRAME_BYTES:
+        raise _bad_frame("The core sent a frame over the 32 MiB limit.")
     try:
         text: str | None = line.decode("utf-8")
     except UnicodeDecodeError:
         text = None
-    frame = None if text is None else _read(text, _TABLES[operation])
+    frame = None if text is None else _read(text, _TABLES[operation] if tables is None else tables)
     if frame is None or not isinstance(frame["type"], str):
         raise _bad_frame("The core sent a frame that is not a typed UTF-8 JSON object.")
     return frame
@@ -744,6 +787,19 @@ class Hello:
     protocol: int
     core_version: str
     features: tuple[str, ...] = ()
+
+
+def _decode_hello(frame: dict[str, Any]) -> Hello:
+    if frame["protocol"] != PROTOCOL_VERSION:
+        raise _bad_frame("The core speaks an unsupported protocol version.")
+    return Hello(frame["protocol"], frame["core_version"], tuple(frame.get("features", ())))
+
+
+def _next_sequence(value: int | Decimal, previous: int) -> int:
+    sequence = int(value)
+    if sequence != previous + 1:
+        raise _bad_frame("The core skipped or repeated an event sequence.")
+    return sequence
 
 
 @dataclass(frozen=True, slots=True)
@@ -871,14 +927,12 @@ class InboundFrames:
         return handler[kind](frame)
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
-        if frame["protocol"] != PROTOCOL_VERSION:
-            raise _bad_frame("The core speaks an unsupported protocol version.")
-        features = tuple(frame.get("features", ()))
+        hello = _decode_hello(frame)
         needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
-        if not needed <= set(features):
+        if not needed <= set(hello.features):
             raise _bad_frame("The core does not support a feature the request uses.")
         self._greeted = True
-        return Hello(frame["protocol"], frame["core_version"], features)
+        return hello
 
     def _solicited(self, field: str | None) -> None:
         """Reject an opt-in value whose request field the request did not carry."""
@@ -898,9 +952,7 @@ class InboundFrames:
         self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
         for name in frame.keys() & _OPT_IN_EVENT_MEMBERS.keys():
             self._solicited(_OPT_IN_EVENT_MEMBERS[name])
-        sequence = int(frame["sequence"])
-        if sequence != self._last_sequence + 1:
-            raise _bad_frame("The core skipped or repeated an event sequence.")
+        sequence = _next_sequence(frame["sequence"], self._last_sequence)
         text, activity = frame.get("text"), frame.get("activity")
         if frame["kind"] in ("answer_delta", "answer_snapshot") and text is None:
             raise _bad_frame("The core sent an answer event without text.")

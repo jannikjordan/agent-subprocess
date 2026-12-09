@@ -42,7 +42,27 @@ class Prompt:
 
 
 @dataclass(frozen=True, slots=True)
-class RunRequest:
+class _ProviderTarget:
+    provider: Provider
+    cwd: str | Path = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _ModelSelection:
+    # Concrete requests allocate these slots in their own field order.
+    __slots__ = ()
+
+    model: str | None = None
+    effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RunInput(_ProviderTarget):
+    prompt: Prompt
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
 
     `session="persistent"` lets the CLI keep the session; the result's
@@ -51,15 +71,27 @@ class RunRequest:
     stored for the same provider, account and workspace.
     """
 
-    provider: Provider
-    cwd: str | Path = field(repr=False)
-    prompt: Prompt
-    model: str | None = None
-    effort: str | None = None
     permissions: Permission = "prompt_only"
     deadline_seconds: float = 120
     session: SessionMode = "ephemeral"
     resume_session_id: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionRequest(_ModelSelection, _ProviderTarget):
+    """Settings for opening or resuming an interactive session."""
+
+    workspace_trusted: bool
+    permissions: Literal["user_cli"] = "user_cli"
+    approval_mode: str = "ask"
+    resume_session_id: str | None = field(default=None, repr=False)
+    title: str | None = field(default=None, repr=False)
+    startup_timeout_seconds: float | None = None
+    turn_deadline_seconds: float | None = None
+    approval_timeout_seconds: float | None = None
+    idle_close_seconds: float | None = None
+    env_passthrough: tuple[str, ...] | None = None
+    trust_workspace: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

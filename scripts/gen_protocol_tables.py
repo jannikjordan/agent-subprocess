@@ -1,8 +1,8 @@
-"""Generate each SDK's wire tables from protocol/schema, or check them for drift.
+"""Generate each SDK's wire tables and queue limits, or check them for drift.
 
 The droppable session event kinds and every closed wire enumeration live in
-the schemas. Each SDK carries a generated copy in its source, so packages
-need no schema files and an SDK holds no provider logic of its own.
+the schemas, and the queue limits live in the runner contract. Each SDK
+carries a generated copy so packages need no protocol files at runtime.
 """
 
 import argparse
@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "protocol" / "schema"
+RUNNER = ROOT / "protocol" / "conformance" / "runner.json"
 TARGETS = {"python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py"}
 
 # Table name, schema file and JSON pointer of an enum or const.
@@ -104,6 +105,33 @@ def tables() -> dict:
     result["DROPPABLE"] = [
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]
+    session_event = load("session-event")
+    approval_rules = session_event["$defs"]["approval"]["allOf"]
+    result["APPROVAL_DECISIONS"] = {
+        rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])
+        for rule in approval_rules
+        if (decisions := rule["then"]["properties"].get("decisions"))
+        and "items" in decisions and "kind" in rule["if"]["properties"]
+    }
+    result["INCOMPLETE_APPROVAL_DECISIONS"] = next(
+        values(rule["then"]["properties"]["decisions"]["items"]) for rule in approval_rules
+        if rule["if"]["properties"] == {"preview_complete": {"const": False}}
+    )
+    for rule in session_event["allOf"]:
+        turn_id = rule["then"]["properties"].get("turn_id")
+        if turn_id is not None:
+            name = "NULL_TURN_KINDS" if turn_id.get("type") == "null" else "REQUIRED_TURN_KINDS"
+            result[name] = values(rule["if"]["properties"]["kind"])
+    inventory = next(
+        shape["properties"]["providers"] for shape in load("finished")["oneOf"]
+        if "providers" in shape["properties"]
+    )
+    result["INVENTORY_PROVIDERS"] = tuple(
+        entry["properties"]["provider"]["const"] for entry in inventory["prefixItems"]
+    )
+    runner = json.loads(RUNNER.read_text(encoding="utf-8"))
+    for name in ("session_queue_frames", "control_reserve_bytes"):
+        result[name.upper()] = runner[name]
     return result
 
 
@@ -115,14 +143,27 @@ def wrap(line: str, width: int = 100) -> list[str]:
 def render_python(data: dict) -> str:
     """The Python module for `data`, deterministic and formatted."""
     lines = [
-        '"""Wire tables generated from protocol/schema. Do not edit.',
+        '"""Generated from the protocol schemas and runner settings. Do not edit.',
         "",
         "Regenerate with `python scripts/gen_protocol_tables.py write`.",
         '"""',
         "",
     ]
     for name, items in data.items():
-        if name != "DROPPABLE":
+        if name == "DROPPABLE":
+            continue
+        if isinstance(items, int):
+            lines.append(f"{name} = {items}")
+        elif isinstance(items, tuple):
+            body = ", ".join(json.dumps(item) for item in items)
+            lines.append(f"{name} = ({body},)")
+        elif isinstance(items, dict):
+            lines.append(f"{name} = {{")
+            for kind, choices in sorted(items.items()):
+                body = ", ".join(json.dumps(item) for item in sorted(choices))
+                lines.append(f"    {json.dumps(kind)}: frozenset({{{body}}}),")
+            lines.append("}")
+        else:
             body = ", ".join(json.dumps(item) for item in sorted(items))
             lines.extend(wrap(f"{name} = frozenset({{{body}}})"))
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")

@@ -1,4 +1,4 @@
-"""Wire tables generated from protocol/schema. Do not edit.
+"""Generated from the protocol schemas and runner settings. Do not edit.
 
 Regenerate with `python scripts/gen_protocol_tables.py write`.
 """
@@ -37,5 +37,20 @@ NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "unsu
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
+APPROVAL_DECISIONS = {
+    "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
+    "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
+    "permissions": frozenset({"deny", "grant"}),
+    "plan_exit": frozenset({"accept", "deny"}),
+    "question": frozenset({"answer", "deny"}),
+    "tool": frozenset({"allow", "allow_for_session", "cancel", "deny"}),
+}
+INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
+REQUIRED_TURN_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
+    "approval_resolved", "tool_call", "turn_finished", "turn_started"})
+NULL_TURN_KINDS = frozenset({"command_result", "session"})
+INVENTORY_PROVIDERS = ("codex", "claude",)
+SESSION_QUEUE_FRAMES = 256
+CONTROL_RESERVE_BYTES = 34603008
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated")})
