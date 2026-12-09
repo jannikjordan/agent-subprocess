@@ -12,15 +12,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import warnings
 import zipfile
 from collections import Counter
-from contextlib import nullcontext, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stdout
 from importlib import metadata
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
@@ -540,6 +541,40 @@ class PackageTest(unittest.TestCase):
         # A live descendant would hold its executable open on Windows.
         shutil.rmtree(directory)
 
+    def test_staging_checks_a_core_from_a_relative_release_directory(self):
+        triple = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-musl"
+        spec = package.target(triple)
+        release = self.root / "release"
+        release.mkdir()
+        for name in (package.CORE, "fake-cli", "fake-core"):
+            shutil.copy2(_binaries.fake_cli(), release / spec.executable(name))
+        scenario = {"run": {"steps": [{"exit": 2}]}, "observe": "observations.jsonl"}
+        (release / (spec.executable(package.CORE) + ".scenario.json")).write_text(json.dumps(scenario), "utf-8")
+        messages = self.write("messages.json", json.dumps({
+            "reason": "compiler-artifact", "target": {"name": "conformance"},
+            "profile": {"test": True}, "executable": str(_binaries.fake_cli()),
+        }).encode())  # fmt: skip
+        with chdir(self.root), patch.object(package, "check_core"), redirect_stdout(io.StringIO()):
+            package.stage(triple, Path("release"), messages, Path("out"))
+        self.assertTrue((self.root / "out" / spec.executable(package.CORE)).is_file())
+
+    def test_argument_gate_reaps_a_core_its_group_kill_missed(self):
+        core = self.stand_in_core({"read_stdin": {}})
+        failures = []
+
+        def gate():
+            try:
+                package.check_argument_gate(core, _binaries.fake_cli())
+            except ValueError as error:
+                failures.append(error)
+
+        with patch.object(package, "group_kill"):
+            checker = threading.Thread(target=gate, daemon=True)
+            checker.start()
+            checker.join(3 * package.ARGUMENT_GATE_SECONDS + 5)
+        self.assertFalse(checker.is_alive(), "the gate waited without bound")
+        self.assertRegex(str(failures[0]), "got no exit")
+
     def test_argument_gate_gives_exit_and_stdout_one_deadline(self):
         # The core exits in time, but its descendant holds stdout past the deadline.
         core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 7000}]}}, {"sleep_ms": 3000}, {"exit": 2})
@@ -603,6 +638,43 @@ class PackageTest(unittest.TestCase):
             package.os.environ[package.CORE_PATH_VARIABLE] = self.core_override
         with self.assertRaisesRegex(ValueError, r"exit with 2 .* got 0"):
             package.check_argument_gate(_binaries.debug_core(), _binaries.fake_cli())
+
+    def windows_job(self, *, create=1, assign=1, resume=0, terminate=1):
+        """Run `package.windows_job` against stand-ins for the native calls."""
+        kernel32, ntdll, process = MagicMock(), MagicMock(), MagicMock(_handle=7)
+        kernel32.CreateJobObjectW.return_value = create
+        kernel32.AssignProcessToJobObject.return_value = assign
+        kernel32.TerminateJobObject.return_value = terminate
+        ntdll.NtResumeProcess.return_value = resume
+        libraries = {"kernel32": kernel32, "ntdll": ntdll}
+        with (
+            patch.object(package.ctypes, "WinDLL", lambda name, **_: libraries[name], create=True),
+            patch.object(package.ctypes, "get_last_error", return_value=5, create=True),
+        ):
+            try:
+                kill = package.windows_job(process)
+            except OSError as error:
+                return kernel32, process, error
+        kill()
+        return kernel32, process, None
+
+    def test_a_failed_job_step_kills_reaps_and_closes_everything(self):
+        for failure, message in (({"create": 0}, "create"), ({"assign": 0}, "put the core"), ({"resume": -1}, "resume")):
+            with self.subTest(failure=failure):
+                kernel32, process, error = self.windows_job(**failure)
+                self.assertRegex(str(error), message)
+                process.kill.assert_called_once_with()
+                process.wait.assert_called_with(timeout=package.ARGUMENT_GATE_SECONDS)
+                closed = kernel32.CloseHandle.call_args_list
+                self.assertEqual(closed, [] if failure == {"create": 0} else [call(1)])
+
+    def test_a_job_that_cannot_be_terminated_still_kills_the_core(self):
+        kernel32, process, error = self.windows_job(terminate=0)
+        self.assertIsNone(error)
+        process.kill.assert_called_once_with()
+        kernel32.CloseHandle.assert_called_once_with(1)
+        kernel32, process, _ = self.windows_job()
+        process.kill.assert_not_called()
 
     def test_windows_targets_bundle_an_exe(self):
         spec = package.TARGETS["aarch64-pc-windows-msvc"]

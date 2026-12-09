@@ -17,8 +17,6 @@ SDKS = {"node": True, "dotnet": True, "packaging": False}
 TABLE = (
     ("README.md", NONE),
     ("docs/protocol.md", NONE),
-    # The workflow's test-only base input must not set a flag of its own.
-    (".github/classifier-test-base", NONE),
     ("sdks/python/src/agent_subprocess/_client.py", NONE),
     ("sdks/python/tests/test_wire.py", NONE),
     ("examples/python/run/main.py", NONE),
@@ -64,6 +62,21 @@ TABLE = (
     ("examples/dotnet/Run.csproj", {**NONE, "dotnet": True}),
     ("examples/dotnet/Run.csproj.user", NONE),
 )
+
+
+class WorkflowBaseTest(unittest.TestCase):
+    """A pull request cannot steer its own classification."""
+
+    def test_every_classification_diffs_from_the_event_base(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-checks.yml").read_text("utf-8")
+        steps = workflow.split("- name: Classify the changes")[1:]
+        self.assertEqual(len(steps), 2)
+        for step in steps:
+            body = step.split("- name:")[0]
+            with self.subTest(step=body[:60]):
+                self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", body)
+                # The shell never reassigns the base, from a file or otherwise.
+                self.assertNotRegex(body, r"\bBASE_SHA=")
 
 
 class ClassifyTest(unittest.TestCase):

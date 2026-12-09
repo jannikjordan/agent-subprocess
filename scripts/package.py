@@ -231,6 +231,8 @@ def check_argument_gate(core: Path, fake: Path) -> None:
     descendant that holds stdout fails the check instead of stalling it, and
     the core's process group (a job object on Windows) is killed afterwards.
     """
+    # The core runs in an empty working directory, so a relative path would miss it.
+    core = Path(core).resolve()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
         directory = root / "bin"
@@ -284,7 +286,12 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cwd,
         **options,
     )
-    kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
+    try:
+        kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
+    except OSError:
+        process.stdin.close()
+        process.stdout.close()
+        raise
     written, failures = [], []
 
     def read() -> None:
@@ -303,7 +310,7 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
     held = reader.is_alive()
     # Whatever the core left behind goes with its group or job.
     kill()
-    process.wait()
+    reap(process)
     reader.join(timeout=ARGUMENT_GATE_SECONDS)
     process.stdin.close()
     if not reader.is_alive():
@@ -321,6 +328,18 @@ def count_bytes(stream) -> int:
     return count
 
 
+def reap(process: subprocess.Popen) -> None:
+    """Wait a bounded time for a killed process, killing it directly if it lingers.
+
+    Raises `subprocess.TimeoutExpired` when even that does not end it.
+    """
+    try:
+        process.wait(timeout=ARGUMENT_GATE_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=ARGUMENT_GATE_SECONDS)
+
+
 def group_kill(process: subprocess.Popen) -> None:
     """Kill the POSIX process group `process` leads."""
     try:
@@ -333,7 +352,9 @@ def windows_job(process: subprocess.Popen):
     """Put a suspended Windows process into a new job object, then resume it.
 
     The process starts suspended so no descendant can escape the job. Returns
-    the function that kills everything in the job and closes it.
+    the function that kills everything in the job and closes it. On any
+    failure the process is killed and reaped, the job closed and `OSError`
+    raised.
     """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateJobObjectW.restype = ctypes.c_void_p
@@ -342,15 +363,29 @@ def windows_job(process: subprocess.Popen):
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     ntdll = ctypes.WinDLL("ntdll")
     ntdll.NtResumeProcess.argtypes = (ctypes.c_void_p,)
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job or not kernel32.AssignProcessToJobObject(job, int(process._handle)):
-        error = ctypes.get_last_error()
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+
+    def fail(action: str, code: int):
         process.kill()
-        raise OSError(error, "cannot put the core into a job object")
-    ntdll.NtResumeProcess(int(process._handle))
+        reap(process)
+        raise OSError(code, f"cannot {action}")
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        fail("create a job object", ctypes.get_last_error())
+    if not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+        error = ctypes.get_last_error()
+        kernel32.CloseHandle(job)
+        fail("put the core into a job object", error)
+    if status := ntdll.NtResumeProcess(int(process._handle)):
+        kernel32.TerminateJobObject(job, 1)
+        kernel32.CloseHandle(job)
+        fail("resume the core", status)
 
     def kill() -> None:
-        kernel32.TerminateJobObject(job, 1)
+        # A job that cannot be terminated still holds the core itself.
+        if not kernel32.TerminateJobObject(job, 1):
+            process.kill()
         kernel32.CloseHandle(job)
 
     return kill
