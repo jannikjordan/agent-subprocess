@@ -240,8 +240,11 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `finished` (whose `type` is always `finished`) or `no_output`, `frames`
   (an ordered subsequence before `finished`), `counts` per event kind,
   `commands`, `exit_status` and `observed`, and the discovery confinement
-  checks of run cases. Only the Rust harness runs them; SDK runners route
-  them like `discover` and count them in `HOST_EXCLUDED`.
+  checks of run cases. `no_output` excludes the frame expectations
+  `finished`, `frames`, `commands` and `counts`; it combines with
+  `exit_status` and `observed`, as in `command_as_first_frame`. Only the
+  Rust harness runs them; SDK runners route them like `discover` and count
+  them in `HOST_EXCLUDED`.
 - A run case whose result is `timed_out` settles no earlier than its
   deadline less `epsilon_seconds` and no later than the deadline plus
   `slack_seconds`, measured from the request write; the harness's own
