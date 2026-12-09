@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
 
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
@@ -20,6 +21,8 @@ pub const FEATURES: &[&str] = &[
     "session",
     #[cfg(debug_assertions)]
     "x_test_interactive",
+    #[cfg(debug_assertions)]
+    "x_test_interactive_control",
 ];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
@@ -74,7 +77,7 @@ pub enum Inbound {
     Eof,
 }
 
-fn is_wire_id(value: &str) -> bool {
+pub(crate) fn is_wire_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -429,7 +432,8 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Resu
                 };
                 if session {
                     let reason = match frame {
-                        Inbound::Eof | Inbound::Cancel => Some(StopReason::Cancel),
+                        Inbound::Cancel => Some(StopReason::Cancel),
+                        Inbound::Eof => Some(StopReason::Eof),
                         Inbound::Invalid => Some(StopReason::Invalid),
                         _ => None,
                     };
@@ -481,14 +485,20 @@ enum Pending {
 
 pub(crate) enum SessionCapacity {
     Event,
+    Report,
+    Command(OwnedSemaphorePermit),
     // The turn's terminal permit also covers its one start frame.
     TurnStart,
-    Reserved(OwnedSemaphorePermit),
+    TurnEnd(OwnedSemaphorePermit),
 }
 
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Pending>,
+    commands: VecDeque<Pending>,
+    discard_at: Option<Instant>,
+    counts: [u64; 2],
+    notice: Option<Value>,
     session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
@@ -508,6 +518,23 @@ impl Queue {
     }
 
     fn next(&mut self) -> Option<Pending> {
+        if let Some(command) = self.commands.pop_front() {
+            return Some(command);
+        }
+        if self.discard_at.is_some_and(|at| Instant::now() >= at) {
+            self.discard_at = None;
+            let mut retained = VecDeque::new();
+            while let Some(pending) = self.frames.pop_front() {
+                match pending {
+                    Pending::Session(frame, SessionCapacity::Event | SessionCapacity::Report) => {
+                        self.count(&frame);
+                    }
+                    pending => retained.push_back(pending),
+                }
+            }
+            self.frames = retained;
+            self.session_events = 0;
+        }
         let frame = self.frames.pop_front();
         if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
             self.session_events -= 1;
@@ -517,8 +544,31 @@ impl Queue {
         {
             self.frames.push_back(snapshot);
         }
-        frame.or_else(|| self.frames.pop_front())
+        frame.or_else(|| self.frames.pop_front()).or_else(|| {
+            let index = self.counts.iter().position(|&count| count > 0)?;
+            let mut frame = self.notice.as_ref()?.clone();
+            let reason = ["events_discarded", "updates_dropped"][index];
+            frame["data"] =
+                json!({"reason": reason, "count": std::mem::take(&mut self.counts[index])});
+            Some(Pending::Session(frame, SessionCapacity::Report))
+        })
     }
+
+    fn count(&mut self, frame: &Value) {
+        let index = usize::from(droppable(frame));
+        self.counts[index] = self.counts[index].saturating_add(1);
+        self.notice.get_or_insert_with(|| {
+            json!({
+                "type": "session_event", "kind": "notice", "turn_id": null,
+                "session_ref": frame["session_ref"], "provider": frame["provider"]
+            })
+        });
+    }
+}
+
+fn droppable(frame: &Value) -> bool {
+    frame["kind"] == "answer_delta"
+        || (frame["kind"] == "tool_call" && frame["data"]["status"] == "updated")
 }
 
 /// Run identity echoed in every event frame.
@@ -547,7 +597,7 @@ impl Writer {
         Self {
             shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
             command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
-            turn_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            turn_slots: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -608,7 +658,7 @@ impl Writer {
         });
     }
 
-    /// Keep session frames in FIFO order until the writer assigns a sequence.
+    /// Reserve a result slot before reading a command.
     pub(crate) async fn command_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.command_slots).acquire_owned().await.ok()
     }
@@ -618,18 +668,35 @@ impl Writer {
     }
 
     pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
-        let mut queued = false;
+        let mut delivered = true;
         self.with_queue(|queue| {
-            if matches!(capacity, SessionCapacity::Event) {
-                if queue.session_events == WRITER_QUEUE {
+            match capacity {
+                SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
+                    queue.count(&frame);
+                    delivered = droppable(&frame);
                     return;
                 }
-                queue.session_events += 1;
+                SessionCapacity::Event => queue.session_events += 1,
+                SessionCapacity::Report => queue.frames.retain(|pending| {
+                    !matches!(pending, Pending::Session(_, SessionCapacity::Report))
+                }),
+                SessionCapacity::Command(_) => {
+                    queue.commands.push_back(Pending::Session(frame, capacity));
+                    return;
+                }
+                _ => {}
             }
             queue.frames.push_back(Pending::Session(frame, capacity));
-            queued = true;
         });
-        queued
+        delivered
+    }
+
+    pub(crate) fn discard_session_events_after(&self, deadline: Instant) {
+        self.with_queue(|queue| queue.discard_at = Some(deadline));
+    }
+
+    pub(crate) fn count_session_discard(&self, frame: &Value) {
+        self.with_queue(|queue| queue.count(frame));
     }
 
     pub(crate) fn finish_session(&self, result: Value) {
@@ -692,7 +759,9 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Session(mut frame, capacity)), _) => {
-                if let SessionCapacity::Reserved(permit) = capacity {
+                if let SessionCapacity::Command(permit) | SessionCapacity::TurnEnd(permit) =
+                    capacity
+                {
                     reservation = Some(permit);
                 }
                 sequence += 1;
@@ -787,7 +856,7 @@ mod tests {
         for _ in 0..WRITER_QUEUE {
             assert!(writer.session_event(Value::Null, SessionCapacity::Event));
             let result = writer.command_slot().await.unwrap();
-            assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(result)));
+            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result)));
         }
         assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
         assert!(
@@ -795,10 +864,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(terminal)));
-        assert_eq!(kinds(&writer).0.len(), WRITER_QUEUE * 2 + 1);
+        assert!(writer.session_event(Value::Null, SessionCapacity::TurnEnd(terminal)));
+        assert_eq!(kinds(&writer).0.len(), WRITER_QUEUE * 2 + 2);
         assert!(writer.command_slot().await.is_some());
-        assert_eq!(writer.turn_slots.available_permits(), WRITER_QUEUE);
+        assert_eq!(writer.turn_slots.available_permits(), 1);
     }
 
     #[test]

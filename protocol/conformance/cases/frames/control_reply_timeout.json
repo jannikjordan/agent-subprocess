@@ -15,7 +15,7 @@
     "turns":[[{"await_interrupt_request":{}},{"touch":"interrupt-received"},{"sleep_ms":120000}]]
   },
   "expect": {
-    "timing":{"from_command":"stop","seconds":30},
+    "timing":{"from_command":"stop","seconds":35},
     "commands":{"work":{"outcome":"accepted"},"stop":{"outcome":"rejected","code":"provider_error"}},
     "frames":[{"kind":"turn_finished","data":{"outcome":"failed","error":{"code":"provider_error"}}}],
     "finished":{"type":"finished","session":{"status":"failed","error":{"code":"provider_error"}}}

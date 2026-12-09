@@ -4,6 +4,11 @@
 
 ### Added
 
+- The debug interactive core validates approval replies and denies
+  outstanding requests during shutdown. Command results take priority
+  over queued events, and the core holds one unwritten turn completion
+  at a time. Conformance cases cover these rules under backpressure.
+
 - Protocol 1 defines the opt-in `interactive` feature on the wire (no core
   or SDK implements it yet): the `open_session` frame, the session commands
   with one `command_result` each, `session_event` kinds with per-kind

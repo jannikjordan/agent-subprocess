@@ -22,6 +22,8 @@
 //! raw frames, for the wire rules no SDK can produce through its public API.
 
 mod common;
+#[path = "conformance/sdk_control.rs"]
+mod sdk_control;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
@@ -391,7 +393,11 @@ impl Case<'_> {
             if Some(provider) == self.discovered() {
                 continue;
             }
-            let argv = match self.case["fake"].get(provider) {
+            let contained = (self.case["request"]["provider"] == provider
+                || self.case["request"]["frames"][0]["provider"] == provider)
+                .then(|| self.case["adapter"].get("contain_fake_process"))
+                .flatten();
+            let argv = match self.case["fake"].get(provider).or(contained) {
                 Some(scenario) => fake_override(&self.root.path, provider, scenario),
                 None => vec![
                     self.root
@@ -800,6 +806,7 @@ impl Case<'_> {
         let entries = frames[1..].iter().map(|frame| substituted(frame, &names));
         let (written, _) = self.exchange(operation, entries)?;
         check_frames(&written, self.expect())?;
+        self.check_adapter()?;
         self.observed(&workspace)
     }
 
@@ -837,7 +844,8 @@ impl Case<'_> {
         };
         // Opened on every path, so a failing case never leaves the reader parked.
         let hold = OpenOnDrop(Gate::closed());
-        let held = self.case["request"]["hold_reading"] == true;
+        let held = self.case["request"]["hold_reading"] == true
+            || self.case["script"][0]["consume"] == "stop";
         // The reader stops at the frame and byte caps itself, so a flood
         // while the runner waits at a barrier cannot grow memory without bound.
         let mut core = self.started(Core::start_capped(
@@ -860,6 +868,9 @@ impl Case<'_> {
                 Some(Line::Frame(frame)) => {
                     check_solicited(&frame, &opted)?;
                     check_reply_sent(&frame, sent)?;
+                    if frame["type"] == "finished" {
+                        self.released()?;
+                    }
                     written.push(frame);
                     Ok(true)
                 }
@@ -869,10 +880,18 @@ impl Case<'_> {
             }
         };
         let mut aliases = Map::new();
+        let mut consumed = 0;
         for entry in std::iter::once(operation.clone()).chain(entries) {
             // An entry without a type is a runner step, never a frame.
             let race = entry.get("release_with_frame");
-            let frame = race.map_or(&entry, |step| &step["frame"]);
+            let mut frame = race.map_or(&entry, |step| &step["frame"]).clone();
+            if let Some(alias) = frame["request_alias"].as_str() {
+                let id = aliases
+                    .get(alias)
+                    .ok_or_else(|| format!("unknown approval alias {alias}"))?;
+                frame.as_object_mut().unwrap().remove("request_alias");
+                frame["request_id"] = id.clone();
+            }
             if frame.get("type").is_some() {
                 let mut line = frame.to_string().into_bytes();
                 line.push(b'\n');
@@ -906,15 +925,35 @@ impl Case<'_> {
                 // Any frame read so far counts: an earlier await may have
                 // read past this one's frame already.
                 loop {
-                    if let Some(frame) = written.iter().find(|frame| {
+                    if let Some((index, frame)) = written
+                        .iter()
+                        .enumerate()
+                        .skip(if is_event { consumed } else { 0 })
+                        .find(|(_, frame)| {
+                            if is_event {
+                                matches_event(frame, pattern, &aliases)
+                            } else {
+                                matches(frame, pattern)
+                            }
+                        })
+                    {
                         if is_event {
-                            matches_event(frame, pattern, &aliases)
-                        } else {
-                            matches(frame, pattern)
-                        }
-                    }) {
-                        if is_event {
+                            consumed = index + 1;
                             bind_turn(frame, pattern, &mut aliases);
+                            if let Some(alias) = entry["capture"].as_str() {
+                                let id = [
+                                    &frame["data"]["request_id"],
+                                    &frame["data"]["call_id"],
+                                    &frame["turn_id"],
+                                ]
+                                .into_iter()
+                                .find(|id| id.is_string())
+                                .ok_or("event has no ID to capture")?;
+                                ensure!(
+                                    aliases.insert(alias.to_owned(), id.clone()).is_none(),
+                                    "alias {alias} was already bound"
+                                );
+                            }
                         }
                         break;
                     }
@@ -927,6 +966,8 @@ impl Case<'_> {
                 fs::write(self.case_path(name)?, b"").unwrap();
             } else if entry.get("release_reading").is_some() {
                 hold.0.open();
+            } else if entry["close_stdin"] == true {
+                core.close_stdin();
             } else {
                 return Err(format!("unsupported runner step: {entry}"));
             }
@@ -1009,17 +1050,12 @@ impl Case<'_> {
             "the Rust driver keeps core stdin open through settlement"
         );
         ensure!(
-            expect["adapter"].get("replies").is_none()
-                && expect["adapter"].get("interrupted").is_none(),
-            "adapter reply and interrupt observations are unavailable in the Rust driver"
-        );
-        ensure!(
             !expect["commands"]
                 .as_object()
                 .into_iter()
                 .flatten()
-                .any(|(_, command)| command.get("local_error").is_some()),
-            "the Rust driver cannot check a public SDK command error"
+                .any(|(_, command)| command["outcome"] == "local_error"),
+            "the Rust wire driver cannot check a public SDK command error"
         );
         let workspace = self.root.path.join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -1034,13 +1070,16 @@ impl Case<'_> {
             .or_insert(json!(true));
         let mut entries = Vec::new();
         for (index, step) in self.case["script"].as_array().unwrap().iter().enumerate() {
-            ensure!(
-                step.get("capture").is_none(),
-                "the Rust driver does not implement capture"
-            );
-            let command = ["send", "interrupt", "set_mode", "set_title", "close"]
-                .into_iter()
-                .find(|key| step.get(key).is_some());
+            let command = [
+                "send",
+                "interrupt",
+                "set_mode",
+                "set_title",
+                "close",
+                "reply",
+            ]
+            .into_iter()
+            .find(|key| step.get(key).is_some());
             if let Some(command) = command {
                 let id = step["as"]
                     .as_str()
@@ -1050,6 +1089,15 @@ impl Case<'_> {
                     "send" => frame["text"] = step[command].clone(),
                     "set_mode" => frame["approval_mode"] = step[command].clone(),
                     "set_title" => frame["title"] = step[command].clone(),
+                    "reply" => {
+                        let mut reply = step[command].as_object().unwrap().clone();
+                        if let Some(alias) = reply.remove("request") {
+                            reply.insert("request_alias".to_owned(), alias);
+                        }
+                        reply.insert("type".to_owned(), json!("approval_reply"));
+                        reply.insert("command_id".to_owned(), json!(id));
+                        frame = Value::Object(reply);
+                    }
                     _ => {}
                 }
                 entries.push(frame);
@@ -1057,7 +1105,15 @@ impl Case<'_> {
                     entries.push(await_command(&id));
                 }
             } else if let Some(id) = step["await_command"].as_str() {
+                // A command await reopens the wire reader while public consumption stays paused.
+                if self.case["script"][0]["consume"] == "stop" {
+                    entries.push(json!({"release_reading": true}));
+                }
                 entries.push(await_command(id));
+            } else if step["consume"] == "stop" && index == 0 {
+                continue;
+            } else if step["consume"] == "resume" {
+                entries.push(json!({"release_reading": true}));
             } else if step.get("cancel").is_some() {
                 entries.push(json!({"type": "cancel"}));
             } else {
@@ -1081,18 +1137,29 @@ impl Case<'_> {
             }),
         )?;
         check_session_events(&written, &expect["events"], &mut aliases)?;
-        if let Some(expected) = expect.get("adapter") {
+        self.check_adapter()?;
+        self.observed(&workspace)
+    }
+
+    fn check_adapter(&self) -> Outcome {
+        if let Some(expected) = self.expect().get("adapter") {
             let observed: Value = serde_json::from_slice(
                 &fs::read(self.root.path.join("adapter-observed.json"))
                     .map_err(|err| err.to_string())?,
             )
             .map_err(|err| err.to_string())?;
+            let mut observed = observed;
+            if let Some(replies) = observed["replies"].as_array_mut() {
+                for reply in replies {
+                    reply.as_object_mut().unwrap().remove("fields");
+                }
+            }
             ensure!(
                 matches(&observed, expected),
                 "adapter observation {observed} did not match {expected}"
             );
         }
-        self.observed(&workspace)
+        Ok(())
     }
 
     /// A path a case names, confined to the case directory.
@@ -1757,7 +1824,11 @@ fn stop_with_saturated_session_queues(malformed: bool) {
             tail.push_str("{\"type\":\"cancel\"}\n");
         }
         core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now()
+            + Duration::from_secs_f64(
+                common::runner_seconds("close_grace_seconds")
+                    + common::runner_seconds("slack_seconds"),
+            );
         if eof {
             core.close_stdin();
         }
@@ -1907,6 +1978,17 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
             "{command}: {} command results",
             results.len()
         );
+        if let Some(max) = expect["result_prefix_max_bytes"][command].as_u64() {
+            let bytes: usize = before
+                .iter()
+                .take_while(|frame| !std::ptr::eq(*frame, results[0]))
+                .map(|frame| frame.to_string().len() + 1)
+                .sum();
+            ensure!(
+                bytes as u64 <= max,
+                "{command} followed {bytes} bytes, bound {max}"
+            );
+        }
         let data = &results[0]["data"];
         let actual = json!({"outcome": data["outcome"], "code": data["error"]["code"], "reason": data["error"]["reason"]});
         let matched = outcome.as_array().map_or_else(

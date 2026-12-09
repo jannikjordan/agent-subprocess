@@ -657,9 +657,11 @@ output:
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
 droppable kinds. While the provider can still be written to it denies
-every known and newly arriving approval request, then interrupts the
-provider, closes its stdin, waits `close_grace_seconds` and stops it as a
-run is stopped.
+every known and newly arriving approval request. The core asks the
+provider to interrupt an active turn and closes stdin when the provider
+acknowledges it or halfway through `close_grace_seconds`. It closes
+stdin immediately when idle. At the end of the grace period the core
+uses the same process-tree cleanup as a run.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),

@@ -127,6 +127,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "contain_fake_process": {
+          "description": "A fake CLI to hold OS resources until the session fallback settles its process tree.",
+          "$ref": "fake-cli-scenario.schema.json"
+        },
         "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
         "turns": {
           "description": "Actions per accepted send, in order; a turn without an entry completes at once.",
@@ -162,7 +166,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["count"],
-          "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
+          "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}, "text_bytes": {"type": "integer", "minimum": 1, "maximum": 262144}}
         },
         "snapshots": {
           "description": "Emits count answer_snapshot events of the current turn, each text text_bytes ASCII bytes long, as fast as the core takes them: non-droppable frames for backpressure cases.",
@@ -199,6 +203,7 @@
         "finish": {"description": "Ends the current turn.", "enum": ["completed", "interrupted", "failed"]},
         "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted (await_interrupt_request then ack_interrupt); later actions of the entry still run.", "const": {}},
         "stop_reading": {"description": "Stops reading the core's control input.", "const": {}},
+        "await_close": {"description": "Waits until the core asks the adapter to close provider stdin.", "const": {}},
         "close_control": {"description": "Closes the control input while provider output stays open.", "const": {}},
         "exit": {"description": "The provider process exits.", "const": {}},
         "sleep_ms": {"type": "integer", "minimum": 0},
@@ -224,6 +229,7 @@
         {"required": ["finish"]},
         {"required": ["await_interrupt"]},
         {"required": ["stop_reading"]},
+        {"required": ["await_close"]},
         {"required": ["close_control"]},
         {"required": ["exit"]},
         {"required": ["sleep_ms"]},
@@ -417,6 +423,13 @@
                 "properties": {"touch": {"type": "string"}}
               },
               {
+                "description": "Simulates loss of the SDK host's stdin writer.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["close_stdin"],
+                "properties": {"close_stdin": {"const": true}}
+              },
+              {
                 "description": "Resumes reading core output held by hold_reading.",
                 "type": "object",
                 "additionalProperties": false,
@@ -462,6 +475,13 @@
           "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",
           "type": "array",
           "items": {"type": "object"}
+        },
+        "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
+        "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
+        "result_prefix_max_bytes": {
+          "description": "Maximum output bytes after hello and before each named command result.",
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 1}
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
         "timing": {"$ref": "#/$defs/settlement_timing"},

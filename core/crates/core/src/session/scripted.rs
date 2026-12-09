@@ -1,6 +1,8 @@
 //! Run S14 scripts in-process so the seam exercises the real session driver.
 
-use super::{Adapter, Control, OpenSession, ProviderEvent, Result, Transport};
+use super::{
+    Adapter, CONTROL_QUEUE, Control, OpenSession, ProviderEvent, Result, Transport, approval,
+};
 use crate::failure::Failure;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +20,10 @@ pub(super) struct Script {
     report: Value,
     turns_started: u64,
     stop_reading: bool,
+    contain_fake_process: bool,
+    approvals: HashMap<String, approval::Key>,
+    replies: Vec<Value>,
+    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +115,9 @@ pub(super) fn load(path: &Path) -> Result<Script> {
     let directory = handoff["case_dir"].as_str().ok_or_else(bad_script)?;
     let directory = fs::canonicalize(directory).map_err(|_| bad_script())?;
     let script = handoff["adapter"].as_object_mut().ok_or_else(bad_script)?;
+    let contain_fake_process = script
+        .get("contain_fake_process")
+        .is_some_and(Value::is_object);
     let mut actions = |name| -> Result<Vec<Value>> {
         script
             .remove(name)
@@ -122,6 +131,10 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         report: Value::Null,
         turns_started: 0,
         stop_reading: false,
+        contain_fake_process,
+        approvals: HashMap::new(),
+        replies: Vec::new(),
+        interrupted: false,
     })
 }
 
@@ -155,8 +168,33 @@ impl Adapter for Script {
             commands,
             finished: 0,
         });
-        let (control, mut controls) = mpsc::channel(16);
+        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
         let admission_dir = self.directory.clone();
+        let cleanup = self.contain_fake_process.then(|| {
+            let (signal, stop) = crate::process::stop_channel();
+            let argv = request.executable.clone().unwrap_or_default();
+            let cwd = PathBuf::from(&request.cwd);
+            let task = tokio::spawn(async move {
+                let mut argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
+                argv.push("exec".into());
+                let spec = crate::process::Spec {
+                    argv,
+                    cwd,
+                    env: crate::providers::child_environment(),
+                    label: "session",
+                };
+                crate::process::hold_contained_fake(
+                    spec,
+                    &stop,
+                    Instant::now() + Duration::from_secs(120),
+                )
+                .await;
+            });
+            async move {
+                signal.request(crate::process::StopReason::Cancel);
+                let _ = task.await;
+            }
+        });
         let reader = tokio::spawn(async move {
             if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
                 let _ = events.send(ProviderEvent::Failed(failure)).await;
@@ -165,6 +203,7 @@ impl Adapter for Script {
         Transport {
             control,
             tasks: vec![reader],
+            cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             observations,
             admission_dir,
         }
@@ -187,11 +226,7 @@ impl Script {
                 Control::Send { turn, text } => {
                     drop(text);
                     self.turns_started += 1;
-                    fs::write(
-                        self.path("adapter-observed.json")?,
-                        json!({"turns": self.turns_started}).to_string(),
-                    )
-                    .map_err(|_| bad_script())?;
+                    self.record()?;
                     let actions = match self.turns.next() {
                         Some(actions) => {
                             serde_json::from_value(actions).map_err(|_| bad_script())?
@@ -206,7 +241,12 @@ impl Script {
                     }
                 }
                 Control::Interrupt(turn) => {
+                    self.interrupted = true;
+                    self.record()?;
                     publish(events, ProviderEvent::Interrupted(turn)).await?
+                }
+                Control::Approval(reply) => {
+                    self.record_reply(reply)?;
                 }
                 Control::Close => break,
             }
@@ -225,9 +265,17 @@ impl Script {
         for action in actions {
             let action = action
                 .as_object()
-                .filter(|action| action.len() == 1)
+                .filter(|action| {
+                    action.len() == 1
+                        || action.len() == 2
+                            && action.contains_key("approval")
+                            && action.contains_key("as")
+                })
                 .ok_or_else(bad_script)?;
-            let (kind, data) = action.iter().next().ok_or_else(bad_script)?;
+            let (kind, data) = action
+                .iter()
+                .find(|(kind, _)| *kind != "as")
+                .ok_or_else(bad_script)?;
             let event = match kind.as_str() {
                 "startup_control" => ProviderEvent::StartupControl {
                     id: data["id"].as_u64().ok_or_else(bad_script)?,
@@ -263,6 +311,66 @@ impl Script {
                         .ok_or_else(bad_script)?;
                     ProviderEvent::Event(turn, kind.to_owned(), data["data"].clone())
                 }
+                "approval" => {
+                    let name = action
+                        .get("as")
+                        .and_then(Value::as_str)
+                        .ok_or_else(bad_script)?;
+                    let key = approval::Key {
+                        generation: 1,
+                        turn,
+                        request: name.to_owned(),
+                        item: data["call_id"].as_str().map(str::to_owned),
+                    };
+                    self.approvals.insert(name.to_owned(), key.clone());
+                    ProviderEvent::Approval(approval::Request {
+                        key,
+                        preview: data.clone(),
+                    })
+                }
+                "withdraw" => {
+                    let key = self
+                        .approvals
+                        .remove(data.as_str().ok_or_else(bad_script)?)
+                        .ok_or_else(bad_script)?;
+                    ProviderEvent::Withdraw(key)
+                }
+                "await_reply" => {
+                    let name = data.as_str().ok_or_else(bad_script)?;
+                    while self.approvals.contains_key(name) {
+                        let Some(Control::Approval(reply)) = controls.recv().await else {
+                            return Err(bad_script());
+                        };
+                        self.record_reply(reply)?;
+                    }
+                    continue;
+                }
+                "updates" | "snapshots" => {
+                    let count = data["count"].as_u64().ok_or_else(bad_script)?;
+                    let bytes = data["text_bytes"].as_u64().unwrap_or(16 * 1024);
+                    if count > 100_000 || bytes > 262_144 {
+                        return Err(bad_script());
+                    }
+                    let text = "x".repeat(bytes as usize);
+                    let (kind, data) = match (kind.as_str(), data["kind"].as_str()) {
+                        ("snapshots", _) => ("answer_snapshot", json!({"text": text})),
+                        ("updates", Some("tool_call")) => (
+                            "tool_call",
+                            json!({
+                                "call_id":"k1","tool":"read","category":"read","status":"updated","output":text
+                            }),
+                        ),
+                        _ => ("answer_delta", json!({"text": text})),
+                    };
+                    for _ in 0..count {
+                        publish(
+                            events,
+                            ProviderEvent::Event(turn, kind.to_owned(), data.clone()),
+                        )
+                        .await?;
+                    }
+                    continue;
+                }
                 "finish" => ProviderEvent::Finished(
                     turn,
                     match data.as_str() {
@@ -277,14 +385,25 @@ impl Script {
                     if self.stop_reading {
                         return std::future::pending().await;
                     }
-                    if !matches!(controls.recv().await, Some(Control::Interrupt(id)) if id == turn)
-                    {
-                        return Err(bad_script());
+                    loop {
+                        match controls.recv().await {
+                            Some(Control::Approval(reply)) => self.record_reply(reply)?,
+                            Some(Control::Interrupt(id)) if id == turn => break,
+                            _ => return Err(bad_script()),
+                        }
                     }
+                    self.interrupted = true;
+                    self.record()?;
                     if kind == "await_interrupt_request" {
                         continue;
                     }
                     ProviderEvent::Interrupted(turn)
+                }
+                "await_close" => {
+                    if !matches!(controls.recv().await, Some(Control::Close)) {
+                        return Err(bad_script());
+                    }
+                    continue;
                 }
                 "exit" => return Ok(false),
                 "stop_reading" => {
@@ -333,6 +452,22 @@ impl Script {
             return std::future::pending().await;
         }
         Ok(true)
+    }
+
+    fn record_reply(&mut self, reply: approval::Reply) -> Result<()> {
+        let name = &reply.key.request;
+        if self.approvals.remove(name).as_ref() != Some(&reply.key) {
+            return Err(bad_script());
+        }
+        self.replies
+            .push(json!({"approval": name, "decision": reply.decision, "fields": reply.fields}));
+        self.record()
+    }
+
+    fn record(&self) -> Result<()> {
+        fs::write(self.path("adapter-observed.json")?, json!({
+            "turns": self.turns_started, "replies": self.replies, "interrupted": self.interrupted,
+        }).to_string()).map_err(|_| bad_script())
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
