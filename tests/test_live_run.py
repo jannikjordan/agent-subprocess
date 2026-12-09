@@ -1116,6 +1116,28 @@ class MatcherTest(unittest.TestCase):
         request = live_run.codex_request(COMMAND, codex_command(availableDecisions=None))
         self.assertEqual(self.codex().decide(request), "accept")
 
+    def test_a_0175_command_approval_is_accepted_plain(self):
+        params = codex_command(environmentId="local", proposedExecpolicyAmendment=["touch"])
+        matcher = self.codex()
+        self.assertEqual(matcher.decide(live_run.codex_request(COMMAND, params)), "accept")
+        self.assertEqual(matcher.matched, ["command"])
+
+    def test_the_matcher_never_answers_an_amendment_decision(self):
+        sent = {
+            self.codex().decide(live_run.codex_request(COMMAND, params))
+            for params in (
+                codex_command(environmentId="local", proposedExecpolicyAmendment=["touch"]),
+                codex_command(cwd="/elsewhere", proposedExecpolicyAmendment=["touch"]),
+            )
+        }
+        self.assertEqual(sent, {"accept", "decline"})
+        self.assertNotIn("acceptWithExecpolicyAmendment", live_run.DECISIONS["codex"].values())
+
+    def test_item_timestamps_are_ignored_on_a_file_change(self):
+        item = started(change(), startedAtMs=1, completedAtMs=None)
+        self.assertEqual(self.decide_file(item), "accept")
+        self.assertEqual(self.decide_file(started(change(), completedAtMs=2)), "accept")
+
     def test_command_mismatches_are_declined(self):
         for params in (
             codex_command(cwd="/scratch/run"),
@@ -1125,10 +1147,8 @@ class MatcherTest(unittest.TestCase):
             codex_command(availableDecisions=["acceptForSession", "decline"]),
             codex_command(availableDecisions="accept"),
             codex_command(additionalPermissions={"network": True}),
-            codex_command(proposedExecpolicyAmendment=["touch"]),
             codex_command(proposedNetworkPolicyAmendments=[{"host": "example.invalid"}]),
             codex_command(networkApprovalContext={"host": "example.invalid"}),
-            codex_command(environmentId="remote"),
             codex_command(somethingNew=True),
         ):
             with self.subTest(params=params):

@@ -856,7 +856,13 @@ def claude_request(tool_name: str, tool_input: dict) -> Request:
     return Request(extras=("unsupported tool", *extras))
 
 
-CODEX_COMMAND_FIELDS = {
+# Fields codex-cli 0.175.0 adds that authorize nothing: where the command runs
+# (`environmentId`), an amendment that is only proposed (the matcher never
+# answers `acceptWithExecpolicyAmendment`, so it is never applied) and the
+# item timestamps. This is the one place that names them.
+CODEX_TOLERATED_COMMAND = {"environmentId", "proposedExecpolicyAmendment"}
+CODEX_TOLERATED_ITEM = {"startedAtMs", "completedAtMs"}
+CODEX_COMMAND_FIELDS = CODEX_TOLERATED_COMMAND | {
     "approvalId",
     "availableDecisions",
     "command",
@@ -870,7 +876,7 @@ CODEX_COMMAND_FIELDS = {
     "turnId",
 }
 CODEX_FILE_FIELDS = {"itemId", "reason", "startedAtMs", "threadId", "turnId"}
-CODEX_ITEM_FIELDS = {"type", "id", "status", "changes"}
+CODEX_ITEM_FIELDS = CODEX_TOLERATED_ITEM | {"type", "id", "status", "changes"}
 CODEX_PATCH_KINDS = {"add", "delete", "update"}
 
 
