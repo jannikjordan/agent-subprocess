@@ -193,7 +193,13 @@ fn equals_expands_placeholders_once() {
     // A directory name that is itself a placeholder must stay literal.
     let directory = scenario.directory.join("{cwd}");
     fs::create_dir_all(&directory).unwrap();
-    let directory = fs::canonicalize(&directory).unwrap();
+    // Resolved where links matter, because the fake reports its directory
+    // without them; Windows would add a verbatim prefix the fake never sees.
+    let directory = if cfg!(windows) {
+        directory
+    } else {
+        fs::canonicalize(&directory).unwrap()
+    };
     let raw = directory.to_string_lossy().into_owned();
     let quoted = Value::String(raw.clone()).to_string();
     let path = scenario.path.to_string_lossy().into_owned();
