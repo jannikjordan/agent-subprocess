@@ -530,6 +530,12 @@ that carry capped provider content (`answer_snapshot`, `tool_call`,
 `answer_delta` is never truncated: the core splits a longer text into
 consecutive deltas, and the turn's `answer_snapshot` carries the marker.
 Identifiers, paths, titles and messages are bounded by the frame cap only.
+The aggregate cap sums the UTF-8 bytes of the JSON values listed in
+`x-tool-data` in the [session event schema](../protocol/schema/session-event.schema.json).
+Count JSON syntax inside each value and omit its enclosing member name
+and surrounding whitespace. Structured values count in full without a
+separate nesting limit. An event over the cap is a frame error, even if
+it carries `truncated: true`.
 
 | Kind | Droppable | Data |
 | --- | --- | --- |
@@ -689,6 +695,8 @@ SDK side, the same rules in every SDK:
   frame cap plus 1 MiB) and by `session_queue_frames` frames, protected
   frames included. So events from many turns that nobody reads cannot
   accumulate, and a `turn_finished` never overtakes an earlier event.
+  When dropping an update frees an ordinary slot, the first frame from the
+  reserve moves into that slot before the new event is queued.
 - After `close` was written and before its result has been read, an
   event that fits neither
   the queue nor the reserve is discarded and counted, while a protected
@@ -698,8 +706,11 @@ SDK side, the same rules in every SDK:
   protected frames included, is discarded and counted, and the stream
   ends with one `events_discarded` notice carrying the core's and the
   SDK's counts. No stall handling applies after that point.
-- If the reserve fills while a command awaits its result, the consumer
-  has stalled: the SDK fails the await with `consumer_stalled`, a code
+- If a matching `command_result` settles the last pending command outside
+  close draining and has nowhere to fit, the SDK holds that frame and
+  applies backpressure before reading another frame. The settled command
+  keeps its result. If a frame cannot fit while a result is still pending,
+  the SDK fails the await with `consumer_stalled`, a code
   only SDKs use, closes the core's stdin (the core drains as on stdin
   EOF) and keeps draining and discarding stdout until EOF. The session
   then settles under the [watchdog](#watchdog) exactly as a run does: on

@@ -110,7 +110,8 @@ bounds in `usage` and notices, unknown enumeration values from the core
 (`consumer_stalled`, a `stream_truncated` notice) when a core sends them
 (rejected), the `turn_id` rules, and the outbound encoding of
 `open_session` and each command (member order and bytes, open identifiers
-passed through unchanged).
+passed through unchanged). The same vectors cover the aggregate tool-data
+limit, deep structured JSON and mismatched error codes and reasons.
 
 ### S9 session rows
 
@@ -281,7 +282,10 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   the queue nor the reserve is discarded and counted, protected frames
   included, and the stream ends with one `events_discarded` notice
   carrying the core's and the SDK's counts.
-- A reserve that fills while a command awaits its result fails the await
+- When the matching result settles the last pending command and the public
+  queue and reserve are full, the SDK holds the result frame and pauses
+  reads until there is room. The command settles on receipt.
+- A reserve that fills while a command still awaits its result fails the await
   with `consumer_stalled`, closes the core's stdin and settles under the
   watchdog: on POSIX the SDK never kills the core; on Windows it kills the
   core at expiry.
