@@ -873,6 +873,11 @@ fn frames_cases_need_a_terminal_expectation() {
         ),
         // The terminal matcher only ever meets a finished frame.
         case(send.clone(), json!({ "finished": { "type": "run" } })),
+        // No output leaves nothing to count.
+        case(
+            send.clone(),
+            json!({ "no_output": true, "counts": { "turn_started": 1 } }),
+        ),
         case(
             json!([{ "touch": "x" }]),
             json!({ "finished": { "type": "finished" } }),

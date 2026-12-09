@@ -2,5 +2,5 @@
   "$comment": "The features each core build must list in hello.features (docs/sdk-conformance.md, S6). Runners compare the core under test with this list, so a core cannot skip a shipped feature's cases by no longer listing it. A bundle that ships a feature adds it here. debug_only names the test seam features no release build ever lists: a case requiring one needs the debug core and joins the release skip set, like a hook case.",
   "release": ["session"],
   "debug": ["session", "x_test_interactive"],
-  "debug_only": ["x_test_interactive", "x_test_interactive_approvals"]
+  "debug_only": ["x_test_interactive", "x_test_interactive_control"]
 }

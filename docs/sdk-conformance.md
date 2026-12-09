@@ -95,9 +95,8 @@ bundle (I5), C# from D5i, Node.js from N5i.
   scripted adapter instead of a provider CLI. Seam cases require
   `x_test_interactive` and run before the production feature exists.
   A raw (`frames`) seam case opens with `open_session`.
-- `x_test_interactive_approvals` is an additional debug-only requirement
-  for the two approval cases. I1b enables it when approval handling and
-  draining land.
+- `x_test_interactive_control` is an additional debug-only requirement
+  turned on by I1b when approvals, draining and control priority land.
 - The Rust harness runs every case whose `requires` its build ships
   (`core-features.json`) and reports the others as skipped by feature.
 
@@ -185,8 +184,13 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `session-event.schema.json`).
   Actions: `report` (the mode and workspace the provider reports; omitted
   members equal the request), `event`, `updates` (droppable frames as fast
-  as the core takes them), `approval` (named by `as`), `await_reply`,
-  `withdraw`, `finish`, `await_interrupt`, `stop_reading`, `exit`,
+  as the core takes them), `snapshots` (`count` non-droppable
+  `answer_snapshot` events of `text_bytes` each), `approval` (named by `as`), `await_reply`,
+  `withdraw`, `finish`, `await_interrupt` (`await_interrupt_request`
+  then `ack_interrupt`, which a case can separate), `await_core` (a seam
+  barrier: the core queued the turn's `turn_finished` or a command's
+  `command_result`),
+  `stop_reading`, `exit`,
   `sleep_ms`, `touch` and `wait_for_file`.
 - `script` lists the runner's steps, in order, through the public API:
   the commands `send`, `interrupt`, `set_mode`, `set_title`, `close` and
@@ -220,22 +224,28 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   refuses one before it starts the core. It replaces `{run_id}`,
   `{session_ref}` and `{cwd}`. Entries without `type` are runner steps:
   `wait_for_file`, `await_frame` (read until a frame read so far in the
-  case matches) and `touch`, with paths confined to the case directory.
-  The runner keeps stdin open until the core's stdout ends, all within one
-  case budget that also bounds every write, fails on a write error, and
-  stops reading past `MAX_RAW_FRAMES` frames or `MAX_RAW_BYTES` bytes, so
-  a flood during a barrier stays bounded. It first checks every frame the core wrote: a valid
+  case matches), `touch` and `release_reading`, with paths confined to the
+  case directory. With `hold_reading` the runner reads nothing after
+  `hello` until `release_reading` or the last step, so the core's writes
+  block and its event lane fills. The runner keeps stdin open until the
+  core's stdout ends, all within one case budget that also bounds every
+  write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
+  frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
+  bounded. It first checks every frame the core wrote: a valid
   core-to-SDK frame of the operation's variant (`session_event` frames and
   a session `finished` for `open_session`, `event` frames and a run
   `finished` otherwise) and identity, sequences from 1 without gaps, at
   most one `command_result` per command, never one for a command it has
   not written yet (so an early reply cannot satisfy a later
-  `await_frame`), and exactly one `finished`, last.
-  Then it checks `finished` (whose `type` is always `finished`) or
-  `no_output`, `frames` (an ordered subsequence before `finished`),
+  `await_frame`), and exactly one `finished`, last. Then it checks
+  `finished` (whose `type` is always `finished`) or `no_output`, `frames`
+  (an ordered subsequence before `finished`), `counts` per event kind,
   `commands`, `exit_status` and `observed`, and the discovery confinement
-  checks of run cases. Only the Rust harness runs them; SDK runners route
-  them like `discover` and count them in `HOST_EXCLUDED`.
+  checks of run cases. `no_output` excludes the frame expectations
+  `finished`, `frames`, `commands` and `counts`; it combines with
+  `exit_status` and `observed`, as in `command_as_first_frame`. Only the
+  Rust harness runs them; SDK runners route them like `discover` and count
+  them in `HOST_EXCLUDED`.
 - A run case whose result is `timed_out` settles no earlier than its
   deadline less `epsilon_seconds` and no later than the deadline plus
   `slack_seconds`, measured from the request write; the harness's own

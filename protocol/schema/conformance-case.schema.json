@@ -1127,9 +1127,9 @@
         "reports",
         "interactive",
         "x_test_interactive",
-        "x_test_interactive_approvals"
+        "x_test_interactive_control"
       ],
-      "description": "Wire features of hello.features. The x_test_interactive and x_test_interactive_approvals features belong to the debug seam (S6)."
+      "description": "Wire features of hello.features. The x_test_interactive and x_test_interactive_control features belong to the debug seam (S6)."
     }
   }
 }
