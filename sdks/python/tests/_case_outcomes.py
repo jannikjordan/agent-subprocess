@@ -17,7 +17,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from _binaries import REQUIRED, FixtureMissing, require_fixtures
-from _repository import SUPPORTED_FEATURES_FILE
+from _repository import SCHEMA_DIR, SUPPORTED_FEATURES_FILE
 
 # Both conformance runners import this module: a required run without its
 # fixtures stops here, before any case.
@@ -26,8 +26,11 @@ require_fixtures()
 # The release smoke names a file here; the process runner writes to it the
 # wire cases it did not pass, one `<case path>\t<reason>` a line.
 UNPASSED_VARIABLE = "AGENT_SUBPROCESS_UNPASSED_CASES"
-# The values `requires` may name: the opt-in features of `hello.features`.
-WIRE_FEATURES = frozenset({"output_schema", "session", "reports"})
+# The values `requires` may name: the opt-in features of `hello.features`,
+# read from the case schema so the vocabulary is written once.
+WIRE_FEATURES = frozenset(
+    json.loads((SCHEMA_DIR / "conformance-case.schema.json").read_text("utf-8"))["$defs"]["feature"]["enum"]
+)
 # The features whose public API this SDK has merged.
 SUPPORTED_FEATURES = frozenset(json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8")))
 # Exclusion reasons in precedence order: a case gets the first that applies.

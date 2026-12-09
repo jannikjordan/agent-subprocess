@@ -7,6 +7,7 @@ from pathlib import Path
 REPOSITORY = next(
     path for path in Path(__file__).resolve().parents if (path / "protocol").is_dir()
 )
+SCHEMA_DIR = REPOSITORY / "protocol" / "schema"
 HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 SDK_CASES = REPOSITORY / "protocol" / "conformance" / "sdk"

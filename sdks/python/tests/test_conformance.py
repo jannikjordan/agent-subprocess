@@ -71,7 +71,11 @@ CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
 RESERVED = (*DISCOVERY_ROOTS, "PATH", CORE_PATH_VARIABLE, SYSTEM_BIN_DIRS_HOOK, APPLICATIONS_HOOK, CONFINE_HOOK)
 # Left by a PATH entry that something ran through a shell.
 SHELL_RAN = "shell-ran"
-DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
+# Operations only the Rust harness runs: no public API can produce them.
+RUST_ONLY = {
+    "discover": "simulated discovery has no wire message; the Rust harness runs it",
+    "frames": "raw frames have no public API; the Rust harness runs them",
+}
 # Request fields that opt into a feature, passed to RunRequest as given.
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
@@ -106,7 +110,7 @@ def exclusion(case: dict) -> str | None:
     a case that needs hooks before its features count, as the Rust harness
     does, so that case stays in the release skip set.
     """
-    if case["operation"] == "discover" or excluded_tags(case):
+    if case["operation"] in RUST_ONLY or excluded_tags(case):
         return HOST_EXCLUDED
     if EXPECT_CORE and needs_hooks(case):
         return RELEASE_SKIPPED
@@ -614,7 +618,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
             with self.subTest(release=release), patch(f"{__name__}.EXPECT_CORE", release):
                 self.assertEqual(exclusion(case), reason)
-                self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
+                for operation in RUST_ONLY:
+                    self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
 
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (
@@ -830,8 +835,8 @@ def _case_test(name: str, path: str, case: dict):
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.
     test.__name__, test.__qualname__ = name, f"ProcessConformanceTest.{name}"
-    if case["operation"] == "discover":
-        return unittest.skip(DISCOVER_REASON)(test)
+    if reason := RUST_ONLY.get(case["operation"]):
+        return unittest.skip(reason)(test)
     if skipped := excluded_tags(case):
         return unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
     return needs_debug_core(test) if needs_hooks(case) else test

@@ -84,7 +84,7 @@ ERROR = keys("code", "message_contains")
 RESULT = keys("status", "text", "text_repeat", error=ERROR)
 EVENT = keys("kind", "text", "activity")
 CANCEL = keys("at", "after_file")
-CASE = ("$schema", "description", "scope")
+CASE = ("$schema", "description", "scope", "requires")
 
 
 def session_fields(request: dict) -> dict:
@@ -197,6 +197,9 @@ def admission_problems(case: dict, schema: list[str]) -> list[str]:
     """
     if schema:
         return [f"schema: {problem}" for problem in schema]
+    if _case_outcomes.missing_features(case):
+        # Its obligations are this SDK's once it supports the feature.
+        return []
     return unknown_obligations(case)
 
 
@@ -2288,6 +2291,12 @@ class CaseCoverageTest(unittest.TestCase):
         self.assertEqual(schema, [], "the variant must be valid for this check")
         self.assertEqual(admission_problems(case, schema), ["request.prompt.repeat"])
 
+    def test_a_case_with_an_unsupported_feature_is_admitted_and_feature_skipped(self):
+        _, _, case = next(entry for entry in CASES["public"] if entry[2].get("requires") == ["interactive"])
+        self.assertTrue(unknown_obligations(case), "the case must carry obligations this runner lacks")
+        self.assertEqual(admission_problems(case, []), [])
+        self.assertEqual(exclusion(case), _case_outcomes.FEATURE_SKIPPED)
+
     def test_every_case_has_a_test_in_the_runner_of_its_scope(self):
         for scope, runner in RUNNERS.items():
             with self.subTest(scope=scope):
@@ -2326,11 +2335,20 @@ def load_tests(loader, tests, pattern):
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        OUTCOMES[scope].check(dict.fromkeys((path for _, path, _ in CASES[scope]), None))
+        OUTCOMES[scope].check({path: exclusion(case) for _, path, case in CASES[scope]})
+
+
+def exclusion(case: dict) -> str | None:
+    """The case's exclusion reason, None when it must pass."""
+    return _case_outcomes.FEATURE_SKIPPED if _case_outcomes.missing_features(case) else None
 
 
 def _case_test(scope: str, path: str, case: dict):
     async def test(self):
+        if missing := _case_outcomes.missing_features(case):
+            OUTCOMES[scope].skip(
+                _case_outcomes.FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}"
+            )
         await OUTCOMES[scope].record(path, self.check(case))
 
     test.__doc__ = case["description"]
