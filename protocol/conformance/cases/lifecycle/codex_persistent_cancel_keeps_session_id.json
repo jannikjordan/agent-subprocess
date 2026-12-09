@@ -1,0 +1,70 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A cancelled persistent Codex run still returns the thread ID it observed.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent"
+  },
+  "control": {
+    "cancel_after_events": 2
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "tail": [
+        {
+          "kind": "finished"
+        }
+      ]
+    },
+    "result": {
+      "status": "cancelled",
+      "error": {
+        "code": "cancelled"
+      },
+      "text": null,
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  }
+}

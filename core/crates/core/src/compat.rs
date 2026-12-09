@@ -61,6 +61,43 @@ pub fn declared_options(provider: Provider, text: &str) -> BTreeSet<String> {
     options
 }
 
+/// What a help text declares.
+struct Help {
+    options: BTreeSet<String>,
+    /// The words of the first `Usage:` line after the program name.
+    usage: Vec<String>,
+}
+
+impl Help {
+    fn parse(provider: Provider, text: &str) -> Self {
+        let usage = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Usage:"))
+            .map(|rest| rest.split_whitespace().skip(1).map(str::to_owned).collect())
+            .unwrap_or_default();
+        Self {
+            options: declared_options(provider, text),
+            usage,
+        }
+    }
+
+    /// Whether the usage line belongs to `scope` and names every one of
+    /// `positionals`, so the help is not a parent's help given for an
+    /// unknown subcommand.
+    fn names(&self, scope: &[String], positionals: &[&str]) -> bool {
+        let words: Vec<&str> = match self.usage.strip_prefix(scope) {
+            Some(rest) => rest
+                .iter()
+                .map(|word| word.trim_matches(['[', ']', '<', '>', '.']))
+                .collect(),
+            None => return false,
+        };
+        positionals
+            .iter()
+            .all(|positional| words.contains(positional))
+    }
+}
+
 /// Match `[0-9]{1,9}(\.[0-9]{1,9}){2}([-+][A-Za-z0-9][A-Za-z0-9.+-]{0,40})?`.
 fn is_semver(text: &str) -> bool {
     let (core, suffix) = match text.find(['-', '+']) {
@@ -107,7 +144,7 @@ pub struct Installation<'a> {
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-    help: HashMap<Vec<String>, Option<BTreeSet<String>>>,
+    help: HashMap<Vec<String>, Option<Help>>,
 }
 
 impl<'a> Installation<'a> {
@@ -143,18 +180,26 @@ impl<'a> Installation<'a> {
     /// Describe why a launch is unsupported, or return None.
     pub async fn missing(&mut self, launches: &[&Launch]) -> Result<Option<String>> {
         let mut absent = BTreeSet::new();
-        for (scope, options) in launches.iter().flat_map(|launch| launch.required()) {
+        for required in launches.iter().flat_map(|launch| launch.required()) {
+            let scope = required.scope;
             if !self.help.contains_key(scope) {
-                let declared = self.read_help(scope).await?;
-                self.help.insert(scope.to_vec(), declared);
+                let help = self.read_help(scope).await?;
+                self.help.insert(scope.to_vec(), help);
             }
-            let Some(declared) = &self.help[scope] else {
+            let Some(help) = &self.help[scope] else {
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
+            if required
+                .positionals
+                .is_some_and(|positionals| !help.names(scope, positionals))
+            {
+                return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
+            }
             absent.extend(
-                options
+                required
+                    .options
                     .into_iter()
-                    .filter(|&option| !declared.contains(option)),
+                    .filter(|&option| !help.options.contains(option)),
             );
         }
         Ok((!absent.is_empty()).then(|| {
@@ -175,13 +220,13 @@ impl<'a> Installation<'a> {
             .map(str::to_owned))
     }
 
-    async fn read_help(&self, scope: &[String]) -> Result<Option<BTreeSet<String>>> {
+    async fn read_help(&self, scope: &[String]) -> Result<Option<Help>> {
         let mut args = scope.to_vec();
         args.push("--help".to_owned());
         let output = self.capture(&args, MAX_HELP_BYTES, self.deadline).await?;
         let text = String::from_utf8(output.unwrap_or_default()).unwrap_or_default();
-        let declared = declared_options(self.provider, &text);
-        Ok((!declared.is_empty()).then_some(declared))
+        let help = Help::parse(self.provider, &text);
+        Ok((!help.options.is_empty()).then_some(help))
     }
 
     /// The stdout of a successful probe within the limit, else None.
@@ -256,6 +301,22 @@ mod tests {
             ["--allowed-tools", "--allowedTools", "--print", "-p"]
         );
         assert!(declared(Provider::Claude, "Optionen:\n  --print\n").is_empty());
+    }
+
+    #[test]
+    fn a_nested_help_must_name_its_subcommand_and_positional() {
+        let scope = ["exec".to_owned(), "resume".to_owned()];
+        let help = |usage: &str| Help::parse(Provider::Codex, &format!("Usage: {usage}\n"));
+        let both = ["SESSION_ID", "PROMPT"];
+        let own = help("codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]");
+        assert!(own.names(&scope, &both));
+        // A CLI that ignores the unknown word answers with the parent's help.
+        assert!(!help("codex exec [OPTIONS] [PROMPT]").names(&scope, &both));
+        // The trailing `-` of the launch is the prompt, so both must be named.
+        assert!(!help("codex exec resume [OPTIONS] [PROMPT]").names(&scope, &both));
+        assert!(!help("codex exec resume [OPTIONS] [SESSION_ID]").names(&scope, &both));
+        assert!(!help("codex review [SESSION_ID] [PROMPT]").names(&scope, &both));
+        assert!(!Help::parse(Provider::Codex, "no usage\n").names(&scope, &both));
     }
 
     #[test]

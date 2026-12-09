@@ -10,6 +10,7 @@
 mod auth;
 mod compat;
 pub mod discovery;
+mod evidence;
 mod failure;
 pub mod hooks;
 mod operation;

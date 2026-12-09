@@ -1,0 +1,70 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude's error result for an unknown ID, here a Codex thread ID, ends session_not_found (S0 C3).",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "019a2f3c-7d41-7b20-9c55-3e1f0a6b8d42"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "error_during_execution",
+              "is_error": true,
+              "errors": [
+                "No conversation found with session ID: 019a2f3c-7d41-7b20-9c55-3e1f0a6b8d42"
+              ]
+            }
+          },
+          {
+            "stderr": "No conversation found with session ID: 019a2f3c-7d41-7b20-9c55-3e1f0a6b8d42"
+          },
+          {
+            "exit": 1
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "session_not_found"
+      },
+      "text": null
+    },
+    "redacted": [
+      "019a2f3c-7d41-7b20-9c55-3e1f0a6b8d42"
+    ]
+  }
+}

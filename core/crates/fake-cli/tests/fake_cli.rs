@@ -111,6 +111,104 @@ fn run_steps_emit_records_and_record_stdin() {
 }
 
 #[test]
+fn record_file_arg_records_the_named_file_at_launch() {
+    let scenario = Scenario::new(json!({ "run": { "record_file_arg": "--output-schema" } }));
+    let file = scenario.directory.join("schema.json");
+    fs::write(&file, "{\"type\":\"object\"}").unwrap();
+    let path = file.to_str().unwrap();
+    scenario.invoke(&["exec", "--output-schema", path, "-"], "");
+    scenario.invoke(&["exec", "-"], "");
+    // A relative argument is recorded as the path the CLI would open.
+    scenario.invoke(&["exec", "--output-schema", "schema.json", "-"], "");
+    fs::remove_file(&file).unwrap();
+    scenario.invoke(&["exec", "--output-schema", path, "-"], "");
+    let recorded: Vec<Value> = scenario
+        .observations()
+        .into_iter()
+        .filter_map(|entry| entry.get("file_arg").cloned())
+        .collect();
+    let option = "--output-schema";
+    // The fake's working directory may spell the scenario directory another way.
+    let relative = recorded[2]["path"].as_str().unwrap();
+    assert!(Path::new(relative).is_absolute() && relative.ends_with("schema.json"));
+    assert_eq!(
+        recorded,
+        [
+            json!({ "option": option, "path": path, "content": "{\"type\":\"object\"}" }),
+            json!({ "option": option, "path": null, "content": null }),
+            json!({ "option": option, "path": relative, "content": "{\"type\":\"object\"}" }),
+            json!({ "option": option, "path": path, "content": null }),
+        ]
+    );
+}
+
+#[test]
+fn absent_prefix_catches_attached_option_values() {
+    let spec = json!({ "run": { "expect_argv": { "absent_prefix": ["--sandbox", "-s"] } } });
+    let scenario = Scenario::new(spec);
+    for args in [["exec", "--sandbox=read-only"], ["exec", "-sread-only"]] {
+        assert_eq!(
+            scenario.invoke(&args, "").status.code(),
+            Some(99),
+            "{args:?}"
+        );
+    }
+    let allowed = scenario.invoke(&["exec", "--skip-git-repo-check"], "");
+    assert_eq!(allowed.status.code(), Some(0));
+}
+
+#[test]
+fn equals_expands_the_working_directory_raw_and_as_json() {
+    let spec = json!({ "run": { "expect_argv": { "equals": [
+        "exec", "-C", "{cwd}", "--config", "projects={{cwd_json}=1}"
+    ] } } });
+    let scenario = Scenario::new(spec);
+    // Windows paths carry backslashes anyway; elsewhere a name can hold one.
+    let directory = if cfg!(windows) {
+        scenario.directory.clone()
+    } else {
+        // Resolved, because the fake reports its directory without links.
+        let directory = scenario.directory.join("back\\slash");
+        fs::create_dir_all(&directory).unwrap();
+        fs::canonicalize(&directory).unwrap()
+    };
+    let raw = directory.to_string_lossy().into_owned();
+    assert!(raw.contains('\\'));
+    let quoted = Value::String(raw.clone()).to_string();
+    let path = scenario.path.to_string_lossy().into_owned();
+    let run = |key: &str| {
+        let project = format!("projects={{{key}=1}}");
+        let args = [path.as_str(), "exec", "-C", &raw, "--config", &project];
+        invoke(Path::new(FAKE), &args, &directory, "").status.code()
+    };
+    assert_eq!(run(&quoted), Some(0));
+    // The raw path inside the key is not what the core writes.
+    assert_eq!(run(&format!("\"{raw}\"")), Some(99));
+}
+
+#[test]
+fn equals_expands_placeholders_once() {
+    let spec = json!({ "run": { "expect_argv": { "equals": ["{cwd_json}", "{cwd}"] } } });
+    let scenario = Scenario::new(spec);
+    // A directory name that is itself a placeholder must stay literal.
+    let directory = scenario.directory.join("{cwd}");
+    fs::create_dir_all(&directory).unwrap();
+    // Resolved where links matter, because the fake reports its directory
+    // without them; Windows would add a verbatim prefix the fake never sees.
+    let directory = if cfg!(windows) {
+        directory
+    } else {
+        fs::canonicalize(&directory).unwrap()
+    };
+    let raw = directory.to_string_lossy().into_owned();
+    let quoted = Value::String(raw.clone()).to_string();
+    let path = scenario.path.to_string_lossy().into_owned();
+    let args = [path.as_str(), quoted.as_str(), raw.as_str()];
+    let output = invoke(Path::new(FAKE), &args, &directory, "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn failed_argv_assertion_is_recorded() {
     let scenario = Scenario::new(json!({ "run": { "expect_argv": { "contains": ["--json"] } } }));
     let output = scenario.invoke(&["exec"], "");

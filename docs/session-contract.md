@@ -12,11 +12,49 @@ Import the public types from `agent_subprocess`. See the
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile, or a value that is not text, fails before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
+| `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
+| `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
 workspace and the requested permission profile independently of prompt text.
+
+## Sessions
+
+A persistent run returns the provider's session ID as `native_session_id`
+when the core reports it in `finished`. If the core dies before that, the
+SDK synthesizes the failed result without provider metadata, so the ID is
+absent even if the provider had started the session.
+Pass it as `resume_session_id` with `session="persistent"` to send a
+follow-up message in the same conversation. A failed or cancelled persistent
+run also returns the ID once the provider reported it; whether that session
+can be resumed is up to the provider.
+
+The application is the authorization boundary for resumes:
+
+- Resume only an ID your application stored, bound to the user or
+  principal, the provider, the account or worker, the canonical workspace
+  and the history scope it belongs to. The library checks that the ID is a
+  UUID and never establishes who owns it.
+- The CLI looks the ID up in its own store. Claude Code finds a session
+  from any project directory, so a resume from another workspace continues
+  the stored history there. An ID unknown to the selected provider ends
+  `failed` with `session_not_found`.
+- Each resumed run gets the request's permission profile again and is
+  checked like a fresh run. For Codex, this was verified for sessions the
+  library created. Whether the re-sent restrictions override a wider
+  sandbox saved by another client is not verified.
+- Serialize concurrent runs on one session yourself; the providers do not
+  define what two simultaneous resumes do.
+- The provider CLI stores persistent sessions in its own session history,
+  and the library never deletes them. Use `ephemeral` for anything that
+  should not be kept.
+
+A core without the `session` feature (older than this release) fails a
+persistent request, or one with a `resume_session_id`, with `core_error`
+before it starts a provider. An explicit `session="ephemeral"` is the
+default and is not sent, so it works with such a core.
 
 ## Run and cancellation
 
@@ -138,7 +176,8 @@ Unsuccessful results carry a normalized `error` with `code` and `message`.
 Expected codes include `cli_missing`, `invalid_request`,
 `unsupported_setting`, `permission_denied`, `auth_required`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
-`protocol_error`, `core_error`, `timeout` and `cancelled`. `core_error`
+`protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
+sessions only, `session_not_found`. `core_error`
 means the core is missing, failed the protocol, or missed the watchdog.
 Provider
 completion and a usable result are both required for success. Missing or

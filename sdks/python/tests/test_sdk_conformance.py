@@ -21,6 +21,7 @@ core's launch that the core is gone.
 """
 
 import asyncio
+import dataclasses
 import errno
 import json
 import multiprocessing
@@ -84,11 +85,21 @@ RESULT = keys("status", "text", "text_repeat", error=ERROR)
 EVENT = keys("kind", "text", "activity")
 CANCEL = keys("at", "after_file")
 CASE = ("$schema", "description", "scope")
+
+
+def session_fields(request: dict) -> dict:
+    """The case request's session settings, as RunRequest keywords."""
+    return {key: request[key] for key in ("session", "resume_session_id") if key in request}
+
+
 SUPPORTED = {
     "transport": keys(
         *CASE,
         operation=one_of("run", "list_providers"),
-        request=keys("provider", "deadline_seconds", "include_usage", prompt=keys("text", repeat=keys("text", "count"))),
+        request=keys(
+            "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id",
+            prompt=keys("text", repeat=keys("text", "count")),
+        ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
         control=keys(
@@ -111,7 +122,7 @@ SUPPORTED = {
     "public": keys(
         *CASE,
         operation=one_of("run"),
-        request=keys("provider", "deadline_seconds", prompt=keys("text")),
+        request=keys("provider", "deadline_seconds", "session", "resume_session_id", prompt=keys("text")),
         core=keys("scenario"),
         control=keys(cancel=CANCEL, consume=one_of("stream", "after_result")),
         expect=keys(
@@ -412,6 +423,17 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"))
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class OptInRunOperation(_core.RunOperation):
+    """A run that carries the case's opt-in fields, synthetic features included."""
+
+    fields: frozenset[str] = frozenset()
+
+    @property
+    def opt_ins(self) -> frozenset[str]:
+        return self.fields
+
+
 class TransportConformanceTest(_CoreCase):
     """Every transport case through `_core.CoreTransport` and fake-core."""
 
@@ -504,7 +526,10 @@ class TransportConformanceTest(_CoreCase):
             self.root,
             Prompt.text(text),
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
+            **session_fields(request),
         )
+        if "opt_in" in request:
+            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
         return _core.RunOperation(run_id, run, overrides[provider])
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
@@ -953,6 +978,7 @@ class PublicConformanceTest(_PublicCase):
             self.root,
             Prompt.text(spec["prompt"]["text"]),
             deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
+            **session_fields(spec),
         )
         bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
         session, events, result = await self.run_public(request, case["core"]["scenario"], control, bound)

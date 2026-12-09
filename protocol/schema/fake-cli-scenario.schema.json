@@ -53,6 +53,10 @@
             "pattern": "^-"
           }
         },
+        "parent_for_nested": {
+          "description": "Answer a nested subcommand's help (exec resume) with its parent's help, as a CLI that ignores an unknown word does.",
+          "type": "boolean"
+        },
         "raw": {
           "description": "Literal stdout instead of the synthetic help.",
           "type": "string"
@@ -153,6 +157,11 @@
         "expect_argv": {
           "$ref": "#/$defs/expect_argv"
         },
+        "record_file_arg": {
+          "description": "An option whose next argument names a file. The run records that path and the file's UTF-8 text at launch as file_arg, null when the option or a readable file is missing.",
+          "type": "string",
+          "pattern": "^-"
+        },
         "steps": {
           "$ref": "#/$defs/steps"
         }
@@ -172,6 +181,7 @@
       "additionalProperties": false,
       "properties": {
         "equals": {
+          "description": "The complete argument list. In an item, {cwd} stands for the fake's working directory and {cwd_json} for it as a JSON string, quotes included.",
           "$ref": "#/$defs/strings"
         },
         "prefix": {
@@ -190,6 +200,10 @@
           "$ref": "#/$defs/strings"
         },
         "absent_substring": {
+          "$ref": "#/$defs/strings"
+        },
+        "absent_prefix": {
+          "description": "No argument starts with any of these, which also catches an option with an attached value (--flag=value, -fvalue).",
           "$ref": "#/$defs/strings"
         },
         "options": {

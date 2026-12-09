@@ -1,0 +1,157 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A persistent Codex run sends the complete fresh restricted argv without --ephemeral and keeps the prompt on stdin.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "equals": [
+            "exec",
+            "--json",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--strict-config",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--sandbox",
+            "read-only",
+            "--config",
+            "approval_policy='never'",
+            "--config",
+            "model_provider='openai'",
+            "--config",
+            "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+            "--config",
+            "openai_base_url=''",
+            "--config",
+            "cli_auth_credentials_store='auto'",
+            "--config",
+            "check_for_update_on_startup=false",
+            "--config",
+            "analytics.enabled=false",
+            "--config",
+            "feedback.enabled=false",
+            "--config",
+            "otel.exporter='none'",
+            "--config",
+            "otel.trace_exporter='none'",
+            "--config",
+            "otel.metrics_exporter='none'",
+            "--config",
+            "web_search='disabled'",
+            "--config",
+            "project_doc_max_bytes=0",
+            "--config",
+            "project_root_markers=[]",
+            "--config",
+            "features.apps=false",
+            "--config",
+            "features.apply_patch_freeform=false",
+            "--config",
+            "features.browser_use=false",
+            "--config",
+            "features.code_mode=false",
+            "--config",
+            "features.computer_use=false",
+            "--config",
+            "features.fast_mode=false",
+            "--config",
+            "features.goals=false",
+            "--config",
+            "features.hooks=false",
+            "--config",
+            "features.memories=false",
+            "--config",
+            "features.multi_agent=false",
+            "--config",
+            "features.remote_control=false",
+            "--config",
+            "features.shell_snapshot=false",
+            "--config",
+            "features.ultrafast_mode=false",
+            "--config",
+            "features.view_image=false",
+            "--config",
+            "projects={{cwd_json}={trust_level='untrusted'}}",
+            "--config",
+            "features.shell_tool=false",
+            "-"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resumed Claude session that exposes a tool outside the profile is refused like a fresh one and still returns its session ID.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+              "model": "test-model",
+              "tools": [
+                "Bash"
+              ],
+              "mcp_servers": []
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "permission_denied"
+      },
+      "text": null,
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  }
+}

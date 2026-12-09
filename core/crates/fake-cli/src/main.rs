@@ -29,10 +29,14 @@ use std::thread;
 use std::time::Duration;
 
 /// Synthetic help by the exact subcommand whose help is probed.
-const HELP: [(&[&str], &str); 4] = [
+const HELP: [(&[&str], &str); 5] = [
     (
         &["exec"],
         include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+    ),
+    (
+        &["exec", "resume"],
+        include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"),
     ),
     (
         &["app-server"],
@@ -196,13 +200,17 @@ fn version(scenario: &Value) -> Outcome {
 /// Print the probed subcommand's synthetic help, as the scenario's `help`
 /// section changes it. An unknown subcommand fails like a real CLI.
 fn help(scenario: &Value, args: &[String]) -> Outcome {
-    let scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    let spec = section(scenario, "help");
+    let field = |name: &str| spec.and_then(|spec| spec.get(name));
+    let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    if field("parent_for_nested") == Some(&Value::Bool(true)) && scope.len() > 1 {
+        // Like a CLI that ignores an unknown word after a subcommand.
+        scope.pop();
+    }
     let Some((_, default)) = HELP.iter().find(|(known, _)| *known == scope) else {
         eprintln!("fake-cli: no help for {scope:?}");
         return Ok(UNCONFIGURED_EXIT);
     };
-    let spec = section(scenario, "help");
-    let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let omitted: Vec<&str> = field("omit")
         .and_then(Value::as_array)
         .into_iter()
@@ -406,12 +414,37 @@ fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(run.get("expect_argv"), args)?;
+    if let Some(option) = run.get("record_file_arg").and_then(Value::as_str) {
+        record_file_arg(context, option, args)?;
+    }
     let steps = run
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     run_steps(context, &steps)
+}
+
+/// Record the path that follows `option` and the text of that file at launch,
+/// so a runner can compare the content and check the file is gone after the
+/// run. The path is made absolute against this process's working directory,
+/// where the CLI would resolve it, so a runner elsewhere checks the same file.
+/// Null values mean the option, or a readable UTF-8 file, was absent.
+fn record_file_arg(context: &Context, option: &str, args: &[String]) -> Result<(), String> {
+    let path = args
+        .iter()
+        .position(|arg| arg == option)
+        .and_then(|index| args.get(index + 1))
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path)));
+    let content = path.as_ref().and_then(|path| {
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_STDIN_BYTES).read_to_end(&mut data))
+            .ok()
+            .and_then(|_| String::from_utf8(data).ok())
+    });
+    let path = path.map(|path| path.to_string_lossy().into_owned());
+    context.record(json!({ "file_arg": { "option": option, "path": path, "content": content } }))
 }
 
 /// Run a grandchild started by a `spawn` step: `--fake-cli-grandchild <base> <steps>`.
@@ -577,8 +610,19 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
             .unwrap_or_default()
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if spec.get("equals").is_some() && args != strings("equals") {
-        return Err(format!("argv {args:?} differs from the expected list"));
+    if spec.get("equals").is_some() {
+        let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        let cwd = cwd.to_string_lossy();
+        // As a JSON string, quotes included, the way the core writes TOML keys.
+        let cwd_json = Value::String(cwd.to_string()).to_string();
+        let placeholders = [("{cwd_json}", cwd_json.as_str()), ("{cwd}", &cwd)];
+        let expected: Vec<String> = strings("equals")
+            .into_iter()
+            .map(|item| expand(item, &placeholders))
+            .collect();
+        if args != expected {
+            return Err(format!("argv {args:?} differs from the expected list"));
+        }
     }
     if !args.starts_with(&strings("prefix")) {
         return Err(format!("argv {args:?} lacks the expected prefix"));
@@ -594,6 +638,11 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     for item in strings("absent") {
         if args.contains(&item) {
             return Err(format!("argv contains {item:?}"));
+        }
+    }
+    for item in strings("absent_prefix") {
+        if args.iter().any(|arg| arg.starts_with(item)) {
+            return Err(format!("an argument starts with {item:?}"));
         }
     }
     for item in strings("contains_substring") {
@@ -618,6 +667,27 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Replace each placeholder in one pass over `template`, so text a
+/// replacement inserts is never scanned again.
+fn expand(template: &str, placeholders: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        match placeholders.iter().find(|(name, _)| rest.starts_with(name)) {
+            Some((name, value)) => {
+                output.push_str(value);
+                rest = &rest[name.len()..];
+            }
+            None => {
+                let next = rest.chars().next().unwrap_or_default();
+                output.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    output
 }
 
 fn hold_lock(path: &Path) -> Result<(), String> {

@@ -4,8 +4,8 @@
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::{
-    Launch, Permission, Provider, Shape, claude_launch, claude_status_launch, codex_account_launch,
-    config_path, parse_object,
+    Launch, Permission, Provider, Session, Shape, claude_launch, claude_status_launch,
+    codex_account_launch, config_path, parse_object,
 };
 use crate::time;
 use serde_json::{Map, Value, json};
@@ -489,6 +489,7 @@ fn claude_usage_launch() -> Launch {
         Some("haiku"),
         Some("low"),
         "stream-json",
+        Session::Ephemeral,
     )
 }
 

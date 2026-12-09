@@ -1,6 +1,7 @@
 //! Provider adapters: Codex and Claude Code arguments, the child
 //! environment, native event decoding and error classification.
 
+use crate::evidence;
 use crate::failure::Failure;
 use crate::platform::{self, Environment, Platform};
 use serde::Deserialize;
@@ -42,11 +43,38 @@ pub enum Permission {
     WorkspaceRead,
 }
 
+/// Whether a run keeps its native session, and which one it continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session<'a> {
+    Ephemeral,
+    Persistent,
+    Resume(&'a str),
+}
+
 /// One CLI invocation. It drives both the argv and the options to verify.
 pub struct Launch {
     pub globals: Vec<String>,
     pub scope: Vec<String>,
     pub args: Vec<String>,
+    pub nested: Option<Nested>,
+}
+
+/// A subcommand after a launch's `args`. Each side of it is checked against
+/// its own help, so the options before it stay with the parent subcommand.
+pub struct Nested {
+    /// The full scope, parent words included.
+    pub scope: Vec<String>,
+    pub args: Vec<String>,
+    /// The positional arguments the nested help's usage line must name. A
+    /// CLI that answers an unknown subcommand with its parent's help fails.
+    pub positionals: &'static [&'static str],
+}
+
+/// What one subcommand's help has to show.
+pub struct Requirement<'a> {
+    pub scope: &'a [String],
+    pub options: Vec<&'a str>,
+    pub positionals: Option<&'static [&'static str]>,
 }
 
 /// The option tokens among launch arguments, exactly as they are passed.
@@ -63,19 +91,38 @@ impl Launch {
             globals: Vec::new(),
             scope: scope.iter().map(|&word| word.to_owned()).collect(),
             args,
+            nested: None,
         }
     }
 
     pub fn argv(&self) -> impl Iterator<Item = &String> {
-        self.globals.iter().chain(&self.scope).chain(&self.args)
+        let nested = self.nested.iter().flat_map(|nested| {
+            let words = nested.scope.get(self.scope.len()..).unwrap_or_default();
+            words.iter().chain(&nested.args)
+        });
+        self.globals
+            .iter()
+            .chain(&self.scope)
+            .chain(&self.args)
+            .chain(nested)
     }
 
-    /// The options each subcommand's help has to declare.
-    pub fn required(&self) -> impl Iterator<Item = (&[String], Vec<&str>)> {
-        let globals = (!self.globals.is_empty()).then(|| (&[][..], options(&self.globals)));
+    /// What each subcommand's help has to show.
+    pub fn required(&self) -> impl Iterator<Item = Requirement<'_>> {
+        let plain = |scope, args| Requirement {
+            scope,
+            options: options(args),
+            positionals: None,
+        };
+        let globals = (!self.globals.is_empty()).then(|| plain(&[][..], &self.globals));
+        let nested = self.nested.iter().map(move |nested| Requirement {
+            positionals: Some(nested.positionals),
+            ..plain(&nested.scope, &nested.args)
+        });
         globals
             .into_iter()
-            .chain([(self.scope.as_slice(), options(&self.args))])
+            .chain([plain(&self.scope, &self.args)])
+            .chain(nested)
     }
 }
 
@@ -85,6 +132,18 @@ pub struct Settings<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub permissions: &'a str,
+    pub persistent: bool,
+    pub resume_session_id: Option<&'a str>,
+}
+
+/// Whether `value` is a UUID in canonical lowercase form, the only session
+/// reference a run accepts: names and paths never reach the CLI.
+pub fn is_session_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }
 
 const NONESSENTIAL_ENV: [(&str, &str); 3] = [
@@ -292,6 +351,7 @@ pub fn claude_launch(
     model: Option<&str>,
     effort: Option<&str>,
     input_format: &str,
+    session: Session,
 ) -> Launch {
     let mut args: Vec<String> = [
         "--print",
@@ -317,8 +377,17 @@ pub fn claude_launch(
         "dontAsk",
     ]
     .iter()
+    .filter(|&&arg| arg != "--no-session-persistence" || session == Session::Ephemeral)
     .map(|arg| (*arg).to_owned())
     .collect();
+    if session != Session::Ephemeral {
+        // With the default `on`, every resume reuses the first turn's system
+        // prompt, so the instructions this launch sends would be ignored.
+        args.extend(["--system-prompt-snapshot", "off"].map(str::to_owned));
+    }
+    if let Session::Resume(id) = session {
+        args.extend(["--resume".to_owned(), id.to_owned()]);
+    }
     if permissions == Permission::WorkspaceRead {
         let tools = CLAUDE_READ_TOOLS.join(",");
         args.extend([
@@ -340,11 +409,15 @@ pub fn claude_launch(
 }
 
 /// Build a restricted `codex exec` process reading the prompt from stdin.
+///
+/// A resumed session gets the fresh run's restrictions again: every option
+/// stays before `resume <id> -`, where `codex exec` applies it (S0b R1, R2).
 pub fn codex_run_launch(
     permissions: Permission,
     model: Option<&str>,
     effort: Option<&str>,
     cwd: &str,
+    session: Session,
 ) -> Launch {
     let mut config = Vec::new();
     if let Some(effort) = effort {
@@ -361,6 +434,7 @@ pub fn codex_run_launch(
         "never",
     ]
     .iter()
+    .filter(|&&arg| arg != "--ephemeral" || session == Session::Ephemeral)
     .map(|arg| (*arg).to_owned())
     .collect();
     if permissions == Permission::WorkspaceRead {
@@ -382,8 +456,20 @@ pub fn codex_run_launch(
     if let Some(model) = model {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }
-    args.push("-".to_owned());
-    Launch::new(&["exec"], args)
+    let Session::Resume(id) = session else {
+        args.push("-".to_owned());
+        return Launch::new(&["exec"], args);
+    };
+    args.extend(["-C".to_owned(), cwd.to_owned()]);
+    Launch {
+        nested: Some(Nested {
+            scope: ["exec", "resume"].map(str::to_owned).into(),
+            args: [id, "-"].map(str::to_owned).into(),
+            // `<id> -`: the session, then the prompt read from stdin.
+            positionals: &["SESSION_ID", "PROMPT"],
+        }),
+        ..Launch::new(&["exec"], args)
+    }
 }
 
 /// Validate the settings and build the provider arguments for a run.
@@ -412,6 +498,7 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             "Workspace-only reads are supported on macOS.",
         ));
     }
+    let session = run_session(settings)?;
     let model = settings.model.filter(|model| !model.is_empty());
     let effort = settings.effort.filter(|effort| !effort.is_empty());
     match settings.provider {
@@ -422,16 +509,64 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
                     "Choose a workspace without project Codex configuration.",
                 ));
             }
+            let cwd = config_path(cwd)?;
             Ok((
                 permissions,
-                codex_run_launch(permissions, model, effort, config_path(cwd)?),
+                codex_run_launch(permissions, model, effort, cwd, session),
             ))
         }
         Provider::Claude => Ok((
             permissions,
-            claude_launch(permissions, model, effort, "text"),
+            claude_launch(permissions, model, effort, "text", session),
         )),
     }
+}
+
+/// The run's session mode, refused before launch when the request or the
+/// provider's evidence does not allow it.
+fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
+    let session = match (settings.persistent, settings.resume_session_id) {
+        (false, None) => return Ok(Session::Ephemeral),
+        (false, Some(_)) => {
+            return Err(Failure::new(
+                "invalid_request",
+                "Resuming a session needs a persistent session.",
+            ));
+        }
+        (true, None) => Session::Persistent,
+        (true, Some(id)) if is_session_id(id) => Session::Resume(id),
+        (true, Some(_)) => {
+            return Err(Failure::new(
+                "invalid_request",
+                "A session ID must be a lowercase UUID.",
+            ));
+        }
+    };
+    if !evidence::supports(settings.provider, evidence::SESSION) {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "This provider does not support persistent sessions.",
+        ));
+    }
+    Ok(session)
+}
+
+/// Whether `diagnostic` is the provider's startup report that it found no
+/// session `id` (S0 C3 and X4). `id` is a canonical UUID.
+fn missing_session(provider: Provider, diagnostic: &str, id: &str) -> bool {
+    let phrase = match provider {
+        Provider::Claude => "no conversation found with session id: ",
+        Provider::Codex => "no rollout found for thread id ",
+    };
+    let message = diagnostic.to_lowercase();
+    let named = format!("{phrase}{id}");
+    message.match_indices(&named).any(|(index, _)| {
+        // The ID ends where the UUID ends, not inside a longer token.
+        message[index + named.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !next.is_ascii_alphanumeric() && next != '-')
+    })
 }
 
 /// Classify a provider diagnostic into a public failure, if recognized.
@@ -720,6 +855,10 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    /// The provider reported that the session started.
+    started: bool,
+    persistent: bool,
+    resume: Option<String>,
 }
 
 fn invalid_record() -> Failure {
@@ -739,6 +878,45 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            started: false,
+            persistent: false,
+            resume: None,
+        }
+    }
+
+    /// A decoder for a persistent run, which keeps every session ID it
+    /// observes, and that resumes `resume` when given.
+    pub fn persistent(self, persistent: bool, resume: Option<&str>) -> Self {
+        Self {
+            persistent,
+            resume: resume.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// Classify a provider diagnostic for this run, if recognized. Only the
+    /// provider's own report, before the session started, that it found no
+    /// session with the requested ID ends `session_not_found`.
+    pub fn recognize(&self, diagnostic: &str) -> Option<Failure> {
+        let missing = self
+            .resume
+            .as_deref()
+            .is_some_and(|id| !self.started && missing_session(self.provider, diagnostic, id));
+        if missing {
+            return Some(Failure::new(
+                "session_not_found",
+                "The CLI found no session with this ID.",
+            ));
+        }
+        recognized_error(diagnostic)
+    }
+
+    /// Record that the session started. A not-found hint from before the
+    /// start no longer describes this run.
+    fn start(&mut self) {
+        self.started = true;
+        if self.hint.as_ref().map(|hint| hint.code) == Some("session_not_found") {
+            self.hint = None;
         }
     }
 
@@ -777,8 +955,14 @@ impl Decoder {
 
     fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         match kind {
-            "thread.started" => self.native_session_id = token(event.get("thread_id")),
-            "turn.started" => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
+            "thread.started" => {
+                self.start();
+                self.native_session_id = token(event.get("thread_id"));
+            }
+            "turn.started" => {
+                self.start();
+                return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
+            }
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
@@ -791,7 +975,7 @@ impl Decoder {
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str);
                 if let Some(message) = message {
-                    self.error = recognized_error(message);
+                    self.error = self.recognize(message);
                 }
                 if self.error.is_none() {
                     self.error = Some(self.hint.clone().unwrap_or_else(|| {
@@ -801,7 +985,7 @@ impl Decoder {
             }
             "error" => {
                 if let Some(message) = event.get("message").and_then(Value::as_str)
-                    && let Some(hint) = recognized_error(message)
+                    && let Some(hint) = self.recognize(message)
                 {
                     self.hint = Some(hint);
                 }
@@ -906,6 +1090,12 @@ impl Decoder {
     }
 
     fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        self.start();
+        if self.persistent && !self.claude_initialized {
+            // A persistent session exists even when this launch is refused,
+            // so the caller gets its ID with the refusal.
+            self.native_session_id = token(event.get("session_id"));
+        }
         let tools = event.get("tools").and_then(Value::as_array);
         let servers = event.get("mcp_servers").and_then(Value::as_array);
         let (Some(tools), Some(servers)) = (tools, servers) else {
@@ -952,14 +1142,16 @@ impl Decoder {
             .and_then(Value::as_str)
             .is_some_and(|subtype| subtype != "success");
         if is_error == Some(&Value::Bool(true)) || failed_subtype {
-            let mut hint = text.and_then(Value::as_str).and_then(recognized_error);
+            let mut hint = text
+                .and_then(Value::as_str)
+                .and_then(|text| self.recognize(text));
             if hint.is_none()
                 && let Some(errors) = event.get("errors").and_then(Value::as_array)
             {
                 hint = errors
                     .iter()
                     .filter_map(Value::as_str)
-                    .find_map(recognized_error);
+                    .find_map(|error| self.recognize(error));
             }
             self.error = Some(hint.unwrap_or_else(|| {
                 Failure::new("provider_error", "Claude reported a failed turn.")
@@ -1017,6 +1209,157 @@ mod tests {
         assert!(!is_token("low effort"));
         assert!(is_token(&"a".repeat(200)));
         assert!(!is_token(&"a".repeat(201)));
+    }
+
+    const RESUME_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    #[test]
+    fn session_ids_are_canonical_lowercase_uuids() {
+        assert!(is_session_id(RESUME_ID));
+        for refused in [
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "{0f8fad5b-d9cb-469f-a165-70867728950e}",
+            "0f8fad5bd9cb469fa16570867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950",
+            "0f8fad5b-d9cb-469f-a165-70867728950e0",
+            "0f8fad5b-d9cb-469f-a165_70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950g",
+            "../sessions/0f8fad5b-d9cb-469f-a165",
+            "my-session",
+            "",
+        ] {
+            assert!(!is_session_id(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn resume_options_stay_before_the_nested_subcommand() {
+        let launch = codex_run_launch(
+            Permission::PromptOnly,
+            Some("m"),
+            None,
+            "/w",
+            Session::Resume(RESUME_ID),
+        );
+        let argv: Vec<&str> = launch.argv().map(String::as_str).collect();
+        assert_eq!(argv[..2], ["exec", "--json"]);
+        assert_eq!(
+            argv[argv.len() - 5..],
+            ["-C", "/w", "resume", RESUME_ID, "-"]
+        );
+        assert!(!argv.contains(&"--ephemeral"));
+        let required: Vec<Requirement> = launch.required().collect();
+        assert_eq!(required.len(), 2);
+        assert_eq!(required[0].scope, ["exec"]);
+        let options = &required[0].options;
+        assert!(options.contains(&"-C") && options.contains(&"--sandbox"));
+        assert_eq!(required[0].positionals, None);
+        assert_eq!(required[1].scope, ["exec", "resume"]);
+        assert!(required[1].options.is_empty());
+        assert_eq!(required[1].positionals, Some(&["SESSION_ID", "PROMPT"][..]));
+
+        let claude = claude_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            "text",
+            Session::Resume(RESUME_ID),
+        );
+        let argv: Vec<&str> = claude.argv().map(String::as_str).collect();
+        assert!(!argv.contains(&"--no-session-persistence"));
+        let after = |flag: &str| {
+            argv.iter()
+                .position(|arg| *arg == flag)
+                .map(|index| argv[index + 1])
+        };
+        assert_eq!(after("--system-prompt-snapshot"), Some("off"));
+        assert_eq!(after("--resume"), Some(RESUME_ID));
+    }
+
+    #[test]
+    fn missing_sessions_are_classified_only_for_the_requested_id_before_start() {
+        const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+        let claude = |id: &str| format!("No conversation found with session ID: {id}");
+        let codex = |id: &str| {
+            format!(
+                "Error: thread/resume: thread/resume failed: no rollout found for thread id {id} (code -32600)"
+            )
+        };
+        let decoder = |provider, resume| {
+            Decoder::new(provider, Permission::PromptOnly).persistent(true, resume)
+        };
+        let code = |decoder: &Decoder, text: &str| decoder.recognize(text).map(|f| f.code);
+        for (provider, own, foreign) in [
+            (Provider::Claude, claude(RESUME_ID), codex(RESUME_ID)),
+            (Provider::Codex, codex(RESUME_ID), claude(RESUME_ID)),
+        ] {
+            let resumed = decoder(provider, Some(RESUME_ID));
+            assert_eq!(code(&resumed, &own), Some("session_not_found"));
+            assert_eq!(
+                code(&resumed, &own.to_uppercase()),
+                Some("session_not_found")
+            );
+            // Another provider's wording, another ID, a longer token, no resume.
+            assert_eq!(code(&resumed, &foreign), None);
+            assert_eq!(code(&resumed, &own.replace(RESUME_ID, OTHER)), None);
+            assert_eq!(
+                code(&resumed, &own.replace(RESUME_ID, &format!("{RESUME_ID}0"))),
+                None
+            );
+            assert_eq!(code(&decoder(provider, None), &own), None);
+            assert_eq!(code(&resumed, "please log in"), Some("auth_required"));
+        }
+        // After the session started, the same text is an ordinary failure.
+        let mut started = decoder(Provider::Codex, Some(RESUME_ID));
+        started.decode(br#"{"type":"turn.started"}"#).unwrap();
+        assert_eq!(code(&started, &codex(RESUME_ID)), None);
+        // A not-found hint seen before the start does not survive it.
+        let mut hinted = decoder(Provider::Codex, Some(RESUME_ID));
+        let error = serde_json::json!({"type": "error", "message": codex(RESUME_ID)}).to_string();
+        hinted.decode(error.as_bytes()).unwrap();
+        assert_eq!(
+            hinted.hint.as_ref().map(|hint| hint.code),
+            Some("session_not_found")
+        );
+        hinted
+            .decode(br#"{"type":"thread.started","thread_id":"t"}"#)
+            .unwrap();
+        assert!(hinted.hint.is_none());
+    }
+
+    #[test]
+    fn a_refused_persistent_claude_init_keeps_its_session_id() {
+        let init = format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{RESUME_ID}","tools":["Bash"],"mcp_servers":[]}}"#
+        );
+        for (persistent, kept) in [(true, Some(RESUME_ID)), (false, None)] {
+            let mut claude =
+                Decoder::new(Provider::Claude, Permission::PromptOnly).persistent(persistent, None);
+            assert_eq!(
+                claude.decode(init.as_bytes()).unwrap_err().code,
+                "permission_denied"
+            );
+            assert_eq!(claude.native_session_id.as_deref(), kept);
+        }
+    }
+
+    #[test]
+    fn codex_never_combines_the_sandbox_with_workspace_permission_keys() {
+        // S0 X4: with both, a resumed session read outside the workspace.
+        let sessions = [Session::Ephemeral, Session::Resume(RESUME_ID)];
+        let profiles = [Permission::PromptOnly, Permission::WorkspaceRead];
+        for (permissions, session) in profiles.into_iter().flat_map(|p| sessions.map(|s| (p, s))) {
+            let launch = codex_run_launch(permissions, None, None, "/work", session);
+            let args: Vec<&str> = launch.argv().map(String::as_str).collect();
+            // Separate or attached values: --sandbox x, --sandbox=x, -s x, -sx.
+            let sandbox = args.iter().any(|arg| {
+                arg.starts_with("--sandbox") || (arg.starts_with("-s") && !arg.starts_with("--"))
+            });
+            let workspace_keys = args.iter().any(|arg| {
+                arg.contains("default_permissions") || arg.contains("permissions.provider-proxy")
+            });
+            assert_ne!(sandbox, workspace_keys, "{permissions:?}: {args:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,97 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "prompt_only Codex runs under --sandbox read-only and never with the workspace_read permission keys: the two together let a resumed session read outside the workspace (phase 5 S0, X4). argv/codex_workspace_read checks the other direction.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Say ready."
+    },
+    "permissions": "prompt_only"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "options": {
+            "--sandbox": "read-only"
+          },
+          "contains": [
+            "features.shell_tool=false"
+          ],
+          "absent": [
+            "-s",
+            "features.shell_tool=true",
+            "shell_environment_policy.inherit='none'"
+          ],
+          "absent_substring": [
+            "default_permissions",
+            "permissions.provider-proxy"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Say ready."
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

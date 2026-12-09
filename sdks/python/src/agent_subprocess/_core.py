@@ -48,6 +48,7 @@ from ._wire import (
     WireError,
     encode_list_providers,
     encode_run,
+    run_opt_ins,
 )
 from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
 
@@ -144,8 +145,13 @@ class RunOperation:
         request = replace(self.request, deadline_seconds=seconds)
         return encode_run(self.run_id, request, _host_relative(self.executable))
 
+    @property
+    def opt_ins(self) -> frozenset[str]:
+        """The opt-in request fields the request carries; `hello` must list their features."""
+        return frozenset(run_opt_ins(self.request))
+
     def inbound(self) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider)
+        return InboundFrames(self.run_id, self.request.provider, self.opt_ins)
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
@@ -803,7 +809,8 @@ class CoreTransport:
         # Set once the SDK's ends of the core's pipes are all closed.
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
-        self._inbound = operation.inbound()
+        # Built once the request is known to be valid: an invalid one fails before.
+        self._inbound: InboundFrames | None = None
         self._request: RequestFrame | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
@@ -980,7 +987,7 @@ class CoreTransport:
         self._operation = self._request = None  # type: ignore[assignment]
         self._sink = lambda frame: None
         self._on_settled = None
-        self._inbound = None  # type: ignore[assignment]
+        self._inbound = None
         self._facts.finished = None
         self._stdout = asyncio.StreamReader()
         self._stdout.feed_eof()
@@ -989,6 +996,7 @@ class CoreTransport:
         """Validate and encode the request, then start the core with three pipes."""
         try:
             budget, self._request = prepare(self._operation)
+            self._inbound = self._operation.inbound()
         except WireError as error:
             self._facts.rejected = RunError(error.code, error.message)
             self._evaluate()
@@ -1246,6 +1254,8 @@ class CoreTransport:
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done():
             return
+        # Frames arrive only from a launched core, which needs a valid request.
+        assert self._inbound is not None
         frame = self._inbound.accept(line)
         if isinstance(frame, Hello):
             self._on_hello(frame)

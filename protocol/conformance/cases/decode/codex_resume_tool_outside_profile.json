@@ -1,0 +1,69 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resumed Codex session that reports a tool call outside the profile is refused like a fresh one.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.started",
+              "item": {
+                "type": "mcp_tool_call"
+              }
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "permission_denied"
+      },
+      "text": null,
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  }
+}

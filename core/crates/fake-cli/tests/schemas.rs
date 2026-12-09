@@ -113,6 +113,9 @@ fn invalid_frames_are_rejected() {
     });
     let invalid = [
         json!({ "type": "hello", "protocol": 2, "core_version": "0.4.0" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": "session" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": [1] }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": ["a", "a"] }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "finished" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 0, "kind": "started" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "answer_delta" }),
@@ -154,6 +157,8 @@ fn valid_edge_frames_are_accepted() {
                 "executables": { "claude": ["/opt/launcher", "", "claude"] } }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "activity",
                 "activity": "turn_started" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": [] }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": ["output_schema", "a_future_one"] }),
     ];
     for frame in valid {
         let problems = errors(&validator, &frame);
@@ -191,6 +196,61 @@ fn invalid_cases_are_rejected() {
             json!({}),
             json!({ "events": { "kinds": ["done"] }, "result": { "status": "failed" } }),
         ),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+}
+
+#[test]
+fn opt_in_request_fields_need_their_feature_in_requires() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |request: Value, requires: Value| {
+        let mut request_value = json!({ "provider": "codex", "prompt": { "text": "Hi" } });
+        request_value
+            .as_object_mut()
+            .unwrap()
+            .extend(request.as_object().unwrap().clone());
+        json!({
+            "description": "Synthetic opt-in case.",
+            "requires": requires,
+            "operation": "run",
+            "request": request_value,
+            "expect": {
+                "events": { "head": [{ "kind": "report", "report": { "name": "n", "fields": {} } }] },
+                "result": { "status": "succeeded", "structured_output": { "a": 1 } },
+                "observed": { "codex": { "recorded_file": { "json": {}, "absent_after": true } } },
+            },
+        })
+    };
+    let reports = json!({ "reports": [{ "name": "n", "fields": { "done": "boolean" } }] });
+    let valid = [
+        case(json!({}), json!([])),
+        case(json!({ "output_schema": {} }), json!(["output_schema"])),
+        case(
+            json!({ "session": "persistent", "resume_session_id": "x" }),
+            json!(["session"]),
+        ),
+        case(json!({ "reports": reports }), json!(["reports", "session"])),
+    ];
+    for instance in valid {
+        let problems = errors(&validator, &instance);
+        assert!(problems.is_empty(), "{instance}\n{}", problems.join("\n"));
+    }
+    let invalid = [
+        case(json!({ "output_schema": {} }), json!([])),
+        case(
+            json!({ "resume_session_id": "x" }),
+            json!(["output_schema"]),
+        ),
+        case(json!({ "reports": reports }), json!(["session"])),
+        case(json!({ "session": "kept" }), json!(["session"])),
+        case(
+            json!({ "reports": { "reports": [{ "name": "n", "fields": { "a": "date" } }] } }),
+            json!(["reports"]),
+        ),
+        case(json!({}), json!(["telemetry"])),
     ];
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
@@ -360,6 +420,13 @@ fn invalid_sdk_cases_are_rejected() {
             json!({ "kinds": ["finished"] }),
         ),
         unset(public.clone(), "/expect", "events"),
+        // Only the transport layer has the opt-in test hook.
+        set(
+            public.clone(),
+            "/request",
+            "opt_in",
+            json!(["test_feature"]),
+        ),
         // Neither a failure with a cancel or timeout code nor a success without text.
         set(plain.clone(), result, "error", json!({ "code": "timeout" })),
         set(

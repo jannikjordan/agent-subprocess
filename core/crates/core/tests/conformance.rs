@@ -14,6 +14,9 @@
 //! rule's set (`needs_debug_core`), whichever way the core was chosen. The
 //! run logs that set and can record it or compare it with a recorded one
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
+//!
+//! The harness runs every case whatever features it `requires`, and checks
+//! that the core sends an opt-in value only for a request that opted in.
 
 mod common;
 
@@ -39,13 +42,26 @@ const DEFAULT_RUN_DEADLINE: f64 = 10.0;
 const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
-const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override or a test hook";
+/// The prefix of the core's test hook variables, which a release core ignores.
+const TEST_HOOK_PREFIX: &str = "AGENT_SUBPROCESS_CORE_TEST_";
 /// A file that receives the release skip set, one case name a line.
 const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 /// A file with a recorded release skip set this run must match.
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// Time a case may take beyond its own deadline before the harness gives up.
 const SLACK: Duration = Duration::from_secs(30);
+/// Opt-in request fields, which the harness sends as given.
+const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id", "reports"];
+/// Values a core sends only for a request that carried the opt-in field
+/// named here (docs/protocol.md, Versioning): event kinds, result fields,
+/// error codes.
+const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
+const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+    ("output_invalid", "output_schema"),
+    ("session_not_found", "resume_session_id"),
+];
 
 type Outcome = Result<(), String>;
 
@@ -152,7 +168,11 @@ fn hooks_ignored() -> bool {
 }
 
 fn needs_debug_core(case: &Value) -> bool {
-    case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
+    let setup = &case["setup"];
+    let sets_hook = setup["host_env"]
+        .as_object()
+        .is_some_and(|env| env.keys().any(|key| key.starts_with(TEST_HOOK_PREFIX)));
+    case["operation"] != "discover" && (setup.get("path_executables").is_some() || sets_hook)
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -161,12 +181,80 @@ struct Event {
     kind: String,
     text: Value,
     activity: Value,
+    report: Value,
 }
 
 impl Event {
-    fn view(&self, sequence: usize) -> Value {
-        json!({ "sequence": sequence, "kind": self.kind, "text": self.text, "activity": self.activity })
+    fn new(kind: &str, text: Value, activity: Value) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            text,
+            activity,
+            report: Value::Null,
+        }
     }
+
+    fn view(&self, sequence: usize) -> Value {
+        json!({
+            "sequence": sequence, "kind": self.kind, "text": self.text,
+            "activity": self.activity, "report": self.report,
+        })
+    }
+}
+
+/// The opt-in fields a case's request carries.
+fn opt_ins(request: &Value) -> Vec<&'static str> {
+    OPT_IN_FIELDS
+        .into_iter()
+        .filter(|field| request.get(*field).is_some())
+        .collect()
+}
+
+/// Fail when `frame` carries an opt-in value whose request field is not in
+/// `opted`. `hello.features` and inventory `features` are always-on.
+fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
+    let find = |table: &[(&str, &'static str)], key: Option<&str>| {
+        table
+            .iter()
+            .find(|(name, _)| Some(*name) == key)
+            .map(|(_, feature)| *feature)
+    };
+    let result = &frame["result"];
+    let mut errors: Vec<&Value> = vec![&result["error"]];
+    errors.extend(
+        frame["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| &entry["error"]),
+    );
+    let mut used: Vec<(String, &str)> = Vec::new();
+    if frame["type"] == "event" {
+        used.extend(
+            find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
+                .map(|f| ("kind report".to_owned(), f)),
+        );
+        if frame.get("report").is_some() {
+            used.push(("an event report".to_owned(), "reports"));
+        }
+    }
+    for (field, feature) in OPT_IN_RESULT_FIELDS {
+        if result.get(field).is_some() {
+            used.push((format!("result.{field}"), feature));
+        }
+    }
+    for code in errors.iter().filter_map(|error| error["code"].as_str()) {
+        used.extend(
+            find(&OPT_IN_ERROR_CODES, Some(code)).map(|f| (format!("error code {code}"), f)),
+        );
+    }
+    for (value, field) in used {
+        ensure!(
+            opted.contains(&field),
+            "the core sent {value} for a request without {field}"
+        );
+    }
+    Ok(())
 }
 
 struct Case<'a> {
@@ -360,6 +448,12 @@ impl Case<'_> {
             "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
             "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
         });
+        for field in OPT_IN_FIELDS {
+            if let Some(value) = request.get(field) {
+                frame[field] = value.clone();
+            }
+        }
+        let opted = opt_ins(request);
         let mut executables = self.executables();
         if let Some(executable) = executables.remove(provider) {
             frame["executable"] = executable;
@@ -382,6 +476,7 @@ impl Case<'_> {
                 Some(other) => return Err(format!("core stdout ended early: {other:?}")),
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
+            check_solicited(&frame, &opted)?;
             match frame["type"].as_str() {
                 Some("event") => {
                     core_sequence += 1;
@@ -397,11 +492,13 @@ impl Case<'_> {
                         sdk_overflow = true;
                         continue;
                     }
-                    events.push(Event {
-                        kind: frame["kind"].as_str().unwrap().to_owned(),
-                        text: frame["text"].clone(),
-                        activity: frame["activity"].clone(),
-                    });
+                    let mut event = Event::new(
+                        frame["kind"].as_str().unwrap(),
+                        frame["text"].clone(),
+                        frame["activity"].clone(),
+                    );
+                    event.report = frame["report"].clone();
+                    events.push(event);
                     if Some(events.len() as u64) == cancel_after {
                         core.send(&json!({ "type": "cancel" }));
                     }
@@ -410,17 +507,10 @@ impl Case<'_> {
                     // Released locks are checked once, when the result arrives.
                     self.released()?;
                     if sdk_overflow || frame["truncated"] == true {
-                        events.push(Event {
-                            kind: "activity".to_owned(),
-                            text: Value::Null,
-                            activity: json!("stream_truncated"),
-                        });
+                        let truncated = json!("stream_truncated");
+                        events.push(Event::new("activity", Value::Null, truncated));
                     }
-                    events.push(Event {
-                        kind: "finished".to_owned(),
-                        text: Value::Null,
-                        activity: Value::Null,
-                    });
+                    events.push(Event::new("finished", Value::Null, Value::Null));
                     break frame;
                 }
                 other => return Err(format!("unexpected frame type {other:?}")),
@@ -503,7 +593,13 @@ impl Case<'_> {
         if let Some(error) = expected.get("error") {
             check_error(&result["error"], error, "result")?;
         }
-        for key in ["text", "native_session_id", "actual_model", "usage"] {
+        for key in [
+            "text",
+            "native_session_id",
+            "actual_model",
+            "usage",
+            "structured_output",
+        ] {
             if let Some(value) = expected.get(key) {
                 ensure_eq(&result[key], value, key)?;
             }
@@ -569,6 +665,7 @@ impl Case<'_> {
             Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
             other => return Err(format!("expected finished, got {other:?}")),
         };
+        check_solicited(&finished, &[])?;
         self.finish_core(&mut core)?;
         self.observed(&self.root.path)?;
         let fake = fake_cli().to_string_lossy().into_owned();
@@ -687,6 +784,48 @@ fn check_source(
         if let Some(expected) = spec.get(flag) {
             let seen = entries.iter().any(|entry| entry[flag] == true);
             ensure_eq(&json!(seen), expected, &format!("{name} {flag}"))?;
+        }
+    }
+    if let Some(expected) = spec.get("recorded_file") {
+        check_recorded_file(name, entries, expected)?;
+    }
+    Ok(())
+}
+
+/// The run's `file_arg` record against `recorded_file`, checked after the
+/// run finished: the content as JSON, and that the path is gone.
+fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outcome {
+    let records: Vec<&Value> = entries
+        .iter()
+        .filter_map(|entry| entry.get("file_arg"))
+        .collect();
+    ensure!(
+        records.len() == 1,
+        "{name}: expected one file_arg record, got {}",
+        records.len()
+    );
+    let path = records[0]["path"]
+        .as_str()
+        .ok_or(format!("{name}: the file option was absent"))?;
+    ensure!(
+        Path::new(path).is_absolute(),
+        "{name}: the recorded path {path} is not absolute"
+    );
+    if let Some(json) = expected.get("json") {
+        let content = records[0]["content"]
+            .as_str()
+            .ok_or(format!("{name}: the file was unreadable"))?;
+        let parsed: Value =
+            serde_json::from_str(content).map_err(|error| format!("{name}: {error}"))?;
+        ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
+    }
+    if expected["absent_after"] == true {
+        // A dangling link is still an entry, so the metadata of the link
+        // itself counts; only a lookup that says "not found" proves absence.
+        match Path::new(path).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(format!("{name}: {path} still exists after the run")),
+            Err(error) => return Err(format!("{name}: cannot check {path}: {error}")),
         }
     }
     Ok(())
@@ -1036,7 +1175,8 @@ fn sdk_cases_are_never_wire_cases() {
 /// A release core ignores every test hook. Runs only against the prebuilt
 /// core named by `AGENT_SUBPROCESS_RELEASE_CORE`, because a debug core
 /// honors the hooks. The hooks set here would panic the run, fail the
-/// Windows job and redirect discovery if the core read them.
+/// Windows job, refuse the persistent session and redirect discovery if the
+/// core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
     if !hooks_ignored() {
@@ -1054,6 +1194,7 @@ fn release_core_ignores_test_hooks() {
     ] {
         env.push((hook.to_owned(), "1".to_owned()));
     }
+    env.push((hooks::EVIDENCE_OFF.to_owned(), "codex:session".to_owned()));
     let mut core = Core::start(Launch {
         env,
         native_env: Vec::new(),
@@ -1082,6 +1223,7 @@ fn release_core_ignores_test_hooks() {
         "cwd": workspace.to_string_lossy(),
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
+        "session": "persistent",
         "deadline_seconds": DEFAULT_RUN_DEADLINE,
         "executable": fake_override(&root.path, "codex", &scenario),
     }));
@@ -1101,6 +1243,58 @@ fn release_core_ignores_test_hooks() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+}
+
+/// An explicit null `resume_session_id` is not absence: the core refuses
+/// the frame before it looks for a provider. A wire-only check, because an
+/// SDK request has no way to send null for a field it omits when unset.
+#[test]
+fn explicit_null_resume_id_is_refused_before_discovery() {
+    let root = TempDir::new("null-resume");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "run": { "steps": [] } });
+    let id = run_id();
+    core.send(&json!({
+        "type": "run",
+        "run_id": id,
+        "provider": "codex",
+        "cwd": workspace.to_string_lossy(),
+        "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only",
+        "session": "persistent",
+        "resume_session_id": null,
+        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "executable": fake_override(&root.path, "codex", &scenario),
+    }));
+    // The refusal is the only frame: no event before it, nothing after it.
+    let frame = match core.next_line(SLACK) {
+        Some(Line::Frame(frame)) => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    assert_eq!(frame["type"], "finished", "{frame}");
+    let result = &frame["result"];
+    assert_eq!(result["run_id"], id, "{frame}");
+    assert_eq!(result["provider"], "codex", "{frame}");
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["error"]["code"], "invalid_request", "{result}");
+    assert!(
+        matches!(core.next_line(SLACK), Some(Line::Eof)),
+        "the core wrote after finished"
+    );
+    let status = core
+        .wait_exit(Duration::from_secs(10))
+        .expect("the core exits after finished");
+    assert!(status.success(), "the core exited with {status}");
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }
 
 /// How the fake records an environment value: text, or hex bytes.
@@ -1247,4 +1441,127 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
             assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
         }
     }
+}
+
+#[test]
+fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
+    let result = |extra: Value| {
+        let mut result = json!({ "status": "succeeded", "text": "Ready.", "error": null });
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "type": "finished", "result": result })
+    };
+    let failed = |code: &str| result(json!({ "error": { "code": code, "message": "x" } }));
+    let report =
+        json!({ "type": "event", "kind": "report", "report": { "name": "n", "fields": {} } });
+    let entry = json!({ "error": { "code": "session_not_found", "message": "x" } });
+    let inventory = json!({ "type": "finished", "providers": [{ "error": null }, entry] });
+    for (frame, field) in [
+        (report, "reports"),
+        (
+            json!({ "type": "event", "kind": "started", "report": {} }),
+            "reports",
+        ),
+        (result(json!({ "structured_output": {} })), "output_schema"),
+        (failed("output_invalid"), "output_schema"),
+        (failed("session_not_found"), "resume_session_id"),
+        (inventory, "resume_session_id"),
+    ] {
+        assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");
+        assert!(check_solicited(&frame, &[field]).is_ok(), "refused {frame}");
+    }
+    let resume_only = failed("session_not_found");
+    assert!(
+        check_solicited(&resume_only, &["session"]).is_err(),
+        "a fresh persistent run got a resume error"
+    );
+    let hello = json!({ "type": "hello", "features": ["output_schema"] });
+    assert!(
+        check_solicited(&hello, &[]).is_ok(),
+        "hello.features is always-on"
+    );
+    let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
+    assert_eq!(opt_ins(&request), ["resume_session_id", "reports"]);
+}
+
+#[test]
+fn opt_in_expectations_fail_when_wrong() {
+    let case = json!({
+        "expect": {
+            "result": { "status": "succeeded", "structured_output": { "answer": 1 } },
+            "events": { "head": [{ "kind": "report", "report": { "name": "a", "fields": {} } }] },
+        }
+    });
+    let case = Case {
+        case: &case,
+        root: TempDir::new("self-test"),
+    };
+    let succeeded = |output: Value| json!({ "status": "succeeded", "structured_output": output });
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 1 })))
+            .is_ok()
+    );
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 2 })))
+            .is_err()
+    );
+    assert!(case.check_result(&succeeded(Value::Null)).is_err());
+    let mut event = Event::new("report", Value::Null, Value::Null);
+    event.report = json!({ "name": "a", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_ok());
+    event.report = json!({ "name": "b", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_err());
+    let file = case.root.path.join("schema.json");
+    fs::write(&file, "{}").unwrap();
+    let record = json!({ "file_arg": { "path": file.to_string_lossy(), "content": "{\"a\":1}" } });
+    let gone = json!({ "absent_after": true });
+    let records = [record];
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 1 } })).is_ok());
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 2 } })).is_err());
+    assert!(
+        check_recorded_file("run", &records, &gone).is_err(),
+        "a kept file passed"
+    );
+    fs::remove_file(&file).unwrap();
+    assert!(check_recorded_file("run", &records, &gone).is_ok());
+    assert!(
+        check_recorded_file("run", &[], &gone).is_err(),
+        "a missing record passed"
+    );
+    let relative = json!({ "file_arg": { "path": "missing.json", "content": null } });
+    assert!(
+        check_recorded_file("run", &[relative], &gone).is_err(),
+        "a relative path passed"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(case.root.path.join("nowhere"), &file).unwrap();
+        assert!(
+            check_recorded_file("run", &records, &gone).is_err(),
+            "a dangling link passed"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = case.root.path.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let inside = locked.join("schema.json");
+        let record = json!({ "file_arg": { "path": inside.to_string_lossy(), "content": null } });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = inside.symlink_metadata().err().map(|error| error.kind());
+        let outcome = check_recorded_file("run", &[record], &gone);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads through any mode, so the check needs a real denial.
+        if denied == Some(std::io::ErrorKind::PermissionDenied) {
+            assert!(outcome.is_err(), "a denied lookup passed as absent");
+        }
+    }
+    let absent = json!({ "file_arg": { "path": null, "content": null } });
+    assert!(
+        check_recorded_file("run", &[absent], &gone).is_err(),
+        "an absent option passed"
+    );
 }

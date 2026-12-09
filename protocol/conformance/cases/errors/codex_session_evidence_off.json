@@ -1,0 +1,60 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Without passing evidence for codex sessions, a persistent run is refused before launch.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "setup": {
+    "host_env": {
+      "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:session"
+    }
+  },
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting"
+      },
+      "text": null
+    },
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

@@ -400,7 +400,8 @@ impl Core {
             Some(Line::Frame(frame)) if frame["type"] == "hello" => {
                 assert_eq!(frame["protocol"], 1);
                 let fields: Vec<&String> = frame.as_object().expect("object").keys().collect();
-                assert_eq!(fields, ["core_version", "protocol", "type"]);
+                assert_eq!(fields, ["core_version", "features", "protocol", "type"]);
+                assert!(frame["features"].is_array(), "hello.features is a list");
                 frame
             }
             other => panic!("expected hello, got {other:?}"),

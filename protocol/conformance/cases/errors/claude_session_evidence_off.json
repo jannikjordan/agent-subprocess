@@ -1,0 +1,59 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Without passing evidence for claude sessions, a persistent run is refused before launch.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "setup": {
+    "host_env": {
+      "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "claude:session"
+    }
+  },
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "unsupported_setting"
+      },
+      "text": null
+    },
+    "observed": {
+      "claude": {
+        "invocations": []
+      }
+    }
+  }
+}

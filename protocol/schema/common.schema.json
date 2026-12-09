@@ -54,7 +54,8 @@
         "protocol_error",
         "timeout",
         "cancelled",
-        "core_error"
+        "core_error",
+        "session_not_found"
       ]
     },
     "error": {

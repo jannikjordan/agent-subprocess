@@ -1,0 +1,93 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resumed Claude run sends the fresh run's restrictions again, the snapshot off and --resume with the ID.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "prefix": [
+            "--print"
+          ],
+          "contains": [
+            "--safe-mode",
+            "--restricted",
+            "--strict-mcp-config",
+            "--disable-slash-commands"
+          ],
+          "absent": [
+            "--no-session-persistence"
+          ],
+          "options": {
+            "--system-prompt-snapshot": "off",
+            "--resume": "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "--tools": "",
+            "--permission-mode": "dontAsk"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+              "model": "test-model",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready.",
+              "session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    },
+    "observed": {
+      "claude": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    }
+  }
+}

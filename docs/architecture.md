@@ -38,7 +38,7 @@ stderr, which the SDK drains and discards unless a debug option is set.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| core to SDK, first line | `hello` | `protocol` (integer major), `core_version` |
+| core to SDK, first line | `hello` | `protocol` (integer major), `core_version`, `features` (the opt-in request features the core implements) |
 | SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
 | SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
@@ -54,7 +54,12 @@ Rules:
   incompatible `hello` fails with `core_error`, and no provider process
   starts. Conformance tests assert that no fake CLI was launched.
 - Within a major version, changes only add optional fields. Readers ignore
-  unknown fields.
+  unknown fields. New request features are opt-in: the core advertises
+  them in `hello.features`, the SDK sends an opt-in field only when the core
+  advertised its feature, and the core sends an opt-in value (an event
+  kind, result field or error code) only for a request that opted in. The
+  SDK rejects an unsolicited one as `core_error`. `hello.features` and the
+  inventory entry's `features` are always on.
 - The SDK assigns the run ID, so events can be routed before the first
   core line arrives. The core echoes it in every event and in the result.
 - Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB

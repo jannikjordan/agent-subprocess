@@ -13,6 +13,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::mpsc;
 
 pub const PROTOCOL: u32 = 1;
+/// The opt-in request features this core implements on the wire, sent in
+/// `hello`. An SDK sends an opt-in field only when its feature is listed.
+pub const FEATURES: &[&str] = &["session"];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
 /// Largest core frame, newline included.
@@ -32,6 +35,9 @@ pub struct RunFrame {
     pub permissions: String,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
+    /// `session` is `persistent`; the default `ephemeral` is false.
+    pub persistent: bool,
+    pub resume_session_id: Option<String>,
 }
 
 /// A validated `list_providers` frame.
@@ -72,6 +78,24 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     match frame.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+/// A member that, when present, must be a string: unlike `model`, null is
+/// not absence.
+fn string_if_present(frame: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+    match frame.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+fn persistent(frame: &Map<String, Value>) -> Result<bool, ()> {
+    match frame.get("session").map(Value::as_str) {
+        None | Some(Some("ephemeral")) => Ok(false),
+        Some(Some("persistent")) => Ok(true),
         Some(_) => Err(()),
     }
 }
@@ -131,6 +155,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .to_owned(),
             deadline_seconds: deadline(frame)?,
             executable: executable(frame.get("executable"))?,
+            persistent: persistent(frame)?,
+            resume_session_id: string_if_present(frame, "resume_session_id")?,
         })
     })();
     match parsed {
@@ -243,6 +269,8 @@ const RUN: &[Field] = &[
     plain("permissions"),
     plain("deadline_seconds"),
     plain("executable"),
+    plain("session"),
+    plain("resume_session_id"),
 ];
 const INVENTORY: &[Field] = &[
     plain("type"),
@@ -460,6 +488,7 @@ fn hello() -> Value {
         "type": "hello",
         "protocol": PROTOCOL,
         "core_version": env!("CARGO_PKG_VERSION"),
+        "features": FEATURES,
     })
 }
 

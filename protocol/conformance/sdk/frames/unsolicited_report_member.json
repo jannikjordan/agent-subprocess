@@ -1,0 +1,20 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A report member on an ordinary event of a request that did not opt into reports is a frame error: core_error.",
+  "scope": "transport",
+  "operation": "run",
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": []}},
+        {"read_stdin": {"bytes": 1}},
+        {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started", "report": {"name": "progress", "fields": {}}}},
+        {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": null}}},
+        {"read_stdin": {}}
+      ]
+    }
+  },
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "core": {"stdin_closed": true}}
+}

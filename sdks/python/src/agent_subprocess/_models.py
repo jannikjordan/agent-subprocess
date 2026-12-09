@@ -10,6 +10,7 @@ AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknow
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
 Permission = Literal["prompt_only", "workspace_read"]
+SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "finished"
@@ -42,7 +43,13 @@ class Prompt:
 
 @dataclass(frozen=True, slots=True)
 class RunRequest:
-    """Instructions and launch settings for one fresh provider session."""
+    """Instructions and launch settings for one provider run.
+
+    `session="persistent"` lets the CLI keep the session; the result's
+    `native_session_id` names it. `resume_session_id` continues such a
+    session and needs `persistent`. Resume only an ID your application
+    stored for the same provider, account and workspace.
+    """
 
     provider: Provider
     cwd: str | Path = field(repr=False)
@@ -51,6 +58,8 @@ class RunRequest:
     effort: str | None = None
     permissions: Permission = "prompt_only"
     deadline_seconds: float = 120
+    session: SessionMode = "ephemeral"
+    resume_session_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

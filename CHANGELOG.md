@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Protocol 1 gains opt-in feature gating: the core lists the request
+  features it implements in `hello.features`, the Python SDK fails a
+  request that opts into a feature the core does not list with
+  `core_error` before it writes the request, and rejects unsolicited opt-in
+  values (`report` events, `structured_output`, the `output_invalid` and
+  `session_not_found` codes) as `core_error`. Conformance cases can declare
+  `requires`; the Python runner skips and names the cases whose features it
+  does not support yet. `sdks/python/tests/make_api_snapshot.py`
+  regenerates the public API snapshot, and its test names added, removed and
+  changed members separately.
+- The core implements the opt-in `session` feature and lists it in
+  `hello.features`. `run.session` is `ephemeral` (the default, unchanged
+  provider arguments) or `persistent`, which lets the CLI keep the session;
+  `run.resume_session_id` continues one by its lowercase UUID, with the
+  same restrictions as a fresh run. For Codex this is verified only for
+  sessions the library created; whether the re-sent restrictions override
+  a wider sandbox saved by another client is not proven. When the provider
+  reports at startup that it has no session with that ID, the run ends
+  `failed` with the new `session_not_found` code. Each provider is enabled
+  by a recorded live check.
+- Python `RunRequest` gains `session` (`"ephemeral"` by default or
+  `"persistent"`) and `resume_session_id` (hidden from `repr`), and the
+  package exports `SessionMode`, so an application can continue a
+  conversation: run with `session="persistent"`, keep the result's
+  `native_session_id`, and pass it back with the next prompt. The
+  application decides which stored ID a user may resume (see
+  `docs/session-contract.md`). A core without the `session` feature fails
+  a persistent or resume request with `core_error` before any provider
+  starts; an explicit `session="ephemeral"` is not sent and still works.
+
 ## 0.4.0
 
 The Rust core now runs every operation. Consuming projects have to adapt:

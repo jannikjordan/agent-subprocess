@@ -8,8 +8,8 @@ use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
-    config_path, recognized_error, run_launch,
+    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
+    codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -172,6 +172,8 @@ async fn execute(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    // A late frame times out before anything else is checked, so it never
+    // reports a settings or path error.
     check_deadline(deadline)?;
     let platform = check_platform()?;
     let cwd = platform::resolve(Path::new(&request.cwd))
@@ -195,6 +197,8 @@ async fn execute(
         model: request.model.as_deref(),
         effort: request.effort.as_deref(),
         permissions: &request.permissions,
+        persistent: request.persistent,
+        resume_session_id: request.resume_session_id.as_deref(),
     };
     let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
@@ -256,7 +260,7 @@ async fn execute(
     let (code, stderr) = (exit.code, exit.stderr);
     if let Some(error) = &decoder.error {
         let error = if error.code == "provider_error" {
-            recognized_error(&stderr).unwrap_or_else(|| error.clone())
+            decoder.recognize(&stderr).unwrap_or_else(|| error.clone())
         } else {
             error.clone()
         };
@@ -267,7 +271,7 @@ async fn execute(
         .as_deref()
         .is_some_and(|text| !text.chars().all(is_python_space));
     if code != 0 || !decoder.terminal || !answered {
-        if let Some(error) = decoder.hint.clone().or_else(|| recognized_error(&stderr)) {
+        if let Some(error) = decoder.hint.clone().or_else(|| decoder.recognize(&stderr)) {
             return Err(error.into());
         }
         if code != 0 && decoder.terminal {
@@ -329,7 +333,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
         crate::providers::Permission::PromptOnly
     };
     let mut state = RunState {
-        decoder: Decoder::new(request.provider, permissions),
+        decoder: Decoder::new(request.provider, permissions)
+            .persistent(request.persistent, request.resume_session_id.as_deref()),
         answer_bytes: 0,
         writer,
     };
@@ -389,8 +394,15 @@ async fn probe_provider(
             None,
             None,
             config_path(check.path())?,
+            Session::Ephemeral,
         ),
-        Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
+        Provider::Claude => claude_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            "text",
+            Session::Ephemeral,
+        ),
     };
     let account = account_launch(info.provider, check.path())?;
     let mut installation = find_installation(

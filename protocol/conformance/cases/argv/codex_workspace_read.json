@@ -37,8 +37,11 @@
             "openai_base_url=''"
           ],
           "absent": [
-            "--sandbox",
             "features.shell_tool=false"
+          ],
+          "absent_prefix": [
+            "--sandbox",
+            "-s"
           ],
           "contains_substring": [
             "':workspace_roots'={'.'='read'}",
