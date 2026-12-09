@@ -86,6 +86,67 @@ class SessionQueueTest(unittest.TestCase):
         queue.pop()
         self.assertTrue(queue.offer(event, 9, awaiting_result=True))
 
+    def test_ordinary_overflow_can_evict_deltas_with_a_reserved_result(self):
+        queue = SessionQueue("s1", "codex", frames=2, reserve_bytes=2)
+        queue.offer(_event("answer_delta"), 1)
+        queue.offer(_event("tool_call", status="updated"), 1)
+        result = _event("command_result", None, command_id="c1")
+        self.assertTrue(queue.offer(result, 2, settled_result=True))
+        snapshot, terminal = _event("answer_snapshot"), _event("turn_finished")
+        self.assertTrue(queue.can_read())
+        self.assertFalse(queue.offer(snapshot, 3))  # Even promotion cannot free enough bytes.
+        self.assertTrue(queue.offer(snapshot, 2))
+        self.assertTrue(queue.can_read())
+        self.assertTrue(queue.offer(terminal, 2))
+        self.assertFalse(queue.can_read())
+        self.assertEqual([queue.pop() for _ in range(3)], [result, snapshot, terminal])
+        self.assertEqual(queue.pop()["data"]["reason"], "stream_truncated")
+        self.assertIsNone(queue.pop())
+
+    def test_arriving_result_settles_before_saturated_queue_backpressure(self):
+        def saturated():
+            queue = SessionQueue("s1", "codex", frames=1, reserve_bytes=1)
+            queue.offer(first, 1)
+            queue.offer(second, 1, awaiting_result=True)
+            self.assertTrue(queue.can_read(awaiting_result=True))
+            return queue
+
+        first, second = _event("answer_snapshot"), _event("turn_finished")
+        result = _event("command_result", None, command_id="c1")
+        queue = saturated()
+        self.assertFalse(queue.offer(result, 1, settled_result=True))
+        self.assertFalse(queue.can_read())
+        self.assertIs(queue.pop(), first)
+        self.assertTrue(queue.offer(result, 1, settled_result=True))
+        self.assertIs(queue.pop(), second)
+        self.assertIs(queue.pop(), result)
+
+        for event in (_event("title"), _event("command_result", None, command_id="other")):
+            with self.subTest(kind=event["kind"]), self.assertRaises(WireError) as error:
+                saturated().offer(event, 1, awaiting_result=True)
+            self.assertEqual(error.exception.code, "consumer_stalled")
+
+    def test_close_keeps_an_overflowed_turn_sticky_until_its_terminal(self):
+        queue = SessionQueue("s1", "codex", frames=2, reserve_bytes=2)
+        delta = _event("answer_delta")
+        first, second = _event("answer_snapshot"), _event("answer_snapshot")
+        queue.offer(delta, 1)
+        queue.offer(first, 1)
+        queue.offer(second, 1)
+        queue.begin_close("close1")
+        self.assertTrue(queue.offer(delta, 1))
+        terminal = _event("turn_finished")
+        result = _event("command_result", None, command_id="close1")
+        self.assertTrue(queue.offer(terminal, 1))
+        self.assertTrue(queue.offer(result, 1))
+        queue.finish()
+        self.assertEqual([queue.pop() for _ in range(3)], [first, second, terminal])
+        notice = queue.pop()
+        self.assertEqual(notice["turn_id"], "t1")
+        self.assertEqual(notice["data"], {"reason": "stream_truncated"})
+        self.assertIs(queue.pop(), result)
+        self.assertIsNone(queue.pop())
+
     def test_close_continues_reading_and_combines_core_and_sdk_discards(self):
         queue = SessionQueue("s1", "codex", frames=1, reserve_bytes=1)
         first = _event("answer_snapshot")

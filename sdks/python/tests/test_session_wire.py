@@ -93,6 +93,21 @@ class SessionWireTest(unittest.TestCase):
         )
         self.assertEqual(event["data"]["input"], {"extension": [Decimal("0.100000000000000000001")]})
 
+    def test_opaque_json_builds_mixed_containers_below_the_byte_cap_at_depth_1500(self):
+        depth = 1500
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        event = decoder.accept(
+            b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+            b'"kind":"tool_call","turn_id":"t1","data":{"call_id":"k1","tool":"test",'
+            b'"category":"other","status":"completed","input":'
+            + b'{"key":[' * depth + b'0.100000000000000000001' + b']}' * depth + b'}}'
+        )
+        member = event["data"]["input"]
+        for _ in range(depth):
+            member = member["key"][0]
+        self.assertEqual(member, Decimal("0.100000000000000000001"))
+
     def test_usage_error_omits_untrusted_member_names(self):
         decoder = SessionFrames("s1", "claude")
         decoder.accept(_HELLO)

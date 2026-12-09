@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -178,23 +179,28 @@ _TRUNCATED = Field(_is_bool, required=False)
 _OPTIONAL_ID = Field(lambda value: value is None or _ID(value), required=False)
 _TEXT = {"text": Field(_content_text)}
 _JSON = Field(lambda value: True, required=False, inner=True)
+_CONTENT = Field(_content_text)
+_OPTIONAL_CONTENT = Field(_content_text, required=False)
+_NULLABLE_CONTENT = Field(
+    lambda value: value is None or _content_text(value), required=False,
+)
 _USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
 _DECISION = _one_of(*tables.DECISIONS)
 
 _QUESTION = {
     "id": Field(_is_str),
     "header": Field(_is_str, required=False),
-    "question": Field(_content_text),
+    "question": _CONTENT,
     "multi_select": Field(_is_bool),
     "options": Field(_is_list, inner=({
-        "label": Field(_content_text),
-        "description": Field(_content_text, required=False),
+        "label": _CONTENT,
+        "description": _OPTIONAL_CONTENT,
     },)),
 }
 _CHANGE = {
     "path": Field(_is_str),
     "kind": Field(_one_of(*tables.FILE_CHANGE_KINDS)),
-    "diff": Field(_content_text, required=False),
+    "diff": _OPTIONAL_CONTENT,
     "move_path": Field(_is_str, required=False),
 }
 _ACTION = {
@@ -202,12 +208,12 @@ _ACTION = {
     "input": _JSON,
     "paths": _array(_is_str, required=False),
     "rule": Field(_is_object, required=False, inner={
-        "text": Field(_content_text), "scope": Field(_one_of("session")),
+        "text": _CONTENT, "scope": Field(_one_of("session")),
     }),
     "questions": Field(lambda value: isinstance(value, list) and bool(value), required=False, inner=(_QUESTION,)),
-    "plan": Field(_content_text, required=False),
+    "plan": _OPTIONAL_CONTENT,
     "next_modes": _array(_one_of(*tables.PLAN_EXIT_MODES), nonempty=True, unique=True, required=False),
-    "command": Field(_content_text, required=False),
+    "command": _OPTIONAL_CONTENT,
     "cwd": Field(_is_str, required=False),
     "reason": Field(_is_optional_str, required=False),
     "command_actions": Field(_is_list, required=False, inner=True),
@@ -238,11 +244,11 @@ _DATA = {
         "status": Field(_one_of(*tables.TOOL_STATUSES)),
         "input": _JSON,
         "paths": _array(_is_str, required=False),
-        "command": Field(lambda value: value is None or _content_text(value), required=False),
+        "command": _NULLABLE_CONTENT,
         "cwd": Field(_is_optional_str, required=False),
-        "output": Field(lambda value: value is None or _content_text(value), required=False),
+        "output": _NULLABLE_CONTENT,
         "exit_code": Field(lambda value: value is None or _integer(value), required=False),
-        "diff": Field(lambda value: value is None or _content_text(value), required=False),
+        "diff": _NULLABLE_CONTENT,
         "parent_call_id": _OPTIONAL_ID,
         "truncated": _TRUNCATED,
     },
@@ -281,6 +287,25 @@ _DATA = {
         "next_mode": Field(_one_of(*tables.PLAN_EXIT_MODES), required=False),
     },
 }
+def _count_content(fields: dict[str, Field], path: str) -> dict[str, Field]:
+    name, separator, nested = path.partition(".")
+    field = fields[name]
+    if not separator:
+        field = replace(field, counts_as_content=True)
+    elif nested.startswith("*."):
+        field = replace(field, inner=(_count_content(field.inner[0], nested[2:]),))
+    else:
+        field = replace(field, inner=_count_content(field.inner, nested))
+    return {**fields, name: field}
+
+
+def _event_data(kind: str, fields: dict[str, Field]) -> Field:
+    paths = tables.TOOL_DATA_FIELDS.get(kind, ())
+    for path in paths:
+        fields = _count_content(fields, path)
+    return Field(_is_object, inner=fields, content_limit=tables.TOOL_DATA_BYTES if paths else None)
+
+
 _IDENTITY = {"session_ref": Field(_ID), "provider": Field(_one_of(*tables.PROVIDERS))}
 _EVENT = {
     **_IDENTITY,
@@ -288,7 +313,7 @@ _EVENT = {
     "kind": Field(_one_of(*tables.SESSION_EVENT_KINDS)),
     "turn_id": Field(lambda value: value is None or _ID(value)),
     "data": Field(_is_object, inner=ByMember(
-        "kind", {kind: Field(_is_object, inner=fields) for kind, fields in _DATA.items()},
+        "kind", {kind: _event_data(kind, fields) for kind, fields in _DATA.items()},
     )),
 }
 _FINISHED = {
@@ -300,16 +325,6 @@ _FINISHED = {
     "providers": _FORBIDDEN,
 }
 _TABLES = {"hello": _HELLO, "session_event": _EVENT, "finished": _FINISHED}
-
-_ACTION_REQUIRED = {
-    "tool": {"tool", "input", "paths"},
-    "question": {"questions"},
-    "plan_exit": {"plan", "next_modes"},
-    "command": {"command", "cwd"},
-    "file_change": {"changes", "grant_root"},
-    "permissions": {"permissions"},
-}
-
 
 def _validate_approval(data: dict[str, Any]) -> None:
     kind, action, complete = data["kind"], data["action"], data["preview_complete"]
@@ -326,7 +341,7 @@ def _validate_approval(data: dict[str, Any]) -> None:
         raise _bad_frame("The core sent invalid approval decisions.")
     if not complete:
         return
-    if data.get("truncated") or not _ACTION_REQUIRED[kind] <= action.keys():
+    if data.get("truncated") or not tables.APPROVAL_REQUIRED_ACTION[kind] <= action.keys():
         raise _bad_frame("The core sent an incomplete action marked as a complete preview.")
     if kind == "file_change" and any(
         "diff" not in change
@@ -338,8 +353,12 @@ def _validate_approval(data: dict[str, Any]) -> None:
 
 
 def _validate_error_presence(data: dict[str, Any], expected: bool) -> None:
-    if (data["error"] is not None) != expected:
+    error = data["error"]
+    if (error is not None) != expected:
         raise _bad_frame("The core sent an error field inconsistent with the outcome.")
+    if error is not None and "reason" in error:
+        if error["reason"] not in tables.ERROR_REASONS_BY_CODE.get(error["code"], ()):
+            raise _bad_frame("The core sent a session error reason inconsistent with its code.")
 
 
 def _validate_event(frame: dict[str, Any]) -> None:

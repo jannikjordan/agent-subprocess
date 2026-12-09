@@ -124,7 +124,24 @@
         "reason": {
           "$ref": "#/$defs/error_reason"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"reason": {"const": "workspace_untrusted"}}, "required": ["reason"]},
+          "then": {"properties": {"code": {"const": "unsupported_setting"}}}
+        },
+        {
+          "if": {"properties": {"reason": {"const": "event_backlog_full"}}, "required": ["reason"]},
+          "then": {"properties": {"code": {"const": "cancelled"}}}
+        },
+        {
+          "if": {
+            "properties": {"reason": {"enum": ["request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered"]}},
+            "required": ["reason"]
+          },
+          "then": {"properties": {"code": {"const": "invalid_request"}}}
+        }
+      ]
     },
     "optional_session_error": {
       "oneOf": [

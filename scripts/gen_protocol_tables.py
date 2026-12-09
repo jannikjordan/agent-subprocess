@@ -113,6 +113,11 @@ def tables() -> dict:
         if (decisions := rule["then"]["properties"].get("decisions"))
         and "items" in decisions and "kind" in rule["if"]["properties"]
     }
+    result["APPROVAL_REQUIRED_ACTION"] = {
+        rule["if"]["properties"]["kind"]["const"]: rule["then"]["properties"]["action"]["required"]
+        for rule in approval_rules
+        if rule["if"]["properties"].get("preview_complete") == {"const": True}
+    }
     result["INCOMPLETE_APPROVAL_DECISIONS"] = next(
         values(rule["then"]["properties"]["decisions"]["items"]) for rule in approval_rules
         if rule["if"]["properties"] == {"preview_complete": {"const": False}}
@@ -122,6 +127,13 @@ def tables() -> dict:
         if turn_id is not None:
             name = "NULL_TURN_KINDS" if turn_id.get("type") == "null" else "REQUIRED_TURN_KINDS"
             result[name] = values(rule["if"]["properties"]["kind"])
+    tool_data = session_event["x-tool-data"]
+    result["TOOL_DATA_BYTES"] = tool_data["limit_bytes"]
+    result["TOOL_DATA_FIELDS"] = tool_data["fields"]
+    result["ERROR_REASONS_BY_CODE"] = {
+        rule["then"]["properties"]["code"]["const"]: values(rule["if"]["properties"]["reason"])
+        for rule in load("common")["$defs"]["session_error"]["allOf"]
+    }
     inventory = next(
         shape["properties"]["providers"] for shape in load("finished")["oneOf"]
         if "providers" in shape["properties"]

@@ -318,8 +318,29 @@ def _skip_space(text: str, pos: int) -> int:
     return _WHITESPACE.match(text, pos).end()  # type: ignore[union-attr]
 
 
-def _skip_value(text: str, pos: int) -> int:
-    """Return the end of the JSON value at `pos` after checking its syntax."""
+class _JsonBuilder:
+    """Build opaque JSON without consuming Python call stack per container."""
+
+    def __init__(self) -> None:
+        self.value: Any = None
+        self.containers: list[dict | list] = []
+        self.key = ""
+
+    def append(self, value: Any) -> None:
+        if not self.containers:
+            self.value = value
+        elif isinstance(parent := self.containers[-1], list):
+            parent.append(value)
+        else:
+            parent[self.key] = value
+
+    def push(self, container: dict | list) -> None:
+        self.append(container)
+        self.containers.append(container)
+
+
+def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int:
+    """Scan a JSON value, optionally retaining each of its parsed tokens."""
     stack = bytearray()  # the open containers, one byte each: "[" or "{"
     state = "value"
     while True:
@@ -335,16 +356,27 @@ def _skip_value(text: str, pos: int) -> int:
                 raise _Syntax
             state = "value"
         elif state in ("key", "object_start") and kind == 1:
+            if builder is not None:
+                builder.key, _ = _scalar_value(text, match.start(1))
             state = "colon"
         elif state == "after" and punct == ",":
             state = "key" if stack.endswith(b"{") else "value"
         elif opening and kind == 3:
-            stack += b"[" * text.count("[", match.start(3), match.end(3))
+            count = text.count("[", match.start(3), match.end(3))
+            stack += b"[" * count
+            if builder is not None:
+                for _ in range(count):
+                    builder.push([])
             state = "array_start"
         elif opening and punct == "{":
             stack += b"{"
+            if builder is not None:
+                builder.push({})
             state = "object_start"
         elif opening and kind in (1, 2):
+            if builder is not None:
+                value, _ = _scalar_value(text, match.start(kind))
+                builder.append(value)
             if not stack:
                 return pos
             state = "after"
@@ -353,6 +385,8 @@ def _skip_value(text: str, pos: int) -> int:
             if not stack.endswith(b"[" * count):
                 raise _Syntax
             del stack[-count:]
+            if builder is not None:
+                del builder.containers[-count:]
             if not stack:
                 return pos
             state = "after"
@@ -360,6 +394,8 @@ def _skip_value(text: str, pos: int) -> int:
             punct == "}" and state in ("object_start", "after") and stack.endswith(b"{")
         ):
             stack.pop()
+            if builder is not None:
+                builder.containers.pop()
             if not stack:
                 return pos
             state = "after"
@@ -400,13 +436,12 @@ def _check_text(value: Any) -> None:
     """Reject lone surrogates, which no UTF-8 consumer can encode."""
     if isinstance(value, str):
         value.encode("utf-8")
-    elif isinstance(value, dict):
-        for key, member in value.items():
-            _check_text(key)
-            _check_text(member)
-    elif isinstance(value, list):
-        for member in value:
-            _check_text(member)
+
+
+def _scalar_value(text: str, pos: int) -> tuple[Any, int]:
+    value, end = _DECODER.raw_decode(text, pos)
+    _check_text(value)
+    return value, end
 
 
 Check = Callable[[object], bool]
@@ -436,6 +471,20 @@ class Field:
     check: Check
     required: bool = True
     inner: Inner | None = None
+    content_limit: int | None = None
+    counts_as_content: bool = False
+
+
+@dataclass(slots=True)
+class _ByteBudget:
+    remaining: int
+
+    def consume(self, text: str, start: int, end: int) -> None:
+        if end - start > self.remaining:
+            raise _bad_frame("The core sent a session event over the tool data limit.")
+        self.remaining -= len(text[start:end].encode("utf-8"))
+        if self.remaining < 0:
+            raise _bad_frame("The core sent a session event over the tool data limit.")
 
 
 # The value of a member that is a container where the frame expects a scalar.
@@ -443,18 +492,26 @@ class Field:
 _OPAQUE = object()
 
 
-def _value(text: str, pos: int, field: Field) -> tuple[Any, int]:
+def _value(
+    text: str, pos: int, field: Field, budget: _ByteBudget | None = None,
+) -> tuple[Any, int]:
     pos = _skip_space(text, pos)
+    if field.content_limit is not None:
+        budget = _ByteBudget(field.content_limit)
+    if field.counts_as_content and budget is not None:
+        budget.consume(text, pos, _skip_value(text, pos))
     inner = field.inner
     if isinstance(inner, Mapping) and text.startswith("{", pos):
-        return _members(text, pos, inner)
+        return _members(text, pos, inner, budget)
     if isinstance(inner, tuple) and text.startswith("[", pos):
-        return _items(text, pos, inner[0])
-    if inner is not True and text.startswith(("{", "["), pos):
+        return _items(text, pos, inner[0], budget)
+    if inner is True:
+        builder = _JsonBuilder()
+        end = _skip_value(text, pos, builder)
+        return builder.value, end
+    if text.startswith(("{", "["), pos):
         return _OPAQUE, _skip_value(text, pos)
-    value, end = _DECODER.raw_decode(text, pos)
-    _check_text(value)
-    return value, end
+    return _scalar_value(text, pos)
 
 
 def _expect(text: str, pos: int, *tokens: str) -> tuple[str, int]:
@@ -480,30 +537,35 @@ def _key(text: str, pos: int) -> tuple[str, int]:
 
 
 def _store(
-    text: str, pos: int, key: str, field: Field | None, members: dict[str, Any]
+    text: str, pos: int, key: str, field: Field | None, members: dict[str, Any],
+    budget: _ByteBudget | None = None,
 ) -> int:
     """Decode a known member into `members`, or skip an unknown one."""
     if field is None:
         return _skip_value(text, _skip_space(text, pos))
     _check_text(key)
-    members[key], pos = _value(text, pos, field)
+    members[key], pos = _value(text, pos, field, budget)
     return pos
 
 
-def _members(text: str, pos: int, fields: Mapping[str, Field]) -> tuple[dict, int]:
+def _members(
+    text: str, pos: int, fields: Mapping[str, Field], budget: _ByteBudget | None,
+) -> tuple[dict, int]:
     members: dict[str, Any] = {}
     _, pos = _expect(text, pos, "{")
     if _at(text, pos, "}"):
         return members, _expect(text, pos, "}")[1]
     while True:
         key, pos = _key(text, pos)
-        pos = _store(text, pos, key, fields.get(key), members)
+        pos = _store(text, pos, key, fields.get(key), members, budget)
         token, pos = _expect(text, pos, ",", "}")
         if token == "}":
             return members, pos
 
 
-def _items(text: str, pos: int, fields: Mapping[str, Field] | None) -> tuple[list, int]:
+def _items(
+    text: str, pos: int, fields: Mapping[str, Field] | None, budget: _ByteBudget | None,
+) -> tuple[list, int]:
     items: list[Any] = []
     _, pos = _expect(text, pos, "[")
     if _at(text, pos, "]"):
@@ -513,7 +575,7 @@ def _items(text: str, pos: int, fields: Mapping[str, Field] | None) -> tuple[lis
         if fields is None:  # an array of scalars; a container stays opaque
             item, pos = _value(text, pos, _SCALAR)
         elif text.startswith("{", pos):
-            item, pos = _members(text, pos, fields)
+            item, pos = _members(text, pos, fields, budget)
         else:  # not an object: the checks reject it, so only its syntax matters
             item, pos = _OPAQUE, _skip_value(text, pos)
         items.append(item)

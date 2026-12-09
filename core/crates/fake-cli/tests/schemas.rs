@@ -4,7 +4,10 @@
 mod common;
 
 use common::{errors, files, read_json, registry, repository, schemas, validator};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 
 /// Lines of every ```jsonl block in a Markdown document.
@@ -398,15 +401,6 @@ fn base64(encoded: &str) -> Vec<u8> {
     bytes
 }
 
-/// The value at a dotted path, array items by index.
-fn at<'a>(frame: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.')
-        .try_fold(frame, |node, part| match part.parse::<usize>() {
-            Ok(index) if node.is_array() => node.get(index),
-            _ => node.get(part),
-        })
-}
-
 /// Number tokens of a valid JSON text, as written, with their dotted paths.
 /// A repeated key replaces the earlier member, so the last one wins as in
 /// every decoder the SDKs use.
@@ -536,10 +530,123 @@ const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
 const INBOUND_CAP: usize = 32 * 1024 * 1024;
 const SEND_TEXT_CAP: usize = 1024 * 1024;
 
+/// Follow a protocol content path while retaining source byte spans.
+fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
+    let mut nodes = vec![root];
+    for member in path.split('.') {
+        nodes = nodes
+            .into_iter()
+            .flat_map(|node| match node.get().as_bytes()[0] {
+                b'[' => {
+                    let entries: Vec<&RawValue> = serde_json::from_str(node.get()).unwrap();
+                    if member == "*" {
+                        entries
+                    } else {
+                        member
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| entries.get(index).copied())
+                            .into_iter()
+                            .collect()
+                    }
+                }
+                b'{' => serde_json::from_str::<BTreeMap<String, &RawValue>>(node.get())
+                    .ok()
+                    .and_then(|mut entries| entries.remove(member))
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    nodes
+}
+
+fn raw_string(root: &RawValue, path: &str) -> Option<String> {
+    let node = raw_values(root, path).into_iter().next()?;
+    serde_json::from_str(node.get()).ok()
+}
+
+fn opaque_payload_paths(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "tool_call" => &["data.input"],
+        "approval_request" => &[
+            "data.action.input",
+            "data.action.command_actions",
+            "data.action.permissions",
+        ],
+        _ => &[],
+    }
+}
+
+/// Check Unicode inside a syntax-checked raw value without allocating its tree.
+fn validate_strings(text: &str) -> Result<(), serde_json::Error> {
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    while let Some(open) = bytes[end..].iter().position(|byte| *byte == b'"') {
+        let start = end + open;
+        end = start + 1;
+        while bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        end += 1;
+        serde_json::from_str::<String>(&text[start..end])?;
+    }
+    Ok(())
+}
+
+/// Keep the schema-visible types of opaque payloads without imposing
+/// serde_json's Value nesting limit. Field assertions can still read the
+/// original payload spans.
+fn project_session_event<'a>(
+    text: &'a str,
+    frame: &RawValue,
+    kind: &str,
+    spec: &Value,
+) -> Result<Cow<'a, str>, String> {
+    let fields = spec["fields"][kind].as_array().into_iter().flatten();
+    let size: usize = fields
+        .flat_map(|path| raw_values(frame, &format!("data.{}", path.as_str().unwrap())))
+        .map(|value| value.get().len())
+        .sum();
+    if size as u64 > spec["limit_bytes"].as_u64().unwrap() {
+        return Err("over the tool data cap".into());
+    }
+
+    let mut replacements = Vec::new();
+    for path in opaque_payload_paths(kind) {
+        for value in raw_values(frame, path) {
+            let raw = value.get();
+            validate_strings(raw).map_err(|error| error.to_string())?;
+            let placeholder = match raw.as_bytes()[0] {
+                b'[' => "[]",
+                b'{' => "{}",
+                _ => continue,
+            };
+            let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+            replacements.push((start, raw.len(), placeholder));
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(text.into());
+    }
+    replacements.sort_unstable_by_key(|item| item.0);
+    let mut projected = String::new();
+    let mut end = 0;
+    for (start, width, placeholder) in replacements {
+        projected.push_str(&text[end..start]);
+        projected.push_str(placeholder);
+        end = start + width;
+    }
+    projected.push_str(&text[end..]);
+    Ok(projected.into())
+}
+
 /// A reference decoder for the codec vectors: the rules every SDK codec applies,
 /// written once so each vector's expectation is checked, rejections included.
 struct ReferenceCodec<'a> {
     frames: &'a jsonschema::Validator,
+    tool_data: &'a Value,
     context: Value,
     started: bool,
     sequence: i128,
@@ -548,7 +655,7 @@ struct ReferenceCodec<'a> {
 }
 
 impl ReferenceCodec<'_> {
-    fn decode(&mut self, bytes: &[u8], cap: usize) -> Result<Value, String> {
+    fn decode<'a>(&self, bytes: &'a [u8], cap: usize) -> Result<(Value, Cow<'a, str>), String> {
         if bytes.len() + 1 > cap {
             return Err("over the frame cap".into());
         }
@@ -556,16 +663,24 @@ impl ReferenceCodec<'_> {
             return Err("byte order mark".into());
         }
         let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-        let frame: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let mut projected = Cow::Borrowed(text);
+        if self.context["operation"] == "session" && cap == INBOUND_CAP {
+            let raw: &RawValue = serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if raw_string(raw, "type").as_deref() == Some("session_event") {
+                let kind = raw_string(raw, "kind").unwrap_or_default();
+                projected = project_session_event(text, raw, &kind, self.tool_data)?;
+            }
+        }
+        let frame: Value = serde_json::from_str(&projected).map_err(|error| error.to_string())?;
         let problems = errors(self.frames, &frame);
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
-        Ok(frame)
+        Ok((frame, projected))
     }
 
     fn inbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
-        let frame = self.decode(bytes, INBOUND_CAP)?;
+        let (frame, text) = self.decode(bytes, INBOUND_CAP)?;
         if self.finished {
             return Err("frame after finished".into());
         }
@@ -593,10 +708,8 @@ impl ReferenceCodec<'_> {
                 Ok(frame)
             }
             "session_event" if member == "session" && identity(&frame) => {
-                self.integers = session_integers(
-                    std::str::from_utf8(bytes).unwrap(),
-                    frame["kind"].as_str().unwrap_or_default(),
-                )?;
+                self.integers =
+                    session_integers(&text, frame["kind"].as_str().unwrap_or_default())?;
                 let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
                 if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
                     return Err("sequence gap".into());
@@ -610,7 +723,7 @@ impl ReferenceCodec<'_> {
     }
 
     fn outbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
-        let frame = self.decode(bytes, OUTBOUND_CAP)?;
+        let (frame, _) = self.decode(bytes, OUTBOUND_CAP)?;
         if frame["type"] == "send"
             && frame["text"]
                 .as_str()
@@ -627,6 +740,7 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let registry = registry();
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
+    let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
     let files = files(&repository().join("protocol/conformance/codec"), "json");
     assert!(!files.is_empty(), "no codec vectors");
     for path in &files {
@@ -644,6 +758,7 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
             let outbound = vector["direction"] == "outbound";
             let mut codec = ReferenceCodec {
                 frames: &frames,
+                tool_data: &session_schema["x-tool-data"],
                 started: context["start"] != "before_hello",
                 context: context.clone(),
                 sequence: 0,
@@ -663,7 +778,7 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                     codec.inbound(&bytes)
                 };
                 match (decoded, expect["accept"] == true) {
-                    (Ok(frame), true) => {
+                    (Ok(_), true) => {
                         if outbound {
                             assert!(
                                 compact(std::str::from_utf8(&bytes).unwrap()),
@@ -671,14 +786,19 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                             );
                         }
                         for (field, value) in expect["fields"].as_object().into_iter().flatten() {
-                            let found =
-                                at(&frame, field).unwrap_or_else(|| panic!("{name}: no {field}"));
+                            let raw: &RawValue = serde_json::from_slice(&bytes).unwrap();
+                            let found = raw_values(raw, field)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| panic!("{name}: no {field}"));
                             let exact = codec.integers.iter().find(|(path, _)| path == field);
-                            let text = match (exact, found.as_str()) {
-                                (Some((_, value)), _) => value.to_string(),
-                                (None, Some(text)) => text.to_owned(),
-                                (None, None) => found.to_string(),
-                            };
+                            let text = exact.map_or_else(
+                                || {
+                                    serde_json::from_str::<String>(found.get())
+                                        .unwrap_or_else(|_| found.get().to_owned())
+                                },
+                                |(_, value)| value.to_string(),
+                            );
                             assert_eq!(json!(text), *value, "{name}: {field}");
                         }
                     }
