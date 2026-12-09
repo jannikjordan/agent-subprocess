@@ -59,7 +59,7 @@ async fn bad_or_missing_initialize_response_never_sends_initialized() {
 
 #[tokio::test]
 async fn dispatch_preserves_rpc_kinds_and_ids_with_interleaved_messages() {
-    let input = b"{\"id\":\"1\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[]}}\n\
+    let input = b"{\"id\":\"1\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"questions\":[]},\"trace\":{}}\n\
                   {\"method\":\"serverRequest/resolved\",\"params\":{\"requestId\":\"1\"}}\n\
                   {\"id\":2,\"error\":{\"code\":-32600,\"message\":\"refused\",\"data\":{\"retry\":false}}}\n\
                   {\"id\":1,\"result\":null}\n";
@@ -152,10 +152,12 @@ async fn malformed_or_ambiguous_envelopes_are_refused() {
         b"[]\n",
         b"{\"jsonrpc\":\"2.0\",\"method\":\"test\"}\n",
         b"{\"id\":null,\"method\":\"test\"}\n",
+        b"{\"id\":9223372036854775808,\"result\":{}}\n",
         b"{\"id\":1,\"id\":2,\"result\":{}}\n",
         b"{\"id\":1,\"result\":{},\"error\":{\"code\":1,\"message\":\"ambiguous\"}}\n",
         b"{\"id\":1,\"method\":\"ambiguous\",\"result\":{}}\n",
         b"{\"id\":1,\"error\":{\"code\":1}}\n",
+        b"{\"id\":1,\"error\":{\"code\":1,\"code\":2,\"message\":\"ambiguous\"}}\n",
     ] {
         assert!(matches!(
             Reader::new(line).next().await,
