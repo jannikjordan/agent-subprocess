@@ -8,7 +8,7 @@ happens. The library uses the official, installed provider CLIs on the
 worker host. One core, written once in Rust, does the work for every
 language. Each SDK is a thin, idiomatic layer over that core, so all
 languages behave the same and a provider change is made in one place.
-Python is the first SDK. Node.js and C# are planned.
+Python is the first SDK. C# and Node.js are planned, in that order.
 
 ## Who uses it
 
@@ -17,6 +17,11 @@ Python is the first SDK. Node.js and C# are planned.
   chat history and rendering.
 - A script asks a CLI to read and follow `task.md`, or supplies the prompt
   directly. It waits for the final answer and a status it can handle in code.
+- A coding studio embeds the real CLIs as a chat side bar (planned). The user
+  talks to Claude Code or Codex in a workspace, the CLI edits files and runs
+  commands, and the app shows each approval the CLI asks for. The app owns
+  the window, the transcript and the decision. The same session continues in
+  the CLI's own terminal.
 - A .NET service or background worker runs a data analysis job in a
   specified workspace. It forwards progress to the calling app and returns
   text or a validated object for the next step. The app owns scheduling, concurrency and retries.
@@ -29,6 +34,16 @@ Python is the first SDK. Node.js and C# are planned.
 | Lifecycle | Start a local process, wait for its result, stream its events, or cancel it. A deadline also ends a run. Durable background execution belongs to the caller's worker system. |
 | Events | Started, available activity or tool status, user-visible answer updates, optional task reports and a terminal outcome. Advertise whether the provider emits text deltas or complete messages. |
 | Result | Terminal status, final text on success, validated structured output when requested, and available metadata such as the native session ID, actual model and usage. Keep diagnostic output distinct from answer text. |
+
+An interactive session (planned) is the second shape of the contract. It
+stays open for many turns instead of ending with one result. The app sends
+one message at a time and receives answer updates, tool calls with diffs and
+command output, plans, usage, the native session ID and a title. When the CLI
+needs a human decision (a tool, a command, a file change, a question or a
+plan exit), the app gets one request with the exact action and answers it.
+Every interactive session is stored in the CLI's own history, so it resumes
+in the CLI by its native ID, and an ID the app already holds resumes through
+the library. The library does not list or read either CLI's history.
 
 Waiting and streaming observe the same run. The event stream ends with one
 terminal outcome, including on timeout or cancellation. Success requires
@@ -76,6 +91,18 @@ The caller validates workspace paths, decides which users can start jobs and
 filters what they can see. Treat user input and model output as data at that
 boundary.
 
+Interactive sessions (planned) need a second access profile, `user_cli`,
+only for that operation. The CLI loads the user's own configuration, as it
+does when run in that folder: settings, instruction files, skills, hooks, MCP
+servers and plugins. It acts with the permissions of the chosen approval mode
+(`ask`, `accept edits` or `plan`) and asks the app where it would ask a
+person. This is not a sandbox. It differs from a terminal start in
+documented ways: the app, not a trust dialog, acknowledges workspace trust;
+telemetry is off; and the CLI gets only an allowlisted environment plus the
+variable names the app lists. The core checks the effective mode and ends
+the session on a mismatch. Bypass modes are not offered. The restricted
+profiles and one-shot runs stay as they are and stay the default.
+
 Later, applications can expose approved web fetch and VM operations through
 provider-supported tool integrations. The app selects and authorizes those
 capabilities. Queues, agent assignment, remote execution and VM management
@@ -95,13 +122,15 @@ belong to the consuming orchestrator.
    passes it, with offline fake-CLI tests on all three operating systems and
    live provider checks recorded separately. Move the Python package onto
    the core without changing its public API.
-3. **Assistant and workflow features.** Add explicit resume, live Codex text
+3. **Assistant and workflow features.** Add explicit resume, interactive
+   sessions (planned, Python in 0.5.0 together with resume), live Codex text
    deltas (Claude Code already streams them), final JSON Schema output and
    opt-in live task reports, once in the core and exposed in Python first.
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
-4. **More languages.** Add the Node.js SDK, then the C# SDK. Both inherit these
-   features from the core. The [architecture plan](docs/architecture.md)
+4. **More languages.** Add the C# SDK, then the Node.js SDK. The first
+   consumer of interactive sessions is a C# application, so C# comes first.
+   Both inherit these features from the core. The [architecture plan](docs/architecture.md)
    records the design and order.
 5. **Tool integrations.** Document how a consuming project can enable
    bounded tools and pass visible tool status or validated results through
@@ -113,7 +142,8 @@ settings, event samples, permission limits and real-runtime checks. Keep
 each SDK free of runtime dependencies beyond its language's standard
 library. The core adds a dependency only when a verified need justifies it.
 Ship each SDK as an importable package that bundles the core binary for its
-platform. The core runs per operation, with no separate service.
+platform. The core runs per operation, with no separate service. An
+interactive chat is one operation that lasts as long as the chat.
 
 The [integration documentation](docs/README.md) describes the current
 contract and the checks needed before another project can rely on it.

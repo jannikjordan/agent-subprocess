@@ -1,8 +1,9 @@
 # Multi-language architecture plan
 
 Status: phases 1 to 4 of the [delivery order](#delivery-order) are built.
-Version 0.4.0 ships the Rust core and the Python SDK. The Node.js and C#
-SDKs are planned. This page records the design, the trust boundary, failure
+Version 0.4.0 ships the Rust core and the Python SDK. The C# and Node.js
+SDKs are planned, C# first. Interactive sessions are a planned addition and
+are marked as such below; nothing marked planned has shipped. This page records the design, the trust boundary, failure
 cases and the delivery order. The [vision](../VISION.md) states the goals.
 
 ## Decision
@@ -11,6 +12,14 @@ Implement the session runtime once, in Rust, as a standalone executable
 called `agent-subprocess-core`. Each SDK bundles the core for its platform,
 starts one core process per operation and talks to it over a versioned
 JSON-lines protocol on stdio. The SDKs stay thin and idiomatic.
+
+Interactive sessions (planned) extend this decision and do not change it.
+One more operation, `session`, runs in the same core and lives until the app
+closes it. Each open chat holds one provider process. Claude Code runs as one
+long-lived stream-json process with approvals over its control protocol. Codex
+runs as one App Server process with one thread. Every SDK exposes the same
+operation without provider logic of its own. See
+[Interactive sessions](#interactive-sessions-planned).
 
 Rejected options, with reasons:
 
@@ -31,7 +40,8 @@ Rejected options, with reasons:
 
 ## Protocol
 
-One core process handles one operation: a run or a provider inventory.
+One core process handles one operation: a run, a provider inventory or
+(planned) an interactive session.
 Every line is one UTF-8 JSON object with a `type` field, terminated by
 `\n`. The core writes only protocol lines to stdout. Diagnostics go to
 stderr, which the SDK drains and discards unless a debug option is set.
@@ -82,6 +92,76 @@ Rules:
   one `activity` event with `stream_truncated` immediately before
   `finished`. Public sequence numbers stay contiguous. A conformance case
   overflows both queues in one run.
+
+### Interactive sessions (planned)
+
+Status: planned for Python 0.5.0, then C# and Node.js. Nothing here is
+shipped. The rules are fixed now so that the protocol, the core and the SDKs
+build against one contract.
+
+The `session` operation is opt-in. The core advertises `interactive` in
+`hello.features` and, per provider, in the inventory entry's `features` only
+when that provider's checks pass. An SDK sends session frames only after it
+sees the feature. A new SDK on an old core, or a provider with the feature
+off, gets `unsupported_setting` before any provider starts.
+
+| Direction | Message | Content |
+| --- | --- | --- |
+| SDK to core | `open_session` | provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, model, effort, optional `resume_session_id`, title and bounds |
+| SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
+| core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
+| core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
+| core to SDK, last line | `finished` | always last |
+
+Wire enums for modes, decision kinds, tool categories and event kinds are
+opaque to the SDKs. Only the core knows what a provider does.
+
+Rules:
+
+- **Turns.** One turn at a time. A `send` during a running turn is rejected
+  with `turn_active`; the app interrupts first. Every event of a turn
+  carries its `turn_id`, and `turn_finished` closes it exactly once.
+- **Approval modes.** `ask`, `accept_edits` and `plan`. A mode change is
+  accepted between turns and reopens the provider process on the same native
+  session, so narrowing a mode never keeps an older grant. Bypass and
+  automatic-review modes, and the CLI flags that enable them, are refused
+  with `unsupported_setting`.
+- **Attestation.** The core compares the mode, sandbox and workspace the
+  provider reports with what was requested and ends the session on any
+  difference. For Codex this happens before the first prompt. Claude reports
+  its mode only with the first turn, so the check runs there, before the core
+  answers any approval. The first prompt has then reached the CLI, and its
+  hooks and MCP servers have started. This residual risk is accepted and
+  documented.
+- **Approvals.** Each request has an opaque, core-assigned ID bound to its
+  provider process, turn and item. The core offers only decisions it can
+  honor and shows the exact action. Anything outside the supported set
+  (MCP elicitation, dynamic tool calls, unknown requests) is declined by the
+  core with a typed notice. Stale, duplicate or unoffered replies are
+  rejected and never forwarded. Persistent grants and policy amendments are
+  never offered. Tool output and model text never appear as decision data.
+- **Closing.** On `close`, cancel, SDK exit, deadline or provider exit the
+  core denies every open request, interrupts, closes provider stdin, waits a
+  bounded grace period and falls back to process containment. Provider
+  reading never waits on the SDK's event queue, so an app that stops reading
+  cannot hang a close. Droppable events are coalesced or counted; approvals,
+  `command_result` and `turn_finished` are never dropped.
+- **Persistence and handoff.** Interactive sessions are always written to the
+  native CLI history. A library-side claim allows one library writer per
+  native session (`session_busy` on contention), and each provider's own
+  locking or live-session listing is used where it exists. The library never
+  lists sessions and never reads transcript or history files. The app may
+  supply a native ID it obtained, and the library resumes it. Titles are set
+  only through official CLI paths; a provider without one reports the
+  operation as unsupported.
+- **User configuration and environment.** The `user_cli` profile is not a
+  sandbox. It forwards a fixed allowlist of environment variables plus the
+  names the app lists, and it forces telemetry off. The app acknowledges
+  workspace trust. For Codex the library never overrides trust, and refuses
+  an untrusted or undecided workspace unless the app opts in and accepts
+  that Codex then records trust in the user's configuration.
+- **First-release limits.** No transcript restore on resume, plain-text user
+  input only, no message into a running turn, no automatic reviewers.
 
 ## Deadlines and cancellation
 
@@ -304,12 +384,17 @@ Each phase is one or more PRs into `dev` with independent review.
 5. **Assistant features.** Explicit resume, live Codex text deltas, final
    JSON Schema output and opt-in live task reports, built once in the core
    and exposed in Python first.
-6. **Node SDK.** `client.run`, `client.start` with an async iterator and
-   `AbortSignal`, `client.listProviders`. It inherits the assistant features
-   from the core. Added to the release pipeline and smoke tests.
-7. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
-   `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
-   `ListProvidersAsync`, with the same inherited features. Added to the
+6. **Interactive sessions (planned).** The `session` operation and the
+   `user_cli` profile in the core, public in Python first. Planned for 0.5.0
+   together with resume. C# and Node.js inherit them.
+7. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
+   session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
+   `ListProvidersAsync`, an interactive session type and the same inherited
+   features. Added to the release pipeline and smoke tests. It comes before
+   Node.js because the first interactive consumer is a C# application.
+8. **Node SDK (planned, 0.7.0).** `client.run`, `client.start` with an async
+   iterator and `AbortSignal`, `client.listProviders` and an interactive
+   session. It inherits the same features from the core. Added to the
    release pipeline and smoke tests.
 
 ## Owner decisions
