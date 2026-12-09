@@ -259,16 +259,20 @@ fn parse_line(line: &[u8]) -> Line {
 }
 
 /// Read core stdout into lines. Reads only when data is ready, so the read
-/// handle closes promptly once `abandon` is set.
+/// handle closes promptly once `abandon` is set. Past `frame_limit` lines
+/// after `hello` it reports the excess and stops reading, so a core that
+/// never stops writing cannot grow the channel while the runner waits.
 fn read_lines(
     mut stdout: ChildStdout,
     sender: &std::sync::mpsc::Sender<Line>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
+    frame_limit: Option<usize>,
 ) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 65_536];
     let mut delivered = false;
+    let mut lines = 0usize;
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
@@ -290,6 +294,15 @@ fn read_lines(
         while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=end).collect();
             delivered = true;
+            // The first line is hello, which the limit does not count.
+            if frame_limit.is_some_and(|limit| lines > limit) {
+                let _ = sender.send(Line::Invalid(format!(
+                    "more than {} frames after hello",
+                    frame_limit.unwrap_or_default()
+                )));
+                return;
+            }
+            lines += 1;
             if sender.send(parse_line(&line)).is_err() {
                 return;
             }
@@ -345,8 +358,43 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     }
 }
 
+/// Write `data` to `sink` on a helper thread and wait at most `limit`.
+/// Returns the sink when the write finished in time; on a timeout the
+/// helper keeps it until the write fails, which killing the reader causes.
+pub fn write_within<W: Write + Send + 'static>(
+    mut sink: W,
+    data: Vec<u8>,
+    limit: Duration,
+) -> (Option<W>, std::io::Result<()>) {
+    let (sender, done) = channel();
+    std::thread::spawn(move || {
+        let written = sink.write_all(&data).and_then(|()| sink.flush());
+        let _ = sender.send((sink, written));
+    });
+    match done.recv_timeout(limit) {
+        Ok((sink, written)) => (Some(sink), written),
+        Err(_) => (
+            None,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the core did not take the frame in time",
+            )),
+        ),
+    }
+}
+
 impl Core {
     pub fn start(launch: Launch) -> Self {
+        Self::spawn(launch, None)
+    }
+
+    /// Start a core whose stdout reader stops after `frame_limit` frames
+    /// after `hello` and reports the excess as an invalid line.
+    pub fn start_capped(launch: Launch, frame_limit: usize) -> Self {
+        Self::spawn(launch, Some(frame_limit))
+    }
+
+    fn spawn(launch: Launch, frame_limit: Option<usize>) -> Self {
         // The core counts a request's budget from its hello, so the slow,
         // once-per-process setup (building the fake CLI, compiling the
         // schemas) must not fall between the hello and the request.
@@ -383,7 +431,9 @@ impl Core {
         let gate = launch.gate;
         let abandon = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abandon);
-        let reader = std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag));
+        let reader = std::thread::spawn(move || {
+            read_lines(stdout, &sender, gate.as_ref(), &flag, frame_limit)
+        });
         Self {
             child,
             stdin,
@@ -421,6 +471,16 @@ impl Core {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         stdin.write_all(data)?;
         stdin.flush()
+    }
+
+    /// Write `data` to stdin within `limit`; a core that stops reading
+    /// stdin fails the write instead of blocking the caller. After a
+    /// timeout stdin counts as closed.
+    pub fn send_within(&mut self, data: &[u8], limit: Duration) -> std::io::Result<()> {
+        let stdin = self.stdin.take().expect("stdin is open");
+        let (stdin, written) = write_within(stdin, data.to_vec(), limit);
+        self.stdin = stdin;
+        written
     }
 
     pub fn send(&mut self, frame: &Value) {

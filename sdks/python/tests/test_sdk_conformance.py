@@ -132,12 +132,14 @@ SUPPORTED = {
         ),
     ),
 }  # fmt: skip
-# What a feature this SDK does not support yet adds to a scope's obligations:
-# a case that requires it is skipped by feature, and admitted only when the
-# rest of the case is something the runner exercises.
+# What a feature this SDK does not support yet adds to the obligations of
+# one scope and operation: a case that requires it is skipped by feature,
+# and admitted only when the rest of the case is something the runner
+# exercises. Keyed by operation too, so requiring the feature never widens
+# what a run case may ask for.
 GATED = {
     "interactive": {
-        "public": keys(
+        ("public", "session"): keys(
             operation=one_of("session"),
             request=keys("approval_mode"),
             fake=keys("codex", "claude"),
@@ -224,7 +226,7 @@ def unknown_obligations(case: dict) -> list[str]:
         return [f"scope={case.get('scope')!r}"]
     spec = SUPPORTED[case["scope"]]
     for feature in _case_outcomes.missing_features(case):
-        spec = _merged(spec, GATED.get(feature, {}).get(case["scope"], {}))
+        spec = _merged(spec, GATED.get(feature, {}).get((case["scope"], case.get("operation")), {}))
     return _unsupported(case, spec, "")
 
 
@@ -2331,8 +2333,11 @@ class CaseCoverageTest(unittest.TestCase):
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without):
             self.assertEqual(unknown_obligations(session), [])
             self.assertEqual(exclusion(session), _case_outcomes.FEATURE_SKIPPED)
-            # An unrelated requirement never hides a run obligation.
+            # An unrelated requirement never hides a run obligation, even one
+            # the feature gates for sessions.
             self.assertEqual(unknown_obligations(run), ["request.prompt.repeat"])
+            first_write = {**run, "request": {"provider": "codex"}, "expect": {"sdk_first_write": {}}}
+            self.assertEqual(unknown_obligations(first_write), ["expect.sdk_first_write"])
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without | {"interactive"}):
             self.assertIsNone(exclusion(session))
 

@@ -84,10 +84,12 @@ def opt_in_fields(spec: dict) -> dict:
 
 def needs_hooks(case: dict) -> bool:
     """The release rule of docs/protocol.md: a wire case that leaves a
-    provider to discovery or sets a core test hook."""
+    provider to discovery, sets a core test hook or requires a debug-only
+    (test seam) feature."""
     setup = case.get("setup", {})
     sets_hook = any(key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {}))
-    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook)
+    needs_seam = bool(set(case.get("requires", ())) & set(CORE_FEATURES["debug_only"]))
+    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook or needs_seam)
 
 
 def exclusion(case: dict) -> str | None:
@@ -609,13 +611,20 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         self.assertEqual(_case_outcomes.SUPPORTED_FEATURES, frozenset(declared))
 
     def test_a_hook_case_is_release_skipped_before_its_features_count(self):
-        case = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        hook = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        seam = {"operation": "session", "requires": ["session", *CORE_FEATURES["debug_only"]]}
         # Both core kinds, whichever this run expects: the release smoke sets EXPECT_CORE.
-        for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
-            with self.subTest(release=release), patch(f"{__name__}.EXPECT_CORE", release):
-                self.assertEqual(exclusion(case), reason)
-                for operation in RUST_ONLY:
-                    self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
+        for case in (hook, seam):
+            for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
+                with self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release):
+                    self.assertEqual(exclusion(case), reason)
+                    for operation in RUST_ONLY:
+                        self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
+
+    def test_a_missing_production_feature_stays_a_feature_skip_on_release(self):
+        case = {"operation": "run", "requires": ["reports"]}
+        with patch(f"{__name__}.EXPECT_CORE", True), patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
+            self.assertEqual(exclusion(case), FEATURE_SKIPPED)
 
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (

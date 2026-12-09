@@ -793,6 +793,11 @@ fn session_cases_follow_the_case_format() {
         case(json!({ "requires": ["interactive"] })),
         case(json!({ "control": { "consume": "stream" } })),
         case(json!({ "operation": "run" })),
+        // A raw seam case opens a session, never a run.
+        case(
+            json!({ "operation": "frames", "script": null, "expect": { "finished": { "type": "finished" } },
+            "request": { "frames": [{ "type": "run", "run_id": "{run_id}" }] } }),
+        ),
         // Seam routing: a seam case needs its adapter and never the production feature.
         case(json!({ "adapter": null })),
         case(json!({ "requires": ["x_test_interactive", "interactive"] })),
@@ -809,6 +814,14 @@ fn session_cases_follow_the_case_format() {
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
+    let raw_seam = case(json!({ "operation": "frames", "script": null,
+        "expect": { "finished": { "type": "finished" } },
+        "request": { "frames": [{ "type": "open_session", "session_ref": "{session_ref}" }] } }));
+    assert!(
+        validator.is_valid(&raw_seam),
+        "{}",
+        errors(&validator, &raw_seam).join("\n")
+    );
     let stalled = case(json!({ "expect": { "result": { "status": "failed" },
         "commands": { "a": { "outcome": "local_error", "code": "consumer_stalled" } },
         "core_stdin_closed": true } }));
@@ -852,6 +865,18 @@ fn frames_cases_need_a_terminal_expectation() {
         case(
             json!([{ "type": "list_providers" }]),
             json!({ "finished": { "type": "finished" } }),
+        ),
+        // Inventory frames are banned at every position, not only first.
+        case(
+            json!([send[0], { "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        // The terminal matcher only ever meets a finished frame.
+        case(send.clone(), json!({ "finished": { "type": "run" } })),
+        // No output leaves nothing to count.
+        case(
+            send.clone(),
+            json!({ "no_output": true, "counts": { "turn_started": 1 } }),
         ),
         case(
             json!([{ "touch": "x" }]),

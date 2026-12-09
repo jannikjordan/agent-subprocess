@@ -175,11 +175,10 @@
           }
         },
         "await_core": {
-          "description": "Seam barrier: waits until the core has queued the current turn's turn_finished, queued the command_result of a command_id, or discarded a frame because its event lane was full.",
+          "description": "Seam barrier: waits until the core has queued the current turn's turn_finished or the command_result of a command_id.",
           "oneOf": [
             {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
-            {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"type": "string"}}},
-            {"type": "object", "additionalProperties": false, "required": ["discarded"], "properties": {"discarded": {"const": true}}}
+            {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"type": "string"}}}
           ]
         },
         "await_interrupt_request": {"description": "Waits until the core asks to interrupt the turn, without answering yet.", "const": {}},
@@ -362,7 +361,12 @@
           ],
           "items": {
             "oneOf": [
-              {"type": "object", "required": ["type"]},
+              {
+                "description": "A frame. Never list_providers at any position: inventory cases use the list_providers operation, which confines discovery.",
+                "type": "object",
+                "required": ["type"],
+                "not": {"properties": {"type": {"const": "list_providers"}}}
+              },
               {
                 "description": "Holds the next frame until the file, relative to the case directory, exists.",
                 "type": "object",
@@ -371,7 +375,7 @@
                 "properties": {"wait_for_file": {"$ref": "#/$defs/file_wait"}}
               },
               {
-                "description": "Reads core output until a frame matches these members, recursively.",
+                "description": "Reads core output until a frame read so far in the case matches these members, recursively.",
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["await_frame"],
@@ -403,11 +407,11 @@
       "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
     },
     "frames_expect": {
-      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's identity, that sequences have no gaps and that exactly one finished comes last.",
+      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's variant and identity (session events and a session result for open_session, run events and a run result for run), that sequences have no gaps, that each command has at most one result and that exactly one finished comes last.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"]},
+        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"], "properties": {"type": {"const": "finished"}}},
         "no_output": {"description": "The core writes nothing after hello.", "const": true},
         "frames": {
           "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",
@@ -426,7 +430,7 @@
       },
       "oneOf": [
         {"required": ["finished"], "not": {"required": ["no_output"]}},
-        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}]}}
+        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}, {"required": ["counts"]}]}}
       ]
     }
   }

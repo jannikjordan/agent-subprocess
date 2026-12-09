@@ -972,7 +972,10 @@ included, is the [SDK runner contract](sdk-conformance.md).
 - A release core honors no test hook, so a harness that runs a hook-free
   core applies one eligibility rule: a wire case (`run` or
   `list_providers`) is eligible when it has no `setup.path_executables`
-  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable.
+  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable,
+  and a session or frames case is eligible when it also requires no
+  `debug_only` feature of `protocol/conformance/core-features.json` (the
+  test seam).
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets

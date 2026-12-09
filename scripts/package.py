@@ -69,6 +69,7 @@ RELEASE_SKIPS = "release-skips.txt"
 WIRE_CASES = ROOT / "protocol/conformance/cases"
 # The shared runner constants (docs/sdk-conformance.md S7).
 RUNNER_CONSTANTS = ROOT / "protocol/conformance/runner.json"
+CORE_FEATURES = ROOT / "protocol/conformance/core-features.json"
 # The reasons of a runner's unpassed-case manifest (docs/sdk-conformance.md S5).
 UNPASSED, FEATURE_SKIPPED = "unpassed", "feature_skipped"
 # The SDKs whose packaged smoke this script runs.
@@ -765,19 +766,21 @@ def feature_skips(sdk: str) -> set[str]:
 
     Derived independently of the runner: a case is host-eligible by its tags
     and an operation SDK runners take (`rust_only_operations`),
-    a release core skips a case that leaves a provider to discovery or sets
-    a test hook before its features count, and the rest is skipped when it
-    requires a feature outside `sdks/<sdk>/supported-features.json`.
+    a release core skips a case that leaves a provider to discovery, sets
+    a test hook or requires a debug-only feature before its features count,
+    and the rest is skipped when it requires a feature outside
+    `sdks/<sdk>/supported-features.json`.
     """
     supported = supported_features(sdk)
     rust_only = set(json.loads(RUNNER_CONSTANTS.read_text("utf-8"))["rust_only_operations"])
+    debug_only = set(json.loads(CORE_FEATURES.read_text("utf-8"))["debug_only"])
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
         setup = case.get("setup", {})
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
-        )
+        ) or bool(debug_only & set(case.get("requires", ())))
         eligible = case["operation"] not in rust_only and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
         if eligible and not hooks and set(case.get("requires", ())) - supported:
             skipped.add(file.relative_to(WIRE_CASES).with_suffix("").as_posix())
