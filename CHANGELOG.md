@@ -66,6 +66,10 @@
   for a workspace inside them.
 - Remove `cli_versions` from the protocol's `hello` message. This is a change
   before the first release of protocol version 1.
+- The core refuses command-line arguments: started with any, it writes one
+  line to stderr and exits with status 2 before `hello`. The release
+  staging checks this on every target. Debug builds add a discovery probe
+  that the conformance runners use to prove discovery stays confined.
 
 ### Added
 
