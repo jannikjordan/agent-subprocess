@@ -339,13 +339,14 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting; the others refine an invalid_request rejection of an approval_reply.",
+      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting; event_backlog_full refines cancelled on a turn the core ended because the SDK stopped reading its events; the others refine an invalid_request rejection of an approval_reply.",
       "enum": [
         "workspace_untrusted",
         "request_not_pending",
         "wrong_kind",
         "decision_not_offered",
-        "field_not_allowed"
+        "field_not_allowed",
+        "event_backlog_full"
       ]
     },
     "sdk_error_code": {

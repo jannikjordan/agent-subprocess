@@ -152,7 +152,10 @@
           "type": "boolean"
         },
         "action": {"$ref": "#/$defs/approval_action"},
-        "truncated": {"$ref": "#/$defs/truncated"}
+        "truncated": {
+          "description": "True when a member of the action hit its cap; such a preview is never complete, so only refusing decisions are offered.",
+          "$ref": "#/$defs/truncated"
+        }
       },
       "allOf": [
         {
@@ -191,7 +194,18 @@
         },
         {
           "if": {"properties": {"kind": {"const": "file_change"}, "preview_complete": {"const": true}}},
-          "then": {"properties": {"action": {"required": ["changes", "grant_root"]}}}
+          "then": {
+            "properties": {
+              "action": {
+                "required": ["changes", "grant_root"],
+                "properties": {
+                  "changes": {
+                    "items": {"required": ["diff"], "if": {"properties": {"kind": {"const": "move"}}}, "then": {"required": ["diff", "move_path"]}}
+                  }
+                }
+              }
+            }
+          }
         },
         {
           "if": {
@@ -213,6 +227,10 @@
         {
           "if": {"properties": {"preview_complete": {"const": false}}},
           "then": {"properties": {"decisions": {"items": {"enum": ["deny", "decline", "cancel"]}}}}
+        },
+        {
+          "if": {"properties": {"truncated": {"const": true}}, "required": ["truncated"]},
+          "then": {"properties": {"preview_complete": {"const": false}}}
         }
       ]
     },
@@ -353,7 +371,7 @@
             "properties": {
               "path": {"type": "string"},
               "kind": {"enum": ["add", "delete", "update", "move"]},
-              "diff": {"type": "string"},
+              "diff": {"type": "string", "description": "The authoritative patch of that file, required in a complete preview."},
               "move_path": {"type": "string"}
             }
           },

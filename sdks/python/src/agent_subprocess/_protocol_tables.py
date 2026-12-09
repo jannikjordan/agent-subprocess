@@ -11,8 +11,8 @@ ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli
 SESSION_ERROR_CODES = frozenset({"session_busy", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending",
-    "workspace_untrusted", "wrong_kind"})
+ERROR_REASONS = frozenset({"decision_not_offered", "event_backlog_full", "field_not_allowed",
+    "request_not_pending", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})

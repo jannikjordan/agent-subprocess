@@ -428,20 +428,24 @@ Workspace trust. `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
 never overrides a provider's own trust decision:
 
-- Codex: before it starts a thread, the core runs a separate App Server
-  process as a preflight, without any trust key, and reads the effective
-  decision for the actual `cwd` (Codex's own precedence: the `cwd` entry
-  before the git root entry). The preflight only selects the error; it
-  starts no thread. An explicit `untrusted` decision is refused with
-  `unsupported_setting` and reason `workspace_untrusted`. An undecided
-  workspace is refused the same way unless `trust_workspace` is true; then
-  the core starts the thread and Codex records trust as its own CLI does,
-  by writing a trust entry into the user's Codex configuration
-  (`config.toml`, at the scope Codex chooses). That write is persistent and
-  visible outside the app, so the app should ask its user before it sets
-  `trust_workspace`. An explicitly trusted workspace starts as requested.
-  A decision that changes between the preflight and the thread start only
-  means Codex applies the user's current decision.
+- Codex: the core takes the launch decision from the App Server process
+  that starts the thread, with no separate preflight: it reads the
+  effective trust decision for the actual `cwd` through that process
+  (Codex's own precedence: the `cwd` entry before the git root entry) and
+  starts or refuses on it. An explicit `untrusted` decision is refused with
+  `unsupported_setting` and reason `workspace_untrusted`, and the process
+  is closed. An undecided workspace is refused the same way, in every
+  mode, unless `trust_workspace` is true; then the core starts the thread
+  and Codex records trust as its own CLI does, by writing a trust entry
+  into the user's Codex configuration (`config.toml`, at the scope Codex
+  chooses). That write is persistent and visible outside the app, so the
+  app should ask its user before it sets `trust_workspace`. An explicitly
+  trusted workspace starts as requested. Fail closed: when the decision
+  the core read is not an explicit `trusted` and `trust_workspace` is
+  false, the core never sends a request that could record trust, and if
+  the thread start reports a recorded trust decision the core did not
+  request, it ends the session `unsupported_setting` with
+  `workspace_untrusted`.
 - Claude: print mode shows no trust dialog and runs the project's hooks
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.
@@ -486,9 +490,10 @@ to a run or an inventory.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
 - `interrupt` ends the running turn as `interrupted`; without one it is
-  accepted and changes nothing. Its `command_result` reports that the
-  core sent the interrupt to the provider; it does not wait for the
-  provider's acknowledgement. `set_mode` is accepted only between turns
+  accepted and changes nothing. With a running turn its `command_result`
+  follows the provider's acknowledgement of the interrupt, which the core
+  reads even while the SDK reads no events; the 30 s control reply bound
+  applies, and its expiry is a provider failure that drains the session. `set_mode` is accepted only between turns
   (`turn_active` otherwise) and reopens the provider on the same native
   session in the new mode; the new mode is reported once attested.
   `set_title` uses the provider's official path, else `unsupported_operation`.
@@ -550,11 +555,12 @@ kind:
 | `question` | `answer`, `deny` | `questions` with their options |
 | `plan_exit` | `accept`, `deny` | `plan`, `next_modes` (`ask`, `accept_edits`; never `plan`) |
 | `command` | `accept`, `accept_for_session`, `decline`, `cancel` | `command`, `cwd`; optional `reason`, `command_actions`, `network` |
-| `file_change` | `accept`, `accept_for_session`, `decline`, `cancel` | `changes` (path, kind, diff), `grant_root`; with a `grant_root`, `accept_for_session` is not offered |
+| `file_change` | `accept`, `accept_for_session`, `decline`, `cancel` | `changes`, each with its authoritative `diff` (and `move_path` for a move), `grant_root`; with a `grant_root`, `accept_for_session` is not offered |
 | `permissions` | `grant`, `deny` | `permissions` |
 
 When the action exceeded its cap or was not observed in full,
-`preview_complete` is false, the action may be partial, and only refusing
+`preview_complete` is false (a request marked `truncated` is never
+complete), the action may be partial, and only refusing
 decisions (`deny`, `decline`, `cancel`) are offered: an app never
 authorizes something it could not show.
 
@@ -584,52 +590,57 @@ the work.
 
 ### Backpressure, draining and order
 
-The core keeps two outbound lanes for the SDK and one writer that drains
-them, control first:
+The core reads provider output at all times, also while the SDK does not
+read, so the provider's replies to control requests (an interrupt
+acknowledgement, a control response) are always read and acted on. It
+keeps two outbound lanes for the SDK and one writer that drains them,
+control first:
 
-- The control lane holds `command_result` frames. They are written ahead
-  of every queued event, after the frame being written. The core reads at
-  most `session_queue_frames` commands ahead of their written results;
-  past that it stops reading the SDK's stdin until results are written,
-  so the lane stays bounded and a stalled SDK writer simply blocks.
-- The event lane holds every other `session_event` and is bounded by
-  `session_queue_frames` non-droppable frames (`runner.json`). Droppable
-  frames never take a slot: while the lane is full, the core coalesces
-  `answer_delta` and `tool_call` `updated` frames or drops them, counted
-  in the next `notice` with reason `updates_dropped`.
+- The control lane holds the protected frames: `command_result` and
+  `turn_finished`. They are written ahead of every queued event, after the
+  frame being written, and are never dropped. The core reads at most
+  `session_queue_frames` commands ahead of their written results; past
+  that it stops reading the SDK's stdin until results are written. A turn
+  starts only with an accepted `send`, so the lane holds at most one
+  `turn_finished` per such command and stays bounded.
+- The event lane holds every other `session_event`, bounded by
+  `session_queue_frames` non-droppable frames (`runner.json`).
 
-Normal state, with a full event lane of non-droppable frames: the core
-stops reading provider stdout, so the provider blocks on its own output
-and memory stays bounded. Everything else keeps running on its own task:
-reading SDK commands, writing control frames and control requests to the
-provider (an `interrupt` is written and its `command_result` sent without
-waiting for the provider), timers and EOF handling. The 30 s reply bound
-of a provider control request does not run while the core has stopped
-reading for backpressure; it restarts when reading resumes. An SDK that
-reads again releases the backlog in order. Every frame except a coalesced
-or dropped droppable one is delivered; `answer_snapshot`, approval
-requests and resolutions, `command_result` and `turn_finished` are never
-dropped in this state.
+When the event lane is full the core keeps reading and parsing provider
+output:
+
+- Droppable frames (`answer_delta`, `tool_call` `updated`) are discarded
+  and counted in the next `notice` with reason `updates_dropped`. A
+  completed tool call carries its full capped output, and the turn's
+  `answer_snapshot` its full text, so nothing is lost but the progress.
+- A provider control reply is handled at once and never queued: an
+  interrupt acknowledgement ends the turn, and a command whose result
+  depends on the provider gets its `command_result` in the control lane.
+- A non-droppable event that does not fit ends the turn instead of
+  growing memory: the core denies the turn's open approval requests,
+  interrupts the provider, discards the turn's remaining non-protected
+  events (counted in a `notice` with reason `events_discarded`) and ends
+  the turn `failed` with code `cancelled` and reason `event_backlog_full`.
+  The session stays open; the next `send` starts a new turn once the SDK
+  reads again.
 
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
-droppable kinds and reads provider output regardless of the event lane,
-so the provider's replies to the denials and the interrupt are read.
-While the provider can still be written to it denies every known and
-newly arriving approval request, then interrupts the provider, closes its
-stdin, waits `close_grace_seconds` and stops it as a run is stopped.
+droppable kinds. While the provider can still be written to it denies
+every known and newly arriving approval request, then interrupts the
+provider, closes its stdin, waits `close_grace_seconds` and stops it as a
+run is stopped.
 
 - Protected frames are never discarded: the `command_result` of every
   command read before draining (the `close` result included), the
-  `turn_finished` of a running turn, and `finished`. They are bounded in
-  number (one per command, one per turn, one per session).
+  `turn_finished` of a running turn, and `finished`.
 - On an ordinary end (provider exit, end of turn, stdin EOF) every queued
   non-droppable event is written before `finished`.
 - On `close` or `cancel` the core may discard queued events other than
-  protected frames that it cannot deliver within `close_grace_seconds`
-  and while the event lane is full; it counts them and reports the count
-  in one `notice` with reason `events_discarded`, written after the
-  protected frames and before `finished`.
+  protected frames that it cannot deliver within `close_grace_seconds`;
+  it counts them and reports the count in one `notice` with reason
+  `events_discarded`, written after the protected frames and before
+  `finished`.
 - `finished` is the last frame, written after cleanup.
 
 SDK side, the same rules in every SDK:
@@ -639,31 +650,39 @@ SDK side, the same rules in every SDK:
   `stream_truncated` and that `turn_id`, a reason the core never sends.
 - When its public queue holds only non-droppable events and no command
   awaits a result, it stops reading the core, which then applies the
-  normal state above.
+  rules above.
 - While a command awaits its result, or after `close`, it keeps reading.
-  Frames that do not fit the public queue go to a reserve of
-  `control_reserve_bytes` (at least the frame cap plus 1 MiB), counted in
-  bytes as read. Protected frames always go to the public queue, past its
-  bound; they are few and small, so the reserve holds only events. After
-  `close`, an event that fits neither is discarded and counted, and the
-  stream ends with one `events_discarded` notice carrying the core's and
-  the SDK's counts.
-- If the reserve fills before an awaited result arrives (an invariant
-  breach: the core never sends that many events ahead of a result), the
-  SDK closes the core's stdin, fails the await with `consumer_stalled`, a
-  code only SDKs use, and settles the session under the close watchdog:
-  the core drains as on stdin EOF, and the SDK kills it when `finished`
-  has not arrived within the watchdog bound.
+  A `command_result` settles its awaiting command as soon as it is read.
+  Every frame read goes to the public stream in the order read: past the
+  public queue's bound it goes to a reserve, which is the tail of the
+  same queue and bounded twice, by `control_reserve_bytes` (at least the
+  frame cap plus 1 MiB) and by `session_queue_frames` frames, protected
+  frames included. So events from many turns that nobody reads cannot
+  accumulate, and a `turn_finished` never overtakes an earlier event.
+- After `close`, an event that fits neither the queue nor the reserve is
+  discarded and counted, protected frames are kept (a reserve full of
+  protected frames is the stalled case below), and the stream ends with
+  one `events_discarded` notice carrying the core's and the SDK's counts.
+- If the reserve fills while a command awaits its result, the consumer
+  has stalled: the SDK fails the await with `consumer_stalled`, a code
+  only SDKs use, closes the core's stdin (the core drains as on stdin
+  EOF) and keeps draining and discarding stdout until EOF. The session
+  then settles under the [watchdog](#watchdog) exactly as a run does: on
+  POSIX the SDK never kills the core, which stays the owner of provider
+  cleanup, and at expiry the SDK closes its pipes; on Windows it kills
+  the core at expiry and the core's job object ends the provider tree.
 - One writer serializes the SDK's commands; a command after `close` is a
   local error. The SDK holds no approval state and forwards replies
   unchanged.
 
-- No session deadline exists. The core bounds the start
-  (`startup_timeout_seconds`), every control request to the provider (30 s;
-  expiry is a provider failure and drains), optionally each turn
-  (`turn_deadline_seconds` interrupts it) and idleness
-  (`idle_close_seconds` closes the session). The watchdog applies from
-  `close`, `cancel` or stdin close as for a run.
+Bounds: no session deadline exists. The core bounds the start
+(`startup_timeout_seconds`), every control request to the provider (30 s
+of wall-clock time from the start of the write to the reply, time
+blocked writing to the provider included; expiry is a provider failure
+and drains), optionally each turn
+(`turn_deadline_seconds` interrupts it) and idleness
+(`idle_close_seconds` closes the session). The watchdog applies from
+`close`, `cancel` or stdin close as for a run.
 
 ### Frame errors in a session
 
@@ -700,7 +719,9 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 In an interactive session an error may carry a `reason` that refines its
-code: `workspace_untrusted` (`unsupported_setting`), and for a rejected
+code: `workspace_untrusted` (`unsupported_setting`), `event_backlog_full`
+(`cancelled`, a turn the core ended because the SDK did not read its
+events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
 and `decision_not_offered` (`invalid_request`). `consumer_stalled` is
 reserved for SDKs, which report it when their control reserve fills; the

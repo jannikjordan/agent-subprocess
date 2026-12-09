@@ -1,6 +1,6 @@
 {
   "$schema": "../../schema/codec-vectors.schema.json",
-  "description": "Interactive session frames: every session_event kind and the session finished inbound, open_session and every command outbound, with the per-kind approval rules and the payload caps. The 8 MiB transport cap is a generic vector.",
+  "description": "Interactive session frames: every session_event kind and the session finished inbound, open_session and every command outbound, with the per-kind approval rules, exact integer tokens, the payload caps and both frame caps on session frames (32 MiB inbound, 8 MiB outbound, line feed included). The run request's 8 MiB pair with its deadline slot is a generic S8 vector.",
   "context": {"operation": "session", "session_ref": "s1", "provider": "claude"},
   "vectors": [
     {
@@ -56,6 +56,42 @@
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a4\",\"kind\":\"tool\",\"call_id\":\"k1\",\"decisions\":[\"allow\",\"allow_for_session\",\"deny\",\"cancel\"],\"preview_complete\":true,\"action\":{\"tool\":\"Bash\",\"input\":{\"command\":\"ls\"},\"paths\":[],\"rule\":{\"text\":\"Bash(ls)\",\"scope\":\"session\"}}}}",
       "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request truncated, refusals only",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a5\",\"kind\":\"command\",\"decisions\":[\"decline\",\"cancel\"],\"preview_complete\":false,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"},\"truncated\":true}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request complete move",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a6\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\",\"move_path\":\"b.txt\"}],\"grant_root\":null}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "integral token 1.0 as sequence",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1.0,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true, "fields": {"sequence": "1"}}
+    },
+    {
+      "name": "integral token 1e2 as a count",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":1e2}}}",
+      "expect": {"accept": true, "fields": {"data.usage.output_tokens": "100"}}
+    },
+    {
+      "name": "fractional numbers inside opaque tool input",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k2\",\"tool\":\"calc\",\"category\":\"other\",\"status\":\"started\",\"input\":{\"x\":1.5,\"y\":0.001},\"exit_code\":-1}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "-1"}}
+    },
+    {
+      "name": "turn ended for an unread backlog",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"failed\",\"error\":{\"code\":\"cancelled\",\"reason\":\"event_backlog_full\",\"message\":\"The turn was interrupted because its events were not read.\"}}}",
+      "expect": {"accept": true, "fields": {"data.error.reason": "event_backlog_full"}}
     },
     {
       "name": "approval_resolved withdrawn",
@@ -198,6 +234,36 @@
       "name": "approval_request accept_for_session with a grant_root",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"accept_for_session\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"add\"}],\"grant_root\":\"/w\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete file_change without its patch",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"update\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete move without its target",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request truncated but complete",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"},\"truncated\":true}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sequence 1.0000000000000000001",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1.0000000000000000001,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "usage 1e999999999",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":1e999999999}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
@@ -448,6 +514,50 @@
       "name": "send text with NUL",
       "direction": "outbound",
       "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"a\\u0000b\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "title event of exactly 32 MiB with its line feed",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"",
+        "repeat": "a",
+        "count": 33554279,
+        "suffix": "\",\"title_source\":\"provider\"}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "title event one byte over 32 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"",
+        "repeat": "a",
+        "count": 33554280,
+        "suffix": "\",\"title_source\":\"provider\"}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_reply of exactly 8 MiB with its line feed",
+      "direction": "outbound",
+      "generate": {
+        "prefix": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"decision\":\"deny\",\"message\":\"",
+        "repeat": "a",
+        "count": 8388515,
+        "suffix": "\"}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply one byte over 8 MiB",
+      "direction": "outbound",
+      "generate": {
+        "prefix": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"decision\":\"deny\",\"message\":\"",
+        "repeat": "a",
+        "count": 8388516,
+        "suffix": "\"}"
+      },
       "expect": {"accept": false, "code": "invalid_request"}
     }
   ]
