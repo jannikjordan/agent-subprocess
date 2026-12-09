@@ -115,8 +115,10 @@ off, gets `unsupported_setting` before any provider starts.
 
 Wire enums for modes, decision kinds, tool categories and event kinds are
 opaque to the SDKs. Only the core knows what a provider does. Tool output,
-approval actions and titles are content: they appear only in event payloads
-and stay out of diagnostics and of SDK `repr` and default log output.
+approval actions and titles are content. In core-to-SDK output they appear
+only in event payloads. Content in any message, including titles in requests
+and commands, stays out of diagnostics and of SDK `repr` and default log
+output.
 
 Rules:
 
@@ -134,8 +136,9 @@ Rules:
   - Codex, before the first prompt: the thread response must show the
     requested sandbox, approval policy, approvals reviewer and `cwd`. On
     resume, the stored thread workspace must equal the requested one. A
-    difference is `unsupported_setting` (a workspace mismatch is
-    `permission_denied`), no turn starts and the provider closes. Codex
+    stored thread workspace that differs on resume is `permission_denied`.
+    Any other difference, an effective `cwd` mismatch included, is
+    `unsupported_setting`. No turn starts and the provider closes. Codex
     `ask` and `accept_edits` both map to workspace-write with approval on
     request and the user as reviewer, because workspace-write already edits
     inside the workspace without asking. `plan` is read-only.

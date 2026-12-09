@@ -149,7 +149,8 @@ as it arrives and handles Ctrl-C.
 2. Next, in 0.5.0: explicit resume and planned interactive sessions
    (an embeddable chat with approvals). Python gets them first, and each
    provider's support is on only when its checks pass. JSON Schema output,
-   opt-in live task reports and live Codex text deltas follow after 0.5.0.
+   opt-in live task reports and live Codex text deltas for restricted runs follow
+   after 0.5.0.
 3. The C# SDK is planned after that, then Node.js.
 4. Tool integrations follow.
 
