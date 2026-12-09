@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/fake-cli-scenario.schema.json",
   "title": "fake-cli scenario",
-  "description": "Script for one provider's fake CLI. The fake classifies each invocation (version, account, usage or run) from its arguments and answers from the matching section. Relative paths resolve against the scenario file's directory.",
+  "description": "Script for one provider's fake CLI. The fake classifies each invocation (version, help, account, usage, agents, session or run) from its arguments and answers from the matching section. Relative paths resolve against the scenario file's directory.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -164,6 +164,75 @@
         },
         "steps": {
           "$ref": "#/$defs/steps"
+        }
+      }
+    },
+    "agents": {
+      "description": "Answer to claude agents --json, the list of live Claude sessions. Absent means the invocation exits with code 3 and no output.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "result": {
+          "description": "The JSON list to print as one line."
+        },
+        "raw": {
+          "description": "A literal stdout line to print instead of a JSON result.",
+          "type": "string"
+        },
+        "before": {
+          "description": "Steps to run before the answer, such as a delay or extra output.",
+          "$ref": "#/$defs/steps"
+        },
+        "exit_code": {
+          "description": "Defaults to 0.",
+          "type": "integer"
+        },
+        "expect_argv": {
+          "$ref": "#/$defs/expect_argv"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "raw"
+          ]
+        }
+      ]
+    },
+    "session": {
+      "description": "Scripted interactive session: the Claude stream-json mode or the Codex App Server mode, both one JSON object per line. Every received line is recorded. After the script the fake waits for stdin to close and exits; frames the script never expected fail the run unless allow_unexpected is true. Inside send and expect, {\"$var\": name} is a value from vars, the defaults or a capture, {\"$concat\": [...]} joins strings, and {\"$template\": name, ...} is a recorded frame shape with the other keys applied as a JSON merge patch (RFC 7396).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "select_argv": {
+          "description": "Only stream-json and app-server invocations whose arguments meet this run the session; the others stay probes. Absent selects all of them.",
+          "$ref": "#/$defs/expect_argv"
+        },
+        "expect_argv": {
+          "$ref": "#/$defs/expect_argv"
+        },
+        "vars": {
+          "description": "Values for $var, added to and overriding the synthetic defaults (cwd, session_id, thread_id, turn_id, item_id, tool_use_id, approval_id, server_request_id, permission_mode, title, text).",
+          "type": "object"
+        },
+        "script": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/session_step"
+          }
+        },
+        "allow_unexpected": {
+          "description": "Accept frames the script never expected.",
+          "type": "boolean"
+        },
+        "exit_code": {
+          "description": "Exit code after stdin closes. Defaults to 0.",
+          "type": "integer"
         }
       }
     }
@@ -523,6 +592,100 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/step_exit"
+        }
+      ]
+    },
+    "timeout_ms": {
+      "description": "How long to wait. Defaults to 10000.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "session_step": {
+      "oneOf": [
+        {
+          "description": "Write one frame, repeat times.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "send"
+          ],
+          "properties": {
+            "send": {},
+            "repeat": {
+              "$ref": "#/$defs/repeat"
+            }
+          }
+        },
+        {
+          "description": "Take the first queued or arriving frame that contains the pattern (objects match by subset, other values by equality); frames before it stay queued. capture stores values from the frame by JSON pointer.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expect"
+          ],
+          "properties": {
+            "expect": {},
+            "capture": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^(/.*)?$"
+              }
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/timeout_ms"
+            }
+          }
+        },
+        {
+          "description": "Wait until stdin closes; frames arriving meanwhile are queued.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expect_eof"
+          ],
+          "properties": {
+            "expect_eof": {
+              "const": true
+            },
+            "timeout_ms": {
+              "$ref": "#/$defs/timeout_ms"
+            }
+          }
+        },
+        {
+          "description": "Stop reading stdin (after at most one more line), so the writer's pipe fills.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stop_reading"
+          ],
+          "properties": {
+            "stop_reading": {
+              "const": true
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/step_emit"
+        },
+        {
+          "$ref": "#/$defs/step_stdout"
+        },
+        {
+          "$ref": "#/$defs/step_stderr"
+        },
+        {
+          "$ref": "#/$defs/step_sleep_ms"
+        },
+        {
+          "$ref": "#/$defs/step_touch"
+        },
+        {
+          "$ref": "#/$defs/step_wait_for_file"
         },
         {
           "$ref": "#/$defs/step_exit"
