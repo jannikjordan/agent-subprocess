@@ -200,7 +200,16 @@
                 "required": ["changes", "grant_root"],
                 "properties": {
                   "changes": {
-                    "items": {"required": ["diff"], "if": {"properties": {"kind": {"const": "move"}}}, "then": {"required": ["diff", "move_path"]}}
+                    "items": {
+                      "required": ["diff"],
+                      "allOf": [
+                        {"if": {"properties": {"kind": {"const": "update"}}}, "then": {"properties": {"diff": {"minLength": 1}}}},
+                        {
+                          "if": {"properties": {"kind": {"const": "move"}}},
+                          "then": {"required": ["diff", "move_path"], "properties": {"move_path": {"minLength": 1}}}
+                        }
+                      ]
+                    }
                   }
                 }
               }
@@ -278,7 +287,7 @@
       "required": ["reason"],
       "properties": {
         "reason": {
-          "description": "events_discarded: on close the core discarded count queued events it could not deliver within close_grace_seconds. updates_dropped: the core dropped count droppable frames while the SDK queue was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. stream_truncated is reserved for the SDK.",
+          "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. stream_truncated is reserved for the SDK.",
           "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable"]
         },
         "count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},

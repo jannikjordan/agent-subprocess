@@ -408,6 +408,8 @@ fn at<'a>(frame: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// Number tokens of a valid JSON text, as written, with their dotted paths.
+/// A repeated key replaces the earlier member, so the last one wins as in
+/// every decoder the SDKs use.
 fn number_tokens(text: &str) -> Vec<(String, String)> {
     fn value(
         bytes: &[u8],
@@ -427,10 +429,9 @@ fn number_tokens(text: &str) -> Vec<(String, String)> {
             while bytes[i] != b'"' {
                 i += if bytes[i] == b'\\' { 2 } else { 1 };
             }
-            (
-                String::from_utf8_lossy(&bytes[start..i]).into_owned(),
-                i + 1,
-            )
+            // Keys compare decoded, so an escaped spelling names the same member.
+            let raw = std::str::from_utf8(&bytes[start - 1..=i]).unwrap();
+            (serde_json::from_str::<String>(raw).unwrap(), i + 1)
         };
         i = skip(i);
         match bytes[i] {
@@ -442,6 +443,10 @@ fn number_tokens(text: &str) -> Vec<(String, String)> {
                     if object {
                         let (key, next) = string(i);
                         path.push(key);
+                        let member = path.join(".");
+                        out.retain(|(found, _)| {
+                            found != &member && !found.starts_with(&format!("{member}."))
+                        });
                         i = skip(next) + 1;
                     } else {
                         path.push(index.to_string());
@@ -506,18 +511,18 @@ fn integral(token: &str) -> Option<i128> {
     Some(if negative { -value } else { value })
 }
 
-/// The integer-contract fields of a session_event and their exact values:
-/// sequence, a notice count, usage counts (0 to 2^64-1) and exit_code (i64).
-/// Numbers elsewhere, such as opaque tool input, are left to the schema.
-fn session_integers(text: &str) -> Result<Vec<(String, i128)>, String> {
+/// The integer-contract fields of a session_event of `kind` and their exact
+/// values: sequence, a notice's count, usage counts (0 to 2^64-1) and a tool
+/// call's exit_code (i64). Members other kinds do not define are left alone.
+fn session_integers(text: &str, kind: &str) -> Result<Vec<(String, i128)>, String> {
+    let unsigned = 0..=i128::from(u64::MAX);
     let mut found = Vec::new();
     for (path, token) in number_tokens(text) {
-        let range = if path == "data.exit_code" {
-            i128::from(i64::MIN)..=i128::from(i64::MAX)
-        } else if path == "sequence" || path == "data.count" || path.starts_with("data.usage.") {
-            0..=i128::from(u64::MAX)
-        } else {
-            continue;
+        let range = match (kind, path.as_str()) {
+            (_, "sequence") | ("notice", "data.count") => unsigned.clone(),
+            ("usage", usage) if usage.starts_with("data.usage.") => unsigned.clone(),
+            ("tool_call", "data.exit_code") => i128::from(i64::MIN)..=i128::from(i64::MAX),
+            _ => continue,
         };
         match integral(&token) {
             Some(value) if range.contains(&value) => found.push((path, value)),
@@ -588,7 +593,10 @@ impl ReferenceCodec<'_> {
                 Ok(frame)
             }
             "session_event" if member == "session" && identity(&frame) => {
-                self.integers = session_integers(std::str::from_utf8(bytes).unwrap())?;
+                self.integers = session_integers(
+                    std::str::from_utf8(bytes).unwrap(),
+                    frame["kind"].as_str().unwrap_or_default(),
+                )?;
                 let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
                 if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
                     return Err("sequence gap".into());
@@ -735,6 +743,13 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
         [
             ("a.0".to_owned(), "1".to_owned()),
             ("a.1.b".to_owned(), "-2.5e3".to_owned())
+        ]
+    );
+    assert_eq!(
+        number_tokens(r#"{"a":{"b":1},"\u0061":{"c":2},"s":3,"s":4}"#),
+        [
+            ("a.c".to_owned(), "2".to_owned()),
+            ("s".to_owned(), "4".to_owned())
         ]
     );
 }

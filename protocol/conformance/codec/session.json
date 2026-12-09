@@ -76,6 +76,18 @@
       "expect": {"accept": true, "fields": {"sequence": "1"}}
     },
     {
+      "name": "unknown count member on another kind",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\",\"count\":1.5}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "escaped spelling of sequence",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"seq\\u0075ence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true, "fields": {"sequence": "1"}}
+    },
+    {
       "name": "integral token 1e2 as a count",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":1e2}}}",
@@ -246,6 +258,18 @@
       "name": "approval_request complete move without its target",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete update with an empty patch",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"update\",\"diff\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete move with an empty destination",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\",\"move_path\":\"\"}],\"grant_root\":null}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
@@ -559,6 +583,16 @@
         "suffix": "\"}"
       },
       "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "duplicate sequence, the last one wins",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"sequence\":2,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
     }
   ]
 }
