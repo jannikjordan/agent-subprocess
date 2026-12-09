@@ -88,10 +88,7 @@
       "required": ["text"],
       "properties": {
         "text": {"description": "The complete text of one finished assistant message.", "type": "string"},
-        "truncated": {
-          "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Absent means false.",
-          "type": "boolean"
-        }
+        "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
     "tool_call": {
@@ -115,10 +112,7 @@
         "exit_code": {"type": ["integer", "null"]},
         "diff": {"$ref": "common.schema.json#/$defs/optional_string"},
         "parent_call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
-        "truncated": {
-          "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Absent means false.",
-          "type": "boolean"
-        }
+        "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
     "approval_request": {
@@ -136,17 +130,14 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {"enum": ["allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"]}
+          "items": {"$ref": "#/$defs/decision"}
         },
         "preview_complete": {
           "description": "False when the exact action exceeded its cap or was not observed; then only refusing decisions are offered.",
           "type": "boolean"
         },
         "action": {"$ref": "#/$defs/approval_action"},
-        "truncated": {
-          "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Absent means false.",
-          "type": "boolean"
-        }
+        "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
     "approval_resolved": {
@@ -158,7 +149,10 @@
           "description": "answered: the app's reply was forwarded. provider_withdrawn: the provider withdrew the request. timed_out: approval_timeout_seconds denied it. turn_ended: the turn ended (interrupt or plan exit) and the core denied it. draining: the session is closing and the core denied it. attestation_failed: the attestation failed and the core denied it.",
           "enum": ["answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed"]
         },
-        "decision": {"description": "The decision sent to the provider, or null when none was sent.", "type": ["string", "null"]}
+        "decision": {
+          "description": "The decision sent to the provider, or null when none was sent.",
+          "oneOf": [{"type": "null"}, {"$ref": "#/$defs/decision"}]
+        }
       }
     },
     "plan": {
@@ -194,7 +188,11 @@
         },
         "count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
         "method": {"type": "string"}
-      }
+      },
+      "allOf": [
+        {"if": {"properties": {"reason": {"enum": ["events_discarded", "updates_dropped"]}}}, "then": {"required": ["count"]}},
+        {"if": {"properties": {"reason": {"const": "unsupported_request"}}}, "then": {"required": ["method"]}}
+      ]
     },
     "command_result": {
       "type": "object",
@@ -232,7 +230,6 @@
     "approval_action": {
       "description": "The exact action the app shows, as structured provider data. Tool output and model text never appear here or among the decisions. Members by kind: tool (tool, input, paths, rule for allow_for_session), question (questions), plan_exit (plan, next_modes), command (command, cwd, reason, command_actions, network), file_change (changes, grant_root), permissions (permissions).",
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "tool": {"type": "string"},
         "input": {},
@@ -283,6 +280,11 @@
         "grant_root": {"$ref": "common.schema.json#/$defs/optional_string"},
         "permissions": {"type": "object"}
       }
-    }
+    },
+    "truncated": {
+      "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Absent means false.",
+      "type": "boolean"
+    },
+    "decision": {"enum": ["allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"]}
   }
 }

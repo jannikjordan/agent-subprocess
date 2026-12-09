@@ -20,7 +20,7 @@
     },
     "approval_mode": {
       "description": "ask, accept_edits or plan. Any other identifier is forwarded and refused by the core with unsupported_setting.",
-      "$ref": "#/$defs/identifier"
+      "$ref": "common.schema.json#/$defs/open_identifier"
     },
     "model": {"$ref": "common.schema.json#/$defs/optional_string"},
     "effort": {"$ref": "common.schema.json#/$defs/optional_string"},
@@ -28,7 +28,7 @@
       "description": "A native session ID to continue; a lowercase canonical UUID, else invalid_request.",
       "type": "string"
     },
-    "title": {"description": "Title set at open through the provider's official path.", "type": "string"},
+    "title": {"description": "Title set at open through the provider's official path.", "type": "string", "minLength": 1},
     "startup_timeout_seconds": {
       "description": "Bounds the start until the session is ready; default 120. Expiry finishes timed_out.",
       "type": "number",
@@ -61,6 +61,5 @@
       "description": "Lets a provider whose workspace trust is undecided record trust natively, a visible side effect in the user's provider configuration. Without it an undecided workspace is refused (unsupported_setting, reason workspace_untrusted).",
       "type": "boolean"
     }
-  },
-  "$defs": {"identifier": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"}}
+  }
 }

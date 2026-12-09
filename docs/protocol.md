@@ -432,8 +432,9 @@ reopen.
 
 Mixed versions: an SDK sends `open_session` only to a core that lists
 `interactive`. Against a core that does not, the SDK settles the session
-`failed` with `unsupported_setting` without writing a request, because the
-core works but does not offer the operation. An SDK that does not know
+`failed` with `unsupported_setting` without writing a request and ends the
+core as after a failed handshake: the core works but does not offer the
+operation, so this is not `core_error`. An SDK that does not know
 `interactive` never sends session frames, and a core never sends a
 `session_event`, a session result or an interactive error code or reason
 to a run or an inventory.
@@ -557,10 +558,10 @@ declined by the core and reported as a `notice` with reason
 ### Frame errors in a session
 
 The rules of [frame errors](#frame-errors) apply with the session as the
-operation. A command or `session_event` frame outside a session, an
+operation. A command after a run's or an inventory's operation frame, an
 `open_session` after the operation frame, a command that fails its
-schema or reuses a `command_id`: the core drains and writes a failed
-`finished` with `invalid_request` (for a run, a failed run result). A
+schema or reuses a `command_id`: the core stops or drains the operation
+and writes a failed `finished` with `invalid_request`. A
 command as the first frame is not attributable: the core writes nothing
 more and exits with status 2. A command value the schema accepts but the
 core does not offer is a rejected `command_result`, not a frame error.

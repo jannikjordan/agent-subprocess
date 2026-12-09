@@ -24,7 +24,7 @@
         "type": {"const": "approval_reply"},
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "request_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "decision": {"$ref": "open-session.schema.json#/$defs/identifier"},
+        "decision": {"$ref": "common.schema.json#/$defs/open_identifier"},
         "message": {"description": "For deny and decline: the reason the provider sees.", "type": "string"},
         "answers": {
           "description": "For answer: the chosen answer per question ID.",
@@ -33,7 +33,7 @@
         },
         "next_mode": {
           "description": "For accept of a plan_exit: the mode the work continues in.",
-          "$ref": "open-session.schema.json#/$defs/identifier"
+          "$ref": "common.schema.json#/$defs/open_identifier"
         }
       }
     },
@@ -52,7 +52,7 @@
       "properties": {
         "type": {"const": "set_mode"},
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "approval_mode": {"$ref": "open-session.schema.json#/$defs/identifier"}
+        "approval_mode": {"$ref": "common.schema.json#/$defs/open_identifier"}
       }
     },
     {

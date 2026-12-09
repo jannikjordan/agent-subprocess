@@ -385,6 +385,11 @@
     "sdk_notice_reason": {
       "description": "Reserved for the SDK: its public queue overflowed during the turn the notice names. The core never sends it.",
       "const": "stream_truncated"
+    },
+    "open_identifier": {
+      "description": "A value the SDK forwards unchanged in a session command or open_session, such as an approval mode or a decision; the core, not the schema, decides whether it is offered.",
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
     }
   }
 }
