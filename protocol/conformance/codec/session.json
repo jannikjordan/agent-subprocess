@@ -28,6 +28,134 @@
       "expect": {"accept": true}
     },
     {
+      "name": "tool call with opaque input of exactly 1 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "\"}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "tool call with opaque input of 1 MiB plus one byte",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool data cap uses the last occurrence of an input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"",
+        "repeat": "é",
+        "count": 523684,
+        "suffix": "x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]},\"\\u0069nput\":0}}"
+      },
+      "expect": {"accept": true, "fields": {"data.input": "0"}}
+    },
+    {
+      "name": "tool data cap still rejects an oversized final input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":0,\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "out-of-range exponent inside opaque tool input",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"values\":[true,1e999999999999999999999]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "field assertion uses the decoded opaque number",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"n\":1.5e0}}}",
+      "expect": {"accept": true, "fields": {"data.input.n": "1.5"}}
+    },
+    {
+      "name": "complete tool approval with opaque input of exactly 1 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"allow\"],\"preview_complete\":true,\"action\":{\"tool\":\"test\",\"paths\":[],\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "\"}}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "complete tool approval with opaque input of 1 MiB plus one byte",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"allow\"],\"preview_complete\":true,\"action\":{\"tool\":\"test\",\"paths\":[],\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval with many individually small diffs exceeding 1 MiB together",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"grant_root\":null,\"changes\":[",
+        "repeat": "{\"path\":\"p\",\"kind\":\"add\",\"diff\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"},",
+        "count": 15887,
+        "suffix": "{\"path\":\"p\",\"kind\":\"add\",\"diff\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}]}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool paths use the frame bound",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"paths\":[\"",
+        "repeat": "p",
+        "count": 1048577,
+        "suffix": "\"],\"input\":{}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "opaque tool input nested 600 levels",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":",
+        "repeat": "[",
+        "count": 600,
+        "suffix": "0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "opaque tool input nested 1500 levels",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"nested\":",
+        "repeat": "[",
+        "count": 1500,
+        "suffix": "0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"check\":\"kept\"}}}"
+      },
+      "expect": {"accept": true, "fields": {"data.input.check": "kept"}}
+    },
+    {
+      "name": "error reason paired with the wrong code",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"provider_error\",\"message\":\"x\",\"reason\":\"decision_not_offered\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
       "name": "tool_call updated",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"updated\",\"exit_code\":null}}",

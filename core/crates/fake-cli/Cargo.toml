@@ -12,6 +12,9 @@ publish.workspace = true
 jsonschema.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
+
 # Platform calls the fakes need: the parent process (lineage evidence), the
 # stdin pipe's pending bytes, and stream handling that survives repeated closes.
 [target.'cfg(unix)'.dependencies]
