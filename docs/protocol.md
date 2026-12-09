@@ -15,8 +15,9 @@ An SDK starts one core process per operation, by absolute path, with no
 arguments. A release core started with any argument writes one line to
 stderr and exits with status 2 before `hello`; it reads no stdin and starts
 no provider. A debug build does the same for every command line except its
-discovery probe (see Conformance suite). An operation is one run or one provider inventory. The SDK and
-the core exchange JSON lines over the core's stdin and stdout:
+discovery probe (see Conformance suite). An operation is one run or one
+provider inventory. The SDK and the core exchange JSON lines over the
+core's stdin and stdout:
 
 1. The core writes `hello`.
 2. The SDK checks `hello`, then writes one operation message: `run` or
