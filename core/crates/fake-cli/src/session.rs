@@ -3,13 +3,17 @@
 //! stdin and stdout; the providers differ only in the frames, which come from
 //! the scenario and the recorded shapes in `templates.json`.
 //!
-//! A reader thread records every received line and queues it. The script runs
-//! in order: `expect` takes the first queued frame that matches its pattern
-//! (later frames stay queued, the way the CLIs queue input that arrives during
-//! a turn), `send` writes a frame, and the shared steps sleep, write raw output
-//! or exit. After the script the session waits for stdin to close and exits,
-//! like the real CLIs at EOF. Frames the script never took fail the run unless
-//! the scenario allows them.
+//! A reader thread records every received line and passes it on. The script
+//! consumes frames in wire order: `expect` takes the next frame and fails on
+//! anything else, except frames its `defer` patterns name, which stay queued
+//! for later steps (the way Claude queues a user frame sent during a turn).
+//! `send` writes a frame, and the shared steps sleep, write raw output or exit.
+//! After the script the session waits, within `eof_timeout_ms`, for stdin to
+//! close, like the real CLIs at EOF. Input the script never consumed fails the
+//! run unless the scenario allows it, also before a scripted `exit`. Only a
+//! script that ran to its end writes the `completed` record, so a runner can
+//! tell a finished conversation from a fake that was killed or failed; each
+//! step writes a `step` record first, which shows where a fake stopped.
 //!
 //! Values in `send` and `expect` may hold `{"$var": name}` (a scenario or
 //! captured value), `{"$concat": [...]}` (joined strings) and
@@ -17,20 +21,22 @@
 //! merge patch, RFC 7396, so `null` removes a key).
 
 use crate::scenario::Observer;
-use crate::steps::{StepResult, common_step, count, status, stdout, write_json};
+use crate::steps::{StepResult, common_step, count, status, stdout, write_bytes};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_EXPECT_MS: u64 = 10_000;
+const DEFAULT_WAIT_MS: u64 = 10_000;
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
+/// Input received but not yet consumed by the script, across all frames.
+const MAX_BUFFERED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REPEAT: u64 = 100_000;
 const TEMPLATES: &str = include_str!("templates.json");
 
@@ -41,6 +47,7 @@ fn default_vars() -> Map<String, Value> {
         .map_or_else(|_| String::new(), |dir| dir.to_string_lossy().into_owned());
     let defaults = json!({
         "cwd": cwd,
+        "codex_home": "/synthetic/codex-home",
         "session_id": "00000000-0000-4000-8000-00000000c1a0",
         "thread_id": "00000000-0000-7000-8000-00000000c0de",
         "turn_id": "00000000-0000-7000-8000-0000000000a1",
@@ -58,9 +65,9 @@ fn default_vars() -> Map<String, Value> {
     }
 }
 
-/// What the reader thread passes on.
+/// What the reader thread passes on. A frame carries its size in bytes.
 enum Inbound {
-    Frame(Value),
+    Frame(Value, u64),
     Invalid(String),
     Eof,
 }
@@ -69,15 +76,23 @@ struct Session<'a> {
     base: &'a Path,
     observer: &'a Observer,
     vars: Map<String, Value>,
-    queued: VecDeque<Value>,
+    /// Frames received or deferred but not consumed yet, in wire order.
+    queued: VecDeque<(Value, u64)>,
     inbox: Receiver<Inbound>,
     closed: bool,
+    allow_unexpected: bool,
     stop_reading: Arc<AtomicBool>,
+    buffered: Arc<AtomicU64>,
 }
 
 /// Run the `session` section and return the exit code.
 pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Result<i32, String> {
+    let script = spec
+        .get("script")
+        .and_then(Value::as_array)
+        .ok_or("session.script must be a list of steps")?;
     let stop_reading = Arc::new(AtomicBool::new(false));
+    let buffered = Arc::new(AtomicU64::new(0));
     let mut vars = default_vars();
     if let Some(Value::Object(extra)) = spec.get("vars") {
         vars.extend(extra.clone());
@@ -87,38 +102,47 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         observer,
         vars,
         queued: VecDeque::new(),
-        inbox: start_reader(observer.clone(), stop_reading.clone()),
+        inbox: start_reader(observer.clone(), stop_reading.clone(), buffered.clone()),
         closed: false,
+        allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
         stop_reading,
+        buffered,
     };
-    let script = spec.get("script").and_then(Value::as_array);
-    for step in script.into_iter().flatten() {
+    for (index, step) in script.iter().enumerate() {
+        observer.record(json!({ "step": index }))?;
         let step = step.as_object().ok_or("each step must be an object")?;
         if let Some(code) = session.step(step)? {
-            return Ok(code);
+            return session.complete(code);
         }
     }
-    session.wait_for_eof(None)?;
-    if spec.get("allow_unexpected") != Some(&Value::Bool(true)) && !session.queued.is_empty() {
-        let frames: Vec<Value> = session.queued.into();
-        return Err(format!(
-            "frames the script never expected: {}",
-            Value::Array(frames)
-        ));
-    }
-    Ok(status(spec, "exit_code")?.unwrap_or(0))
+    let limit = count(spec, "eof_timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
+    session.wait_for_eof(Duration::from_millis(limit))?;
+    session.complete(status(spec, "exit_code")?.unwrap_or(0))
 }
 
 /// Read stdin lines on their own thread, so input that arrives while the
-/// script sleeps or writes is recorded and queued, never lost.
-fn start_reader(observer: Observer, stop: Arc<AtomicBool>) -> Receiver<Inbound> {
+/// script sleeps or writes is recorded at once, never lost.
+fn start_reader(
+    observer: Observer,
+    stop: Arc<AtomicBool>,
+    buffered: Arc<AtomicU64>,
+) -> Receiver<Inbound> {
     let (sender, inbox) = mpsc::channel();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
-            let inbound = read_line(&mut input, &observer);
-            let done = matches!(inbound, Inbound::Eof);
-            if sender.send(inbound).is_err() || done {
+            let inbound = match read_line(&mut input, &observer) {
+                Inbound::Frame(_, size)
+                    if buffered.fetch_add(size, Ordering::SeqCst) + size > MAX_BUFFERED_BYTES =>
+                {
+                    Inbound::Invalid(format!(
+                        "unconsumed input exceeds {MAX_BUFFERED_BYTES} bytes"
+                    ))
+                }
+                inbound => inbound,
+            };
+            let last = !matches!(inbound, Inbound::Frame(..));
+            if sender.send(inbound).is_err() || last {
                 return;
             }
             // The flag is checked between lines, so a reader already blocked
@@ -133,6 +157,8 @@ fn start_reader(observer: Observer, stop: Arc<AtomicBool>) -> Receiver<Inbound> 
     inbox
 }
 
+/// Read and record one line. A failed record ends the input as invalid, so
+/// a missing observation can never pass for a quiet conversation.
 fn read_line(input: &mut impl BufRead, observer: &Observer) -> Inbound {
     let mut line = String::new();
     let read = input.by_ref().take(MAX_LINE_BYTES + 1).read_line(&mut line);
@@ -141,40 +167,40 @@ fn read_line(input: &mut impl BufRead, observer: &Observer) -> Inbound {
         Ok(size) if size as u64 > MAX_LINE_BYTES => {
             Inbound::Invalid(format!("a stdin line exceeds {MAX_LINE_BYTES} bytes"))
         }
-        Ok(_) => match serde_json::from_str(&line) {
-            Ok(frame) => Inbound::Frame(frame),
+        Ok(size) => match serde_json::from_str(&line) {
+            Ok(frame) => Inbound::Frame(frame, size as u64),
             Err(error) => Inbound::Invalid(format!("stdin line is not JSON: {error}")),
         },
         Err(error) => Inbound::Invalid(format!("reading stdin failed: {error}")),
     };
-    // Recording failures surface when the script records next.
-    let _ = observer.record(match &inbound {
-        Inbound::Frame(frame) => json!({ "received": frame }),
+    let record = observer.record(match &inbound {
+        Inbound::Frame(frame, _) => json!({ "received": frame }),
         Inbound::Invalid(_) => json!({ "received_invalid": line }),
         Inbound::Eof => json!({ "stdin_eof": true }),
     });
-    inbound
+    match record {
+        Ok(()) => inbound,
+        Err(error) => Inbound::Invalid(error),
+    }
 }
 
 impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
         if let Some(frame) = step.get("send") {
-            let frame = resolve(frame, &self.vars)?;
-            let repeat = count(step, "repeat")?.unwrap_or(1);
-            if repeat > MAX_REPEAT {
-                return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} frames"));
-            }
-            let mut output = stdout();
-            for _ in 0..repeat {
-                write_json(&mut output, &frame);
-            }
+            self.send(step, frame)?;
         } else if let Some(pattern) = step.get("expect") {
             let pattern = resolve(pattern, &self.vars)?;
-            let frame = self.expect(&pattern, timeout(step)?)?;
+            let exact = step.get("exact") == Some(&Value::Bool(true));
+            let defer = match step.get("defer") {
+                Some(patterns) => resolve(patterns, &self.vars)?,
+                None => json!([]),
+            };
+            let defer = defer.as_array().map_or(&[][..], Vec::as_slice);
+            let frame = self.expect(&pattern, exact, defer, timeout(step)?)?;
             self.capture(step, &frame)?;
         } else if step.contains_key("expect_eof") {
-            self.wait_for_eof(Some(timeout(step)?))?;
+            self.wait_for_eof(timeout(step)?)?;
         } else if step.contains_key("stop_reading") {
             self.stop_reading.store(true, Ordering::SeqCst);
             self.observer.record(json!({ "stopped_reading": true }))?;
@@ -189,46 +215,120 @@ impl Session<'_> {
         Ok(None)
     }
 
-    /// Take the first queued or arriving frame that matches `pattern`.
-    fn expect(&mut self, pattern: &Value, limit: Duration) -> Result<Value, String> {
-        if let Some(index) = self.queued.iter().position(|frame| matches(pattern, frame)) {
-            return Ok(self.queued.remove(index).unwrap_or_default());
+    fn send(&mut self, step: &Map<String, Value>, frame: &Value) -> Result<(), String> {
+        let line = format!("{}\n", resolve(frame, &self.vars)?);
+        let repeat = count(step, "repeat")?.unwrap_or(1);
+        if repeat > MAX_REPEAT {
+            return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} frames"));
         }
-        let deadline = Instant::now() + limit;
-        loop {
-            if self.closed {
-                return Err(format!("stdin closed before a frame matching {pattern}"));
-            }
-            match self.receive(deadline)? {
-                Some(frame) if matches(pattern, &frame) => return Ok(frame),
-                Some(frame) => self.queued.push_back(frame),
-                None => return Err(format!("no frame matching {pattern} arrived in time")),
-            }
-        }
-    }
-
-    /// Queue frames until stdin closes; `None` waits without a limit.
-    fn wait_for_eof(&mut self, limit: Option<Duration>) -> Result<(), String> {
-        let deadline = limit.map(|limit| Instant::now() + limit);
-        while !self.closed {
-            // A far deadline stands in for none; the core ends a stuck fake.
-            let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-            match self.receive(deadline)? {
-                Some(frame) => self.queued.push_back(frame),
-                None if limit.is_some() && !self.closed => {
-                    return Err("stdin did not close in time".to_owned());
-                }
-                None => {}
+        let mut output = stdout();
+        for _ in 0..repeat {
+            if !write_bytes(&mut output, line.as_bytes(), None) {
+                return Err("stdout closed while sending a frame".to_owned());
             }
         }
         Ok(())
     }
 
+    /// Take the next frame in wire order, which must fit `pattern`. Frames
+    /// that match a `defer` pattern stay queued, ahead of later input.
+    fn expect(
+        &mut self,
+        pattern: &Value,
+        exact: bool,
+        defer: &[Value],
+        limit: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + limit;
+        let mut deferred = Vec::new();
+        let found = loop {
+            let (frame, size) = self.next(deadline, pattern)?;
+            if if exact {
+                *pattern == frame
+            } else {
+                matches(pattern, &frame)
+            } {
+                self.buffered.fetch_sub(size, Ordering::SeqCst);
+                break frame;
+            }
+            if defer.iter().any(|kept| matches(kept, &frame)) {
+                deferred.push((frame, size));
+                continue;
+            }
+            return Err(format!("expected a frame like {pattern}, received {frame}"));
+        };
+        for entry in deferred.into_iter().rev() {
+            self.queued.push_front(entry);
+        }
+        Ok(found)
+    }
+
+    /// The next queued or arriving frame, an error at the deadline or EOF.
+    fn next(&mut self, deadline: Instant, pattern: &Value) -> Result<(Value, u64), String> {
+        if Instant::now() >= deadline {
+            return Err(format!("no frame like {pattern} arrived in time"));
+        }
+        if let Some(entry) = self.queued.pop_front() {
+            return Ok(entry);
+        }
+        match self.receive(deadline)? {
+            Some(entry) => Ok(entry),
+            None if self.closed => Err(format!("stdin closed before a frame like {pattern}")),
+            None => Err(format!("no frame like {pattern} arrived in time")),
+        }
+    }
+
+    /// Wait for stdin to close. Input before it is unexpected unless allowed.
+    fn wait_for_eof(&mut self, limit: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        while !self.closed {
+            if Instant::now() >= deadline {
+                return Err("stdin did not close in time".to_owned());
+            }
+            if let Some(entry) = self.receive(deadline)? {
+                self.unexpected(entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish after checking the input that already arrived, then record
+    /// that the script ran to its end.
+    fn complete(&mut self, code: i32) -> Result<i32, String> {
+        loop {
+            match self.inbox.try_recv() {
+                Ok(Inbound::Frame(frame, size)) => self.unexpected((frame, size))?,
+                Ok(Inbound::Invalid(message)) => return Err(message),
+                Ok(Inbound::Eof) | Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if !self.allow_unexpected && !self.queued.is_empty() {
+            let frames: Vec<Value> = self.queued.drain(..).map(|(frame, _)| frame).collect();
+            return Err(format!(
+                "frames the script never consumed: {}",
+                Value::Array(frames)
+            ));
+        }
+        self.observer
+            .record(json!({ "completed": true, "exit_code": code }))?;
+        Ok(code)
+    }
+
+    /// Queue a frame the script did not ask for, or fail when none is allowed.
+    fn unexpected(&mut self, (frame, size): (Value, u64)) -> Result<(), String> {
+        if !self.allow_unexpected {
+            return Err(format!("unexpected frame {frame}"));
+        }
+        self.queued.push_back((frame, size));
+        Ok(())
+    }
+
     /// The next frame, `None` at the deadline or at EOF (which sets `closed`).
-    fn receive(&mut self, deadline: Instant) -> Result<Option<Value>, String> {
+    fn receive(&mut self, deadline: Instant) -> Result<Option<(Value, u64)>, String> {
         let wait = deadline.saturating_duration_since(Instant::now());
         match self.inbox.recv_timeout(wait) {
-            Ok(Inbound::Frame(frame)) => Ok(Some(frame)),
+            Ok(Inbound::Frame(frame, size)) => Ok(Some((frame, size))),
             Ok(Inbound::Invalid(message)) => Err(message),
             Ok(Inbound::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 self.closed = true;
@@ -257,17 +357,25 @@ impl Session<'_> {
 
 fn timeout(step: &Map<String, Value>) -> Result<Duration, String> {
     Ok(Duration::from_millis(
-        count(step, "timeout_ms")?.unwrap_or(DEFAULT_EXPECT_MS),
+        count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS),
     ))
 }
 
 /// True when every key of a pattern object is in the frame with a matching
-/// value; arrays and scalars must be equal.
+/// value, arrays have the same length and match element by element, and
+/// other values are equal.
 fn matches(pattern: &Value, frame: &Value) -> bool {
     match (pattern, frame) {
         (Value::Object(pattern), Value::Object(frame)) => pattern
             .iter()
             .all(|(key, value)| frame.get(key).is_some_and(|actual| matches(value, actual))),
+        (Value::Array(pattern), Value::Array(frame)) => {
+            pattern.len() == frame.len()
+                && pattern
+                    .iter()
+                    .zip(frame)
+                    .all(|(item, actual)| matches(item, actual))
+        }
         _ => pattern == frame,
     }
 }

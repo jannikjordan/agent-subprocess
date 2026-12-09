@@ -15,10 +15,13 @@
   wire tables from the schemas, with a drift test.
 - The fake CLI scripts interactive sessions for the coming `interactive`
   feature: a `session` section runs the Claude stream-json mode or the
-  Codex App Server mode with one engine (expect, capture, send, recorded
-  frame templates, queued input, `stop_reading` for backpressure), records
-  every frame it receives, and an `agents` section answers
-  `claude agents --json`.
+  Codex App Server mode with one engine. Scripts consume frames in wire
+  order (`expect`, exact matching, `defer` for input a CLI queues),
+  capture values, send recorded frame templates (Claude Code 2.1.340,
+  codex-cli 0.175.0), and can stop reading for backpressure tests. The fake
+  records every frame it receives and each step, fails on input the script
+  never consumed, bounds every wait, and records `completed` only when the
+  script ran to its end. An `agents` section answers `claude agents --json`.
 - Protocol 1 gains opt-in feature gating: the core lists the request
   features it implements in `hello.features`, the Python SDK fails a
   request that opts into a feature the core does not list with

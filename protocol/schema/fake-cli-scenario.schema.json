@@ -205,7 +205,7 @@
       ]
     },
     "session": {
-      "description": "Scripted interactive session: the Claude stream-json mode or the Codex App Server mode, both one JSON object per line. Every received line is recorded. After the script the fake waits for stdin to close and exits; frames the script never expected fail the run unless allow_unexpected is true. Inside send and expect, {\"$var\": name} is a value from vars, the defaults or a capture, {\"$concat\": [...]} joins strings, and {\"$template\": name, ...} is a recorded frame shape with the other keys applied as a JSON merge patch (RFC 7396).",
+      "description": "Scripted interactive session: the Claude stream-json mode or the Codex App Server mode, both one JSON object per line. Every received line is recorded. The script consumes frames in wire order. After the script the fake waits for stdin to close and exits. Input the script never consumed fails the run unless allow_unexpected is true, also before a scripted exit. A script that ran to its end records completed; each step first records its index as step. Inside send and expect, {\"$var\": name} is a value from vars, the defaults or a capture, {\"$concat\": [...]} joins strings, and {\"$template\": name, ...} is a recorded frame shape with the other keys applied as a JSON merge patch (RFC 7396).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -217,7 +217,7 @@
           "$ref": "#/$defs/expect_argv"
         },
         "vars": {
-          "description": "Values for $var, added to and overriding the synthetic defaults (cwd, session_id, thread_id, turn_id, item_id, tool_use_id, approval_id, server_request_id, permission_mode, title, text).",
+          "description": "Values for $var, added to and overriding the synthetic defaults (cwd, codex_home, session_id, thread_id, turn_id, item_id, tool_use_id, approval_id, server_request_id, permission_mode, title, text).",
           "type": "object"
         },
         "script": {
@@ -227,14 +227,22 @@
           }
         },
         "allow_unexpected": {
-          "description": "Accept frames the script never expected.",
+          "description": "Accept input the script never consumed instead of failing the run.",
           "type": "boolean"
         },
         "exit_code": {
           "description": "Exit code after stdin closes. Defaults to 0.",
           "type": "integer"
+        },
+        "eof_timeout_ms": {
+          "description": "How long the fake waits for stdin to close after the script. Defaults to 10000.",
+          "type": "integer",
+          "minimum": 0
         }
-      }
+      },
+      "required": [
+        "script"
+      ]
     }
   },
   "$defs": {
@@ -620,7 +628,7 @@
           }
         },
         {
-          "description": "Take the first queued or arriving frame that contains the pattern (objects match by subset, other values by equality); frames before it stay queued. capture stores values from the frame by JSON pointer.",
+          "description": "Take the next frame in wire order; it must contain the pattern (objects match by subset, arrays element by element at equal length, other values by equality), or equal it when exact is true. Frames matching a defer pattern stay queued for later steps; any other frame fails the run. capture stores values from the frame by JSON pointer.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -628,6 +636,13 @@
           ],
           "properties": {
             "expect": {},
+            "exact": {
+              "type": "boolean"
+            },
+            "defer": {
+              "description": "Patterns of frames that may arrive first and stay queued.",
+              "type": "array"
+            },
             "capture": {
               "type": "object",
               "additionalProperties": {
@@ -641,7 +656,7 @@
           }
         },
         {
-          "description": "Wait until stdin closes; frames arriving meanwhile are queued.",
+          "description": "Wait until stdin closes. Input before it is unexpected.",
           "type": "object",
           "additionalProperties": false,
           "required": [
