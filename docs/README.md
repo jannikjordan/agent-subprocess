@@ -13,6 +13,7 @@ your Python and core setup before signing in to a provider.
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
+| Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |
 
 ## For integration agents
 

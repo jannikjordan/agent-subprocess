@@ -1148,6 +1148,22 @@ fn run_case(case: &Value, release: bool) -> Verdict {
     }
 }
 
+/// The harness's own constants are the shared runner constants (S7).
+#[test]
+fn harness_constants_are_the_runner_constants() {
+    let path = repository().join("protocol/conformance/runner.json");
+    let constants: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(constants["discovery_roots"], json!(DISCOVERY_ROOTS));
+    assert_eq!(
+        constants["run_deadline_seconds"].as_f64(),
+        Some(DEFAULT_RUN_DEADLINE)
+    );
+    assert_eq!(
+        constants["inventory_deadline_seconds"].as_f64(),
+        Some(DEFAULT_INVENTORY_DEADLINE)
+    );
+}
+
 #[test]
 fn conformance_cases() {
     // Build the fake once before the workers start.

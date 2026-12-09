@@ -472,6 +472,21 @@ fn session_cases_follow_the_case_format() {
 }
 
 #[test]
+fn runner_constants_match_their_schema() {
+    let registry = registry();
+    let validator = validator(&registry, "runner.schema.json");
+    let constants = read_json(&repository().join("protocol/conformance/runner.json"));
+    let problems = errors(&validator, &constants);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let mut small_reserve = constants.clone();
+    small_reserve["control_reserve_bytes"] = json!(32 * 1024 * 1024);
+    assert!(
+        !validator.is_valid(&small_reserve),
+        "a reserve below one frame plus 1 MiB"
+    );
+}
+
+#[test]
 fn invalid_cases_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");

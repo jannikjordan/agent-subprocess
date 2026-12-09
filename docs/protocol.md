@@ -781,6 +781,9 @@ system, and it does not re-check a path between validation and use.
 
 ### Runners
 
+The shared contract of the SDK runners, the interactive case format
+included, is the [SDK runner contract](sdk-conformance.md).
+
 - Each case runs in a fresh temporary directory that only the current user
   can open. Scenarios and observations live there and are removed after
   the case.
