@@ -87,8 +87,10 @@ class SessionQueueTest(unittest.TestCase):
         self.assertTrue(queue.offer(event, 9, awaiting_result=True))
 
     def test_ordinary_overflow_can_evict_deltas_with_a_reserved_result(self):
-        queue = SessionQueue("s1", "codex", frames=2, reserve_bytes=2)
-        queue.offer(_event("answer_delta"), 1)
+        queue = SessionQueue("s1", "codex", frames=3, reserve_bytes=2)
+        earlier_terminal = _event("turn_finished", "t0")
+        queue.offer(_event("answer_delta", "t0"), 1)
+        queue.offer(earlier_terminal, 1)
         queue.offer(_event("tool_call", status="updated"), 1)
         result = _event("command_result", None, command_id="c1")
         self.assertTrue(queue.offer(result, 2, settled_result=True))
@@ -99,8 +101,26 @@ class SessionQueueTest(unittest.TestCase):
         self.assertTrue(queue.can_read())
         self.assertTrue(queue.offer(terminal, 2))
         self.assertFalse(queue.can_read())
+        self.assertIs(queue.pop(), earlier_terminal)
+        self.assertEqual(queue.pop()["turn_id"], "t0")
         self.assertEqual([queue.pop() for _ in range(3)], [result, snapshot, terminal])
         self.assertEqual(queue.pop()["data"]["reason"], "stream_truncated")
+        self.assertIsNone(queue.pop())
+
+    def test_eviction_suppresses_later_updates_in_both_buffers(self):
+        queue = SessionQueue("s1", "codex", frames=3, reserve_bytes=2)
+        snapshot, terminal = _event("answer_snapshot"), _event("turn_finished")
+        result = _event("command_result", None, command_id="c1")
+        self.assertTrue(queue.offer(_event("answer_delta"), 1))
+        self.assertTrue(queue.offer(snapshot, 1))
+        self.assertTrue(queue.offer(_event("tool_call", status="updated"), 1))
+        self.assertTrue(queue.offer(_event("answer_delta"), 1, awaiting_result=True))
+        self.assertTrue(queue.offer(result, 1, settled_result=True))
+        self.assertTrue(queue.offer(terminal, 1))
+        self.assertEqual([queue.pop() for _ in range(3)], [snapshot, result, terminal])
+        notice = queue.pop()
+        self.assertEqual(notice["turn_id"], "t1")
+        self.assertEqual(notice["data"], {"reason": "stream_truncated"})
         self.assertIsNone(queue.pop())
 
     def test_arriving_result_settles_before_saturated_queue_backpressure(self):

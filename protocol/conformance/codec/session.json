@@ -50,6 +50,40 @@
       "expect": {"accept": false, "code": "core_error"}
     },
     {
+      "name": "tool data cap uses the last occurrence of an input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"",
+        "repeat": "é",
+        "count": 523684,
+        "suffix": "x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]},\"\\u0069nput\":0}}"
+      },
+      "expect": {"accept": true, "fields": {"data.input": "0"}}
+    },
+    {
+      "name": "tool data cap still rejects an oversized final input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":0,\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "out-of-range exponent inside opaque tool input",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"values\":[true,1e999999999999999999999]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "field assertion uses the decoded opaque number",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"n\":1.5e0}}}",
+      "expect": {"accept": true, "fields": {"data.input.n": "1.5"}}
+    },
+    {
       "name": "complete tool approval with opaque input of exactly 1 MiB",
       "direction": "inbound",
       "generate": {

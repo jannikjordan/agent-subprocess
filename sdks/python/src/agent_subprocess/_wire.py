@@ -552,14 +552,26 @@ def _members(
     text: str, pos: int, fields: Mapping[str, Field], budget: _ByteBudget | None,
 ) -> tuple[dict, int]:
     members: dict[str, Any] = {}
+    # A capped object charges the retained values. Scan its members first
+    # so an overwritten value is neither materialized nor charged.
+    pending: dict[str, tuple[int, Field]] | None = {} if budget is not None else None
     _, pos = _expect(text, pos, "{")
     if _at(text, pos, "}"):
         return members, _expect(text, pos, "}")[1]
     while True:
         key, pos = _key(text, pos)
-        pos = _store(text, pos, key, fields.get(key), members, budget)
+        field = fields.get(key)
+        if pending is None or field is None:
+            pos = _store(text, pos, key, field, members, budget)
+        else:
+            start = _skip_space(text, pos)
+            pending[key] = (start, field)
+            pos = _skip_value(text, start)
         token, pos = _expect(text, pos, ",", "}")
         if token == "}":
+            if pending is not None:
+                for key, (start, field) in pending.items():
+                    _store(text, start, key, field, members, budget)
             return members, pos
 
 

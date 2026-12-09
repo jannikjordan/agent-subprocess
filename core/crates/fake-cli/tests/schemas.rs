@@ -401,6 +401,21 @@ fn base64(encoded: &str) -> Vec<u8> {
     bytes
 }
 
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    while bytes[end] != b'"' {
+        end += if bytes[end] == b'\\' { 2 } else { 1 };
+    }
+    end + 1
+}
+
+fn number_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        i += 1;
+    }
+    i
+}
+
 /// Number tokens of a valid JSON text, as written, with their dotted paths.
 /// A repeated key replaces the earlier member, so the last one wins as in
 /// every decoder the SDKs use.
@@ -417,15 +432,11 @@ fn number_tokens(text: &str) -> Vec<(String, String)> {
             }
             i
         };
-        let string = |mut i: usize| {
-            let start = i + 1;
-            i += 1;
-            while bytes[i] != b'"' {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
+        let string = |start: usize| {
+            let end = string_end(bytes, start);
             // Keys compare decoded, so an escaped spelling names the same member.
-            let raw = std::str::from_utf8(&bytes[start - 1..=i]).unwrap();
-            (serde_json::from_str::<String>(raw).unwrap(), i + 1)
+            let key = serde_json::from_slice::<String>(&bytes[start..end]).unwrap();
+            (key, end)
         };
         i = skip(i);
         match bytes[i] {
@@ -454,14 +465,10 @@ fn number_tokens(text: &str) -> Vec<(String, String)> {
                 }
                 i + 1
             }
-            b'"' => string(i).1,
+            b'"' => string_end(bytes, i),
             b'-' | b'0'..=b'9' => {
                 let start = i;
-                while i < bytes.len()
-                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                {
-                    i += 1;
-                }
+                i = number_end(bytes, start);
                 out.push((
                     path.join("."),
                     String::from_utf8_lossy(&bytes[start..i]).into_owned(),
@@ -579,28 +586,69 @@ fn opaque_payload_paths(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Check Unicode inside a syntax-checked raw value without allocating its tree.
-fn validate_strings(text: &str) -> Result<(), serde_json::Error> {
+/// Validate the scalars that need decoding within an opaque, syntax-checked value.
+fn validate_opaque_scalars(text: &str) -> Result<(), serde_json::Error> {
     let bytes = text.as_bytes();
     let mut end = 0;
-    while let Some(open) = bytes[end..].iter().position(|byte| *byte == b'"') {
-        let start = end + open;
-        end = start + 1;
-        while bytes[end] != b'"' {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
-        }
-        end += 1;
-        serde_json::from_str::<String>(&text[start..end])?;
+    while end < bytes.len() {
+        let start = end;
+        end = match bytes[start] {
+            b'"' => string_end(bytes, start),
+            b'-' | b'0'..=b'9' => number_end(bytes, start),
+            _ => {
+                end += 1;
+                continue;
+            }
+        };
+        serde_json::from_slice::<Value>(&bytes[start..end])?;
     }
     Ok(())
 }
 
-/// Keep the schema-visible types of opaque payloads without imposing
-/// serde_json's Value nesting limit. Field assertions can still read the
-/// original payload spans.
+/// Project the retained opaque members to their schema-visible types. Each
+/// enclosing object goes through a map so overwritten payloads stay skipped.
+fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>, String> {
+    let text = raw.get();
+    if paths.contains(&"") {
+        validate_opaque_scalars(text).map_err(|error| error.to_string())?;
+        return Ok(match text.as_bytes()[0] {
+            b'[' => "[]",
+            b'{' => "{}",
+            _ => text,
+        }
+        .into());
+    }
+    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
+        return Ok(text.into());
+    };
+    let mut projected = String::from("{");
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index != 0 {
+            projected.push(',');
+        }
+        projected.push_str(&serde_json::to_string(&key).unwrap());
+        projected.push(':');
+        let nested: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let (head, tail) = path.split_once('.').unwrap_or((path, ""));
+                (head == key).then_some(tail)
+            })
+            .collect();
+        if nested.is_empty() {
+            projected.push_str(value.get());
+        } else {
+            projected.push_str(&project_opaque(value, &nested)?);
+        }
+    }
+    projected.push('}');
+    Ok(projected.into())
+}
+
+/// Check the cap on retained source spans before projecting the event for
+/// schema validation. Field assertions can still read the original spans.
 fn project_session_event<'a>(
-    text: &'a str,
-    frame: &RawValue,
+    frame: &'a RawValue,
     kind: &str,
     spec: &Value,
 ) -> Result<Cow<'a, str>, String> {
@@ -613,33 +661,11 @@ fn project_session_event<'a>(
         return Err("over the tool data cap".into());
     }
 
-    let mut replacements = Vec::new();
-    for path in opaque_payload_paths(kind) {
-        for value in raw_values(frame, path) {
-            let raw = value.get();
-            validate_strings(raw).map_err(|error| error.to_string())?;
-            let placeholder = match raw.as_bytes()[0] {
-                b'[' => "[]",
-                b'{' => "{}",
-                _ => continue,
-            };
-            let start = raw.as_ptr() as usize - text.as_ptr() as usize;
-            replacements.push((start, raw.len(), placeholder));
-        }
+    let paths = opaque_payload_paths(kind);
+    if paths.is_empty() {
+        return Ok(frame.get().into());
     }
-    if replacements.is_empty() {
-        return Ok(text.into());
-    }
-    replacements.sort_unstable_by_key(|item| item.0);
-    let mut projected = String::new();
-    let mut end = 0;
-    for (start, width, placeholder) in replacements {
-        projected.push_str(&text[end..start]);
-        projected.push_str(placeholder);
-        end = start + width;
-    }
-    projected.push_str(&text[end..]);
-    Ok(projected.into())
+    project_opaque(frame, paths)
 }
 
 /// A reference decoder for the codec vectors: the rules every SDK codec applies,
@@ -668,7 +694,7 @@ impl ReferenceCodec<'_> {
             let raw: &RawValue = serde_json::from_str(text).map_err(|error| error.to_string())?;
             if raw_string(raw, "type").as_deref() == Some("session_event") {
                 let kind = raw_string(raw, "kind").unwrap_or_default();
-                projected = project_session_event(text, raw, &kind, self.tool_data)?;
+                projected = project_session_event(raw, &kind, self.tool_data)?;
             }
         }
         let frame: Value = serde_json::from_str(&projected).map_err(|error| error.to_string())?;
@@ -793,9 +819,9 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                                 .unwrap_or_else(|| panic!("{name}: no {field}"));
                             let exact = codec.integers.iter().find(|(path, _)| path == field);
                             let text = exact.map_or_else(
-                                || {
-                                    serde_json::from_str::<String>(found.get())
-                                        .unwrap_or_else(|_| found.get().to_owned())
+                                || match serde_json::from_str::<Value>(found.get()).unwrap() {
+                                    Value::String(text) => text,
+                                    value => value.to_string(),
                                 },
                                 |(_, value)| value.to_string(),
                             );

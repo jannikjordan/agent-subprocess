@@ -83,7 +83,9 @@ class SessionQueue:
             return True
 
         control = closing or awaiting_result or settled_result
-        if len(self._ready) < self._frames or (control and self._reserve_fits(wire_bytes)):
+        if len(self._ready) < self._frames or (
+            control and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
+        ):
             self._append(event, wire_bytes)
             return True
         if (not control or not _droppable(event)) and self._offer_overflow(event, wire_bytes):
@@ -97,12 +99,10 @@ class SessionQueue:
             raise WireError("consumer_stalled", "The session consumer did not drain events.")
         return False
 
-    def _reserve_fits(self, wire_bytes: int, *, promote: bool = False) -> bool:
-        released = self._reserve[0][1] if promote else 0
-        return (
-            len(self._reserve) - promote < self._frames
-            and self._reserve_bytes - released + wire_bytes <= self._reserve_limit
-        )
+    def _reserve_fits(
+        self, reserve: deque[tuple[_Event, int]], used_bytes: int, wire_bytes: int,
+    ) -> bool:
+        return len(reserve) < self._frames and used_bytes + wire_bytes <= self._reserve_limit
 
     def _append(self, event: _Event, wire_bytes: int) -> None:
         if len(self._ready) < self._frames:
@@ -111,32 +111,38 @@ class SessionQueue:
             self._reserve.append((event, wire_bytes))
             self._reserve_bytes += wire_bytes
 
-    def _promote(self) -> None:
-        if self._reserve:
-            event, size = self._reserve.popleft()
-            self._reserve_bytes -= size
-            self._ready.append(event)
+    def _refill(self, ready: deque[_Event], reserve: deque[tuple[_Event, int]]) -> int:
+        moved_bytes = 0
+        while reserve and len(ready) < self._frames:
+            event, size = reserve.popleft()
+            moved_bytes += size
+            ready.append(event)
+        return moved_bytes
 
     def _offer_overflow(self, event: _Event, wire_bytes: int) -> bool:
-        index = next(
-            (index for index, queued in enumerate(self._ready) if _droppable(queued)),
-            None,
-        )
-        if index is None:
+        first = next((queued for queued in self._ready if _droppable(queued)), None)
+        if first is None:
             return False
         evict = not _droppable(event)
-        if evict and self._reserve and not self._reserve_fits(wire_bytes, promote=True):
-            return False
-        dropped = self._ready[index] if evict else event
-        turn_id = dropped["turn_id"]
+        turn_id = (first if evict else event)["turn_id"]
+        if evict:
+            # The first droppable frame is the gap. Suppress later updates
+            # for its turn in both lanes before promoting any reserved frame.
+            def keep(queued: _Event) -> bool:
+                return queued["turn_id"] != turn_id or not _droppable(queued)
+
+            ready = deque(filter(keep, self._ready))
+            reserve = deque(entry for entry in self._reserve if keep(entry[0]))
+            used_bytes = sum(size for _, size in reserve) - self._refill(ready, reserve)
+            if len(ready) == self._frames and not self._reserve_fits(reserve, used_bytes, wire_bytes):
+                return False
         # Older truncated turns each have a queued terminal. Only one turn
         # can still be open, even if the core keeps sending droppable frames.
         if turn_id not in self._truncated and len(self._truncated) >= 2 * self._frames + 1:
             raise _bad_frame("The core sent overlapping truncated turns.")
         self._truncated.add(turn_id)
         if evict:
-            del self._ready[index]
-            self._promote()
+            self._ready, self._reserve, self._reserve_bytes = ready, reserve, used_bytes
             self._append(event, wire_bytes)
         return True
 
@@ -151,7 +157,7 @@ class SessionQueue:
             return notice
         if self._ready:
             event = self._ready.popleft()
-            self._promote()
+            self._reserve_bytes -= self._refill(self._ready, self._reserve)
             if event["kind"] == "turn_finished" and event["turn_id"] in self._truncated:
                 self._truncated.remove(event["turn_id"])
                 self._turn_notice = self._notice("stream_truncated", event["turn_id"])
