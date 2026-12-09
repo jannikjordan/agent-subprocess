@@ -6,8 +6,8 @@ It starts with the parts the interactive session needs: the feature
 vocabulary (S6), the runner constants (S7), the codec vector format (S8)
 and the interactive amendments. The remaining sections of the runner
 contract (fixtures, routing, confinement, outcome accounting, lifecycle
-rows, CI triggers, sizes, API differences, prompt files) move here with
-the shared runner plumbing; until then `docs/protocol.md` "Runners" and
+rows, CI triggers, sizes, API differences, prompt files) move here in a
+later change; until then `docs/protocol.md` "Runners" and
 "SDK cases" are the source. Where this page and `docs/protocol.md`
 disagree, the protocol page wins and this page is fixed.
 
@@ -164,7 +164,14 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   error with a fixed message; the SDK holds no approval state and forwards
   replies unchanged.
 - While a command awaits its result, or after `close`, the SDK keeps
-  reading into a reserve of `control_reserve_bytes`; after `close` it ends
-  the stream with one `events_discarded` notice carrying the core's and
-  its own counts, and a reserve that fills before an awaited result fails
-  the await with `consumer_stalled` and closes the core's stdin.
+  reading into a reserve at the tail of the public queue, bounded by
+  `control_reserve_bytes` and by `session_queue_frames` frames, so frames
+  of unread turns cannot accumulate and keep their order.
+- Once the `close` result has been read, every frame that fits neither
+  the queue nor the reserve is discarded and counted, protected frames
+  included, and the stream ends with one `events_discarded` notice
+  carrying the core's and the SDK's counts.
+- A reserve that fills while a command awaits its result fails the await
+  with `consumer_stalled`, closes the core's stdin and settles under the
+  watchdog: on POSIX the SDK never kills the core; on Windows it kills the
+  core at expiry.
