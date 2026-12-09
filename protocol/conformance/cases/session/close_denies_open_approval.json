@@ -1,7 +1,7 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "close during a turn with an open approval denies it, ends the turn interrupted, accepts the close and writes finished last.",
-  "requires": ["x_test_interactive"],
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
   "operation": "session",
   "request": {"provider": "claude", "approval_mode": "ask"},
   "adapter": {

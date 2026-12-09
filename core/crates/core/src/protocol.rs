@@ -4,18 +4,23 @@
 //! cancellation, deadlines and cleanup never wait on a stalled pipe.
 
 use crate::failure::Failure;
+use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
-pub const FEATURES: &[&str] = &["session"];
+pub const FEATURES: &[&str] = &[
+    "session",
+    #[cfg(debug_assertions)]
+    "x_test_interactive",
+];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
 /// Largest core frame, newline included.
@@ -30,8 +35,7 @@ pub struct RunFrame {
     pub provider: Provider,
     pub cwd: String,
     pub prompt: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
+    pub selection: ModelSelection,
     pub permissions: String,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -54,6 +58,9 @@ pub struct InventoryFrame {
 pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
+    OpenSession(RunIdentity, Option<Map<String, Value>>),
+    Command(String, Map<String, Value>),
+    SessionOverflow,
     Cancel,
     /// A `run` frame that broke its schema but names a valid run and provider.
     InvalidRun {
@@ -67,7 +74,7 @@ pub enum Inbound {
     Eof,
 }
 
-fn is_run_id(value: &str) -> bool {
+fn is_wire_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -82,9 +89,27 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ModelSelection {
+    pub fn parse(frame: &Map<String, Value>) -> Result<Self, ()> {
+        Ok(Self {
+            model: optional_string(frame, "model")?,
+            effort: optional_string(frame, "effort")?,
+        })
+    }
+}
+
 /// A member that, when present, must be a string: unlike `model`, null is
 /// not absence.
-fn string_if_present(frame: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+pub(crate) fn string_if_present(
+    frame: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
     match frame.get(key) {
         None => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -107,7 +132,7 @@ fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
     }
 }
 
-fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
+pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
     let Some(value) = value else { return Ok(None) };
     let items = value.as_array().ok_or(())?;
     let argv = items
@@ -121,20 +146,12 @@ fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
 }
 
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
-    let run_id = frame
-        .get("run_id")
-        .and_then(Value::as_str)
-        .filter(|id| is_run_id(id));
-    let provider = frame
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(Provider::parse);
-    let (Some(run_id), Some(provider)) = (run_id, provider) else {
+    let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
     let parsed = (|| {
         Ok::<_, ()>(RunFrame {
-            run_id: run_id.to_owned(),
+            run_id: run_id.clone(),
             provider,
             cwd: frame
                 .get("cwd")
@@ -146,8 +163,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .and_then(Value::as_str)
                 .ok_or(())?
                 .to_owned(),
-            model: optional_string(frame, "model")?,
-            effort: optional_string(frame, "effort")?,
+            selection: ModelSelection::parse(frame)?,
             permissions: frame
                 .get("permissions")
                 .and_then(Value::as_str)
@@ -161,11 +177,17 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
-        Err(()) => Inbound::InvalidRun {
-            run_id: run_id.to_owned(),
-            provider,
-        },
+        Err(()) => Inbound::InvalidRun { run_id, provider },
     }
+}
+
+fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
+    let id = frame.get(key)?.as_str()?.to_owned();
+    let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
+    is_wire_id(&id).then_some(RunIdentity {
+        run_id: id,
+        provider,
+    })
 }
 
 fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
@@ -258,6 +280,58 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
 }
 
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
+const OPEN_SESSION: &[Field] = &[
+    plain("cwd"),
+    plain("permissions"),
+    plain("workspace_trusted"),
+    plain("approval_mode"),
+    plain("model"),
+    plain("effort"),
+    plain("resume_session_id"),
+    plain("title"),
+    plain("startup_timeout_seconds"),
+    plain("turn_deadline_seconds"),
+    plain("idle_close_seconds"),
+    plain("approval_timeout_seconds"),
+    plain("executable"),
+    plain("env_passthrough"),
+    plain("trust_workspace"),
+];
+const COMMAND_HEADER: &[Field] = &[plain("command_id")];
+const TYPE_HEADER: &[Field] = &[plain("type")];
+const SEND: &[Field] = &[plain("command_id"), plain("text")];
+const SET_MODE: &[Field] = &[plain("command_id"), plain("approval_mode")];
+const SET_TITLE: &[Field] = &[plain("command_id"), plain("title")];
+const APPROVAL_REPLY: &[Field] = &[
+    plain("command_id"),
+    plain("request_id"),
+    plain("decision"),
+    plain("message"),
+    plain("answers"),
+    plain("next_mode"),
+];
+
+fn parse_command(text: &str, kind: &str) -> Inbound {
+    let fields = match kind {
+        "send" => SEND,
+        "set_mode" => SET_MODE,
+        "set_title" => SET_TITLE,
+        "approval_reply" => APPROVAL_REPLY,
+        "interrupt" | "close" => COMMAND_HEADER,
+        _ => return Inbound::Invalid,
+    };
+    members(text, fields).map_or(Inbound::Invalid, |mut frame| {
+        let Some(Value::String(id)) = frame.remove("command_id") else {
+            return Inbound::Invalid;
+        };
+        if !is_wire_id(&id) {
+            return Inbound::Invalid;
+        }
+        frame.insert("type".to_owned(), json!(kind));
+        Inbound::Command(id, frame)
+    })
+}
 const RUN: &[Field] = &[
     plain("type"),
     plain("run_id"),
@@ -287,10 +361,15 @@ const INVENTORY: &[Field] = &[
 /// The frame type and run identity are read first, so a malformed request
 /// member can still be attributed to its run.
 pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
+    parse_operation_frame(line, first, false)
+}
+
+fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
     let Ok(text) = std::str::from_utf8(line) else {
         return Inbound::Invalid;
     };
-    let Some(header) = members(text, HEADER) else {
+    let header_fields = if session { TYPE_HEADER } else { HEADER };
+    let Some(header) = members(text, header_fields) else {
         return Inbound::Invalid;
     };
     match (header.get("type").and_then(Value::as_str), first) {
@@ -299,7 +378,13 @@ pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
         (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("open_session"), true) => members(text, SESSION_IDENTITY)
+            .and_then(|header| identity(&header, "session_ref"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::OpenSession(id, members(text, OPEN_SESSION))
+            }),
         (Some("cancel"), false) => Inbound::Cancel,
+        (Some(kind), false) if session => parse_command(text, kind),
         _ => Inbound::Invalid,
     }
 }
@@ -326,20 +411,49 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
 /// no effect on the operation.
-pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
+pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
         .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             let mut first = true;
+            let mut session = false;
+            let mut overflow = false;
             loop {
                 let frame = match read_line(&mut input) {
+                    Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
                     Ok(Some(line)) => parse_frame(&line, first),
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
+                if session {
+                    let reason = match frame {
+                        Inbound::Eof | Inbound::Cancel => Some(StopReason::Cancel),
+                        Inbound::Invalid => Some(StopReason::Invalid),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        stop.request(reason);
+                        return;
+                    }
+                    // This is the sole producer. The final slot is reserved
+                    // for the overflow marker, so neither write can block.
+                    if !overflow {
+                        overflow = sender.capacity() == 1;
+                        let queued = if overflow {
+                            Inbound::SessionOverflow
+                        } else {
+                            frame
+                        };
+                        if sender.try_send(queued).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 first = false;
+                session |= matches!(frame, Inbound::OpenSession(..));
                 let last = matches!(
                     frame,
                     Inbound::Eof
@@ -347,7 +461,7 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
                         | Inbound::InvalidRun { .. }
                         | Inbound::InvalidInventory
                 );
-                if sender.send(frame).is_err() || last {
+                if sender.blocking_send(frame).is_err() || last {
                     return;
                 }
             }
@@ -358,15 +472,24 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
 /// A frame waiting for the writer.
 enum Pending {
     Hello,
+    Session(Value, SessionCapacity),
     Event {
         kind: EventKind,
         value: Option<String>,
     },
 }
 
+pub(crate) enum SessionCapacity {
+    Event,
+    // The turn's terminal permit also covers its one start frame.
+    TurnStart,
+    Reserved(OwnedSemaphorePermit),
+}
+
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Pending>,
+    session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
     finished: Option<Value>,
@@ -386,6 +509,9 @@ impl Queue {
 
     fn next(&mut self) -> Option<Pending> {
         let frame = self.frames.pop_front();
+        if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
+            self.session_events -= 1;
+        }
         if self.frames.len() < Self::OPEN
             && let Some(snapshot) = self.snapshot.take()
         {
@@ -396,7 +522,7 @@ impl Queue {
 }
 
 /// Run identity echoed in every event frame.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RunIdentity {
     pub run_id: String,
     pub provider: Provider,
@@ -412,21 +538,33 @@ pub struct RunIdentity {
 #[derive(Clone)]
 pub struct Writer {
     shared: Arc<(Mutex<Queue>, Condvar)>,
+    command_slots: Arc<Semaphore>,
+    turn_slots: Arc<Semaphore>,
 }
 
 impl Writer {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            turn_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+        }
+    }
+
     /// Start the writer thread. The returned handle finishes when
     /// `finished` was written or stdout failed.
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
-        let writer = Self {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-        };
+        let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
+        let command_slots = Arc::clone(&writer.command_slots);
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
-            .spawn(move || write_frames(&shared, &identity))?;
+            .spawn(move || {
+                write_frames(&shared, &identity);
+                command_slots.close();
+            })?;
         writer.push_hello();
         Ok((writer, thread))
     }
@@ -467,6 +605,36 @@ impl Writer {
     pub fn finish_run(&self, result: Value) {
         self.with_queue(|queue| {
             queue.finished = Some(json!({ "type": "finished", "result": result }))
+        });
+    }
+
+    /// Keep session frames in FIFO order until the writer assigns a sequence.
+    pub(crate) async fn command_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.command_slots).acquire_owned().await.ok()
+    }
+
+    pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
+        let mut queued = false;
+        self.with_queue(|queue| {
+            if matches!(capacity, SessionCapacity::Event) {
+                if queue.session_events == WRITER_QUEUE {
+                    return;
+                }
+                queue.session_events += 1;
+            }
+            queue.frames.push_back(Pending::Session(frame, capacity));
+            queued = true;
+        });
+        queued
+    }
+
+    pub(crate) fn finish_session(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(json!({ "type": "finished", "session": result }));
         });
     }
 
@@ -520,8 +688,17 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
+        let mut reservation = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
+            (Some(Pending::Session(mut frame, capacity)), _) => {
+                if let SessionCapacity::Reserved(permit) = capacity {
+                    reservation = Some(permit);
+                }
+                sequence += 1;
+                frame["sequence"] = json!(sequence);
+                frame
+            }
             (Some(Pending::Event { kind, value }), _) => {
                 let Some(run) = identity
                     .lock()
@@ -560,6 +737,7 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         {
             return;
         }
+        drop(reservation);
         if value.get("type").and_then(Value::as_str) == Some("finished") {
             return;
         }
@@ -592,15 +770,45 @@ mod tests {
             kinds.push(match frame {
                 Pending::Hello => "hello",
                 Pending::Event { kind, .. } => kind.name(),
+                Pending::Session(..) => "session_event",
             });
         }
         (kinds, queue.truncated)
     }
 
     fn idle_writer() -> Writer {
-        Writer {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+        Writer::new()
+    }
+
+    #[tokio::test]
+    async fn protected_session_frames_have_independent_capacity() {
+        let writer = idle_writer();
+        let terminal = writer.turn_slot().unwrap();
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+            let result = writer.command_slot().await.unwrap();
+            assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(result)));
         }
+        assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), writer.command_slot())
+                .await
+                .is_err()
+        );
+        assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(terminal)));
+        assert_eq!(kinds(&writer).0.len(), WRITER_QUEUE * 2 + 1);
+        assert!(writer.command_slot().await.is_some());
+        assert_eq!(writer.turn_slots.available_permits(), WRITER_QUEUE);
+    }
+
+    #[test]
+    fn close_ignores_extensions_owned_by_other_command_variants() {
+        let close = br#"{"type":"close","command_id":"c1","text":1e999,"approval_mode":1e999,"provider":1e999}"#;
+        let Inbound::Command(id, frame) = parse_operation_frame(close, false, true) else {
+            panic!("close was refused");
+        };
+        assert_eq!(id, "c1");
+        assert_eq!(Value::Object(frame), json!({"type":"close"}));
     }
 
     #[test]

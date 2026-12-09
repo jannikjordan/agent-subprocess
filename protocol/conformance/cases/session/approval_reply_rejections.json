@@ -1,7 +1,7 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "Replies to a request that is not pending, with a decision of another kind, a decision not offered or a field of another kind, are rejected and never forwarded; the provider receives exactly the one valid decision.",
-  "requires": ["x_test_interactive"],
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
   "operation": "session",
   "request": {"provider": "codex", "approval_mode": "ask"},
   "adapter": {

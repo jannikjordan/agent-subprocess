@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The turn deadline interrupts a silent adapter. Once the turn settles, the idle timer closes the open session without an SDK close command.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request":{"provider":"codex","approval_mode":"ask","turn_deadline_seconds":0.2,"idle_close_seconds":0.3},
+  "adapter": {"start":[{"report":{}}],"turns":[[{"await_interrupt":{}}]]},
+  "script": [
+    {"send":"Synthetic task.","as":"work"},
+    {"await_event":{"kind":"turn_finished","turn":"one","data":{"outcome":"interrupted"}}}
+  ],
+  "expect": {
+    "result":{"status":"closed","error":null},
+    "commands":{"work":{"outcome":"accepted"}},
+    "events":{"counts":{"turn_started":1,"turn_finished":1}},
+    "adapter":{"turns":1}
+  }
+}

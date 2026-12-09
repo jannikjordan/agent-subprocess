@@ -412,7 +412,7 @@
         "properties": {
           "requires": {
             "contains": {
-              "const": "x_test_interactive"
+              "enum": ["x_test_interactive", "x_test_interactive_control"]
             }
           }
         }
@@ -1126,9 +1126,10 @@
         "session",
         "reports",
         "interactive",
-        "x_test_interactive"
+        "x_test_interactive",
+        "x_test_interactive_control"
       ],
-      "description": "Wire features of hello.features. x_test_interactive is test-only: a debug core advertises it through the S6 seam to run provider-neutral session cases with a scripted adapter; no production core or SDK feature set contains it."
+      "description": "Wire features of hello.features. The x_test_interactive and x_test_interactive_control features belong to the debug seam (S6)."
     }
   }
 }

@@ -1,0 +1,22 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The raw runner hands the debug core the adapter script and case directory. The script waits for a runner-created file, publishes its own marker and reports a scripted native ID.",
+  "operation": "frames",
+  "requires": ["x_test_interactive"],
+  "request": {"frames": [
+    {"type":"open_session","session_ref":"{session_ref}","provider":"codex","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"plan","model":"test-model","effort":"low"},
+    {"touch":"run-startup"},
+    {"wait_for_file":{"path":"adapter-started"}},
+    {"await_frame":{"kind":"session","data":{"native_session_id":"44444444-4444-4444-4444-444444444444","approval_mode":"plan","model":"test-model"}}},
+    {"type":"close","command_id":"close"}
+  ]},
+  "adapter": {"start": [
+    {"wait_for_file":{"path":"run-startup"}},
+    {"touch":"adapter-started"},
+    {"report":{"native_session_id":"44444444-4444-4444-4444-444444444444"}}
+  ]},
+  "expect": {
+    "commands":{"close":{"outcome":"accepted"}},
+    "finished":{"type":"finished","session":{"status":"closed","native_session_id":"44444444-4444-4444-4444-444444444444"}}
+  }
+}

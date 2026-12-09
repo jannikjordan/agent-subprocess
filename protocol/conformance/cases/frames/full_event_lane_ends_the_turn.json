@@ -1,7 +1,7 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "With nobody reading, a non-droppable event that does not fit the full event lane ends the turn failed with cancelled and event_backlog_full; a send while that turn_finished is queued but unwritten is rejected the same way and starts no turn.",
-  "requires": ["x_test_interactive"],
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
   "operation": "frames",
   "request": {
     "hold_reading": true,

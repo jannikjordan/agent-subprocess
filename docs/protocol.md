@@ -481,17 +481,25 @@ to a run or an inventory.
 ### Commands and turns
 
 - `command_id` is assigned by the SDK and unique within the session. Every
-  command gets exactly one `command_result`, `accepted` or `rejected` with
-  an error. A reused `command_id` is a frame error.
+  admitted command gets exactly one `command_result`, `accepted` or
+  `rejected` with an error. The core retains up to 16,384 distinct IDs,
+  including IDs of rejected commands. A reused ID is a frame error. The
+  next new ID after the limit is rejected with `command_limit` and the
+  session ends `failed` with the same code.
 - Turns run one at a time. An accepted `send` yields `turn_started` with
   the core's `turn_id` and the command's ID; every event of the turn
   carries the `turn_id`, and `turn_finished` closes it exactly once with
   `completed`, `interrupted`, `failed` (with an error) or `plan_accepted`
   (with `next_mode`, see approvals). `send` while a turn runs is
   `turn_active`.
+- A `send` received during startup stays pending. The core accepts it
+  after dispatch to a ready adapter. If startup fails or the send is
+  interrupted before dispatch, the core rejects the command and emits
+  neither turn boundary.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
-- `interrupt` ends the running turn as `interrupted`; without one it is
+- `interrupt` ends the running turn as `interrupted`. Before dispatch it
+  rejects a pending send without turn boundaries. An idle interrupt is
   accepted and changes nothing. With a running turn its `command_result`
   follows the provider's acknowledgement of the interrupt, which the core
   reads even while the SDK reads no events; the 30 s control reply bound
@@ -599,9 +607,16 @@ keeps two outbound lanes for the SDK and one writer that drains them:
 
 - The control lane holds `command_result` frames, the only frames with
   priority: each is written ahead of queued events, after the frame being
-  written. The core reads at most `session_queue_frames` commands ahead
-  of their written results; past that it stops reading the SDK's stdin
-  until results are written, so the lane stays bounded.
+  written. The core reserves a result slot before admitting each command
+  and returns it after writing the result. It admits at most
+  `session_queue_frames` commands ahead of their written results.
+  The bounded stdin queue reserves one slot for an overflow marker. On
+  overflow the reader scans for `cancel`, EOF, and frame errors without
+  admitting further commands. These triggers bypass command admission.
+  If the driver reaches the overflow marker first, it ends the session
+  with `core_error`. An earlier frame error takes precedence over a stop.
+  Turn boundaries use independent capacity reserved before accepting a
+  `send`.
 - The event lane holds every other `session_event` in the order the core
   produced it, so each turn's events stay in order and its `turn_finished`
   is never written ahead of them. It has `session_queue_frames` slots

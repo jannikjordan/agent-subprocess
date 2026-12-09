@@ -21,7 +21,8 @@
         "cwd": "{cwd}",
         "permissions": "user_cli",
         "workspace_trusted": true,
-        "approval_mode": "ask"
+        "approval_mode": "ask",
+        "command_id": "frame-error-extension"
       }
     ]
   },
