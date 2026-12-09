@@ -34,6 +34,14 @@
   a persistent or resume request with `core_error` before any provider
   starts; an explicit `session="ephemeral"` is not sent and still works.
 
+### Changed
+
+- A release core refuses command-line arguments: started with any, it
+  writes one line to stderr and exits with status 2 before `hello`. The
+  release staging checks this on every target. Debug builds do the same,
+  except for a discovery probe that the conformance runners use to prove
+  discovery stays confined.
+
 ## 0.4.0
 
 The Rust core now runs every operation. Consuming projects have to adapt:

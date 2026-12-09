@@ -11,3 +11,5 @@ HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 SDK_CASES = REPOSITORY / "protocol" / "conformance" / "sdk"
 PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"
+# The wire features this SDK supports in production (docs/sdk-conformance.md S6).
+SUPPORTED_FEATURES_FILE = REPOSITORY / "sdks" / "python" / "supported-features.json"

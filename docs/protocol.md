@@ -12,8 +12,12 @@ together. Where the two disagree, fix whichever is wrong in the same change.
 ## Overview
 
 An SDK starts one core process per operation, by absolute path, with no
-arguments. An operation is one run or one provider inventory. The SDK and
-the core exchange JSON lines over the core's stdin and stdout:
+arguments. A release core started with any argument writes one line to
+stderr and exits with status 2 before `hello`; it reads no stdin and starts
+no provider. A debug build does the same for every command line except its
+discovery probe (see Conformance suite). An operation is one run or one
+provider inventory. The SDK and the core exchange JSON lines over the
+core's stdin and stdout:
 
 1. The core writes `hello`.
 2. The SDK checks `hello`, then writes one operation message: `run` or
@@ -563,6 +567,15 @@ system, and it does not re-check a path between validation and use.
   install and package manager roots point into it, and the fixed system
   and application directories are replaced. A guard fails the case if
   discovery yields any candidate outside it, and never launches one.
+- Before the first case that leaves a provider to discovery, an SDK runner
+  proves the confinement once: the core named by
+  `AGENT_SUBPROCESS_CORE_PATH` has the SHA-256 that the build identity
+  manifest (`AGENT_SUBPROCESS_FIXTURES_MANIFEST`) records for a debug build,
+  and the debug core's discovery probe (`--test-discover <provider>`, only
+  in builds with debug assertions) keeps an inert candidate on a `PATH`
+  entry inside the case and reports one outside it as dropped. Otherwise
+  those cases fail without launching; in local runs without a manifest
+  they are skipped and reported as fixture skips.
 - `released_locks` name files a fake process locked. The runner checks
   them once, when it receives the terminal result (for a case that leaves
   the run scope early, when the scope exit settles it), with no grace
@@ -590,10 +603,19 @@ system, and it does not re-check a path between validation and use.
   cases call discovery in process with a simulated host and start no core,
   so the Rust harness runs them in every build. A runner that cannot drive
   that hook skips them and says why.
-- The Python runner is `sdks/python/tests/test_conformance.py`. It builds
-  the fake with cargo, or uses the binary named by
-  `AGENT_SUBPROCESS_FAKE_CLI`, and skips the process cases when neither is
-  available.
+- The Python runner is `sdks/python/tests/test_conformance.py`.
+  `sdks/python/tests/_binaries.py fixtures --github-env` builds the debug
+  core, the fake CLI and fake-core, writes their manifest and exports
+  `AGENT_SUBPROCESS_CORE_PATH`, `AGENT_SUBPROCESS_FAKE_CLI`,
+  `AGENT_SUBPROCESS_FAKE_CORE` and `AGENT_SUBPROCESS_FIXTURES_MANIFEST`.
+  With `AGENT_SUBPROCESS_REQUIRE_CASES=1` (CI) every fixture must come from
+  its variable; locally a missing fixture without cargo skips the cases
+  that need it and the run reports them as fixture skips. At the end the
+  runner requires the passed cases to equal exactly the cases without an
+  exclusion reason (host, release, feature, scope or fixture skip); the
+  release smoke compares its reason-coded unpassed cases with the Rust
+  record through `scripts/package.py`. The features a runner supports come
+  from `sdks/<sdk>/supported-features.json`.
 
 `cargo test` in `core/` validates every schema against JSON Schema 2020-12,
 every case file against its case schema (`cases/` and `sdk/`) and every
