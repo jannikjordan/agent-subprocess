@@ -5,7 +5,7 @@ mod scripted;
 
 use crate::failure::Failure;
 use crate::operation::deadline_after;
-use crate::process::Stop;
+use crate::process::{Stop, StopReason};
 use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
 use crate::providers::{NONESSENTIAL_ENV, is_session_id, validate_model_effort};
 use serde_json::{Map, Value, json};
@@ -218,7 +218,7 @@ pub(crate) async fn run(
         let startup = deadline_after(request.startup, start);
         let adapter = tokio::select! {
             adapter = adapter(startup) => adapter?,
-            () = stop.wait() => return Err(cancelled()),
+            () = stop.wait() => return Err(input_stop(stop, &mut frames, &HashSet::new())),
         };
         Ok((adapter, request, startup))
     }
@@ -341,6 +341,25 @@ fn cancelled() -> Failure {
     Failure::new("cancelled", "The interactive session was cancelled.")
 }
 
+fn input_stop(
+    stop: &Stop,
+    frames: &mut mpsc::Receiver<Inbound>,
+    admitted: &HashSet<String>,
+) -> Failure {
+    if stop.reason() == Some(StopReason::Invalid) {
+        return invalid();
+    }
+    // Stateless frame errors reach Stop directly. Check queued identifiers
+    // for the remaining frame error without admitting any more commands.
+    let mut queued = HashSet::new();
+    while let Ok(Inbound::Command(id, _)) = frames.try_recv() {
+        if admitted.contains(&id) || !queued.insert(id) {
+            return invalid();
+        }
+    }
+    cancelled()
+}
+
 fn admit_id(seen: &mut HashSet<String>, id: &str, limit: usize) -> Result<()> {
     if seen.contains(id) {
         return Err(invalid());
@@ -370,6 +389,27 @@ fn command_budget_retains_the_oldest_id_and_refuses_overflow() {
         "command_limit"
     );
     assert_eq!(seen.len(), 3);
+}
+
+#[test]
+fn queued_duplicate_precedes_cancel() {
+    let (signal, stop) = crate::process::stop_channel();
+    signal.request(StopReason::Cancel);
+    for (admitted, queued) in [
+        (HashSet::from(["old".to_owned()]), vec!["old"]),
+        (HashSet::new(), vec!["new", "new"]),
+    ] {
+        let (sender, mut frames) = mpsc::channel(2);
+        for id in queued {
+            sender
+                .try_send(Inbound::Command(id.to_owned(), Map::new()))
+                .unwrap();
+        }
+        assert_eq!(
+            input_stop(&stop, &mut frames, &admitted).code,
+            "invalid_request"
+        );
+    }
 }
 
 impl Session<'_> {
@@ -404,7 +444,7 @@ impl Session<'_> {
                 true
             });
             tokio::select! {
-                () = stop.wait() => return Err(cancelled()),
+                () = stop.wait() => return Err(input_stop(stop, frames, &self.commands)),
                 alarm = alarms.recv() => {
                     if alarm != deadline || alarm.is_none() { continue; }
                     if deadline == self.closing { return Ok(()); }
@@ -415,8 +455,13 @@ impl Session<'_> {
                     if deadline == self.idle { self.close()?; } else { self.interrupt(None)?; }
                 }
                 input = receive(frames, self.writer) => match input? {
-                    (Some(Inbound::Command(frame)), slot) => self.command(frame, slot)?,
-                    (None, _) => return Err(cancelled()),
+                    (Some(Inbound::Command(id, frame)), slot) => self.command(id, frame, slot)?,
+                    (Some(Inbound::SessionOverflow), _) if !stop.is_set() => {
+                        return Err(Failure::new("core_error", "The SDK command queue overflowed."));
+                    }
+                    (Some(Inbound::SessionOverflow) | None, _) => {
+                        return Err(input_stop(stop, frames, &self.commands));
+                    }
                     _ => return Err(invalid()),
                 },
                 event = events.recv() => match event {
@@ -457,25 +502,23 @@ impl Session<'_> {
         self.control.try_send(control).map_err(|_| provider_exit())
     }
 
-    fn command(&mut self, frame: Map<String, Value>, result: OwnedSemaphorePermit) -> Result<()> {
-        let id = frame
-            .get("command_id")
-            .and_then(Value::as_str)
-            .filter(|id| protocol::is_wire_id(id))
-            .ok_or_else(invalid)?;
-        let command = Command {
-            id: id.to_owned(),
-            result,
-        };
-        if let Err(failure) = admit_id(&mut self.commands, id, COMMAND_LIMIT) {
+    fn command(
+        &mut self,
+        id: String,
+        frame: Map<String, Value>,
+        result: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let command = Command { id, result };
+        if let Err(failure) = admit_id(&mut self.commands, &command.id, COMMAND_LIMIT) {
             if failure.code == "command_limit" {
                 self.result(command, Some(&failure));
             }
             return Err(failure);
         }
         #[cfg(debug_assertions)]
-        self.observations
-            .send_if_modified(|state| state.record(id, scripted::CommandMilestone::Admitted));
+        self.observations.send_if_modified(|state| {
+            state.record(&command.id, scripted::CommandMilestone::Admitted)
+        });
         let kind = frame["type"].as_str().ok_or_else(invalid)?;
         let rejection = match kind {
             _ if self.closing.is_some() => session_closing(),

@@ -610,7 +610,11 @@ keeps two outbound lanes for the SDK and one writer that drains them:
   written. The core reserves a result slot before admitting each command
   and returns it after writing the result. It admits at most
   `session_queue_frames` commands ahead of their written results.
-  Once read, `cancel` and stdin EOF bypass command admission.
+  The bounded stdin queue reserves one slot for an overflow marker. On
+  overflow the reader scans for `cancel`, EOF, and frame errors without
+  admitting further commands. These triggers bypass command admission.
+  If the driver reaches the overflow marker first, it ends the session
+  with `core_error`. An earlier frame error takes precedence over a stop.
   Turn boundaries use independent capacity reserved before accepting a
   `send`.
 - The event lane holds every other `session_event` in the order the core

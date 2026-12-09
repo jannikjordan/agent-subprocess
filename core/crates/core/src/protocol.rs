@@ -59,7 +59,8 @@ pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
-    Command(Map<String, Value>),
+    Command(String, Map<String, Value>),
+    SessionOverflow,
     Cancel,
     /// A `run` frame that broke its schema but names a valid run and provider.
     InvalidRun {
@@ -73,7 +74,7 @@ pub enum Inbound {
     Eof,
 }
 
-pub(crate) fn is_wire_id(value: &str) -> bool {
+fn is_wire_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -321,8 +322,14 @@ fn parse_command(text: &str, kind: &str) -> Inbound {
         _ => return Inbound::Invalid,
     };
     members(text, fields).map_or(Inbound::Invalid, |mut frame| {
+        let Some(Value::String(id)) = frame.remove("command_id") else {
+            return Inbound::Invalid;
+        };
+        if !is_wire_id(&id) {
+            return Inbound::Invalid;
+        }
         frame.insert("type".to_owned(), json!(kind));
-        Inbound::Command(frame)
+        Inbound::Command(id, frame)
     })
 }
 const RUN: &[Field] = &[
@@ -412,6 +419,7 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Resu
             let mut input = stdin.lock();
             let mut first = true;
             let mut session = false;
+            let mut overflow = false;
             loop {
                 let frame = match read_line(&mut input) {
                     Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
@@ -419,11 +427,30 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>, stop: StopHandle) -> io::Resu
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
-                // Session cancellation bypasses the command receiver, whose
-                // admission slots may all be waiting for provider replies.
-                if session && matches!(frame, Inbound::Eof | Inbound::Cancel) {
-                    stop.request(StopReason::Cancel);
-                    return;
+                if session {
+                    let reason = match frame {
+                        Inbound::Eof | Inbound::Cancel => Some(StopReason::Cancel),
+                        Inbound::Invalid => Some(StopReason::Invalid),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        stop.request(reason);
+                        return;
+                    }
+                    // This is the sole producer. The final slot is reserved
+                    // for the overflow marker, so neither write can block.
+                    if !overflow {
+                        overflow = sender.capacity() == 1;
+                        let queued = if overflow {
+                            Inbound::SessionOverflow
+                        } else {
+                            frame
+                        };
+                        if sender.try_send(queued).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
                 }
                 first = false;
                 session |= matches!(frame, Inbound::OpenSession(..));
@@ -777,13 +804,11 @@ mod tests {
     #[test]
     fn close_ignores_extensions_owned_by_other_command_variants() {
         let close = br#"{"type":"close","command_id":"c1","text":1e999,"approval_mode":1e999,"provider":1e999}"#;
-        let Inbound::Command(frame) = parse_operation_frame(close, false, true) else {
+        let Inbound::Command(id, frame) = parse_operation_frame(close, false, true) else {
             panic!("close was refused");
         };
-        assert_eq!(
-            Value::Object(frame),
-            json!({"type":"close","command_id":"c1"})
-        );
+        assert_eq!(id, "c1");
+        assert_eq!(Value::Object(frame), json!({"type":"close"}));
     }
 
     #[test]

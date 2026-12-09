@@ -1658,15 +1658,17 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
         json!({"type":"send","command_id":"work","text":"Synthetic task."}),
         json!({"wait_for_file":{"path":"active"}}),
     ];
-    let final_id = "burst-539";
-    frames.extend((0..540).map(
+    let slots = common::runner_seconds("session_queue_frames") as usize;
+    let burst = slots * 2 - 1;
+    let final_id = format!("burst-{}", burst - 1);
+    frames.extend((0..burst).map(
         |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"}),
     ));
     frames.extend([
         json!({"touch":"burst-written"}),
         json!({"wait_for_file":{"path":"backpressure"}}),
         json!({"release_reading":true}),
-        await_command(final_id),
+        await_command(&final_id),
         json!({"type":"close","command_id":"close"}),
     ]);
     // Fill the stdout pipe before the burst so command slots cannot return
@@ -1675,7 +1677,7 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     let mut turn = vec![snapshot; 5];
     turn.extend([
         json!({"touch":"active"}),
-        json!({"await_core":{"command_result":"burst-245"}}),
+        json!({"await_core":{"command_result":format!("burst-{}", slots - 1)}}),
         json!({"wait_for_file":{"path":"burst-written"}}),
         json!({"assert_core_pending":{"command_result":final_id}}),
         json!({"touch":"backpressure"}),
@@ -1686,7 +1688,7 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
         "adapter":{"start":[{"report":{}}],"turns":[turn]},
         "expect":{
             "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
-            "counts":{"command_result":542,"turn_started":1,"turn_finished":1},
+            "counts":{"command_result":burst + 2,"turn_started":1,"turn_finished":1},
             "finished":{"type":"finished","session":{"status":"closed","error":null}}
         }
     });
@@ -1699,7 +1701,16 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
 }
 
 #[test]
-fn cancel_and_eof_bypass_occupied_command_slots() {
+fn cancel_and_eof_bypass_saturated_session_queues() {
+    stop_with_saturated_session_queues(false);
+}
+
+#[test]
+fn malformed_command_precedes_cancel_and_eof() {
+    stop_with_saturated_session_queues(true);
+}
+
+fn stop_with_saturated_session_queues(malformed: bool) {
     if hooks_ignored() {
         return;
     }
@@ -1736,12 +1747,25 @@ fn cancel_and_eof_bypass_occupied_command_slots() {
         send_interrupts(&mut core, "i", slots);
         case.wait_for_file(&json!({"path":"slots-occupied"}), GIVE_UP)
             .unwrap();
+        // Fill stdin's command queue and send one additional command before
+        // the stop. No slot can return while the adapter withholds its reply.
+        let mut tail = interrupt_frames("queued", 0..slots + 1);
+        if malformed {
+            tail.push_str("{\"type\":\"interrupt\"}\n");
+        }
+        if !eof {
+            tail.push_str("{\"type\":\"cancel\"}\n");
+        }
+        core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         if eof {
             core.close_stdin();
-        } else {
-            core.send(&json!({"type":"cancel"}));
         }
+        let (status, error, turn) = if malformed {
+            ("failed", "invalid_request", "failed")
+        } else {
+            ("cancelled", "cancelled", "interrupted")
+        };
         let mut rejected = HashSet::new();
         let mut interrupted = 0;
         loop {
@@ -1751,16 +1775,17 @@ fn cancel_and_eof_bypass_occupied_command_slots() {
                 panic!("settlement waited for a provider reply with eof={eof}");
             };
             if frame["type"] == "finished" {
-                assert_eq!(frame["session"]["status"], "cancelled", "{frame}");
+                assert_eq!(frame["session"]["status"], status, "{frame}");
+                assert_eq!(frame["session"]["error"]["code"], error, "{frame}");
                 break;
             }
             if frame["kind"] == "command_result" && frame["data"]["command_id"] != "work" {
                 assert_eq!(frame["data"]["outcome"], "rejected");
-                assert_eq!(frame["data"]["error"]["code"], "cancelled");
+                assert_eq!(frame["data"]["error"]["code"], error);
                 assert!(rejected.insert(frame["data"]["command_id"].as_str().unwrap().to_owned()));
             }
             if frame["kind"] == "turn_finished" {
-                assert_eq!(frame["data"]["outcome"], "interrupted");
+                assert_eq!(frame["data"]["outcome"], turn);
                 interrupted += 1;
             }
         }
@@ -1771,16 +1796,21 @@ fn cancel_and_eof_bypass_occupied_command_slots() {
 }
 
 fn send_interrupts(core: &mut Core, prefix: &str, count: usize) {
+    core.send_within(interrupt_frames(prefix, 0..count).as_bytes(), GIVE_UP)
+        .unwrap();
+}
+
+fn interrupt_frames(prefix: &str, ids: impl Iterator<Item = usize>) -> String {
     let mut commands = String::new();
     use std::fmt::Write as _;
-    for id in 0..count {
+    for id in ids {
         writeln!(
             commands,
             r#"{{"type":"interrupt","command_id":"{prefix}{id}"}}"#
         )
         .unwrap();
     }
-    core.send_within(commands.as_bytes(), GIVE_UP).unwrap();
+    commands
 }
 
 #[test]
@@ -1805,36 +1835,36 @@ fn session_command_limit_rejects_the_excess_id_and_settles() {
         "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":case.root.path,
         "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
     }));
-    send_interrupts(&mut core, "c", limit + 1);
-    let mut results = 0;
+    let batch = common::runner_seconds("session_queue_frames") as usize;
     let end = Instant::now() + GIVE_UP;
-    loop {
-        let Some(Line::Frame(frame)) =
-            core.next_line(end.saturating_duration_since(Instant::now()))
-        else {
-            panic!("the session did not report its command limit");
-        };
-        match frame["kind"].as_str() {
-            Some("session") => {}
-            Some("command_result") => {
-                assert_eq!(frame["data"]["command_id"], format!("c{results}"));
-                let expected = if results == limit {
-                    json!("command_limit")
-                } else {
-                    Value::Null
-                };
-                assert_eq!(frame["data"]["error"]["code"], expected);
-                results += 1;
-            }
-            _ => {
-                assert_eq!(frame["type"], "finished");
-                assert_eq!(frame["session"]["status"], "failed");
-                assert_eq!(frame["session"]["error"]["code"], "command_limit");
-                break;
-            }
+    let read = || end.saturating_duration_since(Instant::now());
+    assert!(
+        matches!(core.next_line(read()), Some(Line::Frame(frame)) if frame["kind"] == "session")
+    );
+    for first in (0..=limit).step_by(batch) {
+        let after = (first + batch).min(limit + 1);
+        core.send_within(interrupt_frames("c", first..after).as_bytes(), read())
+            .unwrap();
+        for id in first..after {
+            let Some(Line::Frame(frame)) = core.next_line(read()) else {
+                panic!("no result for c{id}");
+            };
+            assert_eq!(frame["kind"], "command_result", "{frame}");
+            assert_eq!(frame["data"]["command_id"], format!("c{id}"));
+            let expected = if id == limit {
+                json!("command_limit")
+            } else {
+                Value::Null
+            };
+            assert_eq!(frame["data"]["error"]["code"], expected);
         }
     }
-    assert_eq!(results, limit + 1);
+    let Some(Line::Frame(finished)) = core.next_line(read()) else {
+        panic!("the session did not report its command limit");
+    };
+    assert_eq!(finished["type"], "finished");
+    assert_eq!(finished["session"]["status"], "failed");
+    assert_eq!(finished["session"]["error"]["code"], "command_limit");
     assert!(matches!(core.next_line(GIVE_UP), Some(Line::Eof)));
     case.finish_core(&mut core).unwrap();
 }

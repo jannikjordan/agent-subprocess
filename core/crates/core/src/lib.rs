@@ -60,7 +60,8 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
         return STARTUP_EXIT;
     }
-    let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE);
+    // The stdin reader reserves one slot for an ordered overflow marker.
+    let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
     let (stop_handle, stop) = stop_channel();
     if protocol::spawn_reader(sender, stop_handle.clone()).is_err() {
         return STARTUP_EXIT;
