@@ -34,7 +34,7 @@
       }
     },
     "requires": {
-      "description": "Opt-in features the case needs (docs/protocol.md, Versioning). The Rust harness runs every case; an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
+      "description": "Opt-in features the case needs (docs/protocol.md, Versioning). The Rust harness skips a case whose features its build does not ship (protocol/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
       "type": "array",
       "uniqueItems": true,
       "items": {
@@ -80,7 +80,7 @@
       "$ref": "session-case.schema.json#/$defs/script"
     },
     "adapter": {
-      "description": "session and frames cases of the debug seam (requires x_test_interactive): the scripted adapter that stands in for the provider CLI.",
+      "description": "session and frames cases of the debug seam (requires x_test_interactive, never interactive): the scripted adapter that stands in for the provider CLI, handed to the debug core as S14 describes.",
       "$ref": "session-case.schema.json#/$defs/adapter"
     }
   },
@@ -256,7 +256,18 @@
           "requires": {
             "contains": {
               "const": "x_test_interactive"
+            },
+            "not": {
+              "contains": {
+                "const": "interactive"
+              }
             }
+          },
+          "operation": {
+            "enum": [
+              "session",
+              "frames"
+            ]
           }
         },
         "not": {
@@ -359,6 +370,25 @@
             }
           }
         }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "x_test_interactive"
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "adapter"
+        ]
       }
     }
   ],

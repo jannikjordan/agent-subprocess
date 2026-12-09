@@ -22,19 +22,28 @@ pub use agent_subprocess_core::hooks;
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
+/// The shared runner constants (docs/sdk-conformance.md, S7), read once.
+pub fn runner_constants() -> &'static Value {
+    static CONSTANTS: OnceLock<Value> = OnceLock::new();
+    CONSTANTS.get_or_init(|| read_json(&repository().join("protocol/conformance/runner.json")))
+}
+
 /// Discovery roots besides PATH. Every process test points them into its own
 /// directory so an installed CLI is never a candidate.
-pub const DISCOVERY_ROOTS: [&str; 9] = [
-    "HOME",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PROGRAMFILES",
-    "PROGRAMW6432",
-    "NPM_CONFIG_PREFIX",
-    "HOMEBREW_PREFIX",
-    "CODEX_INSTALL_DIR",
-];
+pub fn discovery_roots() -> impl Iterator<Item = &'static str> {
+    runner_constants()["discovery_roots"]
+        .as_array()
+        .expect("discovery_roots")
+        .iter()
+        .map(|root| root.as_str().expect("a discovery root"))
+}
+
+/// A number of seconds from the shared runner constants.
+pub fn runner_seconds(key: &str) -> f64 {
+    runner_constants()[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("runner.json has no {key}"))
+}
 
 /// Names a prebuilt release core to test instead of the one cargo built.
 /// Release smoke tests run the shipped core this way on hosts without Rust.
@@ -469,9 +478,8 @@ pub fn confined_env(
     host_env: &[(String, String)],
 ) -> Vec<(String, String)> {
     let elsewhere = root.join("elsewhere").to_string_lossy().into_owned();
-    let mut env: Vec<(String, String)> = DISCOVERY_ROOTS
-        .iter()
-        .map(|key| ((*key).to_owned(), elsewhere.clone()))
+    let mut env: Vec<(String, String)> = discovery_roots()
+        .map(|key| (key.to_owned(), elsewhere.clone()))
         .collect();
     env.push(("PATH".to_owned(), path.unwrap_or_else(|| elsewhere.clone())));
     env.extend(host_env.iter().cloned());

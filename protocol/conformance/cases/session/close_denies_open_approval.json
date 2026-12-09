@@ -11,6 +11,7 @@
         {
           "approval": {
             "kind": "tool",
+            "preview_complete": true,
             "decisions": ["allow", "deny", "cancel"],
             "action": {"tool": "Write", "input": {"file_path": "notes.txt"}, "paths": ["notes.txt"]}
           },

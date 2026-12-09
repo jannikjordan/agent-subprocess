@@ -793,9 +793,76 @@ fn session_cases_follow_the_case_format() {
         case(json!({ "requires": ["interactive"] })),
         case(json!({ "control": { "consume": "stream" } })),
         case(json!({ "operation": "run" })),
+        // Seam routing: a seam case needs its adapter and never the production feature.
+        case(json!({ "adapter": null })),
+        case(json!({ "requires": ["x_test_interactive", "interactive"] })),
+        // Adapter approvals follow the wire's per-kind rules.
+        case(json!({ "adapter": { "turns": [[{
+            "approval": { "kind": "tool", "preview_complete": true, "decisions": ["accept"], "action": {} }
+        }]] } })),
+        // Outcomes and errors go together.
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "accepted", "code": "turn_active" } } } })),
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "rejected" } } } })),
     ];
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+    let stalled = case(json!({ "expect": { "result": { "status": "failed" },
+        "commands": { "a": { "outcome": "local_error", "code": "consumer_stalled" } },
+        "core_stdin_closed": true } }));
+    assert!(
+        validator.is_valid(&stalled),
+        "{}",
+        errors(&validator, &stalled).join("\n")
+    );
+}
+
+#[test]
+fn frames_cases_need_a_terminal_expectation() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |frames: Value, expect: Value| {
+        json!({
+            "description": "Synthetic frames case.",
+            "operation": "frames",
+            "request": { "frames": frames },
+            "expect": expect,
+        })
+    };
+    let send = json!([{ "type": "send", "command_id": "c1", "text": "Hi" }]);
+    for valid in [
+        case(send.clone(), json!({ "no_output": true, "exit_status": 2 })),
+        case(send.clone(), json!({ "finished": { "type": "finished" } })),
+    ] {
+        assert!(
+            validator.is_valid(&valid),
+            "{}",
+            errors(&validator, &valid).join("\n")
+        );
+    }
+    for invalid in [
+        case(send.clone(), json!({})),
+        case(send.clone(), json!({ "exit_status": 0 })),
+        case(
+            send.clone(),
+            json!({ "no_output": true, "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([{ "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([{ "touch": "x" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([send[0], { "touch": "x", "type": "send" }, { "touch": "x", "extra": 1 }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+    ] {
+        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
     }
 }
 

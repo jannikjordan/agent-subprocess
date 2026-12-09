@@ -23,5 +23,5 @@
       "run": {"steps": [{"sleep_ms": 60000}]}
     }
   },
-  "expect": {"frames": [{"type": "finished", "result": {"status": "failed", "error": {"code": "invalid_request"}}}]}
+  "expect": {"finished": {"type": "finished", "result": {"status": "failed", "error": {"code": "invalid_request"}}}}
 }

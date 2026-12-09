@@ -761,12 +761,15 @@ def check_features(sdk: str, advertised: set[str], pre_feature: bool) -> None:
 def feature_skips(sdk: str) -> set[str]:
     """The wire cases a release core runs on this host that `sdk` must skip for features.
 
-    Derived independently of the runner: a case is host-eligible by its tags,
+    Derived independently of the runner: a case is host-eligible by its tags
+    and an operation SDK runners take (`rust_only_operations`),
     a release core skips a case that leaves a provider to discovery or sets
     a test hook before its features count, and the rest is skipped when it
     requires a feature outside `sdks/<sdk>/supported-features.json`.
     """
     supported = supported_features(sdk)
+    runner = json.loads((ROOT / "protocol/conformance/runner.json").read_text("utf-8"))
+    rust_only = set(runner["rust_only_operations"])
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
@@ -774,7 +777,7 @@ def feature_skips(sdk: str) -> set[str]:
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
         )
-        eligible = case["operation"] != "discover" and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
+        eligible = case["operation"] not in rust_only and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
         if eligible and not hooks and set(case.get("requires", ())) - supported:
             skipped.add(file.relative_to(WIRE_CASES).with_suffix("").as_posix())
     return skipped

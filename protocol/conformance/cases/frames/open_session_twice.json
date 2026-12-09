@@ -26,5 +26,5 @@
     ]
   },
   "adapter": {"start": [{"report": {}}]},
-  "expect": {"frames": [{"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}]}
+  "expect": {"finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}}
 }

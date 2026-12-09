@@ -132,12 +132,20 @@
     },
     "approval_request": {
       "type": "object",
-      "required": ["request_id", "kind", "decisions", "preview_complete", "action"],
+      "required": ["request_id"],
       "properties": {
         "request_id": {
           "description": "Opaque, core-assigned, bound to one provider request in one provider process.",
           "$ref": "common.schema.json#/$defs/wire_id"
-        },
+        }
+      },
+      "allOf": [{"$ref": "#/$defs/approval"}]
+    },
+    "approval": {
+      "description": "An approval request without its request_id, with the per-kind rules; the seam adapter's approvals use it too.",
+      "type": "object",
+      "required": ["kind", "decisions", "preview_complete", "action"],
+      "properties": {
         "kind": {"enum": ["tool", "question", "plan_exit", "command", "file_change", "permissions"]},
         "call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
         "decisions": {

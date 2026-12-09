@@ -785,7 +785,9 @@ exclude its host and reports the skip.
 request field (`output_schema`, `session` and `resume_session_id`,
 `reports`), and the runners pass those fields to the core as given. Such a
 case can expect `result.structured_output` and `report` events with their
-`report`. The Rust harness runs every case and checks, on every case, that
+`report`. The Rust harness runs every case whose features its build ships
+(`protocol/conformance/core-features.json`, which the core's
+`hello.features` must equal) and checks, on every case, that
 the core sends no opt-in value the request did not opt into. An SDK runner
 keeps one set of the features it supports, skips exactly the cases whose
 `requires` is not a subset, names them, and asserts that its skips equal

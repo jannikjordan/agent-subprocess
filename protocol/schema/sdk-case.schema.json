@@ -79,7 +79,7 @@
     {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "codex"}}},
           "expect": {"required": ["provider_launched"]}
         }
@@ -89,7 +89,7 @@
     {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "claude"}}},
           "expect": {"required": ["provider_launched"]}
         }

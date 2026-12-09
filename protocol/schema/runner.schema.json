@@ -16,7 +16,8 @@
     "trace_names",
     "close_grace_seconds",
     "control_reserve_bytes",
-    "session_queue_frames"
+    "session_queue_frames",
+    "rust_only_operations"
   ],
   "properties": {
     "$schema": {"type": "string"},
@@ -53,9 +54,15 @@
       "minimum": 34603008
     },
     "session_queue_frames": {
-      "description": "Interactive: the core's bound of queued non-droppable frames for the SDK; when it is full the core pauses reading provider output, except while draining.",
+      "description": "Interactive: the ordinary slots of the core's event lane, past which it keeps reading provider output and drops, discards or ends the turn (docs/protocol.md, Backpressure); the commands the core reads ahead of their written results; and the frame bound of the SDK's reserve.",
       "type": "integer",
       "minimum": 1
+    },
+    "rust_only_operations": {
+      "description": "Case operations only the Rust harness runs, because no public SDK API produces them; SDK runners and the package smoke exclude them as host-excluded.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string"}
     }
   }
 }

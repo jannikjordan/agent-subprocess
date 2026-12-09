@@ -20,9 +20,7 @@
   },
   "adapter": {"start": [{"report": {}}], "turns": [[{"await_interrupt": {}}]]},
   "expect": {
-    "frames": [
-      {"type": "session_event", "kind": "command_result", "data": {"command_id": "c1", "outcome": "accepted"}},
-      {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}
-    ]
+    "commands": {"c1": {"outcome": "accepted"}},
+    "finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}
   }
 }

@@ -10,5 +10,5 @@
       "run": {"steps": [{"sleep_ms": 60000}]}
     }
   },
-  "expect": {"exit_status": 2, "observed": {"codex": {"invocations": []}}}
+  "expect": {"no_output": true, "exit_status": 2, "observed": {"codex": {"invocations": []}}}
 }

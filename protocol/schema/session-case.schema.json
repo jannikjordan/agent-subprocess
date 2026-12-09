@@ -69,10 +69,7 @@
         "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
         "wait_for_file": {
           "description": "Waits until the file, relative to the case directory, exists.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["path"],
-          "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
+          "$ref": "#/$defs/file_wait"
         }
       },
       "oneOf": [
@@ -112,22 +109,8 @@
       "required": ["kind"],
       "properties": {
         "kind": {
-          "enum": [
-            "session",
-            "turn_started",
-            "answer_delta",
-            "answer_snapshot",
-            "tool_call",
-            "approval_request",
-            "approval_resolved",
-            "plan",
-            "usage",
-            "title",
-            "notice",
-            "command_result",
-            "turn_finished",
-            "finished"
-          ]
+          "description": "A session_event kind, or finished for the public stream's terminal item.",
+          "anyOf": [{"$ref": "session-event.schema.json#/properties/kind"}, {"const": "finished"}]
         },
         "turn": {
           "description": "Alias of the turn, bound by the first matched event that carries a turn_id under this alias.",
@@ -140,7 +123,7 @@
       }
     },
     "adapter": {
-      "description": "The scripted adapter of the debug seam (x_test_interactive), in place of a provider CLI.",
+      "description": "The scripted adapter of the debug seam (x_test_interactive), in place of a provider CLI. Handoff (S14): the runner writes {\"adapter\": ..., \"case_dir\": ...} to adapter.json in the case directory and names that file in AGENT_SUBPROCESS_CORE_TEST_ADAPTER for a debug core; a runner without that handoff fails the case.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -182,16 +165,8 @@
           "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
         },
         "approval": {
-          "description": "Asks for an approval; as names it.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "decisions", "action"],
-          "properties": {
-            "kind": {"type": "string"},
-            "decisions": {"type": "array", "items": {"type": "string"}},
-            "action": {"type": "object"},
-            "preview_complete": {"type": "boolean"}
-          }
+          "description": "Asks for an approval, under the per-kind rules of the wire's approval_request; as names it.",
+          "$ref": "session-event.schema.json#/$defs/approval"
         },
         "as": {"$ref": "#/$defs/alias"},
         "await_reply": {"description": "Waits until the core answers that approval.", "$ref": "#/$defs/alias"},
@@ -204,10 +179,7 @@
         "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
         "wait_for_file": {
           "description": "Waits until the file, relative to the case directory, exists.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["path"],
-          "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
+          "$ref": "#/$defs/file_wait"
         }
       },
       "oneOf": [
@@ -227,15 +199,38 @@
       ],
       "allOf": [{"if": {"required": ["as"]}, "then": {"required": ["approval"]}}]
     },
+    "wire_command_match": {
+      "description": "The command_result the core wrote: accepted without an error, or rejected with its code and optional reason.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome"],
+          "properties": {"outcome": {"const": "accepted"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome", "code"],
+          "properties": {
+            "outcome": {"const": "rejected"},
+            "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
+            "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
+          }
+        }
+      ]
+    },
     "command_match": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["outcome"],
-      "properties": {
-        "outcome": {"enum": ["accepted", "rejected"]},
-        "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
-        "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
-      }
+      "description": "How a public command call ended: its command_result, or local_error when the SDK failed it without one (consumer_stalled).",
+      "oneOf": [
+        {"$ref": "#/$defs/wire_command_match"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outcome", "code"],
+          "properties": {"outcome": {"const": "local_error"}, "code": {"$ref": "common.schema.json#/$defs/sdk_error_code"}}
+        }
+      ]
     },
     "session_expect": {
       "type": "object",
@@ -279,8 +274,18 @@
               "type": "array",
               "items": {"$ref": "#/$defs/event_match"}
             },
-            "absent": {"description": "Kinds that never occur.", "type": "array", "items": {"$ref": "#/$defs/event_match/properties/kind"}}
+            "absent": {"description": "Kinds that never occur.", "type": "array", "items": {"$ref": "#/$defs/event_match/properties/kind"}},
+            "counts": {
+              "description": "Exactly how many events of each listed kind occur.",
+              "type": "object",
+              "propertyNames": {"$ref": "#/$defs/event_match/properties/kind"},
+              "additionalProperties": {"type": "integer", "minimum": 0}
+            }
           }
+        },
+        "core_stdin_closed": {
+          "description": "Whether the SDK closed the core's stdin before the session settled, as it does after consumer_stalled.",
+          "type": "boolean"
         },
         "commands": {
           "description": "The command_result of each named command.",
@@ -316,29 +321,72 @@
       "required": ["frames"],
       "properties": {
         "frames": {
-          "description": "Raw frames in order, the first one the operation frame. The runner replaces {run_id}, {session_ref} and {cwd} in string values and fills a run frame's deadline_seconds.",
+          "description": "Raw frames in order, the first one the operation frame, with runner steps between them: an entry without type is a step. The runner replaces {run_id}, {session_ref} and {cwd} in string values. Step paths stay inside the case directory.",
           "type": "array",
           "minItems": 1,
-          "items": {"type": "object", "required": ["type"]}
+          "prefixItems": [
+            {
+              "description": "The operation frame, or a command for the frame-error cases; inventory cases use the list_providers operation, which confines discovery.",
+              "type": "object",
+              "required": ["type"],
+              "properties": {"type": {"enum": ["run", "open_session", "send", "approval_reply", "interrupt", "set_mode", "set_title", "close"]}}
+            }
+          ],
+          "items": {
+            "oneOf": [
+              {"type": "object", "required": ["type"]},
+              {
+                "description": "Holds the next frame until the file, relative to the case directory, exists.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["wait_for_file"],
+                "properties": {"wait_for_file": {"$ref": "#/$defs/file_wait"}}
+              },
+              {
+                "description": "Reads core output until a frame matches these members, recursively.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["await_frame"],
+                "properties": {"await_frame": {"type": "object"}}
+              },
+              {
+                "description": "Creates the file, relative to the case directory.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["touch"],
+                "properties": {"touch": {"type": "string"}}
+              }
+            ]
+          }
         }
       }
     },
+    "file_wait": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {"path": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 1}}
+    },
     "frames_expect": {
+      "description": "The runner first checks that every frame is a valid core-to-SDK frame of the operation's identity, that sequences have no gaps and that exactly one finished comes last.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "finished": {"description": "Members the terminal finished frame must contain, recursively.", "type": "object", "required": ["type"]},
+        "no_output": {"description": "The core writes nothing after hello.", "const": true},
         "frames": {
-          "description": "Frames the core wrote after hello that match these, in this order, each by the members it lists (recursively); other frames may occur between them. The last one listed must be the last frame.",
+          "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",
           "type": "array",
           "items": {"type": "object"}
         },
-        "exit_status": {
-          "type": "integer",
-          "description": "The core's exit status. A frames case without finished expects that no frame follows hello."
-        },
-        "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/command_match"}},
+        "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
+        "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/wire_command_match"}},
         "observed": {"$ref": "conformance-case.schema.json#/$defs/observed"}
-      }
+      },
+      "oneOf": [
+        {"required": ["finished"], "not": {"required": ["no_output"]}},
+        {"required": ["no_output"], "not": {"anyOf": [{"required": ["finished"]}, {"required": ["frames"]}, {"required": ["commands"]}]}}
+      ]
     }
   }
 }

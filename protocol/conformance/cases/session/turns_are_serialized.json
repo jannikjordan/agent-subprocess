@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Each command gets one command_result; send and set_mode during a turn are rejected with turn_active; each turn starts and finishes exactly once and carries its turn_id.",
+  "description": "Each command gets one command_result; send and set_mode during a turn are rejected with turn_active; each of the two turns starts and finishes exactly once and carries its turn_id.",
   "requires": ["x_test_interactive"],
   "operation": "session",
   "request": {"provider": "claude", "approval_mode": "ask"},
@@ -44,7 +44,8 @@
         {"kind": "turn_started", "turn": "two", "data": {"command_id": {"$alias": "second"}}},
         {"kind": "turn_finished", "turn": "two"},
         {"kind": "finished"}
-      ]
+      ],
+      "counts": {"turn_started": 2, "turn_finished": 2}
     },
     "adapter": {"turns": 2}
   }

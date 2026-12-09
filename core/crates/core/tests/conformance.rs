@@ -15,8 +15,9 @@
 //! run logs that set and can record it or compare it with a recorded one
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
 //!
-//! The harness runs every case whose `requires` the core under test lists
-//! in `hello.features` and skips the others, and checks that the core sends
+//! The harness runs every case whose `requires` its build ships
+//! (`protocol/conformance/core-features.json`, which the core's
+//! `hello.features` must equal) and skips the others, and checks that the core sends
 //! an opt-in value only for a request that opted in. `frames` cases write
 //! raw frames, for the wire rules no SDK can produce through its public API.
 
@@ -26,22 +27,20 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
-    lock_held, observations, release_core, repository, run_id, write_scenario,
+    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Left by an unusable PATH entry if a shell ever runs it.
 const SHELL_RAN: &str = "shell-ran";
 
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
-const DEFAULT_RUN_DEADLINE: f64 = 10.0;
-const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
 const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override or a test hook";
@@ -51,8 +50,11 @@ const TEST_HOOK_PREFIX: &str = "AGENT_SUBPROCESS_CORE_TEST_";
 const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 /// A file with a recorded release skip set this run must match.
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
-/// Time a case may take beyond its own deadline before the harness gives up.
-const SLACK: Duration = Duration::from_secs(30);
+/// The most frames a raw case keeps, so a core that never stops fails.
+const MAX_RAW_FRAMES: usize = 10_000;
+/// Time a case may take beyond its own deadline before the harness gives
+/// up: a harness-local budget against hangs, not the S7 timing slack.
+const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
 const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id", "reports"];
 /// Values a core sends only for a request that carried the opt-in field
@@ -296,6 +298,15 @@ fn session_only_codes() -> &'static [String] {
     })
 }
 
+/// The default deadlines of run and inventory cases (S7).
+fn run_deadline() -> f64 {
+    common::runner_seconds("run_deadline_seconds")
+}
+
+fn inventory_deadline() -> f64 {
+    common::runner_seconds("inventory_deadline_seconds")
+}
+
 struct Case<'a> {
     case: &'a Value,
     root: TempDir,
@@ -424,6 +435,11 @@ impl Case<'_> {
             .wait_exit(Duration::from_secs(10))
             .ok_or("the core did not exit after finished")?;
         ensure!(status.success(), "the core exited with {status}");
+        self.check_confined(core)
+    }
+
+    /// Check, after the core exited, that discovery stayed inside the case.
+    fn check_confined(&self, core: &Core) -> Outcome {
         let stderr = core.stderr_text();
         ensure!(
             !stderr.contains(common::hooks::ESCAPE_MARKER),
@@ -485,7 +501,7 @@ impl Case<'_> {
             "model": request.get("model"),
             "effort": request.get("effort"),
             "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
-            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(run_deadline())),
         });
         for field in OPT_IN_FIELDS {
             if let Some(value) = request.get(field) {
@@ -505,7 +521,7 @@ impl Case<'_> {
         let cancel_after = control["cancel_after_events"]
             .as_u64()
             .or(control["leave_after_events"].as_u64());
-        let limit = Duration::from_secs_f64(deadline) + SLACK;
+        let limit = Duration::from_secs_f64(deadline) + GIVE_UP;
         let mut events: Vec<Event> = Vec::new();
         let mut sdk_overflow = false;
         let mut core_sequence = 0;
@@ -690,8 +706,15 @@ impl Case<'_> {
     }
 
     /// Write the case's raw frames, keep stdin open and judge every frame
-    /// the core wrote until stdout ended, and its exit status.
+    /// the core wrote until stdout ended, and its exit status, all within
+    /// one case budget.
     fn frames(&self) -> Outcome {
+        ensure!(
+            self.case.get("adapter").is_none(),
+            "adapter handoff missing: the debug seam takes the adapter with the session loop (I1a)"
+        );
+        let budget = Instant::now() + Duration::from_secs_f64(run_deadline()) + GIVE_UP;
+        let remaining = || budget.saturating_duration_since(Instant::now());
         let workspace = self.root.path.join("workspace");
         fs::create_dir(&workspace).unwrap();
         let names = [
@@ -699,56 +722,89 @@ impl Case<'_> {
             ("{session_ref}", run_id()),
             ("{cwd}", workspace.to_string_lossy().into_owned()),
         ];
-        let mut executables = self.executables();
-        let mut opted = Vec::new();
-        let mut core = self.start_core();
-        for (index, frame) in self.case["request"]["frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
+        let frames = self.case["request"]["frames"].as_array().unwrap();
+        let mut operation = substituted(&frames[0], &names);
+        if let Some(executable) = self
+            .executables()
+            .remove(operation["provider"].as_str().unwrap_or_default())
         {
-            let mut frame = substituted(frame, &names);
-            if index == 0 {
-                if frame["type"] == "run" {
-                    opted = opt_ins(&frame);
-                } else if frame["type"] == INTERACTIVE {
-                    opted.push(INTERACTIVE);
-                }
-                let provider = frame["provider"].as_str().unwrap_or_default();
-                if let Some(executable) = executables.remove(provider) {
-                    frame["executable"] = executable;
-                }
-            }
-            core.send(&frame);
+            operation["executable"] = executable;
         }
-        let limit = Duration::from_secs_f64(DEFAULT_RUN_DEADLINE) + SLACK;
+        let opted = match operation["type"].as_str() {
+            Some("run") => opt_ins(&operation),
+            Some(INTERACTIVE) => vec![INTERACTIVE],
+            _ => Vec::new(),
+        };
+        let mut core = self.start_core();
         let mut written = Vec::new();
-        loop {
-            match core.next_line(limit) {
+        let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
+            match core.next_line(remaining()) {
                 Some(Line::Frame(frame)) => {
                     check_solicited(&frame, &opted)?;
                     written.push(frame);
+                    ensure!(
+                        written.len() <= MAX_RAW_FRAMES,
+                        "more than {MAX_RAW_FRAMES} frames"
+                    );
+                    Ok(true)
                 }
-                Some(Line::Eof) => break,
-                other => return Err(format!("core stdout: {other:?}")),
+                Some(Line::Eof) => Ok(false),
+                Some(other) => Err(format!("core stdout: {other:?}")),
+                None => Err("stdout did not end within the case budget".to_owned()),
+            }
+        };
+        let entries = std::iter::once(operation.clone())
+            .chain(frames[1..].iter().map(|frame| substituted(frame, &names)));
+        for entry in entries {
+            // An entry without a type is a runner step, never a frame.
+            if entry.get("type").is_some() {
+                let mut line = entry.to_string().into_bytes();
+                line.push(b'\n');
+                core.send_raw(&line)
+                    .map_err(|error| format!("write {}: {error}", entry["type"]))?;
+            } else if let Some(wait) = entry.get("wait_for_file") {
+                self.wait_for_file(wait, remaining())?;
+            } else if let Some(pattern) = entry.get("await_frame") {
+                let from = written.len();
+                while !written[from..].iter().any(|frame| matches(frame, pattern)) {
+                    ensure!(read(&core, &mut written)?, "stdout ended before {pattern}");
+                }
+            } else if let Some(name) = entry["touch"].as_str() {
+                fs::write(self.case_path(name)?, b"").unwrap();
             }
         }
+        while read(&core, &mut written)? {}
         core.close_stdin();
-        let status = core
-            .wait_exit(Duration::from_secs(10))
-            .ok_or("the core did not exit")?;
+        let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
         let expect = self.expect();
         let expected_status = expect["exit_status"].as_i64().unwrap_or(0);
         ensure!(
             status.code() == Some(expected_status as i32),
             "the core exited with {status}, expected {expected_status}"
         );
-        if expect.get("frames").is_none() {
-            ensure!(written.is_empty(), "frames after hello: {written:?}");
-        }
+        self.check_confined(&core)?;
+        check_written(&written, &operation)?;
         check_frames(&written, expect)?;
         self.observed(&workspace)
+    }
+
+    /// A path a case names, confined to the case directory.
+    fn case_path(&self, name: &str) -> Result<PathBuf, String> {
+        fake_cli::scenario::resolve(&self.root.path, name)
+    }
+
+    /// Wait until a barrier file inside the case directory exists.
+    fn wait_for_file(&self, wait: &Value, limit: Duration) -> Outcome {
+        let path = self.case_path(wait["path"].as_str().unwrap())?;
+        let timeout = wait["timeout_ms"]
+            .as_u64()
+            .map_or(limit, |ms| Duration::from_millis(ms).min(limit));
+        ensure!(
+            common::eventually(timeout, || path.exists()),
+            "{} did not appear",
+            path.display()
+        );
+        Ok(())
     }
 
     fn inventory(&self) -> Outcome {
@@ -756,12 +812,12 @@ impl Case<'_> {
         let frame = json!({
             "type": "list_providers",
             "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
-            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_INVENTORY_DEADLINE)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(inventory_deadline())),
             "executables": self.executables(),
         });
         let mut core = self.start_core();
         core.send(&frame);
-        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + SLACK;
+        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + GIVE_UP;
         let finished = match core.next_line(limit) {
             Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
             other => return Err(format!("expected finished, got {other:?}")),
@@ -831,21 +887,85 @@ fn matches(actual: &Value, expected: &Value) -> bool {
     }
 }
 
-/// The `frames` and `commands` expectations of a frames case.
+/// Check what a raw case's core wrote, before any expectation: each frame
+/// is a valid core-to-SDK frame of the operation's identity, sequences run
+/// from 1 without gaps, and exactly one `finished` comes last.
+fn check_written(written: &[Value], operation: &Value) -> Outcome {
+    let (identity, key) = if operation["type"] == INTERACTIVE {
+        (&operation["session_ref"], "session_ref")
+    } else {
+        (&operation["run_id"], "run_id")
+    };
+    let mut sequence = 0;
+    let mut answered = Vec::new();
+    for (index, frame) in written.iter().enumerate() {
+        if frame["kind"] == "command_result" {
+            let command = &frame["data"]["command_id"];
+            ensure!(!answered.contains(&command), "two results for {command}");
+            answered.push(command);
+        }
+        let problems: Vec<String> = common::message_validator()
+            .iter_errors(frame)
+            .map(|error| error.to_string())
+            .collect();
+        ensure!(problems.is_empty(), "invalid frame {frame}: {problems:?}");
+        let kind = frame["type"].as_str().unwrap_or_default();
+        ensure!(
+            ["event", "session_event", "finished"].contains(&kind),
+            "the core wrote a {kind} frame"
+        );
+        let own = if kind == "finished" {
+            frame
+                .get("session")
+                .or(frame.get("result"))
+                .unwrap_or(&Value::Null)
+        } else {
+            frame
+        };
+        ensure!(own[key] == *identity, "{kind} {key} {}", own[key]);
+        ensure!(
+            own["provider"] == operation["provider"],
+            "{kind} provider {}",
+            own["provider"]
+        );
+        if kind == "finished" {
+            ensure!(
+                index + 1 == written.len(),
+                "frames after finished: {written:?}"
+            );
+        } else {
+            sequence += 1;
+            ensure!(
+                frame["sequence"] == sequence,
+                "sequence {} where {sequence} was due",
+                frame["sequence"]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The `finished`, `frames` and `commands` expectations of a frames case.
 fn check_frames(written: &[Value], expect: &Value) -> Outcome {
-    let expected = expect["frames"].as_array().cloned().unwrap_or_default();
-    let mut rest = written.iter();
-    for (index, pattern) in expected.iter().enumerate() {
+    if expect["no_output"] == true {
+        ensure!(written.is_empty(), "frames after hello: {written:?}");
+        return Ok(());
+    }
+    let (finished, before) = written
+        .split_last()
+        .filter(|(last, _)| last["type"] == "finished")
+        .ok_or_else(|| format!("no finished frame: {written:?}"))?;
+    ensure!(
+        matches(finished, &expect["finished"]),
+        "finished {finished} does not match {}",
+        expect["finished"]
+    );
+    let mut rest = before.iter();
+    for pattern in expect["frames"].as_array().into_iter().flatten() {
         ensure!(
             rest.any(|frame| matches(frame, pattern)),
             "no frame matches {pattern} in order: {written:?}"
         );
-        if index + 1 == expected.len() {
-            ensure!(
-                rest.next().is_none(),
-                "frames follow {pattern}: {written:?}"
-            );
-        }
     }
     for (command, outcome) in expect["commands"].as_object().into_iter().flatten() {
         let results: Vec<&Value> = written
@@ -1085,24 +1205,34 @@ enum Verdict {
     Fail(String),
 }
 
-/// Why a case may be skipped here: a host exclusion, then the release rule.
-/// Any other skip is a defect, never a pass.
+/// Why a case may be skipped here: a host exclusion, the release rule,
+/// then features this build does not ship, in that order (the Python
+/// runner's order). Any other skip is a defect, never a pass.
 fn expected_skip(case: &Value, release: bool) -> Option<String> {
     let excluded = excluded_tags(case);
     if !excluded.is_empty() {
         return Some(format!("not for this host ({})", excluded.join(", ")));
     }
+    if release && needs_debug_core(case) {
+        return Some(NEEDS_DEBUG_CORE.to_owned());
+    }
+    let shipped = expected_features(release);
     let missing: Vec<&str> = case["requires"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|feature| !core_features().iter().any(|listed| listed == feature))
+        .filter(|feature| !shipped.iter().any(|listed| listed == feature))
         .collect();
-    if !missing.is_empty() {
-        return Some(format!("the core does not list {}", missing.join(", ")));
-    }
-    (release && needs_debug_core(case)).then(|| NEEDS_DEBUG_CORE.to_owned())
+    (!missing.is_empty()).then(|| format!("the build does not ship {}", missing.join(", ")))
+}
+
+/// The features a build of this kind must list, from the shared list
+/// rather than the core under test.
+fn expected_features(release: bool) -> Vec<String> {
+    let path = repository().join("protocol/conformance/core-features.json");
+    let listed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    serde_json::from_value(listed[if release { "release" } else { "debug" }].clone()).unwrap()
 }
 
 /// The features the core under test lists in `hello.features`, read once.
@@ -1172,20 +1302,11 @@ fn run_case(case: &Value, release: bool) -> Verdict {
     }
 }
 
-/// The harness's own constants are the shared runner constants (S7).
+/// A core that stops listing a shipped feature fails here instead of
+/// skipping that feature's cases.
 #[test]
-fn harness_constants_are_the_runner_constants() {
-    let path = repository().join("protocol/conformance/runner.json");
-    let constants: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    assert_eq!(constants["discovery_roots"], json!(DISCOVERY_ROOTS));
-    assert_eq!(
-        constants["run_deadline_seconds"].as_f64(),
-        Some(DEFAULT_RUN_DEADLINE)
-    );
-    assert_eq!(
-        constants["inventory_deadline_seconds"].as_f64(),
-        Some(DEFAULT_INVENTORY_DEADLINE)
-    );
+fn the_core_lists_the_features_of_its_build() {
+    assert_eq!(core_features(), expected_features(hooks_ignored()));
 }
 
 #[test]
@@ -1346,10 +1467,9 @@ fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
     } else {
         key.to_owned()
     };
-    ["PATH"]
-        .iter()
-        .chain(DISCOVERY_ROOTS.iter())
-        .any(|reserved| key == *reserved)
+    std::iter::once("PATH")
+        .chain(common::discovery_roots())
+        .any(|reserved| key == reserved)
 }
 
 #[test]
@@ -1446,11 +1566,11 @@ fn release_core_ignores_test_hooks() {
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
         "session": "persistent",
-        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "deadline_seconds": run_deadline(),
         "executable": fake_override(&root.path, "codex", &scenario),
     }));
     let (mut activity, mut result) = (false, None);
-    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
+    while let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) {
         activity |= frame["kind"] == "activity";
         if frame["type"] == "finished" {
             result = Some(frame["result"].clone());
@@ -1493,11 +1613,11 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
         "permissions": "prompt_only",
         "session": "persistent",
         "resume_session_id": null,
-        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "deadline_seconds": run_deadline(),
         "executable": fake_override(&root.path, "codex", &scenario),
     }));
     // The refusal is the only frame: no event before it, nothing after it.
-    let frame = match core.next_line(SLACK) {
+    let frame = match core.next_line(GIVE_UP) {
         Some(Line::Frame(frame)) => frame,
         other => panic!("expected finished, got {other:?}"),
     };
@@ -1508,7 +1628,7 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["error"]["code"], "invalid_request", "{result}");
     assert!(
-        matches!(core.next_line(SLACK), Some(Line::Eof)),
+        matches!(core.next_line(GIVE_UP), Some(Line::Eof)),
         "the core wrote after finished"
     );
     let status = core
@@ -1575,10 +1695,10 @@ fn native_path_entries_and_values_reach_the_provider() {
     core.send(&json!({
         "type": "list_providers",
         "include_usage": false,
-        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "deadline_seconds": inventory_deadline(),
         "executables": {},
     }));
-    let finished = match core.next_line(SLACK) {
+    let finished = match core.next_line(GIVE_UP) {
         Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
         other => panic!("expected finished, got {other:?}"),
     };
@@ -1635,13 +1755,13 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
     core.send(&json!({
         "type": "list_providers",
         "include_usage": false,
-        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "deadline_seconds": inventory_deadline(),
         "executables": {
             "codex": fake_override(&root.path, "codex", &codex),
             "claude": fake_override(&root.path, "claude", &claude),
         },
     }));
-    match core.next_line(SLACK) {
+    match core.next_line(GIVE_UP) {
         Some(Line::Frame(frame)) if frame["type"] == "finished" => {}
         other => panic!("expected finished, got {other:?}"),
     }
@@ -1709,12 +1829,19 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
             "a run error carried a session value: {frame}"
         );
     }
-    assert!(session_only_codes().iter().any(|code| code == "session_closing"));
+    assert!(
+        session_only_codes()
+            .iter()
+            .any(|code| code == "session_closing")
+    );
     let closed = json!({
         "type": "finished",
         "session": { "error": { "code": "session_closing", "message": "x" } },
     });
-    assert!(check_solicited(&closed, &[]).is_err(), "an unsolicited session");
+    assert!(
+        check_solicited(&closed, &[]).is_err(),
+        "an unsolicited session"
+    );
     assert!(check_solicited(&closed, &[INTERACTIVE]).is_ok());
     let hello = json!({ "type": "hello", "features": ["output_schema"] });
     assert!(

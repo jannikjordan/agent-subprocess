@@ -20,5 +20,6 @@
   "trace_names": ["write", "cancel_write", "abort", "held", "released", "settle", "exited", "armed"],
   "close_grace_seconds": 5.0,
   "control_reserve_bytes": 34603008,
-  "session_queue_frames": 256
+  "session_queue_frames": 256,
+  "rust_only_operations": ["discover", "frames"]
 }

@@ -11,6 +11,7 @@
         {
           "approval": {
             "kind": "command",
+            "preview_complete": true,
             "decisions": ["accept", "decline"],
             "action": {"command": "touch marker.txt", "cwd": "{cwd}", "network": null}
           },
@@ -19,6 +20,7 @@
         {
           "approval": {
             "kind": "command",
+            "preview_complete": true,
             "decisions": ["accept", "decline"],
             "action": {"command": "touch marker.txt", "cwd": "{cwd}", "network": null}
           },

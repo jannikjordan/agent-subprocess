@@ -1,0 +1,37 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "close while an interrupt awaits the provider's acknowledgement: close is accepted and drains, the interrupt keeps its one result once acknowledged, a later send is rejected with session_closing, and the turn ends interrupted.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Synthetic task."},
+      {"await_frame": {"kind": "turn_started"}},
+      {"type": "interrupt", "command_id": "c2"},
+      {"type": "close", "command_id": "c3"},
+      {"type": "send", "command_id": "c4", "text": "Too late."},
+      {"await_frame": {"kind": "command_result", "data": {"command_id": "c4"}}},
+      {"touch": "acknowledge"}
+    ]
+  },
+  "adapter": {"start": [{"report": {}}], "turns": [[{"wait_for_file": {"path": "acknowledge"}}, {"await_interrupt": {}}]]},
+  "expect": {
+    "commands": {
+      "c1": {"outcome": "accepted"},
+      "c2": {"outcome": "accepted"},
+      "c3": {"outcome": "accepted"},
+      "c4": {"outcome": "rejected", "code": "session_closing"}
+    },
+    "frames": [{"type": "session_event", "kind": "turn_finished", "data": {"outcome": "interrupted"}}],
+    "finished": {"type": "finished", "session": {"status": "closed", "error": null}}
+  }
+}
