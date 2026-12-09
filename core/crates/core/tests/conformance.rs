@@ -27,7 +27,7 @@ use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
+    Cap, Core, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks, lock_held,
     observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
@@ -53,6 +53,9 @@ const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
 /// The most frames a raw case keeps, so a core that never stops fails.
 const MAX_RAW_FRAMES: usize = 10_000;
+/// The most bytes a raw case reads from the core in all, so a flood of
+/// large frames below the frame cap still fails with bounded memory.
+const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Time a case may take beyond its own deadline before the harness gives
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
@@ -801,7 +804,13 @@ impl Case<'_> {
         };
         // The reader stops at the frame cap itself, so a flood while the
         // runner waits at a barrier cannot grow memory without bound.
-        let mut core = self.started(Core::start_capped(self.launch(), MAX_RAW_FRAMES));
+        let mut core = self.started(Core::start_capped(
+            self.launch(),
+            Cap {
+                frames: MAX_RAW_FRAMES,
+                bytes: MAX_RAW_BYTES,
+            },
+        ));
         let mut written = Vec::new();
         let read = |core: &Core, written: &mut Vec<Value>| -> Result<bool, String> {
             match core.next_line(remaining()) {
@@ -1633,7 +1642,8 @@ fn sdk_cases_are_never_wire_cases() {
 }
 
 /// A raw case's writes and reads stay within its budget: a core that stops
-/// reading stdin fails the write in time, and a flood stops at the cap.
+/// reading stdin fails the write in time, and a flood of small or large
+/// frames stops at the frame cap or the byte budget.
 #[test]
 fn raw_io_stays_bounded() {
     struct Stuck;
@@ -1654,12 +1664,49 @@ fn raw_io_stays_bounded() {
         "the write held the runner"
     );
 
+    // Many small frames stop at the frame cap.
+    let small = json!({ "emit": { "type": "turn.started" }, "repeat": 2000 });
+    let cap = Cap {
+        frames: 50,
+        bytes: MAX_RAW_BYTES,
+    };
+    let (frames, excess) = flood_until_cap(small, cap);
+    assert_eq!(frames, 50, "frames before the cap");
+    assert!(excess.contains("more than 50 frames"), "{excess}");
+
+    // Large frames below the frame cap stop at the byte budget.
+    let text = "x".repeat(64 * 1024);
+    let large = json!({
+        "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": text } },
+        "repeat": 200,
+    });
+    let cap = Cap {
+        frames: MAX_RAW_FRAMES,
+        bytes: 1024 * 1024,
+    };
+    let started = Instant::now();
+    let (frames, excess) = flood_until_cap(large, cap);
+    assert!(
+        frames < 20,
+        "{frames} large frames read past a 1 MiB budget"
+    );
+    assert!(excess.contains("more than 1048576 bytes"), "{excess}");
+    assert!(
+        started.elapsed() < GIVE_UP,
+        "the byte cap did not end the read in time"
+    );
+}
+
+/// Run a codex flood of `step` against a core capped by `cap`: the frames
+/// read before the cap and the invalid line that reported it, after which
+/// the reader must stop.
+fn flood_until_cap(step: Value, cap: Cap) -> (usize, String) {
     let flood = json!({ "fake": { "codex": {
         "version": "codex-cli 0.171.0",
         "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
         "run": { "steps": [
             { "read_stdin": {} },
-            { "emit": { "type": "turn.started" }, "repeat": 2000 },
+            step,
             { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
         ] },
     } } });
@@ -1669,7 +1716,7 @@ fn raw_io_stays_bounded() {
     };
     let workspace = case.root.path.join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let mut core = case.started(Core::start_capped(case.launch(), 50));
+    let mut core = case.started(Core::start_capped(case.launch(), cap));
     core.send(&json!({
         "type": "run", "run_id": run_id(), "provider": "codex",
         "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
@@ -1680,18 +1727,15 @@ fn raw_io_stays_bounded() {
     let excess = loop {
         match core.next_line(GIVE_UP) {
             Some(Line::Frame(_)) => frames += 1,
-            other => break other,
+            Some(Line::Invalid(text)) => break text,
+            other => panic!("the flood ended without reaching the cap: {other:?}"),
         }
     };
-    assert_eq!(frames, 50, "frames before the cap");
-    assert!(
-        matches!(&excess, Some(Line::Invalid(text)) if text.contains("more than 50 frames")),
-        "{excess:?}"
-    );
     assert!(
         matches!(core.next_line(Duration::from_secs(1)), Some(Line::Eof)),
         "the reader kept reading past the cap"
     );
+    (frames, excess)
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt
