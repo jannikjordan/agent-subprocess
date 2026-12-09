@@ -32,6 +32,7 @@ use common::{
 };
 use fake_cli::executable;
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -320,6 +321,10 @@ fn check_deadline_timing(result: &Value, deadline: f64, settled: Duration) -> Ou
     if result["status"] != "timed_out" {
         return Ok(());
     }
+    check_elapsed(deadline, settled)
+}
+
+fn check_elapsed(deadline: f64, settled: Duration) -> Outcome {
     let (slack, epsilon) = (
         common::runner_seconds("slack_seconds"),
         common::runner_seconds("epsilon_seconds"),
@@ -327,12 +332,12 @@ fn check_deadline_timing(result: &Value, deadline: f64, settled: Duration) -> Ou
     let elapsed = settled.as_secs_f64();
     if elapsed < deadline - epsilon {
         return Err(format!(
-            "timed out after {elapsed:.3} s, before the {deadline} s deadline"
+            "settled after {elapsed:.3} s, before the {deadline} s deadline"
         ));
     }
     if elapsed > deadline + slack {
         return Err(format!(
-            "timed out after {elapsed:.3} s, beyond the {deadline} s deadline plus {slack} s slack"
+            "settled after {elapsed:.3} s, beyond the {deadline} s deadline plus {slack} s slack"
         ));
     }
     Ok(())
@@ -347,6 +352,8 @@ fn a_late_or_early_timeout_fails() {
     assert!(check_deadline_timing(&timed_out, 3.0, at(3.0 + slack + 0.1)).is_err());
     assert!(check_deadline_timing(&timed_out, 3.0, at(2.0)).is_err());
     assert!(check_deadline_timing(&json!({ "status": "succeeded" }), 3.0, at(1.0)).is_ok());
+    assert!(check_elapsed(30.0, at(29.0)).is_err());
+    assert!(check_elapsed(30.0, at(39.0)).is_err());
 }
 
 /// The default deadlines of run and inventory cases (S7).
@@ -840,21 +847,24 @@ impl Case<'_> {
         let mut written = Vec::new();
         // The command IDs written so far: a result for any other command is
         // an early reply, which a later barrier must never take as its own.
-        let mut sent: Vec<Value> = Vec::new();
-        let read =
-            |core: &Core, written: &mut Vec<Value>, sent: &[Value]| -> Result<bool, String> {
-                match core.next_line(remaining()) {
-                    Some(Line::Frame(frame)) => {
-                        check_solicited(&frame, &opted)?;
-                        check_reply_sent(&frame, sent)?;
-                        written.push(frame);
-                        Ok(true)
-                    }
-                    Some(Line::Eof) => Ok(false),
-                    Some(other) => Err(format!("core stdout: {other:?}")),
-                    None => Err("stdout did not end within the case budget".to_owned()),
+        let mut sent = HashMap::new();
+        let opened = Instant::now();
+        let read = |core: &Core,
+                    written: &mut Vec<Value>,
+                    sent: &HashMap<String, SentCommand>|
+         -> Result<bool, String> {
+            match core.next_line(remaining()) {
+                Some(Line::Frame(frame)) => {
+                    check_solicited(&frame, &opted)?;
+                    check_reply_sent(&frame, sent)?;
+                    written.push(frame);
+                    Ok(true)
                 }
-            };
+                Some(Line::Eof) => Ok(false),
+                Some(other) => Err(format!("core stdout: {other:?}")),
+                None => Err("stdout did not end within the case budget".to_owned()),
+            }
+        };
         let mut aliases = Map::new();
         for entry in std::iter::once(operation.clone()).chain(entries) {
             // An entry without a type is a runner step, never a frame.
@@ -862,8 +872,11 @@ impl Case<'_> {
                 let mut line = entry.to_string().into_bytes();
                 line.push(b'\n');
                 // Counted before the write: the core may answer before it returns.
-                if let Some(command) = entry.get("command_id") {
-                    sent.push(command.clone());
+                if let Some(command) = entry["command_id"].as_str() {
+                    sent.entry(command.to_owned()).or_insert(SentCommand {
+                        send: entry["type"] == "send",
+                        written_at: Instant::now(),
+                    });
                 }
                 core.send_within(&line, remaining())
                     .map_err(|error| format!("write {}: {error}", entry["type"]))?;
@@ -904,6 +917,7 @@ impl Case<'_> {
         }
         hold.0.open();
         while read(&core, &mut written, &sent)? {}
+        let settled = Instant::now();
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
         let expected_status = self.expect()["exit_status"].as_i64().unwrap_or(0);
@@ -912,11 +926,44 @@ impl Case<'_> {
             "the core exited with {status}, expected {expected_status}"
         );
         self.check_confined(&core)?;
-        check_written(&written, &operation)?;
+        check_written(&written, &operation, &sent)?;
+        if let Some(timing) = self.expect().get("timing") {
+            let from = if let Some(id) = timing["from_command"].as_str() {
+                sent.get(id)
+                    .ok_or_else(|| format!("no command {id} for settlement timing"))?
+                    .written_at
+            } else {
+                opened
+            };
+            check_elapsed(
+                timing["seconds"].as_f64().unwrap(),
+                settled.duration_since(from),
+            )?;
+        }
+        self.released()?;
+        self.check_redacted(&json!(written), &core.stderr_text())?;
         Ok((written, aliases))
     }
 
     fn session(&self) -> Outcome {
+        let expect = self.expect();
+        ensure!(
+            expect["core_stdin_closed"] != true,
+            "the Rust driver keeps core stdin open through settlement"
+        );
+        ensure!(
+            expect["adapter"].get("replies").is_none()
+                && expect["adapter"].get("interrupted").is_none(),
+            "adapter reply and interrupt observations are unavailable in the Rust driver"
+        );
+        ensure!(
+            !expect["commands"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, command)| command.get("local_error").is_some()),
+            "the Rust driver cannot check a public SDK command error"
+        );
         let workspace = self.root.path.join("workspace");
         fs::create_dir(&workspace).unwrap();
         let mut request = self.case["request"].clone();
@@ -930,6 +977,10 @@ impl Case<'_> {
             .or_insert(json!(true));
         let mut entries = Vec::new();
         for (index, step) in self.case["script"].as_array().unwrap().iter().enumerate() {
+            ensure!(
+                step.get("capture").is_none(),
+                "the Rust driver does not implement capture"
+            );
             let command = ["send", "interrupt", "set_mode", "set_title", "close"]
                 .into_iter()
                 .find(|key| step.get(key).is_some());
@@ -957,7 +1008,6 @@ impl Case<'_> {
             }
         }
         let (written, mut aliases) = self.exchange(request, entries.into_iter())?;
-        let expect = self.expect();
         for id in expect["commands"]
             .as_object()
             .into_iter()
@@ -1159,12 +1209,7 @@ fn check_session_events(
         bind_turn(frame, pattern, aliases);
     }
     for pattern in expect["absent"].as_array().into_iter().flatten() {
-        ensure!(
-            !written
-                .iter()
-                .any(|frame| matches_event(frame, pattern, aliases)),
-            "unexpected event {pattern}"
-        );
+        ensure!(!kinds.contains(&pattern), "unexpected event {pattern}");
     }
     Ok(())
 }
@@ -1183,7 +1228,16 @@ impl Drop for OpenOnDrop {
 /// and a session result for `open_session`, run events and a run result
 /// otherwise) and identity, sequences run from 1 without gaps, each command
 /// has at most one result, and exactly one `finished` comes last.
-fn check_written(written: &[Value], operation: &Value) -> Outcome {
+struct SentCommand {
+    send: bool,
+    written_at: Instant,
+}
+
+fn check_written(
+    written: &[Value],
+    operation: &Value,
+    sent: &HashMap<String, SentCommand>,
+) -> Outcome {
     let (event, payload, key) = if operation["type"] == INTERACTIVE {
         ("session_event", "session", "session_ref")
     } else {
@@ -1191,8 +1245,9 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
     };
     let identity = &operation[key];
     let mut sequence = 0;
-    let mut answered = Vec::new();
-    let mut turns = std::collections::HashSet::new();
+    let mut answered = HashSet::new();
+    let mut accepted_sends = HashSet::new();
+    let mut turns = HashSet::new();
     let mut active_turn = None;
     for (index, frame) in written.iter().enumerate() {
         let problems: Vec<String> = common::message_validator()
@@ -1207,13 +1262,24 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
             operation["type"].as_str().unwrap_or_default()
         );
         if frame["kind"] == "command_result" {
-            let command = &frame["data"]["command_id"];
-            ensure!(!answered.contains(&command), "two results for {command}");
-            answered.push(command);
+            let data = &frame["data"];
+            let command = data["command_id"].as_str().unwrap();
+            let sent = sent
+                .get(command)
+                .ok_or_else(|| format!("result for unsent command {command}"))?;
+            ensure!(answered.insert(command), "two results for {command}");
+            if sent.send && data["outcome"] == "accepted" {
+                accepted_sends.insert(command);
+            }
         }
         let turn = frame["turn_id"].as_str();
         match frame["kind"].as_str() {
             Some("turn_started") => {
+                let command = frame["data"]["command_id"].as_str().unwrap();
+                ensure!(
+                    accepted_sends.remove(command),
+                    "turn started without an unused accepted send {command}"
+                );
                 ensure!(
                     active_turn.is_none() && turns.insert(turn),
                     "overlapping or reused turn {frame}"
@@ -1244,6 +1310,15 @@ fn check_written(written: &[Value], operation: &Value) -> Outcome {
             own["provider"]
         );
         if kind == "finished" {
+            ensure!(
+                accepted_sends.is_empty(),
+                "accepted sends without turns: {accepted_sends:?}"
+            );
+            if event == "session_event" {
+                for id in sent.keys() {
+                    ensure!(answered.contains(id.as_str()), "command {id} has no result");
+                }
+            }
             ensure!(active_turn.is_none(), "finished while a turn is active");
             ensure!(
                 index + 1 == written.len(),
@@ -1270,8 +1345,8 @@ fn raw_output_must_match_the_operation_variant() {
         "type": "event", "run_id": "s1", "session_ref": "s1", "provider": "codex",
         "sequence": 1, "kind": "started", "text": null, "activity": null,
     });
-    assert!(check_written(std::slice::from_ref(&event), &run).is_ok());
-    let problem = check_written(std::slice::from_ref(&event), &open).unwrap_err();
+    assert!(check_written(std::slice::from_ref(&event), &run, &HashMap::new()).is_ok());
+    let problem = check_written(std::slice::from_ref(&event), &open, &HashMap::new()).unwrap_err();
     assert!(
         problem.contains("event frame during open_session"),
         "{problem}"
@@ -1279,13 +1354,13 @@ fn raw_output_must_match_the_operation_variant() {
 }
 
 /// A `command_result` answers a command the runner has already written.
-fn check_reply_sent(frame: &Value, sent: &[Value]) -> Outcome {
+fn check_reply_sent(frame: &Value, sent: &HashMap<String, SentCommand>) -> Outcome {
     if frame["kind"] != "command_result" {
         return Ok(());
     }
     let command = &frame["data"]["command_id"];
     ensure!(
-        sent.contains(command),
+        command.as_str().is_some_and(|id| sent.contains_key(id)),
         "a result for {command} before the runner sent it"
     );
     Ok(())
@@ -1294,7 +1369,18 @@ fn check_reply_sent(frame: &Value, sent: &[Value]) -> Outcome {
 #[test]
 fn a_reply_before_its_command_fails() {
     let reply = |command: &str| json!({ "type": "session_event", "kind": "command_result", "data": { "command_id": command } });
-    let sent = [json!("c1"), json!("c2")];
+    let sent = ["c1", "c2"]
+        .into_iter()
+        .map(|id| {
+            (
+                id.to_owned(),
+                SentCommand {
+                    send: false,
+                    written_at: Instant::now(),
+                },
+            )
+        })
+        .collect();
     // close_beats_pending_interrupt: c3 and c4 replies before turn_started.
     for early in ["c3", "c4"] {
         assert!(
@@ -1306,7 +1392,268 @@ fn a_reply_before_its_command_fails() {
     assert!(check_reply_sent(&reply("c2"), &sent).is_ok());
     assert!(check_reply_sent(&reply("c1"), &sent).is_ok());
     let event = json!({ "type": "session_event", "kind": "turn_started", "data": {} });
-    assert!(check_reply_sent(&event, &[]).is_ok());
+    assert!(check_reply_sent(&event, &HashMap::new()).is_ok());
+}
+
+#[test]
+fn session_turns_require_distinct_accepted_sends_and_command_results() {
+    let open = json!({"type": INTERACTIVE, "session_ref": "s1", "provider": "codex"});
+    let finished = json!({"type":"finished","session":{
+        "session_ref":"s1","provider":"codex","status":"closed","error":null,"native_session_id":null
+    }});
+    let frame = |sequence, kind, turn: Value, data| {
+        json!({
+            "type":"session_event","session_ref":"s1","provider":"codex",
+            "sequence":sequence,"kind":kind,"turn_id":turn,"data":data
+        })
+    };
+    let sent = ["c1", "c2"]
+        .into_iter()
+        .map(|id| {
+            (
+                id.to_owned(),
+                SentCommand {
+                    send: true,
+                    written_at: Instant::now(),
+                },
+            )
+        })
+        .collect();
+    assert!(
+        check_written(&[finished], &open, &sent)
+            .unwrap_err()
+            .contains("has no result")
+    );
+    let rejected = frame(
+        1,
+        "command_result",
+        Value::Null,
+        json!({
+            "command_id":"c1","outcome":"rejected",
+            "error":{"code":"turn_active","message":"The turn is active."}
+        }),
+    );
+    let start = frame(2, "turn_started", json!("t1"), json!({"command_id":"c1"}));
+    assert!(
+        check_written(&[rejected, start.clone()], &open, &sent)
+            .unwrap_err()
+            .contains("without an unused accepted send")
+    );
+    let accepted = |sequence, command| {
+        frame(
+            sequence,
+            "command_result",
+            Value::Null,
+            json!({"command_id":command,"outcome":"accepted","error":null}),
+        )
+    };
+    let other = frame(4, "turn_started", json!("t2"), json!({"command_id":"c2"}));
+    assert!(
+        check_written(
+            &[accepted(1, "c1"), start, accepted(3, "c2"), other],
+            &open,
+            &sent
+        )
+        .unwrap_err()
+        .contains("overlapping or reused turn")
+    );
+}
+
+#[test]
+fn session_expectations_reject_forbidden_events_leaks_and_missing_locks() {
+    let frames = [json!({"kind":"turn_started"})];
+    assert!(
+        check_session_events(
+            &frames,
+            &json!({"absent":["turn_started"]}),
+            &mut Map::new()
+        )
+        .is_err()
+    );
+    if hooks_ignored() {
+        return;
+    }
+    for (key, value, error) in [
+        (
+            "redacted",
+            json!(["synthetic-model"]),
+            "reached a public value",
+        ),
+        (
+            "released_locks",
+            json!(["missing.lock"]),
+            "was never created",
+        ),
+        (
+            "core_stdin_closed",
+            json!(true),
+            "keeps core stdin open through settlement",
+        ),
+    ] {
+        let mut case = json!({
+            "operation":"session",
+            "request":{"provider":"claude","approval_mode":"ask","model":"synthetic-model"},
+            "adapter":{"start":[{"report":{}}]},
+            "script":[{"await_event":{"kind":"session"}},{"close":{},"as":"close"}],
+            "expect":{"result":{"status":"closed","error":null}}
+        });
+        case["expect"][key] = value;
+        let problem = Case {
+            case: &case,
+            root: TempDir::new("session-expect"),
+        }
+        .session()
+        .unwrap_err();
+        assert!(problem.contains(error), "{problem}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_handoff_rejects_a_fifo_within_the_startup_budget() {
+    if hooks_ignored() {
+        return;
+    }
+    let root = TempDir::new("handoff-fifo");
+    let path = root.path.join("handoff");
+    let native = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // A FIFO without a writer would block a synchronous open indefinitely.
+    assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+    let core_env = confined_env(&root.path, None, &[]);
+    let mut core = Core::start(Launch {
+        env: core_env,
+        native_env: vec![(hooks::ADAPTER.into(), path.into_os_string())],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let start = Instant::now();
+    core.send(&json!({
+        "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":root.path,
+        "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask",
+        "startup_timeout_seconds":0.1
+    }));
+    let limit = Duration::from_secs_f64(0.1 + common::runner_seconds("slack_seconds"));
+    let Some(Line::Frame(finished)) = core.next_line(limit) else {
+        panic!("handoff did not settle within the startup budget");
+    };
+    assert_eq!(finished["session"]["error"]["code"], "core_error");
+    assert!(
+        core.wait_exit(limit.saturating_sub(start.elapsed()))
+            .is_some_and(|status| status.success())
+    );
+}
+
+#[test]
+fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut frames = vec![
+        json!({"type":INTERACTIVE,"session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}",
+               "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"}),
+        json!({"type":"send","command_id":"work","text":"Synthetic task."}),
+        json!({"wait_for_file":{"path":"active"}}),
+    ];
+    let final_id = "burst-539";
+    frames.extend((0..540).map(
+        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"}),
+    ));
+    frames.extend([
+        json!({"touch":"burst-written"}),
+        json!({"wait_for_file":{"path":"backpressure"}}),
+        json!({"release_reading":true}),
+        await_command(final_id),
+        json!({"type":"close","command_id":"close"}),
+    ]);
+    // Fill the stdout pipe before the burst so command slots cannot return
+    // to the reader until the gate opens.
+    let snapshot = json!({"event":{"kind":"answer_snapshot","data":{"text":"x".repeat(262_144)}}});
+    let mut turn = vec![snapshot; 5];
+    turn.extend([
+        json!({"touch":"active"}),
+        json!({"await_core":{"command_result":"burst-245"}}),
+        json!({"wait_for_file":{"path":"burst-written"}}),
+        json!({"assert_core_pending":{"command_result":final_id}}),
+        json!({"touch":"backpressure"}),
+        json!({"await_interrupt":{}}),
+    ]);
+    let case = json!({
+        "operation":"frames","request":{"hold_reading":true,"frames":frames},
+        "adapter":{"start":[{"report":{}}],"turns":[turn]},
+        "expect":{
+            "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+            "counts":{"command_result":542,"turn_started":1,"turn_finished":1},
+            "finished":{"type":"finished","session":{"status":"closed","error":null}}
+        }
+    });
+    Case {
+        case: &case,
+        root: TempDir::new("protected-burst"),
+    }
+    .frames()
+    .unwrap();
+}
+
+#[test]
+fn session_command_limit_rejects_the_excess_id_and_settles() {
+    if hooks_ignored() {
+        return;
+    }
+    let adapter = json!({"adapter":{"start":[{"report":{}}]}});
+    let case = Case {
+        case: &adapter,
+        root: TempDir::new("command-limit"),
+    };
+    let limit = 16_384;
+    let mut core = case.started(Core::start_capped(
+        case.adapter_launch(None).unwrap(),
+        Cap {
+            frames: limit + 5,
+            bytes: MAX_RAW_BYTES,
+        },
+    ));
+    core.send(&json!({
+        "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":case.root.path,
+        "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
+    }));
+    let mut commands = String::new();
+    use std::fmt::Write as _;
+    for id in 0..=limit {
+        writeln!(commands, r#"{{"type":"interrupt","command_id":"c{id}"}}"#).unwrap();
+    }
+    core.send_within(commands.as_bytes(), GIVE_UP).unwrap();
+    let mut results = 0;
+    let end = Instant::now() + GIVE_UP;
+    loop {
+        let Some(Line::Frame(frame)) =
+            core.next_line(end.saturating_duration_since(Instant::now()))
+        else {
+            panic!("the session did not report its command limit");
+        };
+        match frame["kind"].as_str() {
+            Some("session") => {}
+            Some("command_result") => {
+                assert_eq!(frame["data"]["command_id"], format!("c{results}"));
+                let expected = if results == limit {
+                    json!("command_limit")
+                } else {
+                    Value::Null
+                };
+                assert_eq!(frame["data"]["error"]["code"], expected);
+                results += 1;
+            }
+            _ => {
+                assert_eq!(frame["type"], "finished");
+                assert_eq!(frame["session"]["status"], "failed");
+                assert_eq!(frame["session"]["error"]["code"], "command_limit");
+                break;
+            }
+        }
+    }
+    assert_eq!(results, limit + 1);
+    assert!(matches!(core.next_line(GIVE_UP), Some(Line::Eof)));
+    case.finish_core(&mut core).unwrap();
 }
 
 /// The `finished`, `frames` and `commands` expectations of a frames case.

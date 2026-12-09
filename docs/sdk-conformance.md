@@ -189,8 +189,11 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `withdraw`, `finish`, `await_interrupt` (`await_interrupt_request`
   then `ack_interrupt`, which a case can separate), `await_core` (a seam
   barrier: the core queued the turn's `turn_finished` or a command's
-  `command_result`),
-  `stop_reading`, `exit`,
+  `command_result`), and `assert_core_pending` (fails if that frame was
+  already queued). `startup_control` reports the start or reply of a
+  startup control request. `stop_reading` leaves the control input open,
+  `close_control` closes only that input, and `exit` ends the provider.
+  File and time actions are
   `sleep_ms`, `touch` and `wait_for_file`.
 - `script` lists the runner's steps, in order, through the public API:
   the commands `send`, `interrupt`, `set_mode`, `set_title`, `close` and
@@ -217,7 +220,9 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `core_stdin_closed`,
   `adapter` (the decisions the adapter received, whether it was
   interrupted, how many turns it started), `observed`, `released_locks`
-  and `redacted`, as for runs.
+  and `redacted`, as for runs. In the Rust runner, `expect.timing`
+  measures settlement from the operation write or from `from_command`,
+  within `epsilon_seconds` and `slack_seconds`.
 - A `frames` case writes its `request.frames` as raw lines, the first one
   the operation frame. No frame at any position is `list_providers`, whose
   cases confine discovery through the inventory operation; the runner
@@ -237,7 +242,9 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `finished` otherwise) and identity, sequences from 1 without gaps, at
   most one `command_result` per command, never one for a command it has
   not written yet (so an early reply cannot satisfy a later
-  `await_frame`), and exactly one `finished`, last. Then it checks
+  `await_frame`), and exactly one `finished`, last. Session cases check
+  that every command receives a result and every accepted `send` has
+  one pair of turn boundaries. Then the raw runner checks
   `finished` (whose `type` is always `finished`) or `no_output`, `frames`
   (an ordered subsequence before `finished`), `counts` per event kind,
   `commands`, `exit_status` and `observed`, and the discovery confinement

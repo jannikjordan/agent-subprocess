@@ -5,19 +5,20 @@ mod scripted;
 
 use crate::failure::Failure;
 use crate::operation::deadline_after;
-use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, Writer};
+use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
 use crate::providers::{NONESSENTIAL_ENV, is_session_id, validate_model_effort};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 1024 * 1024;
+const COMMAND_LIMIT: usize = 16_384;
 type Result<T> = std::result::Result<T, Failure>;
 
 // The scripted adapter is the only consumer of adapter-facing fields in I1a.
@@ -36,14 +37,30 @@ fn invalid() -> Failure {
     Failure::invalid_frame()
 }
 
+fn identifier(value: &Value) -> Result<&str> {
+    let value = value.as_str().ok_or_else(invalid)?;
+    let name = value
+        .strip_prefix("--")
+        .or_else(|| value.strip_prefix('-'))
+        .unwrap_or(value);
+    let mut bytes = name.bytes();
+    if name.len() <= 64
+        && bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    {
+        Ok(value)
+    } else {
+        Err(invalid())
+    }
+}
+
 fn mode(value: &Value) -> Result<&str> {
-    match value.as_str() {
-        Some(mode @ ("ask" | "accept_edits" | "plan")) => Ok(mode),
-        Some(_) => Err(Failure::new(
+    match identifier(value)? {
+        mode @ ("ask" | "accept_edits" | "plan") => Ok(mode),
+        _ => Err(Failure::new(
             "unsupported_setting",
             "Unknown approval mode.",
         )),
-        None => Err(invalid()),
     }
 }
 
@@ -143,6 +160,7 @@ enum Control {
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 enum ProviderEvent {
+    StartupControl { id: u64, pending: bool },
     Ready(Value),
     Event(u64, String, Value),
     Finished(u64, &'static str),
@@ -150,22 +168,34 @@ enum ProviderEvent {
     Failed(Failure),
 }
 
-// The reader publishes normalized events. The control writer uses its own
-// queue so a provider write can wait without blocking command settlement.
+// The adapter owns the control writer and provider reader. Successful
+// admission to its control queue commits a dispatch.
 trait Adapter {
     fn start(
         self: Box<Self>,
         request: &OpenSession,
         events: mpsc::Sender<ProviderEvent>,
-    ) -> (mpsc::Sender<Control>, JoinHandle<()>);
+    ) -> Transport;
 }
 
-fn adapter() -> Result<Box<dyn Adapter>> {
+struct Transport {
+    control: mpsc::Sender<Control>,
+    tasks: [JoinHandle<()>; 2],
+    #[cfg(debug_assertions)]
+    observations: watch::Sender<scripted::Observations>,
+}
+
+async fn adapter(startup: Instant) -> Result<Box<dyn Adapter>> {
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
-        return scripted::load(Path::new(&path))
-            .map(|adapter| Box::new(adapter) as Box<dyn Adapter>);
+        let load = tokio::task::spawn_blocking(move || scripted::load(Path::new(&path)));
+        let script = tokio::time::timeout_at(startup, load)
+            .await
+            .map_err(|_| startup_timeout())?
+            .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
+        return Ok(Box::new(script));
     }
+    let _ = startup;
     Err(Failure::new(
         "unsupported_setting",
         "The provider does not support interactive sessions.",
@@ -179,84 +209,88 @@ pub(crate) async fn run(
     mut frames: mpsc::Receiver<Inbound>,
     start: Instant,
 ) {
-    let prepared = frame
-        .ok_or_else(invalid)
-        .and_then(OpenSession::parse)
-        .and_then(|request| Ok((adapter()?, request)));
-    let (status, error, native_id) = match prepared {
-        Ok((adapter, request)) => {
+    let prepared = async {
+        let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
+        let startup = deadline_after(request.startup, start);
+        Ok((adapter(startup).await?, request, startup))
+    }
+    .await;
+    let (outcome, native_id) = match prepared {
+        Ok((adapter, request, startup)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
-            let (transport, reader) = adapter.start(&request, events_tx);
-            let (control, mut controls) = mpsc::channel(protocol::WRITER_QUEUE);
-            let control_writer = tokio::spawn(async move {
-                while let Some(control) = controls.recv().await {
-                    if transport.send(control).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            let transport = adapter.start(&request, events_tx);
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
             let mut session = Session {
                 id: &id,
                 writer,
-                control,
+                control: transport.control,
                 request: &request,
+                #[cfg(debug_assertions)]
+                observations: transport.observations,
                 commands: HashSet::new(),
+                pending_send: None,
                 turn: None,
                 turn_count: 0,
                 interrupt: None,
                 native_id: Value::Null,
-                startup: Some(deadline_after(request.startup, start)),
+                startup: Some(startup),
+                startup_controls: HashMap::new(),
                 idle: None,
                 closing: None,
             };
             let outcome = session
                 .drive(&mut frames, &mut events, &arm, &mut alarms)
                 .await;
-            let (status, error) = match outcome {
-                Ok(()) => ("closed", None),
-                Err(failure) => {
-                    let status = match failure.code {
-                        "timeout" => "timed_out",
-                        "cancelled" => "cancelled",
-                        _ => "failed",
-                    };
-                    (status, Some(failure))
-                }
+            let pending_error = outcome
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(provider_exit);
+            session.reject_send(&pending_error);
+            let turn_outcome = if outcome
+                .as_ref()
+                .is_err_and(|failure| failure.code != "cancelled")
+            {
+                "failed"
+            } else {
+                "interrupted"
             };
-            let pending_error = error.clone().unwrap_or_else(provider_exit);
-            let _ = session.end_turn(
-                if status == "failed" {
-                    "failed"
-                } else {
-                    "interrupted"
-                },
-                Some(&pending_error),
-            );
-            for task in [control_writer, reader, timer] {
+            session.end_turn(turn_outcome, Some(&pending_error));
+            for task in transport.tasks.into_iter().chain([timer]) {
                 task.abort();
                 let _ = task.await;
             }
-            (status, error, session.native_id)
+            (outcome, session.native_id)
         }
-        Err(error) => ("failed", Some(error), Value::Null),
+        Err(error) => (Err(error), Value::Null),
+    };
+    let status = match outcome.as_ref().err().map(|error| error.code) {
+        None => "closed",
+        Some("timeout") => "timed_out",
+        Some("cancelled") => "cancelled",
+        Some(_) => "failed",
     };
     writer.finish_session(json!({
         "session_ref": id.run_id, "provider": id.provider.name(), "status": status,
-        "error": error.map(|error| error.to_json()), "native_session_id": native_id,
+        "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
     }));
+}
+
+struct Command {
+    id: String,
+    result: OwnedSemaphorePermit,
 }
 
 struct Turn {
     id: u64,
-    pending: Option<(String, String)>,
+    terminal: OwnedSemaphorePermit,
     deadline: Option<Instant>,
 }
 
 struct Interrupt {
-    commands: Vec<String>,
+    commands: Vec<Command>,
     deadline: Instant,
 }
 
@@ -264,19 +298,61 @@ struct Session<'a> {
     id: &'a RunIdentity,
     writer: &'a Writer,
     control: mpsc::Sender<Control>,
+    #[cfg(debug_assertions)]
+    observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
     commands: HashSet<String>,
+    pending_send: Option<(Command, String)>,
     turn: Option<Turn>,
     turn_count: u64,
     interrupt: Option<Interrupt>,
     native_id: Value,
     startup: Option<Instant>,
+    startup_controls: HashMap<u64, Instant>,
     idle: Option<Instant>,
     closing: Option<Instant>,
 }
 
 fn provider_exit() -> Failure {
-    Failure::new("provider_error", "The interactive provider exited.")
+    Failure::new(
+        "provider_error",
+        "The interactive provider connection closed.",
+    )
+}
+
+fn startup_timeout() -> Failure {
+    Failure::new("timeout", "The interactive provider did not become ready.")
+}
+
+fn admit_id(seen: &mut HashSet<String>, id: &str, limit: usize) -> Result<()> {
+    if seen.contains(id) {
+        return Err(invalid());
+    }
+    if seen.len() >= limit {
+        return Err(Failure::new(
+            "command_limit",
+            "The session reached its command limit.",
+        ));
+    }
+    seen.insert(id.to_owned());
+    Ok(())
+}
+
+#[test]
+fn command_budget_retains_the_oldest_id_and_refuses_overflow() {
+    let mut seen = HashSet::new();
+    for id in ["first", "second", "third"] {
+        admit_id(&mut seen, id, 3).unwrap();
+    }
+    assert_eq!(
+        admit_id(&mut seen, "first", 3).unwrap_err().code,
+        "invalid_request"
+    );
+    assert_eq!(
+        admit_id(&mut seen, "fourth", 3).unwrap_err().code,
+        "command_limit"
+    );
+    assert_eq!(seen.len(), 3);
 }
 
 impl Session<'_> {
@@ -290,10 +366,18 @@ impl Session<'_> {
         loop {
             let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
             let interrupt = self.interrupt.as_ref().map(|pending| pending.deadline);
-            let deadline = [self.startup, self.idle, turn, interrupt, self.closing]
-                .into_iter()
-                .flatten()
-                .min();
+            let startup_reply = self.startup_controls.values().copied().min();
+            let deadline = [
+                self.startup,
+                self.idle,
+                turn,
+                interrupt,
+                startup_reply,
+                self.closing,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             arm.send_if_modified(|armed| {
                 if *armed == deadline {
                     return false;
@@ -305,17 +389,15 @@ impl Session<'_> {
                 alarm = alarms.recv() => {
                     if alarm != deadline || alarm.is_none() { continue; }
                     if deadline == self.closing { return Ok(()); }
-                    if deadline == self.startup {
-                        return Err(Failure::new("timeout", "The interactive provider did not become ready."));
-                    }
-                    if deadline == interrupt {
-                        return Err(Failure::new("provider_error", "The provider did not acknowledge the interrupt."));
+                    if deadline == self.startup { return Err(startup_timeout()); }
+                    if deadline == interrupt || deadline == startup_reply {
+                        return Err(Failure::new("provider_error", "A provider control request timed out."));
                     }
                     if deadline == self.idle { self.close()?; } else { self.interrupt(None)?; }
                 }
-                frame = frames.recv() => match frame {
-                    Some(Inbound::Command(frame)) => self.command(frame)?,
-                    Some(Inbound::Cancel | Inbound::Eof) | None => {
+                input = receive(frames, self.writer) => match input? {
+                    (Some(Inbound::Command(frame)), slot) => self.command(frame, slot)?,
+                    (Some(Inbound::Cancel | Inbound::Eof) | None, _) => {
                         return Err(Failure::new("cancelled", "The interactive session was cancelled."));
                     }
                     _ => return Err(invalid()),
@@ -325,49 +407,59 @@ impl Session<'_> {
                     None if self.closing.is_some() => return Ok(()),
                     None => return Err(provider_exit()),
                 },
+                () = self.control.closed(), if self.closing.is_none() => {
+                    while let Ok(event) = events.try_recv() {
+                        self.provider_event(event)?;
+                    }
+                    return Err(provider_exit());
+                },
             }
         }
     }
 
-    fn emit(&self, kind: &str, turn: Option<u64>, data: Value, lifecycle: bool) -> Result<()> {
+    fn emit(&self, kind: &str, turn: Option<u64>, data: Value, capacity: SessionCapacity) -> bool {
         let frame = json!({
             "type": "session_event", "session_ref": self.id.run_id, "provider": self.id.provider.name(),
             "kind": kind, "turn_id": turn.map(|id| format!("t{id}")), "data": data,
         });
-        if self.writer.session_event(frame, lifecycle) {
-            Ok(())
-        } else {
-            Err(Failure::new(
-                "core_error",
-                "The interactive event queue is full.",
-            ))
-        }
+        self.writer.session_event(frame, capacity)
     }
 
-    fn result(&self, command: &str, error: Option<&Failure>) -> Result<()> {
+    fn result(&self, command: Command, error: Option<&Failure>) {
         self.emit("command_result", None, json!({
-            "command_id": command, "outcome": if error.is_some() { "rejected" } else { "accepted" },
+            "command_id": command.id, "outcome": if error.is_some() { "rejected" } else { "accepted" },
             "error": error.map(Failure::to_json),
-        }), true)
+        }), SessionCapacity::Reserved(command.result));
+        #[cfg(debug_assertions)]
+        self.observations
+            .send_if_modified(|state| state.record_result(&command.id));
     }
 
     fn write(&self, control: Control) -> Result<()> {
         self.control.try_send(control).map_err(|_| provider_exit())
     }
 
-    fn command(&mut self, frame: Map<String, Value>) -> Result<()> {
+    fn command(&mut self, frame: Map<String, Value>, result: OwnedSemaphorePermit) -> Result<()> {
         let id = frame
             .get("command_id")
             .and_then(Value::as_str)
             .filter(|id| protocol::is_wire_id(id))
             .ok_or_else(invalid)?;
-        if !self.commands.insert(id.to_owned()) {
-            return Err(invalid());
+        let command = Command {
+            id: id.to_owned(),
+            result,
+        };
+        if let Err(failure) = admit_id(&mut self.commands, id, COMMAND_LIMIT) {
+            if failure.code == "command_limit" {
+                self.result(command, Some(&failure));
+            }
+            return Err(failure);
         }
         let kind = frame["type"].as_str().ok_or_else(invalid)?;
         let rejection = match kind {
             _ if self.closing.is_some() => session_closing(),
-            "send" | "set_mode" if self.turn.is_some() => {
+            "set_mode" if identifier(&frame["approval_mode"]).is_err() => invalid(),
+            "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => {
                 Failure::new("turn_active", "A turn is already running.")
             }
             "send" => {
@@ -375,16 +467,18 @@ impl Session<'_> {
                     !text.is_empty() && text.len() <= TEXT_LIMIT && !text.contains('\0')
                 });
                 if let Some(text) = text {
-                    return self.start_turn(id, text.to_owned());
+                    self.pending_send = Some((command, text.to_owned()));
+                    self.idle = None;
+                    return self.begin_turn();
                 }
                 invalid()
             }
             "close" => {
-                self.result(id, None)?;
+                self.result(command, None);
                 return self.close();
             }
-            "interrupt" => return self.interrupt(Some(id)),
-            "set_mode" => mode(frame.get("approval_mode").unwrap_or(&Value::Null))
+            "interrupt" => return self.interrupt(Some(command)),
+            "set_mode" => mode(&frame["approval_mode"])
                 .err()
                 .unwrap_or_else(unsupported),
             "set_title"
@@ -395,39 +489,61 @@ impl Session<'_> {
             {
                 invalid()
             }
+            "approval_reply"
+                if identifier(&frame["decision"]).is_err()
+                    || frame
+                        .get("next_mode")
+                        .is_some_and(|value| identifier(value).is_err()) =>
+            {
+                invalid()
+            }
             _ => unsupported(),
         };
         self.reset_idle();
-        self.result(id, Some(&rejection))
-    }
-
-    fn start_turn(&mut self, command: &str, text: String) -> Result<()> {
-        self.turn_count += 1;
-        self.turn = Some(Turn {
-            id: self.turn_count,
-            pending: Some((command.to_owned(), text)),
-            deadline: None,
-        });
-        self.idle = None;
-        self.result(command, None)?;
-        self.begin_turn()
+        self.result(command, Some(&rejection));
+        Ok(())
     }
 
     fn begin_turn(&mut self) -> Result<()> {
-        // Acknowledge the SDK command in order, while keeping its prompt
-        // local until the adapter has reported its settings.
-        if self.startup.is_none()
-            && let Some(turn) = self.turn.as_mut()
-            && let Some((command, text)) = turn.pending.take()
-        {
-            turn.deadline = self
+        if self.startup.is_some() {
+            return Ok(());
+        }
+        let Some((command, text)) = self.pending_send.take() else {
+            return Ok(());
+        };
+        let Some(terminal) = self.writer.turn_slot() else {
+            self.result(
+                command,
+                Some(&Failure::new(
+                    "turn_active",
+                    "Earlier turns are still being delivered.",
+                )),
+            );
+            self.reset_idle();
+            return Ok(());
+        };
+        let id = self.turn_count + 1;
+        if let Err(failure) = self.write(Control::Send { turn: id, text }) {
+            self.result(command, Some(&failure));
+            return Err(failure);
+        }
+        let command_id = command.id.clone();
+        self.result(command, None);
+        self.emit(
+            "turn_started",
+            Some(id),
+            json!({"command_id": command_id}),
+            SessionCapacity::TurnStart,
+        );
+        self.turn_count = id;
+        self.turn = Some(Turn {
+            id,
+            terminal,
+            deadline: self
                 .request
                 .turn
-                .map(|seconds| deadline_after(seconds, Instant::now()));
-            let id = turn.id;
-            self.turn_started(id, &command)?;
-            self.write(Control::Send { turn: id, text })?;
-        }
+                .map(|seconds| deadline_after(seconds, Instant::now())),
+        });
         Ok(())
     }
 
@@ -441,23 +557,30 @@ impl Session<'_> {
             .flatten();
     }
 
-    fn interrupt(&mut self, command: Option<&str>) -> Result<()> {
-        let Some(turn) = self.turn.as_mut() else {
-            self.reset_idle();
-            return command.map_or(Ok(()), |id| self.result(id, None));
-        };
-        if turn.pending.is_some() {
-            if let Some(command) = command {
-                self.result(command, None)?;
-            }
-            return self.end_turn("interrupted", None);
+    fn reject_send(&mut self, error: &Failure) {
+        if let Some((command, _)) = self.pending_send.take() {
+            self.result(command, Some(error));
         }
+    }
+
+    fn interrupt(&mut self, command: Option<Command>) -> Result<()> {
+        let Some(turn) = self.turn.as_mut() else {
+            self.reject_send(&Failure::new(
+                "cancelled",
+                "The send was interrupted before dispatch.",
+            ));
+            if let Some(command) = command {
+                self.result(command, None);
+            }
+            self.reset_idle();
+            return Ok(());
+        };
         turn.deadline = None;
         let id = turn.id;
         if self.interrupt.is_none() {
             if let Err(failure) = self.write(Control::Interrupt(id)) {
                 if let Some(command) = command {
-                    self.result(command, Some(&failure))?;
+                    self.result(command, Some(&failure));
                 }
                 return Err(failure);
             }
@@ -466,24 +589,31 @@ impl Session<'_> {
                 deadline: Instant::now() + CONTROL_TIMEOUT,
             });
         }
-        self.interrupt
-            .as_mut()
-            .unwrap()
-            .commands
-            .extend(command.map(str::to_owned));
+        self.interrupt.as_mut().unwrap().commands.extend(command);
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
         self.closing = Some(Instant::now() + CLOSE_GRACE);
         self.startup = None;
+        self.startup_controls.clear();
         self.idle = None;
+        self.reject_send(&session_closing());
         self.interrupt(None)?;
         self.write(Control::Close)
     }
 
     fn provider_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
+            ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
+                if pending {
+                    self.startup_controls
+                        .entry(id)
+                        .or_insert_with(|| Instant::now() + CONTROL_TIMEOUT);
+                } else {
+                    self.startup_controls.remove(&id);
+                }
+            }
             ProviderEvent::Ready(report) if self.closing.is_none() => {
                 if report["approval_mode"] != self.request.mode || report["cwd"] != self.request.cwd
                 {
@@ -493,27 +623,28 @@ impl Session<'_> {
                     ));
                 }
                 self.native_id = report["native_session_id"].clone();
-                self.emit("session", None, report, true)?;
+                self.event("session", None, report)?;
                 self.startup = None;
+                self.startup_controls.clear();
                 self.begin_turn()?;
                 self.reset_idle();
             }
             ProviderEvent::Event(turn, kind, data)
                 if self.is_current(turn) && self.closing.is_none() =>
             {
-                self.emit(&kind, Some(turn), data, false)?;
+                self.event(&kind, Some(turn), data)?;
             }
-            ProviderEvent::Finished(turn, outcome) if self.is_current(turn) => {
-                if self.interrupt.is_none() {
-                    let error = (outcome == "failed")
-                        .then(|| Failure::new("provider_error", "The turn failed."));
-                    self.end_turn(outcome, error.as_ref())?;
-                }
+            ProviderEvent::Finished(turn, outcome)
+                if self.is_current(turn) && self.interrupt.is_none() =>
+            {
+                let error = (outcome == "failed")
+                    .then(|| Failure::new("provider_error", "The turn failed."));
+                self.end_turn(outcome, error.as_ref());
             }
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.is_some() =>
             {
-                self.end_turn("interrupted", None)?
+                self.end_turn("interrupted", None);
             }
             ProviderEvent::Failed(error) => return Err(error),
             _ => {}
@@ -525,32 +656,44 @@ impl Session<'_> {
         self.turn.as_ref().is_some_and(|turn| turn.id == id)
     }
 
-    fn turn_started(&self, id: u64, command: &str) -> Result<()> {
-        self.emit(
-            "turn_started",
-            Some(id),
-            json!({"command_id": command}),
-            true,
-        )
+    fn event(&self, kind: &str, turn: Option<u64>, data: Value) -> Result<()> {
+        if self.emit(kind, turn, data, SessionCapacity::Event) {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                "core_error",
+                "The interactive event queue is full.",
+            ))
+        }
     }
 
-    fn end_turn(&mut self, outcome: &str, error: Option<&Failure>) -> Result<()> {
+    fn end_turn(&mut self, outcome: &str, error: Option<&Failure>) {
         if let Some(interrupt) = self.interrupt.take() {
-            for id in interrupt.commands {
-                self.result(&id, error)?;
+            for command in interrupt.commands {
+                self.result(command, error);
             }
         }
         if let Some(turn) = self.turn.take() {
-            if let Some((command, _)) = turn.pending {
-                self.turn_started(turn.id, &command)?;
-            }
             self.emit("turn_finished", Some(turn.id), json!({
                 "outcome": outcome, "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
-            }), true)?;
+            }), SessionCapacity::Reserved(turn.terminal));
+            #[cfg(debug_assertions)]
+            self.observations
+                .send_modify(|state| state.finished = turn.id);
         }
         self.reset_idle();
-        Ok(())
     }
+}
+
+async fn receive(
+    frames: &mut mpsc::Receiver<Inbound>,
+    writer: &Writer,
+) -> Result<(Option<Inbound>, OwnedSemaphorePermit)> {
+    let slot = writer
+        .command_slot()
+        .await
+        .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
+    Ok((frames.recv().await, slot))
 }
 
 async fn run_timer(

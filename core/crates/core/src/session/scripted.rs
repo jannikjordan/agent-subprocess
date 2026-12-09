@@ -1,14 +1,14 @@
 //! Run S14 scripts in-process so the seam exercises the real session driver.
 
-use super::{Adapter, Control, OpenSession, ProviderEvent, Result};
+use super::{Adapter, Control, OpenSession, ProviderEvent, Result, Transport};
 use crate::failure::Failure;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep};
 
 pub(super) struct Script {
@@ -20,14 +20,52 @@ pub(super) struct Script {
     stop_reading: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Observations {
+    results: HashMap<String, bool>,
+    pub finished: u64,
+}
+
+impl Observations {
+    pub fn record_result(&mut self, id: &str) -> bool {
+        if let Some(queued) = self.results.get_mut(id) {
+            *queued = true;
+            return true;
+        }
+        false
+    }
+
+    fn observed(&self, data: &Value, turn: u64) -> bool {
+        if let Some(id) = data["command_result"].as_str() {
+            return self.results.get(id) == Some(&true);
+        }
+        data["turn_finished"] == true && turn != 0 && self.finished >= turn
+    }
+}
+
 fn bad_script() -> Failure {
     Failure::new("core_error", "The interactive adapter script is invalid.")
 }
 
 pub(super) fn load(path: &Path) -> Result<Script> {
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(bad_script());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // A replacement FIFO between the metadata check and open must not block.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options
+        .open(path)
         .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
             file.take(crate::protocol::MAX_SDK_FRAME as u64 + 1)
                 .read_to_end(&mut bytes)
         })
@@ -60,19 +98,43 @@ impl Adapter for Script {
         mut self: Box<Self>,
         request: &OpenSession,
         events: mpsc::Sender<ProviderEvent>,
-    ) -> (mpsc::Sender<Control>, JoinHandle<()>) {
+    ) -> Transport {
         self.report = json!({
             "native_session_id": null, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
             "title_source": if request.title.is_some() { "set" } else { "unknown" },
         });
+        let results = self
+            .start
+            .iter()
+            .chain(
+                self.turns
+                    .as_slice()
+                    .iter()
+                    .filter_map(Value::as_array)
+                    .flatten(),
+            )
+            .flat_map(|action| [&action["await_core"], &action["assert_core_pending"]])
+            .filter_map(|barrier| barrier["command_result"].as_str())
+            .map(|id| (id.to_owned(), false))
+            .collect();
+        let (observations, mut observed) = watch::channel(Observations {
+            results,
+            finished: 0,
+        });
+        let (control, outgoing) = mpsc::channel(16);
         let (sender, mut controls) = mpsc::channel(16);
-        let task = tokio::spawn(async move {
-            if let Err(failure) = self.run(&events, &mut controls).await {
+        let writer = tokio::spawn(forward(outgoing, sender));
+        let reader = tokio::spawn(async move {
+            if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
                 let _ = events.send(ProviderEvent::Failed(failure)).await;
             }
         });
-        (sender, task)
+        Transport {
+            control,
+            tasks: [writer, reader],
+            observations,
+        }
     }
 }
 
@@ -81,9 +143,10 @@ impl Script {
         &mut self,
         events: &mpsc::Sender<ProviderEvent>,
         controls: &mut mpsc::Receiver<Control>,
+        observed: &mut watch::Receiver<Observations>,
     ) -> Result<()> {
         let start = std::mem::take(&mut self.start);
-        if !self.actions(start, 0, events, controls).await? {
+        if !self.actions(start, 0, events, controls, observed).await? {
             return Ok(());
         }
         while let Some(control) = controls.recv().await {
@@ -102,7 +165,10 @@ impl Script {
                         }
                         None => vec![json!({"finish": "completed"})],
                     };
-                    if !self.actions(actions, turn, events, controls).await? {
+                    if !self
+                        .actions(actions, turn, events, controls, observed)
+                        .await?
+                    {
                         break;
                     }
                 }
@@ -121,6 +187,7 @@ impl Script {
         turn: u64,
         events: &mpsc::Sender<ProviderEvent>,
         controls: &mut mpsc::Receiver<Control>,
+        observed: &mut watch::Receiver<Observations>,
     ) -> Result<bool> {
         for action in actions {
             let action = action
@@ -129,6 +196,10 @@ impl Script {
                 .ok_or_else(bad_script)?;
             let (kind, data) = action.iter().next().ok_or_else(bad_script)?;
             let event = match kind.as_str() {
+                "startup_control" => ProviderEvent::StartupControl {
+                    id: data["id"].as_u64().ok_or_else(bad_script)?,
+                    pending: data["pending"].as_bool().ok_or_else(bad_script)?,
+                },
                 "report" => {
                     let mut report = self.report.clone();
                     for key in ["native_session_id", "approval_mode"] {
@@ -170,6 +241,9 @@ impl Script {
                 ),
                 "ack_interrupt" => ProviderEvent::Interrupted(turn),
                 "await_interrupt" | "await_interrupt_request" => {
+                    if self.stop_reading {
+                        return std::future::pending().await;
+                    }
                     if !matches!(controls.recv().await, Some(Control::Interrupt(id)) if id == turn)
                     {
                         return Err(bad_script());
@@ -182,6 +256,23 @@ impl Script {
                 "exit" => return Ok(false),
                 "stop_reading" => {
                     self.stop_reading = true;
+                    continue;
+                }
+                "close_control" => {
+                    controls.close();
+                    continue;
+                }
+                "await_core" => {
+                    observed
+                        .wait_for(|state| state.observed(data, turn))
+                        .await
+                        .map_err(|_| bad_script())?;
+                    continue;
+                }
+                "assert_core_pending" => {
+                    if observed.borrow().observed(data, turn) {
+                        return Err(bad_script());
+                    }
                     continue;
                 }
                 "sleep_ms" => {
@@ -205,7 +296,10 @@ impl Script {
             };
             publish(events, event).await?;
         }
-        Ok(!self.stop_reading)
+        if self.stop_reading {
+            return std::future::pending().await;
+        }
+        Ok(true)
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
@@ -240,6 +334,18 @@ impl Script {
             sleep(Duration::from_millis(5)).await;
         }
         Ok(())
+    }
+}
+
+async fn forward(mut outgoing: mpsc::Receiver<Control>, provider: mpsc::Sender<Control>) {
+    loop {
+        tokio::select! {
+            () = provider.closed() => break,
+            control = outgoing.recv() => {
+                let Some(control) = control else { break; };
+                if provider.send(control).await.is_err() { break; }
+            }
+        }
     }
 }
 

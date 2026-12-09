@@ -75,6 +75,27 @@ fn conformance_cases_match_the_schema() {
 }
 
 #[test]
+fn control_gate_requires_an_adapter_backed_interactive_case() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let cases = repository().join("protocol/conformance/cases");
+    let mut run = read_json(&cases.join("argv/codex_inline_prompt.json"));
+    assert!(validator.is_valid(&run));
+    run["requires"] = json!(["x_test_interactive_control"]);
+    assert!(!validator.is_valid(&run));
+    for path in [
+        "frames/full_event_lane_ends_the_turn.json",
+        "session/approval_reply_rejections.json",
+        "session/close_denies_open_approval.json",
+    ] {
+        let mut case = read_json(&cases.join(path));
+        assert!(validator.is_valid(&case), "{path}");
+        case["requires"] = json!(["x_test_interactive_control"]);
+        assert!(!validator.is_valid(&case), "{path}");
+    }
+}
+
+#[test]
 fn protocol_doc_frames_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");

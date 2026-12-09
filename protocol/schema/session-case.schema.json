@@ -176,10 +176,16 @@
         },
         "await_core": {
           "description": "Seam barrier: waits until the core has queued the current turn's turn_finished or the command_result of a command_id.",
-          "oneOf": [
-            {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
-            {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"type": "string"}}}
-          ]
+          "$ref": "#/$defs/core_observation"
+        },
+        "assert_core_pending": {
+          "description": "Fails if the core has already queued the specified frame, including frames that have since been written.",
+          "$ref": "#/$defs/core_observation"
+        },
+        "startup_control": {
+          "description": "Reports that an adapter startup control request started or received a reply.",
+          "type": "object", "additionalProperties": false, "required": ["id", "pending"],
+          "properties": {"id": {"type": "integer", "minimum": 1}, "pending": {"type": "boolean"}}
         },
         "await_interrupt_request": {"description": "Waits until the core asks to interrupt the turn, without answering yet.", "const": {}},
         "ack_interrupt": {"description": "Answers the pending interrupt request: the turn ends interrupted.", "const": {}},
@@ -193,6 +199,7 @@
         "finish": {"description": "Ends the current turn.", "enum": ["completed", "interrupted", "failed"]},
         "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted (await_interrupt_request then ack_interrupt); later actions of the entry still run.", "const": {}},
         "stop_reading": {"description": "Stops reading the core's control input.", "const": {}},
+        "close_control": {"description": "Closes the control input while provider output stays open.", "const": {}},
         "exit": {"description": "The provider process exits.", "const": {}},
         "sleep_ms": {"type": "integer", "minimum": 0},
         "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
@@ -207,6 +214,8 @@
         {"required": ["updates"]},
         {"required": ["snapshots"]},
         {"required": ["await_core"]},
+        {"required": ["assert_core_pending"]},
+        {"required": ["startup_control"]},
         {"required": ["await_interrupt_request"]},
         {"required": ["ack_interrupt"]},
         {"required": ["approval"]},
@@ -215,12 +224,29 @@
         {"required": ["finish"]},
         {"required": ["await_interrupt"]},
         {"required": ["stop_reading"]},
+        {"required": ["close_control"]},
         {"required": ["exit"]},
         {"required": ["sleep_ms"]},
         {"required": ["touch"]},
         {"required": ["wait_for_file"]}
       ],
       "allOf": [{"if": {"required": ["as"]}, "then": {"required": ["approval"]}}]
+    },
+    "core_observation": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
+        {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"$ref": "common.schema.json#/$defs/wire_id"}}}
+      ]
+    },
+    "settlement_timing": {
+      "description": "Time to settlement, within the runner tolerance, measured from the named command or from the operation write when omitted.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seconds"],
+      "properties": {
+        "seconds": {"type": "number", "exclusiveMinimum": 0},
+        "from_command": {"$ref": "common.schema.json#/$defs/wire_id"}
+      }
     },
     "wire_command_match": {
       "description": "The command_result the core wrote: accepted without an error, or rejected with its code and optional reason.",
@@ -310,6 +336,7 @@
           "description": "Whether the SDK closed the core's stdin before the session settled, as it does after consumer_stalled.",
           "type": "boolean"
         },
+        "timing": {"$ref": "#/$defs/settlement_timing"},
         "commands": {
           "description": "The command_result of each named command.",
           "type": "object",
@@ -419,6 +446,7 @@
           "items": {"type": "object"}
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
+        "timing": {"$ref": "#/$defs/settlement_timing"},
         "counts": {
           "description": "Exactly how many session_event frames of each listed kind the core wrote.",
           "type": "object",

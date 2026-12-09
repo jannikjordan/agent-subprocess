@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Malformed identifiers and supported-syntax modes the provider cannot use get distinct command errors.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request": {"provider":"claude","approval_mode":"ask"},
+  "adapter": {"start":[{"report":{}}]},
+  "script": [
+    {"set_mode":"!","as":"malformed"},
+    {"set_mode":"--bypass-permissions","as":"unsupported"},
+    {"close":{},"as":"close"}
+  ],
+  "expect": {
+    "result":{"status":"closed","error":null},
+    "commands":{"malformed":{"outcome":"rejected","code":"invalid_request"},"unsupported":{"outcome":"rejected","code":"unsupported_setting"}}
+  }
+}

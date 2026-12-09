@@ -1,0 +1,22 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A send received during startup stays pending until the ready report. Exactly one turn is dispatched and accepted.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request": {"provider":"claude","approval_mode":"ask"},
+  "adapter": {"start":[{"wait_for_file":{"path":"ready"}},{"report":{}}]},
+  "script": [
+    {"send":"Synthetic task.","as":"work","wait":false},
+    {"set_mode":"plan","as":"mode"},
+    {"touch":"ready"},
+    {"await_command":"work"},
+    {"await_event":{"kind":"turn_finished"}},
+    {"close":{},"as":"close"}
+  ],
+  "expect": {
+    "result":{"status":"closed","error":null},
+    "commands":{"work":{"outcome":"accepted"},"mode":{"outcome":"rejected","code":"turn_active"}},
+    "events":{"in_order":[{"kind":"command_result","data":{"command_id":"mode"}},{"kind":"session"},{"kind":"command_result","data":{"command_id":"work"}},{"kind":"turn_started"},{"kind":"turn_finished"}]},
+    "adapter":{"turns":1}
+  }
+}

@@ -8,7 +8,7 @@ ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
     "quota_exceeded", "session_not_found", "subscription_required", "timeout",
     "unsupported_setting"})
-SESSION_ERROR_CODES = frozenset({"session_busy", "session_closing", "turn_active",
+SESSION_ERROR_CODES = frozenset({"command_limit", "session_busy", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
 ERROR_REASONS = frozenset({"decision_not_offered", "event_backlog_full", "field_not_allowed",

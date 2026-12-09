@@ -2,11 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/session-command.schema.json",
   "title": "Session command",
-  "description": "SDK to core, opt-in feature interactive, only after open_session. Every command carries an SDK-assigned command_id, unique within the session, and gets exactly one command_result. Outside a session each is a frame error. Enumerated values are open identifiers here: the SDK forwards them unchanged and the core rejects one it did not offer.",
+  "description": "SDK to core, opt-in feature interactive, only after open_session. Every admitted command carries an SDK-assigned command_id, unique within the session, and gets exactly one command_result. The session accepts up to 16384 command IDs, then rejects the next new ID and settles failed with command_limit. Outside a session each command is a frame error. Enumerated values are open identifiers here: the SDK forwards them unchanged and the core rejects one it did not offer.",
   "oneOf": [
     {
       "title": "send",
-      "description": "Starts a turn with plain user text. Rejected with turn_active while a turn runs.",
+      "description": "Starts a turn with plain user text. Acceptance follows dispatch to a ready adapter. If startup fails or is interrupted first, the command is rejected and creates no turn. Rejected with turn_active while a turn runs.",
       "type": "object",
       "required": ["type", "command_id", "text"],
       "properties": {

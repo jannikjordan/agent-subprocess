@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
@@ -296,18 +296,34 @@ const OPEN_SESSION: &[Field] = &[
     plain("env_passthrough"),
     plain("trust_workspace"),
 ];
-const COMMAND: &[Field] = &[
-    plain("type"),
+const COMMAND_HEADER: &[Field] = &[plain("command_id")];
+const TYPE_HEADER: &[Field] = &[plain("type")];
+const SEND: &[Field] = &[plain("command_id"), plain("text")];
+const SET_MODE: &[Field] = &[plain("command_id"), plain("approval_mode")];
+const SET_TITLE: &[Field] = &[plain("command_id"), plain("title")];
+const APPROVAL_REPLY: &[Field] = &[
     plain("command_id"),
-    plain("text"),
-    plain("approval_mode"),
-    plain("title"),
     plain("request_id"),
     plain("decision"),
     plain("message"),
     plain("answers"),
     plain("next_mode"),
 ];
+
+fn parse_command(text: &str, kind: &str) -> Inbound {
+    let fields = match kind {
+        "send" => SEND,
+        "set_mode" => SET_MODE,
+        "set_title" => SET_TITLE,
+        "approval_reply" => APPROVAL_REPLY,
+        "interrupt" | "close" => COMMAND_HEADER,
+        _ => return Inbound::Invalid,
+    };
+    members(text, fields).map_or(Inbound::Invalid, |mut frame| {
+        frame.insert("type".to_owned(), json!(kind));
+        Inbound::Command(frame)
+    })
+}
 const RUN: &[Field] = &[
     plain("type"),
     plain("run_id"),
@@ -344,7 +360,8 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
     let Ok(text) = std::str::from_utf8(line) else {
         return Inbound::Invalid;
     };
-    let Some(header) = members(text, HEADER) else {
+    let header_fields = if session { TYPE_HEADER } else { HEADER };
+    let Some(header) = members(text, header_fields) else {
         return Inbound::Invalid;
     };
     match (header.get("type").and_then(Value::as_str), first) {
@@ -359,10 +376,7 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
                 Inbound::OpenSession(id, members(text, OPEN_SESSION))
             }),
         (Some("cancel"), false) => Inbound::Cancel,
-        (
-            Some("send" | "interrupt" | "set_mode" | "set_title" | "approval_reply" | "close"),
-            false,
-        ) if session => members(text, COMMAND).map_or(Inbound::Invalid, Inbound::Command),
+        (Some(kind), false) if session => parse_command(text, kind),
         _ => Inbound::Invalid,
     }
 }
@@ -424,16 +438,24 @@ pub fn spawn_reader(sender: mpsc::Sender<Inbound>) -> io::Result<()> {
 /// A frame waiting for the writer.
 enum Pending {
     Hello,
-    Session(Value),
+    Session(Value, SessionCapacity),
     Event {
         kind: EventKind,
         value: Option<String>,
     },
 }
 
+pub(crate) enum SessionCapacity {
+    Event,
+    // The turn's terminal permit also covers its one start frame.
+    TurnStart,
+    Reserved(OwnedSemaphorePermit),
+}
+
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Pending>,
+    session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
     finished: Option<Value>,
@@ -453,6 +475,9 @@ impl Queue {
 
     fn next(&mut self) -> Option<Pending> {
         let frame = self.frames.pop_front();
+        if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
+            self.session_events -= 1;
+        }
         if self.frames.len() < Self::OPEN
             && let Some(snapshot) = self.snapshot.take()
         {
@@ -479,21 +504,33 @@ pub struct RunIdentity {
 #[derive(Clone)]
 pub struct Writer {
     shared: Arc<(Mutex<Queue>, Condvar)>,
+    command_slots: Arc<Semaphore>,
+    turn_slots: Arc<Semaphore>,
 }
 
 impl Writer {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            turn_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+        }
+    }
+
     /// Start the writer thread. The returned handle finishes when
     /// `finished` was written or stdout failed.
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
-        let writer = Self {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-        };
+        let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
+        let command_slots = Arc::clone(&writer.command_slots);
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
-            .spawn(move || write_frames(&shared, &identity))?;
+            .spawn(move || {
+                write_frames(&shared, &identity);
+                command_slots.close();
+            })?;
         writer.push_hello();
         Ok((writer, thread))
     }
@@ -538,20 +575,25 @@ impl Writer {
     }
 
     /// Keep session frames in FIFO order until the writer assigns a sequence.
-    pub(crate) fn session_event(&self, frame: Value, lifecycle: bool) -> bool {
+    pub(crate) async fn command_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.command_slots).acquire_owned().await.ok()
+    }
+
+    pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
         let mut queued = false;
         self.with_queue(|queue| {
-            // Leave room for command results and terminal turn events when
-            // provider output fills the ordinary event budget.
-            let limit = if lifecycle {
-                WRITER_QUEUE * 2
-            } else {
-                WRITER_QUEUE
-            };
-            if queue.frames.len() < limit {
-                queue.frames.push_back(Pending::Session(frame));
-                queued = true;
+            if matches!(capacity, SessionCapacity::Event) {
+                if queue.session_events == WRITER_QUEUE {
+                    return;
+                }
+                queue.session_events += 1;
             }
+            queue.frames.push_back(Pending::Session(frame, capacity));
+            queued = true;
         });
         queued
     }
@@ -612,9 +654,13 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
+        let mut reservation = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
-            (Some(Pending::Session(mut frame)), _) => {
+            (Some(Pending::Session(mut frame, capacity)), _) => {
+                if let SessionCapacity::Reserved(permit) = capacity {
+                    reservation = Some(permit);
+                }
                 sequence += 1;
                 frame["sequence"] = json!(sequence);
                 frame
@@ -657,6 +703,7 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         {
             return;
         }
+        drop(reservation);
         if value.get("type").and_then(Value::as_str) == Some("finished") {
             return;
         }
@@ -689,16 +736,47 @@ mod tests {
             kinds.push(match frame {
                 Pending::Hello => "hello",
                 Pending::Event { kind, .. } => kind.name(),
-                Pending::Session(_) => "session_event",
+                Pending::Session(..) => "session_event",
             });
         }
         (kinds, queue.truncated)
     }
 
     fn idle_writer() -> Writer {
-        Writer {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+        Writer::new()
+    }
+
+    #[tokio::test]
+    async fn protected_session_frames_have_independent_capacity() {
+        let writer = idle_writer();
+        let terminal = writer.turn_slot().unwrap();
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+            let result = writer.command_slot().await.unwrap();
+            assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(result)));
         }
+        assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), writer.command_slot())
+                .await
+                .is_err()
+        );
+        assert!(writer.session_event(Value::Null, SessionCapacity::Reserved(terminal)));
+        assert_eq!(kinds(&writer).0.len(), WRITER_QUEUE * 2 + 1);
+        assert!(writer.command_slot().await.is_some());
+        assert_eq!(writer.turn_slots.available_permits(), WRITER_QUEUE);
+    }
+
+    #[test]
+    fn close_ignores_extensions_owned_by_other_command_variants() {
+        let close = br#"{"type":"close","command_id":"c1","text":1e999,"approval_mode":1e999,"provider":1e999}"#;
+        let Inbound::Command(frame) = parse_operation_frame(close, false, true) else {
+            panic!("close was refused");
+        };
+        assert_eq!(
+            Value::Object(frame),
+            json!({"type":"close","command_id":"c1"})
+        );
     }
 
     #[test]

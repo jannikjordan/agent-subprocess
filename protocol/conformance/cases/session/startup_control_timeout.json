@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The silent provider's startup control request expires at 30 seconds, before the overall startup deadline.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request": {"provider":"claude","approval_mode":"ask","startup_timeout_seconds":60},
+  "adapter": {"start":[{"startup_control":{"id":1,"pending":true}},{"sleep_ms":120000}]},
+  "script": [],
+  "expect": {
+    "result":{"status":"failed","error":{"code":"provider_error"}},
+    "events":{"kinds":["finished"]},
+    "timing":{"seconds":30}
+  }
+}

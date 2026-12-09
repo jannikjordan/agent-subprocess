@@ -412,7 +412,7 @@
         "properties": {
           "requires": {
             "contains": {
-              "const": "x_test_interactive"
+              "enum": ["x_test_interactive", "x_test_interactive_control"]
             }
           }
         }

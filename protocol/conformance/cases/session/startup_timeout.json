@@ -1,13 +1,15 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A silent adapter exceeds the startup budget before readiness. The core times out without emitting a session event.",
+  "description": "A silent adapter exceeds the startup budget before readiness. The core times out and rejects the pending send without creating a turn.",
   "operation": "session",
   "requires": ["x_test_interactive"],
   "request": {"provider":"claude","approval_mode":"ask","startup_timeout_seconds":0.2},
   "adapter": {"start":[{"sleep_ms":120000}]},
-  "script": [],
+  "script": [{"send":"Synthetic task.","as":"work"}],
   "expect": {
     "result":{"status":"timed_out","error":{"code":"timeout"}},
-    "events":{"kinds":["finished"]}
+    "commands":{"work":{"outcome":"rejected","code":"timeout"}},
+    "events":{"kinds":["command_result","finished"]},
+    "timing":{"seconds":0.2}
   }
 }

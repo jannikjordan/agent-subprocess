@@ -101,7 +101,8 @@
             "session_busy",
             "turn_active",
             "session_closing",
-            "unsupported_operation"
+            "unsupported_operation",
+            "command_limit"
           ]
         }
       ]
