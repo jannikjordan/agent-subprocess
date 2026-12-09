@@ -115,15 +115,10 @@ def _binary(name: str, variable: str) -> Path:
     fixture without cargo skips the test.
     """
     # An override wins even after a build cached both binaries for the other.
-    if configured := os.environ.get(variable):
-        path = Path(configured)
-        if not path.is_absolute() or not path.is_file():
-            raise RuntimeError(f"{variable} must name an existing absolute file.")
-        return path.resolve()
+    if REQUIRED or os.environ.get(variable):
+        return _configured(variable)
     if name in _built:
         return _built[name]
-    if REQUIRED:
-        raise RuntimeError(f"Required mode: set {variable} to the {name} fixture.")
     cargo = shutil.which("cargo")
     if cargo is None:
         raise FixtureMissing(f"{name} is missing: set {variable} or install Rust.")
@@ -131,6 +126,37 @@ def _binary(name: str, variable: str) -> Path:
     if name not in _built:
         raise RuntimeError(f"cargo did not report the {name} executable.")
     return _built[name]
+
+
+def _configured(variable: str) -> Path:
+    """The fixture `variable` names, which must be an existing absolute file."""
+    configured = os.environ.get(variable)
+    if not configured:
+        raise RuntimeError(f"Required mode: set {variable} to its fixture.")
+    path = Path(configured)
+    if not path.is_absolute() or not path.is_file():
+        raise RuntimeError(f"{variable} must name an existing absolute file.")
+    return path.resolve()
+
+
+def require_fixtures() -> None:
+    """In required mode, fail unless every fixture variable names its file.
+
+    The conformance runners call it when they load, so a missing fixture
+    stops the run before any case. The release smoke runs the core its
+    installed wheel bundles, so there only the fakes are variables.
+    """
+    if not REQUIRED:
+        return
+    variables = [variable for variable in FIXTURES if not (EXPECT_CORE and variable == DEBUG_CORE_VARIABLE)]
+    problems = []
+    for variable in variables:
+        try:
+            _configured(variable)
+        except RuntimeError as error:
+            problems.append(str(error))
+    if problems:
+        raise RuntimeError(" ".join(problems))
 
 
 def _build(cargo: str) -> Path:

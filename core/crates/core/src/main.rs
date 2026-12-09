@@ -1,10 +1,13 @@
 //! Entry point of the `agent-subprocess-core` executable.
 
+use std::ffi::OsString;
+
 /// Exit status when the core is started with arguments it does not take.
 const ARGUMENTS_EXIT: i32 = 2;
 
 fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`: an argument that is not Unicode must reach the gate, not panic.
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if !arguments.is_empty() {
         std::process::exit(command_line(&arguments));
     }
@@ -15,11 +18,13 @@ fn main() {
 /// release build refuses any before it says hello, reads stdin or starts a
 /// provider; only a debug build knows the discovery probe.
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-fn command_line(arguments: &[String]) -> i32 {
+fn command_line(arguments: &[OsString]) -> i32 {
     #[cfg(debug_assertions)]
     if let [flag, provider] = arguments
         && flag == "--test-discover"
-        && let Some(provider) = agent_subprocess_core::providers::Provider::parse(provider)
+        && let Some(provider) = provider
+            .to_str()
+            .and_then(agent_subprocess_core::providers::Provider::parse)
         && let Some(platform) = agent_subprocess_core::platform::current()
     {
         println!(
@@ -28,6 +33,9 @@ fn command_line(arguments: &[String]) -> i32 {
         );
         return 0;
     }
-    eprintln!("agent-subprocess-core takes no arguments; the SDK starts it.");
+    eprintln!("{REFUSAL}");
     ARGUMENTS_EXIT
 }
+
+/// The one line a refused command line gets on stderr.
+const REFUSAL: &str = "agent-subprocess-core takes no arguments; the SDK starts it.";

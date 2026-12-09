@@ -15,8 +15,12 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 
-from _binaries import REQUIRED, FixtureMissing
+from _binaries import REQUIRED, FixtureMissing, require_fixtures
 from _repository import SUPPORTED_FEATURES_FILE
+
+# Both conformance runners import this module: a required run without its
+# fixtures stops here, before any case.
+require_fixtures()
 
 # The release smoke names a file here; the process runner writes to it the
 # wire cases it did not pass, one `<case path>\t<reason>` a line.
@@ -91,7 +95,7 @@ class Outcomes:
         `derived` maps every case path of the tree to its exclusion reason,
         None when the case must pass. Skips recorded at run time must equal
         the derived ones; a fixture skip only excuses a case outside required
-        mode. Outside required mode a run where nothing passed is not judged.
+        mode, where it is recorded by case ID.
         """
         if not derived:
             raise AssertionError(f"{self.label}: no cases")
@@ -103,8 +107,6 @@ class Outcomes:
         counts = ", ".join(f"{reason or 'expected'} {len(by_reason[reason])}" for reason in sorted(by_reason, key=str))
         sign_off = "" if not fixture else f"; {len(fixture)} fixture-skipped: not a sign-off run"
         print(f"{self.label}: {counts}, passed {len(self.passed)}{sign_off}", file=sys.stderr)
-        if not REQUIRED and not self.passed:
-            return
         problems = [
             f"{reason} at run time {sorted(self.skipped[reason])}, by the rule {sorted(by_reason[reason])}"
             for reason in (FEATURE_SKIPPED, SCOPE_PENDING)

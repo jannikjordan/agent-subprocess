@@ -85,6 +85,21 @@ jobs:
           else
             python scripts/ci_changes.py --all --github-output
           fi
+      # Independent of the classifier's exit status: a missing or invalid
+      # flag would silently skip the steps it gates.
+      - name: Check the classifier outputs
+        shell: bash
+        env:
+          NODE: ${{ steps.changes.outputs.node }}
+          DOTNET: ${{ steps.changes.outputs.dotnet }}
+          PACKAGING: ${{ steps.changes.outputs.packaging }}
+        run: |
+          for flag in "node=$NODE" "dotnet=$DOTNET" "packaging=$PACKAGING"; do
+            case "${flag#*=}" in
+              true | false) ;;
+              *) echo "Classifier flag ${flag%%=*} is '${flag#*=}', not true or false." >&2; exit 1 ;;
+            esac
+          done
 
   # The release pipeline is expensive, so a pull request into dev runs it
   # only when the classifier's packaging flag is set. Release pull requests
@@ -115,6 +130,21 @@ jobs:
           else
             python scripts/ci_changes.py --all --github-output
           fi
+      # Independent of the classifier's exit status: a missing or invalid
+      # flag would silently skip the steps it gates.
+      - name: Check the classifier outputs
+        shell: bash
+        env:
+          NODE: ${{ steps.changes.outputs.node }}
+          DOTNET: ${{ steps.changes.outputs.dotnet }}
+          PACKAGING: ${{ steps.changes.outputs.packaging }}
+        run: |
+          for flag in "node=$NODE" "dotnet=$DOTNET" "packaging=$PACKAGING"; do
+            case "${flag#*=}" in
+              true | false) ;;
+              *) echo "Classifier flag ${flag%%=*} is '${flag#*=}', not true or false." >&2; exit 1 ;;
+            esac
+          done
 
   # The release pipeline itself: release cores, wheels and the packaged
   # smoke on every target, without uploading a release.

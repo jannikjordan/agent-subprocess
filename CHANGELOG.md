@@ -36,10 +36,11 @@
 
 ### Changed
 
-- The core refuses command-line arguments: started with any, it writes one
-  line to stderr and exits with status 2 before `hello`. The release
-  staging checks this on every target. Debug builds add a discovery probe
-  that the conformance runners use to prove discovery stays confined.
+- A release core refuses command-line arguments: started with any, it
+  writes one line to stderr and exits with status 2 before `hello`. The
+  release staging checks this on every target. Debug builds do the same,
+  except for a discovery probe that the conformance runners use to prove
+  discovery stays confined.
 
 ## 0.4.0
 

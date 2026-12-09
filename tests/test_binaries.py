@@ -96,6 +96,43 @@ class FixtureModeTest(unittest.TestCase):
                 _binaries.fake_core()
         build.assert_not_called()
 
+    def test_required_mode_ignores_a_cached_build(self):
+        _binaries._built["fake-cli"] = Path(sys.executable)
+        with patch.object(_binaries, "REQUIRED", True), self.assertRaisesRegex(RuntimeError, "set"):
+            _binaries.fake_cli()
+
+    def test_required_mode_checks_every_fixture_before_any_case(self):
+        existing = Path(sys.executable).resolve()
+        with patch.object(_binaries, "REQUIRED", True):
+            for variable in FIXTURE_VARIABLES:
+                for value in (None, "relative/binary"):
+                    environment = dict.fromkeys(FIXTURE_VARIABLES, str(existing))
+                    environment.pop(variable)
+                    if value:
+                        environment[variable] = value
+                    with self.subTest(variable=variable, value=value), patch.dict(os.environ, environment):
+                        with self.assertRaisesRegex(RuntimeError, variable):
+                            _binaries.require_fixtures()
+            # The release smoke runs the wheel's core: only the fakes are variables.
+            fakes = {_binaries.FAKE_CLI_VARIABLE: str(existing), _binaries.FAKE_CORE_VARIABLE: str(existing)}
+            with patch.dict(os.environ, fakes), patch.object(_binaries, "EXPECT_CORE", True):
+                _binaries.require_fixtures()
+
+    def test_a_runner_does_not_load_without_its_fixtures(self):
+        existing = str(Path(sys.executable).resolve())
+        base = {key: value for key, value in os.environ.items() if key not in FIXTURE_VARIABLES}
+        base.update(AGENT_SUBPROCESS_REQUIRE_CASES="1", AGENT_SUBPROCESS_EXPECT_CORE="0")
+        for variable in FIXTURE_VARIABLES:
+            for value in ("", "relative/binary"):
+                environment = {**base, **dict.fromkeys(FIXTURE_VARIABLES, existing), variable: value}
+                with self.subTest(variable=variable, value=value):
+                    run = subprocess.run(
+                        [sys.executable, "-c", "import _case_outcomes"],
+                        cwd=SDK_TESTS, env=environment, capture_output=True, text=True, check=False,
+                    )  # fmt: skip
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn(variable, run.stderr)
+
     def test_optional_mode_skips_a_missing_fixture_naming_its_variable(self):
         with (
             patch.object(_binaries, "REQUIRED", False),
@@ -133,8 +170,9 @@ class OutcomesTest(unittest.TestCase):
                 self.check(self.outcomes(passed, **{FEATURE_SKIPPED: {"f"}}), derived)
         with self.assertRaisesRegex(AssertionError, "no cases"):
             self.check(self.outcomes(), {})
-        with self.assertRaisesRegex(AssertionError, "did not pass"):
-            self.check(self.outcomes(), {"a": None})
+        for required in (True, False):
+            with self.subTest(required=required), self.assertRaisesRegex(AssertionError, "did not pass"):
+                self.check(self.outcomes(), {"a": None}, required=required)
 
     def test_run_time_skips_must_equal_the_rule(self):
         derived = {"a": None, "f": FEATURE_SKIPPED, "s": SCOPE_PENDING}

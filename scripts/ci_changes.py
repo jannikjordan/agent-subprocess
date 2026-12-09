@@ -53,7 +53,8 @@ def pattern(glob: str) -> re.Pattern:
     """Compile a path glob: `**/` is any directory prefix, `/**` anything below, `*` one name part."""
     parts = re.split(r"(\*\*/|/\*\*|\*)", glob)
     translated = {"**/": "(?:.*/)?", "/**": "/.*", "*": "[^/]*"}
-    return re.compile("".join(translated.get(part, re.escape(part)) for part in parts))
+    # DOTALL: a file name may contain a newline, which `.*` must span too.
+    return re.compile("".join(translated.get(part, re.escape(part)) for part in parts), re.DOTALL)
 
 
 PATTERNS = {flag: [pattern(glob) for glob in globs] for flag, globs in FLAGS.items()}
@@ -71,16 +72,18 @@ def changed_paths(base: str, head: str) -> list[str]:
     """Paths changed from the merge base of `base` and `head` to `head`.
 
     Without rename detection, so a move classifies its old and new path, and
-    a deletion its own. Raises `subprocess.CalledProcessError` on a bad revision.
+    a deletion its own. NUL-separated, so git never quotes a name with
+    non-ASCII characters, tabs or newlines. Raises
+    `subprocess.CalledProcessError` on a bad revision.
     """
 
     def git(*arguments: str) -> str:
         return subprocess.run(
-            ["git", *arguments], cwd=ROOT, capture_output=True, text=True, check=True
+            ["git", *arguments], cwd=ROOT, capture_output=True, encoding="utf-8", errors="surrogateescape", check=True
         ).stdout
 
     merge_base = git("merge-base", base, head).strip()
-    return git("diff", "--no-renames", "--name-only", merge_base, head).splitlines()
+    return git("diff", "--no-renames", "--name-only", "-z", merge_base, head).split("\0")[:-1]
 
 
 class ArgumentParser(package.ArgumentParser):

@@ -8,12 +8,14 @@ import importlib.metadata
 import json
 import os
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import venv
 import zipfile
@@ -206,9 +208,14 @@ def check_argument_gate(core: Path, fake: Path) -> None:
     """Check that a release core refuses a command line before it does anything.
 
     Started with `--test-discover codex`, stdin open and a copy of the fake
-    CLI as the only Codex discovery can find, the core must exit with status
-    2 within the time limit, write nothing to stdout (no hello) and start no
-    provider (the fake records every invocation).
+    CLI first on PATH, the core must exit with status 2 within the time
+    limit, leave stdout closed and empty (no hello) and start no provider:
+    the fake records every invocation. A release core ignores the hooks that
+    hide the fixed system directories, so those stay reachable; no request
+    frame is ever sent, and a core that ran discovery anyway would meet the
+    fake first. Stdout is read with the same deadline, so a descendant that
+    holds it fails the check instead of stalling it; on POSIX the core runs
+    in its own session, which is killed afterwards.
     """
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
@@ -221,26 +228,54 @@ def check_argument_gate(core: Path, fake: Path) -> None:
         roots = {name.upper() for name in (*DISCOVERY_ROOTS, "PATH")}
         env = {key: value for key, value in os.environ.items() if key.upper() not in roots}
         env.update(dict.fromkeys(DISCOVERY_ROOTS, str(root / "elsewhere")), PATH=str(directory))
-        command = [str(core), "--test-discover", "codex"]
-        with subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env
-        ) as process:
-            try:
-                status = process.wait(timeout=ARGUMENT_GATE_SECONDS)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                status = None
-            stdout = process.stdout.read()
+        status, written, held = run_refused(core, env)
         if status != ARGUMENT_GATE_EXIT:
             raise ValueError(
                 f"{core} must exit with {ARGUMENT_GATE_EXIT} within {ARGUMENT_GATE_SECONDS} s "
                 f"of a command line, got {'no exit' if status is None else status}."
             )
-        if stdout:
-            raise ValueError(f"{core} wrote to stdout after a command line: {stdout[:80]!r}")
+        if held:
+            raise ValueError(f"{core} left stdout open after a command line.")
+        if written:
+            raise ValueError(f"{core} wrote {written} bytes to stdout after a command line.")
         if (directory / "invocations.jsonl").exists():
             raise ValueError(f"{core} started a provider after a command line.")
+
+
+def run_refused(core: Path, env: dict[str, str]) -> tuple[int | None, int, bool]:
+    """Start `core --test-discover codex` with stdin open.
+
+    Returns its exit status (None past the deadline), the bytes it wrote to
+    stdout and whether stdout was still held open at the deadline.
+    """
+    isolation = {} if os.name == "nt" else {"start_new_session": True}
+    process = subprocess.Popen(
+        [str(core), "--test-discover", "codex"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, **isolation,
+    )  # fmt: skip
+    written = []
+    reader = threading.Thread(target=lambda: written.append(len(process.stdout.read())), daemon=True)
+    reader.start()
+    try:
+        status = process.wait(timeout=ARGUMENT_GATE_SECONDS)
+    except subprocess.TimeoutExpired:
+        status = None
+    reader.join(timeout=0 if status is None else ARGUMENT_GATE_SECONDS)
+    held = reader.is_alive()
+    # Whatever the core left behind goes with its session.
+    if os.name == "nt":
+        process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+    reader.join(timeout=ARGUMENT_GATE_SECONDS)
+    process.stdin.close()
+    if not reader.is_alive():
+        process.stdout.close()
+    return status, sum(written), held
 
 
 def harness_executable(messages: Path) -> Path:
@@ -460,8 +495,8 @@ def coreless() -> None:
     print("Without a core every operation reports core_error and starts no provider.")
 
 
-def launch() -> Path:
-    """Start the installed wheel's core and check its hello message."""
+def launch() -> tuple[Path, dict]:
+    """Start the installed wheel's core, check its hello message and return both."""
     from agent_subprocess import _core_path
 
     core = _core_path()
@@ -482,7 +517,7 @@ def launch() -> Path:
     ):
         raise ValueError(f"{core} did not say hello as version {expected}: {hello}")
     print(f"{core} launched as version {expected}.")
-    return core
+    return core, hello
 
 
 # ---- Smoke test ------------------------------------------------------------
@@ -491,21 +526,24 @@ def launch() -> Path:
 def smoke(harness: Path, pre_feature: bool = False) -> None:
     """Check an installed platform wheel on this host without Rust.
 
-    Tests that need the debug core are deselected and listed by name. The
+    It runs the wire conformance cases through the installed package with
+    the wheel's core, whose `hello.features` must equal the SDK's declared
+    features. Tests that need the debug core are deselected and listed by name. The
     harness directory must hold `RELEASE_SKIPS` from `cargo test --release`;
     the Python conformance runner must leave unpassed exactly those cases
     (`check_unpassed`), and the bundled core's conformance run must skip
     exactly them too. A deployment core override would test another core
     than the wheel's, so it is refused. `pre_feature` admits the feature
-    skips of an SDK that does not support every feature yet; a release
-    never uses it.
+    skips of an SDK that does not support every feature yet, and declared
+    features that are a subset of the core's; a release never uses it.
     """
     if CORE_PATH_VARIABLE in os.environ:
         raise ValueError(f"unset {CORE_PATH_VARIABLE}: the smoke tests the wheel's own core")
     record = harness / RELEASE_SKIPS
     if not record.is_file():
         raise ValueError(f"{record} is missing: the release skip set cannot be compared")
-    core = launch()
+    core, hello = launch()
+    check_features("python", set(hello.get("features", ())), pre_feature)
     suffix = ".exe" if os.name == "nt" else ""
     fake, fake_core = harness / f"fake-cli{suffix}", harness / f"fake-core{suffix}"
     conformance = harness / f"conformance{suffix}"
@@ -522,14 +560,11 @@ def smoke(harness: Path, pre_feature: bool = False) -> None:
             "AGENT_SUBPROCESS_DESELECTED": str(deselected),
             "AGENT_SUBPROCESS_UNPASSED_CASES": str(unpassed),
         }
-        commands = (
-            [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests"],
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-            [sys.executable, "scripts/check_examples.py"],
-        )
-        for command in commands:
-            print("+", " ".join(command[1:]), flush=True)
-            subprocess.run(command, cwd=ROOT, env=env, check=True)
+        # The smoke scope (docs/sdk-conformance.md S10): the packaged public
+        # run of the wire cases; the unit and SDK suites ran in Release checks.
+        command = [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests", "-p", "test_conformance.py"]
+        print("+", " ".join(command[1:]), flush=True)
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
         names = deselected.read_text("utf-8").split() if deselected.exists() else []
         print(f"Deselected (needs_debug_core): {', '.join(sorted(set(names))) or 'none'}")
         check_unpassed("python", unpassed, record, pre_feature)
@@ -598,6 +633,18 @@ HOST_TAGS = {
 }
 
 
+def supported_features(sdk: str) -> set[str]:
+    """The production features `sdks/<sdk>/supported-features.json` declares."""
+    return set(json.loads((ROOT / "sdks" / sdk / "supported-features.json").read_text("utf-8")))
+
+
+def check_features(sdk: str, advertised: set[str], pre_feature: bool) -> None:
+    """The SDK's declared features equal the core's `hello.features`; a subset with `pre_feature`."""
+    declared = supported_features(sdk)
+    if declared != advertised and not (pre_feature and declared < advertised):
+        raise ValueError(f"{sdk} declares the features {sorted(declared)}, the core advertises {sorted(advertised)}")
+
+
 def feature_skips(sdk: str) -> set[str]:
     """The wire cases a release core runs on this host that `sdk` must skip for features.
 
@@ -606,7 +653,7 @@ def feature_skips(sdk: str) -> set[str]:
     a test hook before its features count, and the rest is skipped when it
     requires a feature outside `sdks/<sdk>/supported-features.json`.
     """
-    supported = set(json.loads((ROOT / "sdks" / sdk / "supported-features.json").read_text("utf-8")))
+    supported = supported_features(sdk)
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
@@ -654,6 +701,13 @@ def main() -> int:
     commands.add_parser("check-source", help="install the source tree and HEAD from Git")
     commands.add_parser("coreless", help="check an installed package without a core")
     commands.add_parser("launch", help="start the installed wheel's core")
+    unpassed_parser = commands.add_parser("check-unpassed", help="compare an SDK's unpassed cases with Rust's")
+    unpassed_parser.add_argument("--sdk", required=True)
+    unpassed_parser.add_argument("--manifest", type=Path, required=True)
+    unpassed_parser.add_argument("--record", type=Path, required=True)
+    unpassed_parser.add_argument(
+        "--pre-feature", action="store_true", help="rehearsal only: admit derived feature skips"
+    )
     smoke_parser = commands.add_parser("smoke", help="test an installed wheel")
     smoke_parser.add_argument("--harness", type=Path, required=True)
     smoke_parser.add_argument(
@@ -678,6 +732,8 @@ def main() -> int:
             coreless()
         elif args.command == "launch":
             launch()
+        elif args.command == "check-unpassed":
+            check_unpassed(args.sdk, args.manifest, args.record, args.pre_feature)
         else:
             smoke(args.harness, pre_feature=args.pre_feature is not None)
     except (OSError, KeyError, ValueError, struct.error) as error:

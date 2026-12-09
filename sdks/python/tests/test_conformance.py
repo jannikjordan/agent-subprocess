@@ -34,6 +34,7 @@ from _process_fixture import lock_byte
 from _repository import CASES, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
+from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 DEFAULT_RUN_DEADLINE = 10
 DEFAULT_INVENTORY_DEADLINE = 15
@@ -66,6 +67,8 @@ HOOK_PREFIX = "AGENT_SUBPROCESS_CORE_TEST_"
 SYSTEM_BIN_DIRS_HOOK = HOOK_PREFIX + "SYSTEM_BIN_DIRS"
 APPLICATIONS_HOOK = HOOK_PREFIX + "APPLICATIONS"
 CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
+# What a case's `host_env` may not set: the runner forces these.
+RESERVED = (*DISCOVERY_ROOTS, "PATH", CORE_PATH_VARIABLE, SYSTEM_BIN_DIRS_HOOK, APPLICATIONS_HOOK, CONFINE_HOOK)
 # Left by a PATH entry that something ran through a shell.
 SHELL_RAN = "shell-ran"
 DISCOVER_REASON = "simulated discovery has no wire message; the Rust harness runs it"
@@ -112,17 +115,28 @@ def exclusion(case: dict) -> str | None:
     return None
 
 
-def confined_environment(host: dict[str, str], setup: dict, root: Path, path: str) -> dict[str, str]:
+def confined_environment(
+    host: dict[str, str], setup: dict, root: Path, path: str, windows: bool = os.name == "nt"
+) -> dict[str, str]:
     """The core's environment for a case under `root`: discovery confined to it.
 
-    Starts from `host` without its discovery roots, PATH and core test hooks
-    (case-insensitively on Windows, so `Path` cannot survive next to `PATH`),
-    then applies the case's `host_env`, points every root into the case, sets
-    PATH to `path` or there, and sets the hooks that replace the fixed system
-    and application directories and drop any candidate outside the case.
+    Starts from `host` without its discovery roots, PATH, core test hooks and
+    the variables the case's `host_env` sets, then applies `host_env`, points
+    every root into the case, sets PATH to `path` or there, and sets the hooks
+    that replace the fixed system and application directories and drop any
+    candidate outside the case. Names compare case-insensitively on Windows,
+    so no second spelling survives next to a forced value. Raises
+    `ValueError` when `host_env` names a variable twice or one the runner
+    forces, the core selector included: the proven core is the one started.
     """
-    fold = str.upper if os.name == "nt" else str
-    replaced = {fold(key) for key in (*DISCOVERY_ROOTS, "PATH")}
+    fold = str.upper if windows else str
+    host_env = setup.get("host_env", {})
+    named = {fold(key) for key in host_env}
+    if len(named) != len(host_env):
+        raise ValueError(f"host_env names a variable twice: {sorted(host_env)}")
+    if forced := sorted(key for key in host_env if fold(key) in {fold(key) for key in RESERVED}):
+        raise ValueError(f"host_env may not set {forced}: the runner sets them")
+    replaced = {fold(key) for key in (*DISCOVERY_ROOTS, "PATH")} | named
     environment = {
         key: value
         for key, value in host.items()
@@ -130,7 +144,7 @@ def confined_environment(host: dict[str, str], setup: dict, root: Path, path: st
     }
     elsewhere = str(root / "elsewhere")
     environment.update({
-        **setup.get("host_env", {}),
+        **host_env,
         **dict.fromkeys(DISCOVERY_ROOTS, elsewhere),
         "PATH": path or elsewhere,
         SYSTEM_BIN_DIRS_HOOK: "",
@@ -361,8 +375,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
         self.fake = fake_cli()
-        core = real_core()
-        if "path_executables" in case.get("setup", {}) and (problem := discovery_problem(core)):
+        self.core = real_core()
+        if "path_executables" in case.get("setup", {}) and (problem := discovery_problem(self.core)):
             self.fail(f"refused before launch, discovery is not proven confined: {problem}")
         await (self.check_run if case["operation"] == "run" else self.check_inventory)(case)
 
@@ -393,6 +407,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
         with patch.dict(os.environ, environment, clear=True):
+            # The SDK resolves its core from this environment: it must be the proven one.
+            started = resolve_core().resolve()
+            if started != self.core:
+                self.fail(f"the SDK would start {started}, not the core under test {self.core}")
             yield
 
     def path_directories(self, setup):
@@ -597,23 +615,40 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             self.assertEqual(exclusion(case), RELEASE_SKIPPED)
         self.assertEqual(exclusion({**case, "operation": "discover"}), HOST_EXCLUDED)
 
+    def test_a_case_cannot_replace_a_forced_variable(self):
+        for host_env, windows in (
+            ({CORE_PATH_VARIABLE: "/hook-free/core"}, False),
+            ({CONFINE_HOOK: "/"}, False),
+            ({"Path": "/elsewhere"}, True),
+            ({"agent_subprocess_core_test_confine": "/"}, True),
+            ({HOOK_PREFIX + "GATE_DELAY": "a", HOOK_PREFIX.lower() + "gate_delay": "b"}, True),
+        ):
+            with self.subTest(host_env=host_env, windows=windows), self.assertRaises(ValueError):
+                confined_environment({}, {"host_env": host_env}, self.root, "", windows=windows)
+        # A host spelling of a case's variable does not survive next to it.
+        host = {"Gate": "host"}
+        environment = confined_environment(host, {"host_env": {"GATE": "case"}}, self.root, "", windows=True)
+        self.assertEqual([key for key in environment if key.upper() == "GATE"], ["GATE"])
+
     def test_confined_environment_replaces_roots_path_and_hooks(self):
         host = {"Path": "host-path", "PATH": "host-path", "home": "host-home", "KEEP": "1"}
         host[HOOK_PREFIX + "GATE_DELAY"] = "x"
+        host[CORE_PATH_VARIABLE] = "/proven/core"
         setup = {"host_env": {HOOK_PREFIX + "SPAWN_DELAY": "run:5"}}
-        environment = confined_environment(host, setup, self.root, "case-path")
-        folded = [key.upper() for key in environment]
-        self.assertEqual(environment["KEEP"], "1")
-        self.assertEqual(environment[HOOK_PREFIX + "SPAWN_DELAY"], "run:5")
-        self.assertNotIn(HOOK_PREFIX + "GATE_DELAY", environment)
-        self.assertEqual(environment[CONFINE_HOOK], str(self.root))
-        self.assertEqual(environment["HOME"], str(self.root / "elsewhere"))
-        if os.name == "nt":
-            self.assertEqual(folded.count("PATH"), 1)
-            self.assertEqual(folded.count("HOME"), 1)
-        else:
-            self.assertEqual((environment["Path"], environment["home"]), ("host-path", "host-home"))
-        self.assertEqual(environment["PATH"], "case-path")
+        for windows in (False, True):
+            environment = confined_environment(host, setup, self.root, "case-path", windows=windows)
+            folded = [key.upper() for key in environment]
+            self.assertEqual(environment["KEEP"], "1")
+            self.assertEqual(environment[CORE_PATH_VARIABLE], "/proven/core")
+            self.assertEqual(environment[HOOK_PREFIX + "SPAWN_DELAY"], "run:5")
+            self.assertNotIn(HOOK_PREFIX + "GATE_DELAY", environment)
+            self.assertEqual(environment[CONFINE_HOOK], str(self.root))
+            self.assertEqual(environment["HOME"], str(self.root / "elsewhere"))
+            if windows:
+                self.assertEqual((folded.count("PATH"), folded.count("HOME")), (1, 1))
+            else:
+                self.assertEqual((environment["Path"], environment["home"]), ("host-path", "host-home"))
+            self.assertEqual(environment["PATH"], "case-path")
         self.assertEqual(confined_environment({}, {}, self.root, "")["PATH"], str(self.root / "elsewhere"))
 
     def test_opt_in_request_fields_are_projected(self):
@@ -744,6 +779,20 @@ class DiscoveryProofTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(AssertionError, "refused before launch.*is not the core"):
                 await runner.check(case)
         self.assertEqual(list(runner.root.iterdir()), [], f"{path}: something ran or was laid out")
+
+
+    def test_the_sdk_must_start_the_proven_core(self):
+        runner = ProcessConformanceTest(load_cases()[0][0])
+        runner.setUp()
+        self.addCleanup(runner.doCleanups)
+        proven, other = self.root / "proven", self.root / "other"
+        with patch.dict(os.environ, {CORE_PATH_VARIABLE: str(other)}):
+            runner.core = proven
+            with self.assertRaisesRegex(AssertionError, "would start"), runner.confined_discovery({}):
+                pass
+            runner.core = other
+            with runner.confined_discovery({}):
+                self.assertEqual(os.environ[CONFINE_HOOK], str(runner.root))
 
 
 class CaseFilesTest(unittest.TestCase):

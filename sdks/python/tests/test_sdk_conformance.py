@@ -41,7 +41,7 @@ from unittest.mock import PropertyMock, patch
 
 import _case_outcomes
 import _public_worker
-from _binaries import fake_core
+from _binaries import FixtureMissing, fake_core
 from _process_fixture import ProcessHandle
 from _repository import SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
@@ -160,7 +160,12 @@ def admitted_cases(root: Path) -> dict[str, list[tuple[str, str, dict]]]:
     routed.
     """
     cases = _case_outcomes.load(root)
-    schemas = schema_problems([case for _, _, case in cases])
+    try:
+        schemas = schema_problems([case for _, _, case in cases])
+    except FixtureMissing:
+        # Optional mode without fake-core: no case can run, and each one
+        # records its fixture skip by ID when it asks for fake-core.
+        schemas = [[] for _ in cases]
     rejected = {
         path: problems
         for (_, path, case), schema in zip(cases, schemas, strict=True)
@@ -333,9 +338,10 @@ class RunnerTrace:
 class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """A temporary directory, fake-core, and the cleanup every started core needs."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fake_core = fake_core()
+    @property
+    def fake_core(self) -> Path:
+        """Located per test, so a missing fixture is recorded by case ID."""
+        return fake_core()
 
     def install_scenario(self, scenario: dict) -> Path:
         binary = self.expect_scenario(scenario)
@@ -2300,6 +2306,14 @@ class CaseCoverageTest(unittest.TestCase):
             sorted(unknown_obligations(case)),
             ["control.consume='never'", "expect.result.text_hint", "fake", "request.prompt.repeat"],
         )
+
+
+class FixtureSkipTest(unittest.TestCase):
+    def test_cases_are_routed_without_fake_core_so_each_records_its_skip(self):
+        with patch(f"{__name__}.schema_problems", side_effect=FixtureMissing("set it")):
+            routed = admitted_cases(SDK_CASES)
+        counts = {scope: len(cases) for scope, cases in routed.items()}
+        self.assertEqual(counts, {scope: len(cases) for scope, cases in CASES.items()})
 
 
 def tearDownModule():

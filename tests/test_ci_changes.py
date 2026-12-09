@@ -132,6 +132,19 @@ class GitTest(unittest.TestCase):
         self.commit({"sdks/node/a.ts": None, "docs/a.ts": "a"})
         self.assertEqual(sorted(self.changed()), ["docs/a.ts", "sdks/node/a.ts"])
 
+    def test_names_git_would_quote_classify_as_they_are(self):
+        self.git("checkout", "--quiet", "-b", "head")
+        names = ["core/caf\u00e9.rs", "core/tab\there.rs"]
+        if os.name != "nt":
+            names.append("core/new\nline.rs")
+        self.commit(dict.fromkeys(names, "x"))
+        changed = self.changed()
+        self.assertEqual(sorted(changed), sorted(names))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertTrue(ci_changes.classify([name])["node"])
+        self.assertTrue(ci_changes.classify(["sdks/node/a\nb.ts"])["node"])
+
     def test_a_deletion_classifies_and_the_base_side_is_ignored(self):
         self.git("checkout", "--quiet", "-b", "head")
         self.commit({"core/c.rs": None})

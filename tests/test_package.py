@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import warnings
 import zipfile
@@ -30,6 +31,8 @@ sys.path.insert(0, str(SCRIPT.parents[1] / "sdks" / "python" / "tests"))
 import _binaries  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
+# What `launch` returns for a wheel whose core advertises Python's features.
+LAUNCHED = (Path("core"), {"features": ["session"]})
 
 
 def pe(machine: int, extra: bytes = b"") -> bytes:
@@ -304,7 +307,7 @@ class PackageTest(unittest.TestCase):
                 )
 
         with (
-            patch.object(package, "launch", return_value=Path("core")),
+            patch.object(package, "launch", return_value=LAUNCHED),
             patch.object(package.subprocess, "run", side_effect=run) as runs,
             redirect_stdout(io.StringIO()),
         ):
@@ -367,10 +370,68 @@ class PackageTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 package.check_unpassed("python", manifest, record, pre_feature=True)
 
-    def test_python_declares_its_production_features(self):
-        features = json.loads((package.PYTHON / "supported-features.json").read_text("utf-8"))
-        self.assertTrue(set(features) <= {"output_schema", "session", "reports"})
-        self.assertEqual(package.feature_skips("python"), set(), "Python must support every feature the cases require")
+    def test_python_declares_wire_features_only(self):
+        self.assertTrue(package.supported_features("python") <= {"output_schema", "session", "reports"})
+
+    def test_smoke_runs_only_the_wire_cases_through_the_wheel(self):
+        runs = self.smoke_reporting(self.harness(record=True), "a")
+        commands = [call.args[0] for call in runs.call_args_list]
+        self.assertEqual(commands[0][-2:], ["-p", "test_conformance.py"])
+        self.assertEqual(len(commands), 2, "the conformance cases, then the Rust harness")
+
+    def test_declared_features_must_equal_the_core_features(self):
+        package.check_features("python", {"session"}, pre_feature=False)
+        for advertised in (set(), {"session", "reports"}):
+            with self.subTest(advertised=advertised), self.assertRaisesRegex(ValueError, "the core advertises"):
+                package.check_features("python", advertised, pre_feature=False)
+        package.check_features("python", {"session", "reports"}, pre_feature=True)
+        with self.assertRaisesRegex(ValueError, "the core advertises"):
+            package.check_features("python", set(), pre_feature=True)
+
+    def test_smoke_refuses_a_core_with_other_features(self):
+        harness = self.harness(record=True)
+        with (
+            patch.object(package, "launch", return_value=(Path("core"), {"features": ["session", "reports"]})),
+            patch.object(package.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "the core advertises"),
+        ):
+            package.smoke(harness)
+        run.assert_not_called()
+
+    def run_main(self, *arguments: str) -> tuple[int, str]:
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", ["package.py", *arguments]), redirect_stdout(io.StringIO()):
+            with patch.object(sys, "stderr", stderr):
+                return package.main(), stderr.getvalue()
+
+    def test_check_unpassed_command_line(self):
+        record = self.write("record", b"a\n")
+        def compare(manifest: Path) -> tuple[int, str]:
+            return self.run_main("check-unpassed", "--sdk", "python", "--manifest", str(manifest), "--record", str(record))
+
+        self.assertEqual(compare(self.unpassed(a="unpassed"))[0], 0)
+        for manifest, message in ((self.root / "missing", "no outcomes"), (self.unpassed(b="unpassed"), "only python")):
+            with self.subTest(message=message):
+                code, stderr = compare(manifest)
+                self.assertEqual(code, 1)
+                self.assertIn(message, stderr)
+
+    def test_pre_feature_command_line_admits_a_derived_feature_skip(self):
+        root, cases = self.root / "repository", self.root / "repository" / "cases"
+        (root / "sdks" / "python").mkdir(parents=True)
+        (root / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
+        cases.mkdir()
+        (cases / "reports.json").write_text(json.dumps({"operation": "run", "requires": ["reports"]}), "utf-8")
+        hooked = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
+        (cases / "hooked.json").write_text(json.dumps(hooked), "utf-8")
+        record = self.write("record", b"hooked\n")
+        manifest = self.unpassed(reports="feature_skipped", hooked="unpassed")
+        arguments = ("check-unpassed", "--sdk", "python", "--manifest", str(manifest), "--record", str(record))
+        with patch.object(package, "ROOT", root), patch.object(package, "WIRE_CASES", cases):
+            self.assertEqual(self.run_main(*arguments, "--pre-feature")[0], 0)
+            code, stderr = self.run_main(*arguments)
+        self.assertEqual(code, 1)
+        self.assertIn("admits no feature skip", stderr)
 
     def test_smoke_compares_the_release_skip_record(self):
         harness = self.harness(record=True)
@@ -383,7 +444,7 @@ class PackageTest(unittest.TestCase):
         harness = self.harness(record=True)
         with (
             patch.object(package, "check_unpassed") as check,
-            patch.object(package, "launch", return_value=Path("core")),
+            patch.object(package, "launch", return_value=LAUNCHED),
             patch.object(package.subprocess, "run"),
             redirect_stdout(io.StringIO()),
         ):
@@ -432,6 +493,22 @@ class PackageTest(unittest.TestCase):
             package.launch()
         self.assertEqual(failure.exception.returncode, 17)
 
+    def test_launch_returns_the_core_and_its_hello(self):
+        hello = '{"type": "hello", "protocol": 1, "core_version": "1.2.3", "features": ["session"]}'
+        run = subprocess.run
+
+        def fake_core(command, **options):
+            return run([sys.executable, "-c", f"print({hello!r})"], **options)
+
+        with (
+            patch("agent_subprocess._core_path", return_value=Path(sys.executable)),
+            patch.object(package.importlib.metadata, "version", return_value="1.2.3"),
+            patch.object(package.subprocess, "run", fake_core),
+            redirect_stdout(io.StringIO()),
+        ):
+            core, said = package.launch()
+        self.assertEqual((core, said["features"]), (Path(sys.executable), ["session"]))
+
     def stand_in_core(self, *steps: dict, directory: Path | None = None, observe: str = "observations.jsonl") -> Path:
         """A copy of the fake CLI in `directory` that answers any command line with `steps`."""
         core = (directory or self.root) / ("core.exe" if os.name == "nt" else "core")
@@ -446,12 +523,22 @@ class PackageTest(unittest.TestCase):
     def test_argument_gate_rejects_a_core_that_does_anything_else(self):
         cases = (
             ((), r"exit with 2 .* got 0"),
-            (({"emit": {"type": "hello"}}, {"exit": 2}), "wrote to stdout"),
+            (({"emit": {"type": "hello"}}, {"exit": 2}), r"wrote \d+ bytes to stdout"),
             (({"read_stdin": {}},), "got no exit"),
         )
         for steps, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 package.check_argument_gate(self.stand_in_core(*steps), _binaries.fake_cli())
+
+    def test_argument_gate_rejects_a_descendant_that_holds_stdout(self):
+        # Its own directory: on Windows the descendant outlives the check briefly.
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 8000}]}}, {"exit": 2}, directory=directory)
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "left stdout open"):
+            package.check_argument_gate(core, _binaries.fake_cli())
+        self.assertLess(time.monotonic() - started, 2 * package.ARGUMENT_GATE_SECONDS + 2)
 
     def test_argument_gate_rejects_a_core_that_starts_the_provider(self):
         # The stand-in records into the file where the provider fake would.

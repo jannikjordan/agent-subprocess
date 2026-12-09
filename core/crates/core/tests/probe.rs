@@ -4,6 +4,7 @@
 mod common;
 
 use common::TempDir;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,18 +85,38 @@ fn probe_keeps_the_candidate_inside_the_confinement_and_drops_the_other() {
     assert_eq!(paths("dropped"), [dropped]);
 }
 
-/// Any other command line ends the core with status 2 before it says hello
-/// or reads stdin, which stays open here.
+/// The line a refused command line writes on stderr.
+const REFUSAL: &str = "agent-subprocess-core takes no arguments; the SDK starts it.\n";
+
+/// An argument that is not Unicode on this platform.
+fn non_unicode() -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'-', 0xff])
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0x2d, 0xd800])
+    }
+}
+
+/// Any other command line ends the core with status 2 and one fixed line on
+/// stderr before it says hello or reads stdin, which stays open here.
 #[test]
 fn other_arguments_exit_before_hello() {
     let root = TempDir::new("probe-arguments");
-    for arguments in [
-        &["--test-discover"][..],
-        &["--test-discover", "nobody"],
-        &["--version"],
-    ] {
+    let commands: [Vec<OsString>; 5] = [
+        vec!["--test-discover".into()],
+        vec!["--test-discover".into(), "nobody".into()],
+        vec!["--test-discover".into(), non_unicode()],
+        vec!["--version".into()],
+        vec![non_unicode()],
+    ];
+    for arguments in commands {
         let mut child = confined(&root.path, &[&root.path])
-            .args(arguments)
+            .args(&arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -115,6 +136,11 @@ fn other_arguments_exit_before_hello() {
             output.stdout.is_empty(),
             "{arguments:?}: {:?}",
             output.stdout
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            REFUSAL,
+            "{arguments:?}"
         );
     }
 }
