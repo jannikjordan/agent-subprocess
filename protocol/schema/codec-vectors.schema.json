@@ -10,10 +10,14 @@
     "$schema": {"type": "string"},
     "description": {"type": "string", "minLength": 1},
     "context": {
-      "description": "The identity the SDK expects in inbound frames: the run or session it started and its provider.",
+      "description": "The decoder state every vector of the file starts in, and the identity the SDK expects in inbound frames: the run or session it started and its provider.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "start": {
+          "description": "before_hello: the decoder has read nothing, so the first inbound frame is the handshake. after_open (the default): hello was valid and the SDK wrote the operation frame of operation, so inbound frames are that operation's output.",
+          "enum": ["before_hello", "after_open"]
+        },
         "operation": {"enum": ["run", "list_providers", "session"]},
         "run_id": {"type": "string"},
         "session_ref": {"type": "string"},
@@ -50,7 +54,7 @@
       "properties": {
         "name": {"type": "string", "minLength": 1},
         "direction": {
-          "description": "inbound: the SDK decodes core output after a valid hello. outbound: the SDK encodes the same values into exactly these bytes, or rejects them.",
+          "description": "inbound: the SDK's decoder, in the file's start state, accepts or rejects the frame. outbound: the SDK encodes the same values into exactly these bytes, or rejects them.",
           "enum": ["inbound", "outbound"]
         },
         "input": {"description": "Raw frame text without the line feed.", "type": "string"},
@@ -69,7 +73,7 @@
         },
         "expect": {"$ref": "#/$defs/expect"},
         "frames": {
-          "description": "An ordered list of inputs for a stateful vector, each with its own expectation.",
+          "description": "An ordered list of inputs fed to one decoder, each with its own expectation. A frame after finished is fed too and must be rejected by the codec: these vectors test the decoder, while a transport that stops reading after finished never passes it later bytes. A rejected frame ends the list.",
           "type": "array",
           "minItems": 1,
           "items": {

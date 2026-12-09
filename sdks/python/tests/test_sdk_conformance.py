@@ -41,7 +41,7 @@ from unittest.mock import PropertyMock, patch
 
 import _case_outcomes
 import _public_worker
-from _binaries import fake_core
+from _binaries import FixtureMissing, fake_core
 from _process_fixture import ProcessHandle
 from _repository import SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
@@ -136,8 +136,8 @@ SUPPORTED = {
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 # A `terminate` arm stands for the handshake cause the transport names.
 CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
-# The case paths whose check passed in this process, per scope.
-PASSED: dict[str, set[str]] = {"transport": set(), "public": set()}
+# The case outcomes of this process, per scope.
+OUTCOMES = {scope: _case_outcomes.Outcomes(f"{scope} SDK conformance") for scope in ("transport", "public")}
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
@@ -160,7 +160,12 @@ def admitted_cases(root: Path) -> dict[str, list[tuple[str, str, dict]]]:
     routed.
     """
     cases = _case_outcomes.load(root)
-    schemas = schema_problems([case for _, _, case in cases])
+    try:
+        schemas = schema_problems([case for _, _, case in cases])
+    except FixtureMissing:
+        # Optional mode without fake-core: no case can run, and each one
+        # records its fixture skip by ID when it asks for fake-core.
+        schemas = [[] for _ in cases]
     rejected = {
         path: problems
         for (_, path, case), schema in zip(cases, schemas, strict=True)
@@ -333,9 +338,10 @@ class RunnerTrace:
 class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """A temporary directory, fake-core, and the cleanup every started core needs."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fake_core = fake_core()
+    @property
+    def fake_core(self) -> Path:
+        """Located per test, so a missing fixture is recorded by case ID."""
+        return fake_core()
 
     def install_scenario(self, scenario: dict) -> Path:
         binary = self.expect_scenario(scenario)
@@ -2302,17 +2308,30 @@ class CaseCoverageTest(unittest.TestCase):
         )
 
 
+class FixtureSkipTest(unittest.TestCase):
+    def test_cases_are_routed_without_fake_core_so_each_records_its_skip(self):
+        with patch(f"{__name__}.schema_problems", side_effect=FixtureMissing("set it")):
+            routed = admitted_cases(SDK_CASES)
+        counts = {scope: len(cases) for scope, cases in routed.items()}
+        self.assertEqual(counts, {scope: len(cases) for scope, cases in CASES.items()})
+
+
+def load_tests(loader, tests, pattern):
+    """Mark a whole-module run, which must account for every case."""
+    for outcomes in OUTCOMES.values():
+        outcomes.whole_module = True
+    return tests
+
+
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        expected = {path for _, path, _ in CASES[scope]}
-        _case_outcomes.check(f"{scope} SDK conformance", expected, PASSED[scope])
+        OUTCOMES[scope].check(dict.fromkeys((path for _, path, _ in CASES[scope]), None))
 
 
 def _case_test(scope: str, path: str, case: dict):
     async def test(self):
-        await self.check(case)
-        PASSED[scope].add(path)
+        await OUTCOMES[scope].record(path, self.check(case))
 
     test.__doc__ = case["description"]
     return test

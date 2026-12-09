@@ -4,6 +4,15 @@
 
 ### Added
 
+- Protocol 1 defines the opt-in `interactive` feature on the wire (no core
+  or SDK implements it yet): the `open_session` frame, the session commands
+  with one `command_result` each, `session_event` kinds with per-kind
+  approval rules, a session `finished`, session error codes with a typed
+  `reason`, and the backpressure and draining rules in `docs/protocol.md`.
+  Run and inventory errors never carry the new codes or `reason`.
+  `protocol/conformance/codec` holds the first common codec vectors (S8
+  format), and `scripts/gen_protocol_tables.py` generates the Python SDK's
+  wire tables from the schemas, with a drift test.
 - Protocol 1 gains opt-in feature gating: the core lists the request
   features it implements in `hello.features`, the Python SDK fails a
   request that opts into a feature the core does not list with
@@ -33,6 +42,14 @@
   `docs/session-contract.md`). A core without the `session` feature fails
   a persistent or resume request with `core_error` before any provider
   starts; an explicit `session="ephemeral"` is not sent and still works.
+
+### Changed
+
+- A release core refuses command-line arguments: started with any, it
+  writes one line to stderr and exits with status 2 before `hello`. The
+  release staging checks this on every target. Debug builds do the same,
+  except for a discovery probe that the conformance runners use to prove
+  discovery stays confined.
 
 ## 0.4.0
 

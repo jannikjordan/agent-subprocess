@@ -43,8 +43,20 @@ class ProtocolTablesTest(unittest.TestCase):
             self.assertIn(kind, _protocol_tables.SESSION_EVENT_KINDS)
             self.assertTrue(status is None or status in _protocol_tables.TOOL_STATUSES)
 
+    def test_every_closed_enum_of_a_session_frame_has_a_table(self):
+        reachable = generator.closed_enums("session-event") | generator.closed_enums("common", "/$defs/session_result")
+        tabled = {(schema, path) for _, schema, path in generator.ENUMS}
+        self.assertEqual(reachable - tabled, set())
+        self.assertIn(("session-event", "/$defs/approval_action/properties/changes/items/properties/kind"), reachable)
+
+    def test_session_codes_extend_the_run_codes(self):
+        self.assertEqual(_protocol_tables.PROVIDERS, {"codex", "claude"})
+        self.assertFalse(_protocol_tables.SESSION_ERROR_CODES & _protocol_tables.ERROR_CODES)
+        self.assertIn("session_closing", _protocol_tables.SESSION_ERROR_CODES)
+        self.assertEqual(_protocol_tables.PLAN_EXIT_MODES, {"ask", "accept_edits"})
+
     def test_sdk_only_values_never_come_from_the_core(self):
-        self.assertFalse(_protocol_tables.SDK_ERROR_CODES & _protocol_tables.ERROR_CODES)
+        self.assertFalse(_protocol_tables.SDK_ERROR_CODES & (_protocol_tables.ERROR_CODES | _protocol_tables.SESSION_ERROR_CODES))
         self.assertFalse(_protocol_tables.SDK_NOTICE_REASONS & _protocol_tables.NOTICE_REASONS)
 
 

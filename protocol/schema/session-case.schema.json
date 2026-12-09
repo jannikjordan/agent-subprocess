@@ -233,7 +233,7 @@
       "required": ["outcome"],
       "properties": {
         "outcome": {"enum": ["accepted", "rejected"]},
-        "code": {"$ref": "common.schema.json#/$defs/error_code"},
+        "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
         "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
       }
     },
@@ -256,7 +256,7 @@
                   "additionalProperties": false,
                   "required": ["code"],
                   "properties": {
-                    "code": {"$ref": "common.schema.json#/$defs/error_code"},
+                    "code": {"$ref": "common.schema.json#/$defs/session_error_code"},
                     "reason": {"$ref": "common.schema.json#/$defs/error_reason"}
                   }
                 }

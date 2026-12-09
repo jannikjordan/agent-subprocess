@@ -12,7 +12,13 @@
       "properties": {
         "type": {"const": "send"},
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "text": {"description": "Nonempty UTF-8 text within 1 MiB, free of NUL.", "type": "string"}
+        "text": {
+          "description": "Nonempty text free of NUL, at most 1 MiB (1,048,576 bytes) in UTF-8. The byte bound is checked by the codec; the schema bounds the characters.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1048576,
+          "pattern": "^[^\\x00]*$"
+        }
       }
     },
     {
@@ -32,7 +38,7 @@
           "additionalProperties": {"type": "string"}
         },
         "next_mode": {
-          "description": "For accept of a plan_exit: the mode the work continues in.",
+          "description": "For accept of a plan_exit: one of the request's next_modes (ask or accept_edits). Any other value, plan included, is rejected with invalid_request and reason decision_not_offered.",
           "$ref": "common.schema.json#/$defs/open_identifier"
         }
       }

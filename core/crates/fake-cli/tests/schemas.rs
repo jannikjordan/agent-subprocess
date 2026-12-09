@@ -364,8 +364,266 @@ fn compact(text: &str) -> bool {
     })
 }
 
+/// The bytes of one vector input: raw text, base64 or a generated frame.
+fn vector_input(step: &Value) -> Vec<u8> {
+    if let Some(text) = step["input"].as_str() {
+        return text.as_bytes().to_vec();
+    }
+    if let Some(encoded) = step["input_base64"].as_str() {
+        return base64(encoded);
+    }
+    let generate = &step["generate"];
+    let count = usize::try_from(generate["count"].as_u64().unwrap()).unwrap();
+    let mut text = generate["prefix"].as_str().unwrap().to_owned();
+    text.push_str(&generate["repeat"].as_str().unwrap().repeat(count));
+    text.push_str(generate["suffix"].as_str().unwrap());
+    text.into_bytes()
+}
+
+fn base64(encoded: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut buffer, mut bits) = (Vec::new(), 0u32, 0);
+    for symbol in encoded.bytes().filter(|&symbol| symbol != b'=') {
+        let value = ALPHABET
+            .iter()
+            .position(|&a| a == symbol)
+            .expect("base64 symbol");
+        buffer = (buffer << 6) | u32::try_from(value).unwrap();
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(u8::try_from((buffer >> bits) & 0xff).unwrap());
+        }
+    }
+    bytes
+}
+
+/// The value at a dotted path, array items by index.
+fn at<'a>(frame: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.')
+        .try_fold(frame, |node, part| match part.parse::<usize>() {
+            Ok(index) if node.is_array() => node.get(index),
+            _ => node.get(part),
+        })
+}
+
+/// Number tokens of a valid JSON text, as written, with their dotted paths.
+/// A repeated key replaces the earlier member, so the last one wins as in
+/// every decoder the SDKs use.
+fn number_tokens(text: &str) -> Vec<(String, String)> {
+    fn value(
+        bytes: &[u8],
+        mut i: usize,
+        path: &mut Vec<String>,
+        out: &mut Vec<(String, String)>,
+    ) -> usize {
+        let skip = |mut i: usize| {
+            while bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let string = |mut i: usize| {
+            let start = i + 1;
+            i += 1;
+            while bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            // Keys compare decoded, so an escaped spelling names the same member.
+            let raw = std::str::from_utf8(&bytes[start - 1..=i]).unwrap();
+            (serde_json::from_str::<String>(raw).unwrap(), i + 1)
+        };
+        i = skip(i);
+        match bytes[i] {
+            b'{' | b'[' => {
+                let object = bytes[i] == b'{';
+                i = skip(i + 1);
+                let mut index = 0;
+                while bytes[i] != b'}' && bytes[i] != b']' {
+                    if object {
+                        let (key, next) = string(i);
+                        path.push(key);
+                        let member = path.join(".");
+                        out.retain(|(found, _)| {
+                            found != &member && !found.starts_with(&format!("{member}."))
+                        });
+                        i = skip(next) + 1;
+                    } else {
+                        path.push(index.to_string());
+                        index += 1;
+                    }
+                    i = skip(value(bytes, i, path, out));
+                    path.pop();
+                    if bytes[i] == b',' {
+                        i = skip(i + 1);
+                    }
+                }
+                i + 1
+            }
+            b'"' => string(i).1,
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                out.push((
+                    path.join("."),
+                    String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                ));
+                i
+            }
+            _ => {
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                i
+            }
+        }
+    }
+    let mut out = Vec::new();
+    value(text.as_bytes(), 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// The exact value of an integral number token such as `1.0` or `1e2`, or
+/// None for a fraction or a value beyond 20 digits.
+fn integral(token: &str) -> Option<i128> {
+    let (negative, token) = token
+        .strip_prefix('-')
+        .map_or((false, token), |rest| (true, rest));
+    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let trimmed = digits.trim_end_matches('0');
+    let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
+    let scale = exponent - i64::try_from(fraction.len()).ok()?
+        + i64::try_from(digits.len() - trimmed.len()).ok()?;
+    if scale < 0 || i64::try_from(trimmed.len()).ok()? + scale > 20 {
+        return None;
+    }
+    let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
+    Some(if negative { -value } else { value })
+}
+
+/// The integer-contract fields of a session_event of `kind` and their exact
+/// values: sequence, a notice's count, usage counts (0 to 2^64-1) and a tool
+/// call's exit_code (i64). Members other kinds do not define are left alone.
+fn session_integers(text: &str, kind: &str) -> Result<Vec<(String, i128)>, String> {
+    let unsigned = 0..=i128::from(u64::MAX);
+    let mut found = Vec::new();
+    for (path, token) in number_tokens(text) {
+        let range = match (kind, path.as_str()) {
+            (_, "sequence") | ("notice", "data.count") => unsigned.clone(),
+            ("usage", usage) if usage.starts_with("data.usage.") => unsigned.clone(),
+            ("tool_call", "data.exit_code") => i128::from(i64::MIN)..=i128::from(i64::MAX),
+            _ => continue,
+        };
+        match integral(&token) {
+            Some(value) if range.contains(&value) => found.push((path, value)),
+            _ => return Err(format!("{path}: {token} is no exact integer in range")),
+        }
+    }
+    Ok(found)
+}
+
+const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
+const INBOUND_CAP: usize = 32 * 1024 * 1024;
+const SEND_TEXT_CAP: usize = 1024 * 1024;
+
+/// A reference decoder for the codec vectors: the rules every SDK codec applies,
+/// written once so each vector's expectation is checked, rejections included.
+struct ReferenceCodec<'a> {
+    frames: &'a jsonschema::Validator,
+    context: Value,
+    started: bool,
+    sequence: i128,
+    finished: bool,
+    integers: Vec<(String, i128)>,
+}
+
+impl ReferenceCodec<'_> {
+    fn decode(&mut self, bytes: &[u8], cap: usize) -> Result<Value, String> {
+        if bytes.len() + 1 > cap {
+            return Err("over the frame cap".into());
+        }
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            return Err("byte order mark".into());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        let frame: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let problems = errors(self.frames, &frame);
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        Ok(frame)
+    }
+
+    fn inbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
+        let frame = self.decode(bytes, INBOUND_CAP)?;
+        if self.finished {
+            return Err("frame after finished".into());
+        }
+        let context = &self.context;
+        let kind = frame["type"].as_str().unwrap_or_default();
+        if !self.started {
+            self.started = true;
+            return if kind == "hello" {
+                Ok(frame)
+            } else {
+                Err("first frame is not hello".into())
+            };
+        }
+        let (member, id) = match context["operation"].as_str() {
+            Some("session") => ("session", "session_ref"),
+            Some("run") => ("result", "run_id"),
+            _ => ("providers", ""),
+        };
+        let identity = |node: &Value| {
+            id.is_empty() || (node[id] == context[id] && node["provider"] == context["provider"])
+        };
+        match kind {
+            "finished" if frame.get(member).is_some() && identity(&frame[member]) => {
+                self.finished = true;
+                Ok(frame)
+            }
+            "session_event" if member == "session" && identity(&frame) => {
+                self.integers = session_integers(
+                    std::str::from_utf8(bytes).unwrap(),
+                    frame["kind"].as_str().unwrap_or_default(),
+                )?;
+                let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
+                if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
+                    return Err("sequence gap".into());
+                }
+                self.sequence += 1;
+                Ok(frame)
+            }
+            "event" if member == "result" && identity(&frame) => Ok(frame),
+            _ => Err(format!("{kind} does not belong to this operation")),
+        }
+    }
+
+    fn outbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
+        let frame = self.decode(bytes, OUTBOUND_CAP)?;
+        if frame["type"] == "send"
+            && frame["text"]
+                .as_str()
+                .is_some_and(|text| text.len() > SEND_TEXT_CAP)
+        {
+            return Err("send text over 1 MiB of UTF-8".into());
+        }
+        Ok(frame)
+    }
+}
+
 #[test]
-fn codec_vectors_match_their_schema_and_the_frames() {
+fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let registry = registry();
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
@@ -380,29 +638,67 @@ fn codec_vectors_match_their_schema_and_the_frames() {
             path.display(),
             problems.join("\n")
         );
+        let context = document["context"].clone();
         for vector in document["vectors"].as_array().unwrap() {
+            let name = &vector["name"];
+            let outbound = vector["direction"] == "outbound";
+            let mut codec = ReferenceCodec {
+                frames: &frames,
+                started: context["start"] != "before_hello",
+                context: context.clone(),
+                sequence: 0,
+                finished: false,
+                integers: Vec::new(),
+            };
             let steps = vector["frames"]
                 .as_array()
                 .cloned()
                 .unwrap_or_else(|| vec![vector.clone()]);
-            for step in steps {
-                let (Some(text), true) = (step["input"].as_str(), step["expect"]["accept"] == true)
-                else {
-                    continue;
+            for (index, step) in steps.iter().enumerate() {
+                let bytes = vector_input(step);
+                let expect = &step["expect"];
+                let decoded = if outbound {
+                    codec.outbound(&bytes)
+                } else {
+                    codec.inbound(&bytes)
                 };
-                // An accepted frame is a valid frame; an outbound one is also compact.
-                let frame: Value =
-                    serde_json::from_str(text).unwrap_or_else(|error| panic!("{text}: {error}"));
-                let problems = errors(&frames, &frame);
-                assert!(
-                    problems.is_empty(),
-                    "{}: {}\n{}",
-                    vector["name"],
-                    text,
-                    problems.join("\n")
-                );
-                if vector["direction"] == "outbound" {
-                    assert!(compact(text), "{} is not compact", vector["name"]);
+                match (decoded, expect["accept"] == true) {
+                    (Ok(frame), true) => {
+                        if outbound {
+                            assert!(
+                                compact(std::str::from_utf8(&bytes).unwrap()),
+                                "{name} is not compact"
+                            );
+                        }
+                        for (field, value) in expect["fields"].as_object().into_iter().flatten() {
+                            let found =
+                                at(&frame, field).unwrap_or_else(|| panic!("{name}: no {field}"));
+                            let exact = codec.integers.iter().find(|(path, _)| path == field);
+                            let text = match (exact, found.as_str()) {
+                                (Some((_, value)), _) => value.to_string(),
+                                (None, Some(text)) => text.to_owned(),
+                                (None, None) => found.to_string(),
+                            };
+                            assert_eq!(json!(text), *value, "{name}: {field}");
+                        }
+                    }
+                    (Err(_), false) => {
+                        let code = if outbound {
+                            "invalid_request"
+                        } else {
+                            "core_error"
+                        };
+                        assert_eq!(expect["code"], code, "{name}: rejection code");
+                        assert_eq!(
+                            index + 1,
+                            steps.len(),
+                            "{name}: a rejected frame ends the vector"
+                        );
+                    }
+                    (Ok(_), false) => panic!("{name}: the reference codec accepts frame {index}"),
+                    (Err(error), true) => {
+                        panic!("{name}: the reference codec rejects frame {index}: {error}")
+                    }
                 }
             }
         }
@@ -417,6 +713,8 @@ fn codec_vectors_match_their_schema_and_the_frames() {
                 "input_base64": "e30=", "expect": { "accept": true } }] }),
         json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
                 "expect": { "accept": true }, "frames": [{ "input": "{}", "expect": { "accept": true } }] }] }),
+        json!({ "description": "x", "context": { "start": "after_hello" },
+                "vectors": [{ "name": "n", "direction": "inbound", "input": "{}", "expect": { "accept": true } }] }),
     ];
     for instance in invalid {
         assert!(
@@ -424,6 +722,36 @@ fn codec_vectors_match_their_schema_and_the_frames() {
             "accepted {instance}"
         );
     }
+    assert_eq!(base64("e30="), b"{}");
+    for (token, value) in [
+        ("1.0", Some(1)),
+        ("1e2", Some(100)),
+        ("5.0", Some(5)),
+        ("1.000000000000000000000", Some(1)),
+        ("-1", Some(-1)),
+        ("0.0e5", Some(0)),
+        ("18446744073709551615", Some(18_446_744_073_709_551_615)),
+        ("1.5", None),
+        ("1.0000000000000000001", None),
+        ("1e999999999", None),
+        ("1e-1", None),
+    ] {
+        assert_eq!(integral(token), value, "{token}");
+    }
+    assert_eq!(
+        number_tokens(r#"{"a":[1,{"b":-2.5e3}],"c":"x\"9","d":true}"#),
+        [
+            ("a.0".to_owned(), "1".to_owned()),
+            ("a.1.b".to_owned(), "-2.5e3".to_owned())
+        ]
+    );
+    assert_eq!(
+        number_tokens(r#"{"a":{"b":1},"\u0061":{"c":2},"s":3,"s":4}"#),
+        [
+            ("a.c".to_owned(), "2".to_owned()),
+            ("s".to_owned(), "4".to_owned())
+        ]
+    );
 }
 
 #[test]

@@ -60,17 +60,13 @@ const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
 const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
+const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+    ("output_invalid", "output_schema"),
+    ("session_not_found", "resume_session_id"),
+];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
 const INTERACTIVE: &str = "open_session";
-const OPT_IN_ERROR_CODES: [(&str, &str); 6] = [
-    ("output_invalid", "output_schema"),
-    ("session_not_found", "resume_session_id"),
-    ("session_busy", INTERACTIVE),
-    ("turn_active", INTERACTIVE),
-    ("session_closing", INTERACTIVE),
-    ("unsupported_operation", INTERACTIVE),
-];
 
 type Outcome = Result<(), String>;
 
@@ -237,12 +233,22 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .flatten()
             .map(|entry| &entry["error"]),
     );
+    // Session codes and reasons live only in session errors, whatever the
+    // request opted into.
+    for error in &errors {
+        ensure!(
+            error.get("reason").is_none(),
+            "a run or inventory error with a reason: {error}"
+        );
+        let code = error["code"].as_str().unwrap_or_default();
+        ensure!(
+            !session_only_codes().iter().any(|only| only == code),
+            "a run or inventory error with the session code {code}"
+        );
+    }
     let mut used: Vec<(String, &str)> = Vec::new();
     if frame["type"] == "session_event" || frame.get("session").is_some() {
         used.push(("a session frame".to_owned(), INTERACTIVE));
-    }
-    if errors.iter().any(|error| error.get("reason").is_some()) {
-        used.push(("an error reason".to_owned(), INTERACTIVE));
     }
     if frame["type"] == "event" {
         used.extend(
@@ -270,6 +276,24 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
         );
     }
     Ok(())
+}
+
+/// The codes only a session error carries, read from the schema so the
+/// list is written once.
+fn session_only_codes() -> &'static [String] {
+    static CODES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CODES.get_or_init(|| {
+        let path = repository().join("protocol/schema/common.schema.json");
+        let schema: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        schema["$defs"]["session_error_code"]["anyOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|branch| branch["enum"].as_array())
+            .flatten()
+            .filter_map(|code| code.as_str().map(str::to_owned))
+            .collect()
+    })
 }
 
 struct Case<'a> {
@@ -1675,6 +1699,23 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
         check_solicited(&resume_only, &["session"]).is_err(),
         "a fresh persistent run got a resume error"
     );
+    for error in [
+        json!({ "code": "turn_active", "message": "x" }),
+        json!({ "code": "cancelled", "message": "x", "reason": "event_backlog_full" }),
+    ] {
+        let frame = result(json!({ "error": error }));
+        assert!(
+            check_solicited(&frame, &[INTERACTIVE]).is_err(),
+            "a run error carried a session value: {frame}"
+        );
+    }
+    assert!(session_only_codes().iter().any(|code| code == "session_closing"));
+    let closed = json!({
+        "type": "finished",
+        "session": { "error": { "code": "session_closing", "message": "x" } },
+    });
+    assert!(check_solicited(&closed, &[]).is_err(), "an unsolicited session");
+    assert!(check_solicited(&closed, &[INTERACTIVE]).is_ok());
     let hello = json!({ "type": "hello", "features": ["output_schema"] });
     assert!(
         check_solicited(&hello, &[]).is_ok(),

@@ -40,6 +40,7 @@
       }
     },
     "error_code": {
+      "description": "Codes of a run or an inventory. session_busy joins them for persistent resume runs once the writer claim ships (docs/protocol.md, Error codes).",
       "enum": [
         "cli_missing",
         "invalid_request",
@@ -54,15 +55,11 @@
         "timeout",
         "cancelled",
         "core_error",
-        "session_not_found",
-        "session_busy",
-        "turn_active",
-        "session_closing",
-        "unsupported_operation"
+        "session_not_found"
       ]
     },
     "error": {
-      "description": "A stable code and a summary free of raw provider diagnostics.",
+      "description": "A stable code and a summary free of raw provider diagnostics. A run or an inventory error never carries reason, which belongs to session errors.",
       "type": "object",
       "required": [
         "code",
@@ -75,11 +72,12 @@
         "message": {
           "type": "string",
           "minLength": 1
-        },
-        "reason": {
-          "description": "Opt-in feature interactive: a typed detail of the code, sent only in an interactive session (docs/protocol.md, Interactive sessions). A run never carries it.",
-          "$ref": "#/$defs/error_reason"
         }
+      },
+      "not": {
+        "required": [
+          "reason"
+        ]
       }
     },
     "optional_error": {
@@ -89,6 +87,52 @@
         },
         {
           "$ref": "#/$defs/error"
+        }
+      ]
+    },
+    "session_error_code": {
+      "description": "Opt-in feature interactive: the codes of a session, its commands and its turns. A run or an inventory never carries the additions.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/error_code"
+        },
+        {
+          "enum": [
+            "session_busy",
+            "turn_active",
+            "session_closing",
+            "unsupported_operation"
+          ]
+        }
+      ]
+    },
+    "session_error": {
+      "description": "An error in an interactive session: a session code and an optional reason that refines it.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/session_error_code"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "$ref": "#/$defs/error_reason"
+        }
+      }
+    },
+    "optional_session_error": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/session_error"
         }
       ]
     },
@@ -295,13 +339,14 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of an error code in an interactive session. workspace_untrusted refines unsupported_setting; the request_* and decision_* values refine a rejected approval_reply.",
+      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting; event_backlog_full refines cancelled on a turn the core ended because the SDK stopped reading its events; the others refine an invalid_request rejection of an approval_reply.",
       "enum": [
         "workspace_untrusted",
         "request_not_pending",
         "wrong_kind",
         "decision_not_offered",
-        "field_not_allowed"
+        "field_not_allowed",
+        "event_backlog_full"
       ]
     },
     "sdk_error_code": {
@@ -353,7 +398,7 @@
         },
         "error": {
           "description": "Null exactly when the status is closed.",
-          "$ref": "#/$defs/optional_error"
+          "$ref": "#/$defs/optional_session_error"
         },
         "native_session_id": {
           "description": "The provider session the CLI stored, once known, so the app can resume it.",
@@ -377,7 +422,7 @@
       "else": {
         "properties": {
           "error": {
-            "$ref": "#/$defs/error"
+            "$ref": "#/$defs/session_error"
           }
         }
       }
@@ -387,9 +432,16 @@
       "const": "stream_truncated"
     },
     "open_identifier": {
-      "description": "A value the SDK forwards unchanged in a session command or open_session, such as an approval mode or a decision; the core, not the schema, decides whether it is offered.",
+      "description": "A value the SDK forwards unchanged in a session command or open_session, such as an approval mode or a decision; the core, not the schema, decides whether it is offered. Hyphens and leading dashes are admitted so that refused spellings such as danger-full-access reach the core and get unsupported_setting.",
       "type": "string",
-      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
+      "pattern": "^-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}$"
+    },
+    "plan_exit_mode": {
+      "description": "The modes a plan_exit can continue in. plan is never one of them.",
+      "enum": [
+        "ask",
+        "accept_edits"
+      ]
     }
   }
 }

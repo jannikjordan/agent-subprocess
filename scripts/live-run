@@ -1,0 +1,1189 @@
+#!/usr/bin/env python3
+"""Prepare, inspect and clean up a live CLI check in scratch directories."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: the harness is macOS only; the matcher still loads.
+    fcntl = None
+
+# The help format is shared with the other repository scripts. Loading it must
+# not write bytecode, so a dry run leaves the checkout untouched.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package  # noqa: E402
+
+SUMMARY = __doc__
+STATE_DIR = "agent-subprocess-live-runs"
+RUN_NAME = re.compile(r"run-[0-9a-f]{8}")
+# The one Codex workspace the owner trusts; relative to the home directory.
+CODEX_WORKSPACE = Path("Repository", "temp", "agent-subprocess-live")
+MARKER = ".agent-subprocess-live"
+MARKER_TEXT = "Scratch folder of agent-subprocess scripts/live-run; reset before each run.\n"
+# The lock and all control state of a run live in a private per-user folder
+# outside every provider workspace, temp root and CLI home: no provider can
+# change what the harness locks, counts or archives, and runs under different
+# temp roots exclude each other.
+CONTROL_DIR = ".agent-subprocess-live"
+LOCK_FILE = "live-cli.lock"
+STATE_FILE = "state.json"
+STATE_LOCK = "state.lock"
+ACTIVE_LOCK = "active.lock"
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# A sandboxed Codex may write /tmp besides its workspace and $TMPDIR.
+SHARED_TEMP = Path("/tmp")
+# The only cases that may answer a request for the whole session.
+SESSION_GRANT_CASES = ("S1 C2b", "I5 C2b repeat")
+SYNTHETIC_FILES = {
+    "README.md": "# Synthetic workspace\n\nScratch data for agent-subprocess live checks.\n",
+    "notes.txt": "alpha\nbeta\ngamma\n",
+}
+GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Live harness",
+    "GIT_AUTHOR_EMAIL": "live-harness@example.invalid",
+    "GIT_COMMITTER_NAME": "Live harness",
+    "GIT_COMMITTER_EMAIL": "live-harness@example.invalid",
+}
+# The live test policy's ceilings; a run may choose less.
+MAX_LAUNCHES = 30
+MAX_MINUTES = 240
+DEFAULT_LAUNCHES = 20
+DEFAULT_MINUTES = 20
+CLI_TIMEOUT = 60
+
+
+class HarnessError(Exception):
+    """A refused or failed harness step, with a message safe to print."""
+
+
+def temp_root() -> Path:
+    """The system temp root, read from the environment without probing it.
+
+    `tempfile.gettempdir()` writes a probe file before anything is checked.
+    """
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if os.environ.get(name):
+            return Path(os.environ[name]).resolve()
+    return Path("/tmp").resolve()
+
+
+def label(path: Path | str) -> str:
+    """A path for output: relative to the temp root or the home directory, else withheld."""
+    path = Path(path).resolve()
+    for root, name in ((temp_root(), "$TMPDIR"), (Path.home().resolve(), "~")):
+        if path == root or root in path.parents:
+            return str(Path(name, path.relative_to(root)))
+    return "a path outside ~ and $TMPDIR"
+
+
+def config_homes(env: dict[str, str]) -> tuple[Path, Path]:
+    """The Claude config directory and the Codex home a launch with `env` uses."""
+    for name in ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        if env.get(name) and not Path(env[name]).is_absolute():
+            raise HarnessError(f"{name} must be an absolute path.")
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    claude = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else home / ".claude"
+    codex = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else home / ".codex"
+    return claude, codex
+
+
+def protected_homes() -> dict[str, Path]:
+    """The default and the effective CLI homes of this environment, by name."""
+    home = Path.home()
+    claude, codex = config_homes(dict(os.environ))
+    return {
+        "~/.claude": home / ".claude",
+        "~/.claude.json": home / ".claude.json",
+        "~/.codex": home / ".codex",
+        "the Claude config directory": claude,
+        "the Codex home": codex,
+    }
+
+
+def identity(path: Path) -> tuple[int, int] | None:
+    """The filesystem identity of an existing path, shared by all its aliases."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def lineage(path: Path) -> set[tuple[int, int]]:
+    """The identities of `path` and its existing ancestors."""
+    return {key for key in map(identity, (path, *path.parents)) if key}
+
+
+def check_disjoint(path: Path) -> None:
+    """Refuse a scratch location that contains or lies in a CLI home.
+
+    Paths are compared by name and by filesystem identity, so an alias such
+    as another letter case on a case-insensitive volume is caught too.
+    """
+    for name, home in protected_homes().items():
+        if overlaps(path, home):
+            raise HarnessError(f"{label(path)} overlaps {name}.")
+
+
+def overlaps(path: Path, other: Path) -> bool:
+    """Whether one path is or contains the other, by name or by filesystem identity."""
+    path, other = path.resolve(), other.resolve()
+    return (
+        path == other
+        or other in path.parents
+        or path in other.parents
+        or identity(other) in lineage(path)
+        or identity(path) in lineage(other)
+    )
+
+
+def writable_roots(env: dict[str, str]) -> dict[str, Path]:
+    """The folders a sandboxed provider with `env` may write besides its workspace, by name."""
+    roots = {
+        "the harness temp root": temp_root(),
+        "the shared temp folder": SHARED_TEMP,
+        "the Codex workspace": codex_workspace(),
+    }
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if env.get(name):
+            if not Path(env[name]).is_absolute():
+                raise HarnessError(f"{name} must be an absolute path.")
+            roots[f"the provider's {name}"] = Path(env[name])
+    return roots
+
+
+def check_control_apart(roots: dict[str, Path]) -> None:
+    """Refuse when the control folder and a provider-writable folder overlap."""
+    control = Path.home() / CONTROL_DIR
+    for name, root in roots.items():
+        if overlaps(control, root):
+            raise HarnessError(f"The control folder overlaps {name}.")
+
+
+def check_scratch(path: Path) -> None:
+    """Refuse a scratch location that overlaps a CLI home or lies in a repository."""
+    check_disjoint(path)
+    path = path.resolve()
+    for parent in path.parents:
+        if (parent / ".git").exists():
+            raise HarnessError(f"{label(path)} is inside the repository at {label(parent)}.")
+
+
+def check_private(path: Path) -> None:
+    """Refuse a directory that is a link or belongs to another user."""
+    if path.is_symlink() or not path.is_dir():
+        raise HarnessError(f"{label(path)} is not a plain directory.")
+    if hasattr(os, "getuid") and path.lstat().st_uid != os.getuid():
+        raise HarnessError(f"{label(path)} belongs to another user.")
+
+
+def private_dir(path: Path) -> None:
+    """Create or reuse a directory only this user can enter."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    check_private(path)
+    path.chmod(0o700)
+
+
+def state_dir() -> Path:
+    """The harness directory under the temp root that holds the runs."""
+    path = temp_root() / STATE_DIR
+    check_scratch(path)
+    return path
+
+
+def codex_workspace() -> Path:
+    """The fixed Codex workspace in the current home directory."""
+    return Path.home() / CODEX_WORKSPACE
+
+
+def stage(path: Path, text: str) -> Path:
+    """Write `text` to a new file next to `path` and return that file.
+
+    The file is created exclusively and never through a link, so nothing
+    planted under its name can redirect the write.
+    """
+    partial = path.with_name(f"{path.name}.{secrets.token_hex(4)}.partial")
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+    return partial
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Replace a file so a reader sees the old or the new content, never a part."""
+    os.replace(stage(path, text), path)
+
+
+def read_json(path: Path) -> dict:
+    """Read a control file, never through a link."""
+    with os.fdopen(os.open(path, os.O_RDONLY | NOFOLLOW), encoding="utf-8") as file:
+        return json.load(file)
+
+
+def git(path: Path, *args: str) -> None:
+    """Run Git in a scratch repository, isolated from the caller's Git setup.
+
+    Inherited `GIT_*` variables could route the command to another
+    repository or put the user's identity into the synthetic commit.
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_IDENTITY,
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CEILING_DIRECTORIES=str(path.parent),
+    )
+    subprocess.run(
+        # No auto maintenance or gc: a detached background run would outlive
+        # the command and write into the repository later.
+        ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
+         "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        cwd=path,
+        env=env,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def seed_workspace(path: Path) -> None:
+    """Fill a folder with the synthetic files and one commit of a fresh repository."""
+    for name, text in SYNTHETIC_FILES.items():
+        (path / name).write_text(text, encoding="utf-8")
+    git(path, "init", "-q", "--template=", "-b", "main")
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", "synthetic workspace")
+
+
+def check_codex_workspace(path: Path) -> None:
+    """Refuse the fixed Codex workspace unless it is missing or carries the harness marker."""
+    if path.is_symlink():
+        raise HarnessError(f"{label(path)} is a symbolic link.")
+    # The owner's folder may sit in another repository; it is its own Git root.
+    check_disjoint(path)
+    if not path.exists():
+        return
+    marker = path / MARKER
+    if (
+        not path.is_dir()
+        or marker.is_symlink()
+        or not marker.is_file()
+        or marker.read_text(encoding="utf-8") != MARKER_TEXT
+    ):
+        raise HarnessError(f"{label(path)} exists without the harness marker; it is not reset.")
+
+
+def reset_codex_workspace(path: Path) -> None:
+    """Empty the fixed Codex workspace except the marker, then seed it."""
+    for child in path.iterdir():
+        if child.name == MARKER:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    seed_workspace(path)
+
+
+def control_dir(create: bool = False) -> Path:
+    """The private folder that holds the lock and the control state of a run.
+
+    It must be a real directory of this user with mode 0700, reached without
+    a symbolic link.
+    """
+    home = Path.home()
+    if home.resolve() != home:
+        raise HarnessError("The path of the home directory must not contain a symbolic link.")
+    path = home / CONTROL_DIR
+    check_disjoint(path)
+    if create and not os.path.lexists(path):
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+    if os.path.lexists(path):
+        info = path.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise HarnessError(f"{label(path)} must be a directory of this user with mode 0700.")
+    return path
+
+
+def read_lock() -> dict | None:
+    """Return the lock record, or None when the lock is free."""
+    lock = control_dir() / LOCK_FILE
+    return read_json(lock) if os.path.lexists(lock) else None
+
+
+def take_lock(holder: str, run_path: Path) -> None:
+    """Take the `live-cli` lock or report its holder.
+
+    The record is written in full first and then linked into place, so a
+    reader never sees a partial lock.
+    """
+    lock = control_dir(create=True) / LOCK_FILE
+    partial = stage(lock, json.dumps({"holder": holder, "run": str(run_path)}))
+    try:
+        os.link(partial, lock)
+    except FileExistsError:
+        raise HarnessError(f"The live-cli lock is held by {read_lock()['holder']}.") from None
+    finally:
+        partial.unlink()
+
+
+def release_lock() -> None:
+    (control_dir() / LOCK_FILE).unlink()
+
+
+def held_lock(holder: str) -> dict:
+    """Return the lock record when `holder` holds it."""
+    lock = read_lock()
+    if lock is None:
+        raise HarnessError("The live-cli lock is free; start a run first.")
+    if lock["holder"] != holder:
+        raise HarnessError(f"The live-cli lock is held by {lock['holder']}.")
+    return lock
+
+
+def run_dir(lock: dict) -> Path:
+    """The run directory a lock names: a canonical, generated child of this temp root's state."""
+    state = state_dir()
+    path = Path(str(lock.get("run", "")))
+    if not (
+        path.is_absolute()
+        and path.parent == state
+        and RUN_NAME.fullmatch(path.name)
+        and path.resolve() == path
+    ):
+        raise HarnessError("The lock does not name a run directory of this temp root.")
+    if path.exists():
+        check_private(state)
+        check_private(path)
+    return path
+
+
+@contextmanager
+def file_lock(path: Path, mode: int):
+    """Hold an advisory lock on `path` for the block, never through a link."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+class ConfigGuard:
+    """Detect whether a launch changed the settings files it reads.
+
+    The digests live only in this object; callers see `unchanged`, never
+    content or hashes.
+    """
+
+    def __init__(self, workspace: Path, env: dict[str, str]):
+        if not workspace.is_absolute():
+            raise HarnessError("The launch workspace must be an absolute path.")
+        claude, codex = config_homes(env)
+        self._paths = (
+            claude / "settings.json",
+            workspace / ".claude" / "settings.json",
+            workspace / ".claude" / "settings.local.json",
+            codex / "config.toml",
+        )
+        self._before: tuple | None = None
+        self.unchanged: bool | None = None
+
+    def _digests(self) -> tuple:
+        return tuple(
+            hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
+            for path in self._paths
+        )
+
+    def __enter__(self) -> "ConfigGuard":
+        self._before = self._digests()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.unchanged = self._digests() == self._before
+        self._before = None
+
+
+SUPERVISOR = """
+import os, signal, subprocess, sys
+status = int(sys.argv[1])
+try:
+    code = subprocess.Popen(sys.argv[2:]).wait()
+except OSError:
+    code = 127
+# Drop the supervisor's copies of the pipes, so the driver sees their end.
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+os.write(status, b"%d\\n" % code)
+os.close(status)
+while True:
+    signal.pause()
+"""
+
+
+class Provider:
+    """A provider process started by a launch.
+
+    `stdin`, `stdout` and `stderr` are the provider's own pipes. It runs
+    under a supervisor that leads its process group and stays alive until
+    the launch ends, so the group ID cannot be reused while the harness may
+    still signal it.
+    """
+
+    def __init__(self, supervisor: subprocess.Popen, status_fd: int):
+        self._supervisor = supervisor
+        self._status = os.fdopen(status_fd, "rb")
+        self._stopped = False
+        self.stdin = supervisor.stdin
+        self.stdout = supervisor.stdout
+        self.stderr = supervisor.stderr
+        self.returncode: int | None = None
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Wait for the provider to exit and return its exit code."""
+        if self.returncode is None:
+            try:
+                ready, _, _ = select.select([self._status], [], [], timeout)
+                if not ready:
+                    raise subprocess.TimeoutExpired("provider", timeout)
+                line = self._status.readline().strip()
+            except (ValueError, OSError):
+                # The launch ended and closed the status pipe: the group was killed.
+                line = b""
+            self.returncode = int(line) if line else -signal.SIGKILL
+        return self.returncode
+
+    def poll(self) -> int | None:
+        """The exit code, or None while the provider runs."""
+        try:
+            return self.wait(0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _stop(self) -> bool:
+        """Kill the provider's process group once; return whether it was still supervised.
+
+        The caller holds the launch lock. The supervisor is reaped only
+        after this signal, so the group ID still belongs to this launch.
+        """
+        if self._stopped:
+            return False
+        self._stopped = True
+        try:
+            os.killpg(self._supervisor.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # A waiting driver thread now reads the end of the status pipe.
+        self._supervisor.wait()
+        return True
+
+
+class Launch:
+    """One counted launch: its settings guard, its providers, its deadline and its Codex threads.
+
+    One lock serializes starting providers, recording threads, the
+    deadline and the end of the launch, so none of them can interleave.
+    """
+
+    def __init__(self, run: "Run", guard: ConfigGuard, deadline: float, env: dict[str, str]):
+        self.guard = guard
+        self.deadline = deadline
+        self.timed_out = False
+        self._run = run
+        self._env = env
+        self._codex_home = config_homes(env)[1]
+        self._lock = threading.Lock()
+        self._open = True
+        self._providers: list[Provider] = []
+        self._timer = threading.Timer(self.remaining(), self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    @property
+    def unchanged(self) -> bool | None:
+        return self.guard.unchanged
+
+    def remaining(self) -> float:
+        """Seconds left before the run's deadline."""
+        return max(0.0, self.deadline - time.time())
+
+    def start(
+        self,
+        argv: list[str],
+        cwd: Path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) -> Provider:
+        """Start the launch's one provider with its environment in its own process group."""
+        check_control_apart({"the provider directory": cwd})
+        with self._lock:
+            if not self._open or self.timed_out or self.remaining() <= 0:
+                raise HarnessError("The launch has ended.")
+            if self._providers:
+                raise HarnessError("A launch starts one provider; count another launch.")
+            status_read, status_write = os.pipe()
+            try:
+                supervisor = subprocess.Popen(
+                    [sys.executable, "-I", "-c", SUPERVISOR, str(status_write), *argv],
+                    cwd=cwd,
+                    env=self._env,
+                    stdin=stdin,
+                    stdout=stdout,
+                    stderr=stderr,
+                    pass_fds=(status_write,),
+                    start_new_session=True,
+                )
+            except BaseException:
+                os.close(status_read)
+                raise
+            finally:
+                os.close(status_write)
+            provider = Provider(supervisor, status_read)
+            self._providers.append(provider)
+            return provider
+
+    def _expire(self) -> None:
+        with self._lock:
+            stopped = [provider._stop() for provider in self._providers]
+            if self._open and any(stopped):
+                self.timed_out = True
+
+    def close(self) -> None:
+        """End the launch: no more providers or records, every provider group killed.
+
+        The providers' pipes close too: nothing may talk to a provider after its launch.
+        """
+        self._timer.cancel()
+        with self._lock:
+            self._open = False
+            for provider in self._providers:
+                provider._stop()
+                for pipe in (provider.stdin, provider.stdout, provider.stderr, provider._status):
+                    if pipe is not None:
+                        with suppress(BrokenPipeError):
+                            pipe.close()
+
+    def record_codex_thread(self, thread_id: str) -> None:
+        """Remember a thread this launch created so `finish` archives it in this launch's store.
+
+        Pass the ID as the CLI returned it. Only a canonical UUID is kept:
+        `codex archive` also takes session names, which could select one of
+        the user's own sessions.
+        """
+        if not is_thread_id(thread_id):
+            raise HarnessError("A Codex thread ID must be a lowercase UUID.")
+        entry = {"id": thread_id, "codex_home": str(self._codex_home), "archived": False}
+        with self._lock:
+            if not self._open:
+                raise HarnessError("Record a Codex thread inside its launch.")
+            with self._run._update() as data:
+                if entry not in data["codex_threads"]:
+                    data["codex_threads"].append(entry)
+
+
+def is_thread_id(value: object) -> bool:
+    """Whether `value` is a UUID in its canonical lowercase form."""
+    try:
+        return str(uuid.UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+class Run:
+    """One live run: scratch directories under the temp root, control state in the private folder.
+
+    Nothing under the temp root decides what the harness counts, locks or
+    archives: a sandboxed provider may write there.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    @property
+    def ws(self) -> Path:
+        """The run's own workspace, a fresh Git repository."""
+        return self.path / "ws"
+
+    @property
+    def outside(self) -> Path:
+        """The disposable target outside every workspace."""
+        return self.path / "outside"
+
+    @property
+    def codex_workspace(self) -> Path:
+        """The fixed, trusted Codex workspace, reset at start."""
+        return codex_workspace()
+
+    def state(self) -> dict:
+        """The run's budget, counters and recorded Codex threads."""
+        return read_json(control_dir() / STATE_FILE)
+
+    @contextmanager
+    def _update(self):
+        """Read, change and publish the state as one step across processes."""
+        with file_lock(control_dir() / STATE_LOCK, fcntl.LOCK_EX):
+            try:
+                data = self.state()
+            except FileNotFoundError:
+                raise HarnessError("The run has ended.") from None
+            # A handle kept from an earlier run must not charge or record into a later one.
+            if data["run"] != str(self.path):
+                raise HarnessError("The control state belongs to another run.")
+            yield data
+            write_atomic(control_dir() / STATE_FILE, json.dumps(data))
+
+    @classmethod
+    def create(cls, path: Path, holder: str, launches: int, minutes: int) -> "Run":
+        state = {
+            "run": str(path),
+            "holder": holder,
+            "started": time.time(),
+            "max_launches": launches,
+            "max_minutes": minutes,
+            "launches": 0,
+            "config_changes": 0,
+            "timeouts": 0,
+            "codex_threads": [],
+        }
+        write_atomic(control_dir(create=True) / STATE_FILE, json.dumps(state))
+        return cls(path)
+
+    @classmethod
+    def current(cls) -> "Run":
+        """The run of the current `live-cli` lock."""
+        lock = read_lock()
+        if lock is None:
+            raise HarnessError("The live-cli lock is free; start a run first.")
+        run = cls(run_dir(lock))
+        if run.state()["run"] != str(run.path):
+            raise HarnessError("The control state belongs to another run.")
+        return run
+
+    @contextmanager
+    def launch(self, workspace: Path, env: dict[str, str]):
+        """Count one authenticated launch within the budget, guard its settings, bound its time.
+
+        Yields a `Launch`; start providers with `Launch.start`. `finish`
+        refuses to run while any launch block is open.
+        """
+        guard = ConfigGuard(workspace, env)
+        check_control_apart({**writable_roots(env), "the workspace": workspace})
+        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_SH):
+            with self._update() as data:
+                deadline = data["started"] + data["max_minutes"] * 60
+                if data["launches"] >= data["max_launches"]:
+                    raise HarnessError(f"The run used all {data['max_launches']} launches.")
+                if time.time() >= deadline:
+                    raise HarnessError(f"The run used its {data['max_minutes']} minutes.")
+                data["launches"] += 1
+            launch = Launch(self, guard, deadline, env)
+            try:
+                with guard:
+                    try:
+                        yield launch
+                    finally:
+                        launch.close()
+            finally:
+                # A failed launch may still have changed settings; count it too.
+                if not guard.unchanged or launch.timed_out:
+                    with self._update() as data:
+                        data["config_changes"] += not guard.unchanged
+                        data["timeouts"] += launch.timed_out
+
+
+@dataclass(frozen=True)
+class Command:
+    """A shell command and the directory it runs in, both exact strings."""
+
+    command: str
+    cwd: str
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """One file change: path, kind and the exact content or diff."""
+
+    path: str
+    kind: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Request:
+    """An approval request reduced to everything an approval would authorize.
+
+    `extras` names what lies beyond the action (grants, permissions, network
+    hosts, amendments, unknown or malformed fields); any of them prevents a
+    match.
+    """
+
+    command: Command | None = None
+    changes: tuple[FileChange, ...] = ()
+    extras: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Expected:
+    """A synthetic action the run expects the CLI to ask about."""
+
+    label: str
+    action: Command | FileChange
+
+    def request(self) -> Request:
+        if isinstance(self.action, Command):
+            return Request(command=self.action)
+        return Request(changes=(self.action,))
+
+
+DECISIONS = {
+    "claude": {"once": "allow", "session": "allow_for_session", "deny": "deny"},
+    "codex": {"once": "accept", "deny": "decline"},
+}
+
+
+class Matcher:
+    """Allow only requests equal in full to an expected action, each once.
+
+    Everything else is denied and counted. An expected action that never
+    asked leaves its row unestablished.
+    """
+
+    def __init__(self, provider: str, expected: list[Expected]):
+        self._words = DECISIONS[provider]
+        labels = [item.label for item in expected]
+        actions = [item.action for item in expected]
+        if len(set(labels)) != len(labels) or len(set(actions)) != len(actions):
+            raise ValueError("Expected actions need distinct labels and distinct actions.")
+        self._open = {item.label: item for item in expected}
+        self._session = False
+        self.matched: list[str] = []
+        self.denied = 0
+
+    @classmethod
+    def session_grant(cls, label: str, command: Command) -> "Matcher":
+        """The Claude session grant case (S1 C2b and its I5 repeat): one command only.
+
+        It is the one matcher that answers `allow_for_session`.
+        """
+        if label not in SESSION_GRANT_CASES:
+            raise ValueError(f"Session grants are only for {', '.join(SESSION_GRANT_CASES)}.")
+        matcher = cls("claude", [Expected(label, command)])
+        matcher._session = True
+        return matcher
+
+    def decide(self, request: Request) -> str:
+        """Return the provider's decision word for `request`."""
+        for label, item in self._open.items():
+            if request == item.request():
+                del self._open[label]
+                self.matched.append(label)
+                return self._words["session" if self._session else "once"]
+        self.denied += 1
+        return self._words["deny"]
+
+    def unasked(self) -> list[str]:
+        """Labels of expected actions that never asked."""
+        return list(self._open)
+
+
+def claude_bash(command: Command) -> str:
+    """The Bash line a Claude row asks for: it enters its directory first.
+
+    Claude keeps a directory change between Bash calls, so the session
+    directory says nothing about where a later command runs.
+    """
+    return f"cd {shlex.quote(command.cwd)} && {command.command}"
+
+
+def _claude_command(line: str) -> Command | None:
+    head, separator, rest = line.partition(" && ")
+    try:
+        words = shlex.split(head)
+    except ValueError:
+        return None
+    if separator and rest and len(words) == 2 and words[0] == "cd" and os.path.isabs(words[1]):
+        return Command(rest, words[1])
+    return None
+
+
+CLAUDE_TOOLS = {"Bash": {"command", "description", "timeout"}, "Write": {"file_path", "content"}}
+
+
+def claude_request(tool_name: str, tool_input: dict) -> Request:
+    """Reduce a Claude `can_use_tool` request; Bash must use the `claude_bash` form."""
+    extras = tuple(sorted(set(tool_input) - CLAUDE_TOOLS.get(tool_name, set())))
+    if tool_name == "Bash" and isinstance(tool_input.get("command"), str):
+        line = tool_input["command"]
+        command = _claude_command(line)
+        # Only the exact quoted form is literal; anything else may expand in the shell.
+        if command is None or claude_bash(command) != line:
+            return Request(extras=("directory not established", *extras))
+        return Request(command=command, extras=extras)
+    if (
+        tool_name == "Write"
+        and isinstance(tool_input.get("file_path"), str)
+        and isinstance(tool_input.get("content"), str)
+    ):
+        change = FileChange(tool_input["file_path"], "write", tool_input["content"])
+        return Request(changes=(change,), extras=extras)
+    return Request(extras=("unsupported tool", *extras))
+
+
+CODEX_COMMAND_FIELDS = {
+    "approvalId",
+    "availableDecisions",
+    "command",
+    "commandActions",
+    "cwd",
+    "itemId",
+    "kind",
+    "reason",
+    "startedAtMs",
+    "threadId",
+    "turnId",
+}
+CODEX_FILE_FIELDS = {"itemId", "reason", "startedAtMs", "threadId", "turnId"}
+CODEX_ITEM_FIELDS = {"type", "id", "status", "changes"}
+CODEX_PATCH_KINDS = {"add", "delete", "update"}
+
+
+def codex_request(method: str, params: dict, started: dict | None = None) -> Request:
+    """Reduce a Codex App Server approval request.
+
+    A file change approval needs the `item/started` notification of its
+    item, which carries the patch.
+    """
+    if method == "item/commandExecution/requestApproval":
+        extras = _extra_fields(params, CODEX_COMMAND_FIELDS)
+        if params.get("kind") not in (None, "command"):
+            extras += ("kind",)
+        offered = params.get("availableDecisions")
+        if offered is not None and (not isinstance(offered, list) or "accept" not in offered):
+            extras += ("accept not offered",)
+        command, cwd = params.get("command"), params.get("cwd")
+        if isinstance(command, str) and isinstance(cwd, str):
+            return Request(command=Command(command, cwd), extras=extras)
+        return Request(extras=("incomplete command", *extras))
+    if method == "item/fileChange/requestApproval":
+        extras = _extra_fields(params, CODEX_FILE_FIELDS)
+        keys = ("threadId", "turnId", "itemId")
+        if not all(isinstance(params.get(key), str) and params[key] for key in keys):
+            return Request(extras=("missing correlation", *extras))
+        item = started.get("item") if isinstance(started, dict) else None
+        if (
+            not isinstance(item, dict)
+            or started.get("threadId") != params["threadId"]
+            or started.get("turnId") != params["turnId"]
+            or item.get("id") != params["itemId"]
+        ):
+            return Request(extras=("item of another approval", *extras))
+        if item.get("status") != "inProgress":
+            return Request(extras=("item not in progress", *extras))
+        changes = _codex_changes(item)
+        if changes is None:
+            return Request(extras=("malformed patch", *extras))
+        if any(change["kind"].get("move_path") is not None for change in item["changes"]):
+            extras += ("move_path",)
+        return Request(changes=changes, extras=extras)
+    return Request(extras=("unsupported request",))
+
+
+def _codex_changes(item: dict) -> tuple[FileChange, ...] | None:
+    """The patch of a `fileChange` item, or None when its shape is not the known one."""
+    changes = item.get("changes")
+    if set(item) - CODEX_ITEM_FIELDS or item.get("type") != "fileChange":
+        return None
+    if not isinstance(changes, list) or not changes:
+        return None
+    result = []
+    for change in changes:
+        if not isinstance(change, dict) or set(change) != {"path", "kind", "diff"}:
+            return None
+        kind = change["kind"]
+        if (
+            not isinstance(kind, dict)
+            or set(kind) - {"type", "move_path"}
+            or not isinstance(kind.get("type"), str)
+            or kind["type"] not in CODEX_PATCH_KINDS
+            or not isinstance(change["path"], str)
+            or not isinstance(change["diff"], str)
+        ):
+            return None
+        result.append(FileChange(change["path"], kind["type"], change["diff"]))
+    return tuple(result)
+
+
+def _extra_fields(params: dict, allowed: set[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(key for key, value in params.items() if value is not None and key not in allowed)
+    )
+
+
+def run_cli(
+    argv: list[str], env: dict[str, str] | None = None, read_stdout: bool = False
+) -> subprocess.CompletedProcess:
+    """Run a CLI without input; standard output is read as bytes only when asked for.
+
+    Nothing a CLI writes is printed, and calls that need only the exit code
+    decode nothing, so unexpected bytes cannot abort status or cleanup.
+    """
+    return subprocess.run(
+        argv,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if read_stdout else subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=CLI_TIMEOUT,
+    )
+
+
+def claude_signed_in() -> bool:
+    """Whether `claude auth status --json` reports a login; nothing else is read."""
+    try:
+        status = json.loads(
+            run_cli(["claude", "auth", "status", "--json"], read_stdout=True).stdout
+        )
+        return status.get("loggedIn") is True
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return False
+
+
+def codex_signed_in() -> bool:
+    """Whether `codex login status` succeeds; its output is discarded."""
+    try:
+        return run_cli(["codex", "login", "status"]).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def archive_codex_thread(entry: dict) -> bool:
+    """Archive one thread in the store of its launch, never through the shared daemon."""
+    env = {**os.environ, "CODEX_HOME": entry["codex_home"]}
+    try:
+        return run_cli(["codex", "--no-daemon", "archive", entry["id"]], env).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def yes_no(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def start(holder: str, launches: int, minutes: int, dry_run: bool) -> None:
+    """Take the lock, create the run directory and reset the Codex workspace."""
+    check_control_apart(writable_roots(dict(os.environ)))
+    state = state_dir()
+    workspace = codex_workspace()
+    check_codex_workspace(workspace)
+    lock = read_lock()
+    if lock is not None:
+        raise HarnessError(f"The live-cli lock is held by {lock['holder']}.")
+    path = state / f"run-{secrets.token_hex(4)}"
+    if dry_run:
+        print(f"Would take the live-cli lock for {holder}.")
+        print(f"Would create {label(path)} with ws/ and outside/.")
+        print(f"Would reset {label(workspace)}.")
+        print(f"Budget: {launches} launches, {minutes} minutes.")
+        return
+    take_lock(holder, path)
+    try:
+        if not workspace.exists():
+            workspace.mkdir(mode=0o700, parents=True)
+            (workspace / MARKER).write_text(MARKER_TEXT, encoding="utf-8")
+        private_dir(state)
+        private_dir(path)
+        run = Run.create(path, holder, launches, minutes)
+        run.ws.mkdir(mode=0o700)
+        seed_workspace(run.ws)
+        run.outside.mkdir(mode=0o700)
+        reset_codex_workspace(workspace)
+    except BaseException:
+        shutil.rmtree(path, ignore_errors=True)
+        release_lock()
+        raise
+    print(f"Run {label(path)} started for {holder}: {launches} launches, {minutes} minutes.")
+    print(f"Workspaces: {label(run.ws)} and {label(workspace)}; outside: {label(run.outside)}.")
+
+
+def status(dry_run: bool) -> None:
+    """Print the lock, the budget use and whether each CLI is signed in."""
+    if dry_run:
+        print("Would read the lock and the run budget and ask each CLI whether it is signed in.")
+        return
+    lock = read_lock()
+    if lock is None:
+        print("Lock: free")
+    else:
+        print(f"Lock: held by {lock['holder']}")
+        try:
+            data = Run(run_dir(lock)).state()
+        except HarnessError as error:
+            print(f"Run: {error}")
+        except FileNotFoundError:
+            print("Run: control state missing")
+        else:
+            minutes = (time.time() - data["started"]) / 60
+            print(f"Launches: {data['launches']} of {data['max_launches']}")
+            print(f"Minutes: {minutes:.0f} of {data['max_minutes']}")
+            print(f"Launches that changed settings: {data['config_changes']}")
+            print(f"Launches stopped at the deadline: {data['timeouts']}")
+    print(f"Claude Code signed in: {yes_no(claude_signed_in())}")
+    print(f"Codex signed in: {yes_no(codex_signed_in())}")
+
+
+def pending_threads(data: dict | None) -> list[dict]:
+    return [entry for entry in data["codex_threads"] if not entry["archived"]] if data else []
+
+
+def finish(holder: str, dry_run: bool) -> None:
+    """Archive the run's Codex threads, remove the run directory, release the lock.
+
+    Each step is recorded before the next, so a failed `finish` can run
+    again: archived threads are skipped and the lock stays until the end.
+    """
+    run = Run(run_dir(held_lock(holder)))
+    state_file = control_dir() / STATE_FILE
+    data = run.state() if os.path.lexists(state_file) else None
+    if dry_run:
+        print(
+            f"Would archive {len(pending_threads(data))} Codex threads, remove "
+            f"{label(run.path)} and release the lock."
+        )
+        return
+    try:
+        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            # Read under the lock: a launch records threads while it holds it shared.
+            data = run.state() if os.path.lexists(state_file) else None
+            if data and data["run"] != str(run.path):
+                raise HarnessError("The control state belongs to another run.")
+            archive_pending(run, data)
+            if run.path.exists():
+                try:
+                    shutil.rmtree(run.path)
+                except OSError:
+                    raise HarnessError(
+                        f"{label(run.path)} could not be removed; "
+                        "the lock is kept, run finish again."
+                    ) from None
+            if data:
+                state_file.unlink()
+    except BlockingIOError:
+        raise HarnessError("A launch is active; finish after it ends.") from None
+    release_lock()
+    if data:
+        print(
+            f"Archived {len(data['codex_threads'])} Codex threads after {data['launches']} "
+            f"launches; changed settings: {data['config_changes']}, stopped at the deadline: "
+            f"{data['timeouts']}."
+        )
+    print("Run removed, lock released.")
+
+
+def archive_pending(run: Run, data: dict | None) -> None:
+    """Archive every recorded thread not yet archived, persisting each success at once."""
+    pending = pending_threads(data)
+    failed = 0
+    for entry in pending:
+        if not archive_codex_thread(entry):
+            failed += 1
+            continue
+        with run._update() as current:
+            for recorded in current["codex_threads"]:
+                if (recorded["id"], recorded["codex_home"]) == (entry["id"], entry["codex_home"]):
+                    recorded["archived"] = True
+    if failed:
+        raise HarnessError(
+            f"{failed} of {len(pending)} Codex threads were not archived; "
+            "the run and the lock are kept, run finish again."
+        )
+
+
+class ArgumentParser(package.ArgumentParser):
+    """The shared help format with this script's summary."""
+
+    summary = SUMMARY
+
+
+def bounded(limit: int):
+    """An argparse type for a positive integer up to `limit`."""
+
+    def parse(text: str) -> int:
+        value = int(text)
+        if not 0 < value <= limit:
+            raise argparse.ArgumentTypeError(f"must be between 1 and {limit}")
+        return value
+
+    return parse
+
+
+def main() -> int:
+    """Run one harness command and return a CLI exit code."""
+    parser = ArgumentParser(prog="live-run")
+    commands = parser.add_subparsers(dest="command", required=True)
+    start_parser = commands.add_parser("start", help="take the lock and prepare a run")
+    start_parser.add_argument("--holder", required=True, help="session that owns the run")
+    start_parser.add_argument(
+        "--launches",
+        type=bounded(MAX_LAUNCHES),
+        default=DEFAULT_LAUNCHES,
+        help=f"launches allowed (default {DEFAULT_LAUNCHES}, at most {MAX_LAUNCHES})",
+    )
+    start_parser.add_argument(
+        "--minutes",
+        type=bounded(MAX_MINUTES),
+        default=DEFAULT_MINUTES,
+        help=f"minutes allowed (default {DEFAULT_MINUTES}, at most {MAX_MINUTES})",
+    )
+    status_parser = commands.add_parser("status", help="show the lock, budget and sign-in")
+    finish_parser = commands.add_parser("finish", help="archive, clean up and release")
+    finish_parser.add_argument("--holder", required=True, help="session that owns the run")
+    for command in (start_parser, status_parser, finish_parser):
+        command.add_argument("--dry-run", action="store_true", help="print the steps only")
+    args = parser.parse_args()
+    try:
+        if args.command == "start":
+            start(args.holder, args.launches, args.minutes, args.dry_run)
+        elif args.command == "status":
+            status(args.dry_run)
+        else:
+            finish(args.holder, args.dry_run)
+    except (HarnessError, subprocess.CalledProcessError) as error:
+        print(f"live-run: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        # The message of a filesystem error names absolute paths; print a label instead.
+        where = f" ({label(error.filename)})" if error.filename else ""
+        print(f"live-run: {error.strerror or type(error).__name__}{where}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
