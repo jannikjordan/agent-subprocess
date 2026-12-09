@@ -17,6 +17,8 @@ SDKS = {"node": True, "dotnet": True, "packaging": False}
 TABLE = (
     ("README.md", NONE),
     ("docs/protocol.md", NONE),
+    # The workflow's test-only base input must not set a flag of its own.
+    (".github/classifier-test-base", NONE),
     ("sdks/python/src/agent_subprocess/_client.py", NONE),
     ("sdks/python/tests/test_wire.py", NONE),
     ("examples/python/run/main.py", NONE),

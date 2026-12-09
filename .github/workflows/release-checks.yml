@@ -13,10 +13,12 @@ permissions:
   contents: read
 
 env:
-  # Test-only input: a non-empty value replaces the pull request's base SHA in
-  # every classification, so one pushed commit can show the classifier's
-  # failure path (docs/sdk-conformance.md S10). It stays empty on dev and main.
-  CLASSIFIER_TEST_BASE: ''
+  # Test-only input: when this file exists, its content replaces the pull
+  # request's base SHA in every classification, so a pushed commit can show
+  # a docs-only classification or the classifier's failure path
+  # (docs/sdk-conformance.md S10). No flag covers it, and it never reaches
+  # dev or main.
+  CLASSIFIER_TEST_BASE_FILE: .github/classifier-test-base
 
 concurrency:
   # An ignored edit gets its own group, so it cancels no run.
@@ -83,9 +85,10 @@ jobs:
         id: changes
         shell: bash
         env:
-          BASE_SHA: ${{ env.CLASSIFIER_TEST_BASE || github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [ -f "$CLASSIFIER_TEST_BASE_FILE" ]; then BASE_SHA=$(cat "$CLASSIFIER_TEST_BASE_FILE"); fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
           else
@@ -128,9 +131,10 @@ jobs:
       - name: Classify the changes
         id: changes
         env:
-          BASE_SHA: ${{ env.CLASSIFIER_TEST_BASE || github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [ -f "$CLASSIFIER_TEST_BASE_FILE" ]; then BASE_SHA=$(cat "$CLASSIFIER_TEST_BASE_FILE"); fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
           else
