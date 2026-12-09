@@ -124,7 +124,6 @@ fn start_reader(observer: Observer, stop: Arc<AtomicBool>) -> Receiver<Inbound> 
             // The flag is checked between lines, so a reader already blocked
             // in a read takes at most one more line.
             if stop.load(Ordering::SeqCst) {
-                let _ = observer.record(json!({ "stopped_reading": true }));
                 loop {
                     thread::park();
                 }
@@ -178,6 +177,7 @@ impl Session<'_> {
             self.wait_for_eof(Some(timeout(step)?))?;
         } else if step.contains_key("stop_reading") {
             self.stop_reading.store(true, Ordering::SeqCst);
+            self.observer.record(json!({ "stopped_reading": true }))?;
         } else if let Some(outcome) = common_step(self.base, step) {
             return outcome;
         } else {

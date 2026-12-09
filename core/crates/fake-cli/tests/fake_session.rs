@@ -111,9 +111,12 @@ impl Conversation {
         (code, observations)
     }
 
+    /// The working directory the fake reported at launch, which its `cwd`
+    /// default holds. Call it after the first frame, when the record exists.
     fn cwd(&self) -> String {
-        let path = fs::canonicalize(&self.directory).unwrap();
-        path.to_string_lossy().into_owned()
+        let launch = fs::read_to_string(self.directory.join("observations.jsonl")).unwrap();
+        let launch: Value = serde_json::from_str(launch.lines().next().unwrap()).unwrap();
+        launch["cwd"].as_str().unwrap().to_owned()
     }
 }
 
