@@ -5,25 +5,38 @@ cancellation fails the test instead of hanging it. The two sides talk over
 two one-way connections:
 
 - worker to test: ("started", None) once it serves; ("core", pid) as each
-  core is launched, before anything can reap it; then ("case", (run_id,
-  events, result)) or ("failed", traceback) once the case returned; then
-  ("closed", None or traceback) once the worker's loop shut down;
+  core is launched, before anything can reap it; ("unheld", pid) when the
+  test never answered for a core within the hold bound; then ("case",
+  (run_id, events, result)) or ("failed", traceback) once the case
+  returned; then ("closed", None or traceback) once the worker's loop shut
+  down;
 - test to worker: ("held", pid) once the test holds that core by identity,
-  which lets the launch go on; then one ("stop", None), which kills every
-  core the worker launched, cancels the case and shuts the loop down.
+  which lets the launch go on, or ("refused", pid) when it could not; then
+  one ("stop", None), which kills every core the worker launched, cancels
+  the case and shuts the loop down.
 
-Losing the test (EOF) kills the launched cores and exits the worker at once.
+A launch goes on only on the "held" for its own PID. Otherwise the worker
+kills the core through its own `Popen` and fails the launch; it reaps the
+core only once the test answered for it, so the test never opens a handle
+on a reused PID.
+Losing the test (EOF) kills the launched cores, those still waiting for
+their answer included, and exits the worker at once.
 
 `spec` is a dict: `core` and `fake_core` (paths), `root`, `request`
 (provider, prompt, deadline_seconds), `scenario` (with `{run_id}`
-placeholders), `control` (cancel, consume) and `fault` (None,
-"never_publish" or "absorb_cancel", the harness's own regressions).
+placeholders), `control` (cancel, consume), `fault` and, optionally,
+`hold_bound` (seconds, default HOLD_BOUND). `fault` is None or one of the
+harness's own regressions: "never_publish", "absorb_cancel" or
+"slow_reap" (`_slow_reaps`, POSIX only).
 """
 
 import asyncio
 import os
 import queue
+import signal
+import subprocess
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -50,49 +63,68 @@ def serve(commands, reports, spec: dict) -> None:
 async def _serve(commands, reports, spec: dict) -> None:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
-    held: queue.Queue[int] = queue.Queue()
+    answers: queue.Queue[tuple[str, int]] = queue.Queue()
+    hold_bound = spec.get("hold_bound", HOLD_BOUND)
+    # Held while a core is spawned and while cores are killed, so a core is
+    # always either not yet started or in `launched` with its `Popen`.
+    guard = threading.Lock()
     launched: list[_core._CoreProcess] = []
 
-    def kill_launched() -> None:
-        for process in launched:
-            try:
-                process.kill()
-            except OSError:
-                pass  # the test confirms the core's exit by identity
+    def kill_launched(exit_code: int | None = None) -> None:
+        with guard:
+            for process in launched:
+                _kill(process)
+            if exit_code is not None:
+                os._exit(exit_code)  # still guarded, so no core starts after the kill
 
     def listen() -> None:
         while True:
             try:
                 kind, value = commands.recv()
             except (EOFError, OSError):
-                kill_launched()  # the test is gone: nobody can end this worker
-                os._exit(70)
-            if kind == "held":
-                held.put(value)
+                kill_launched(70)  # the test is gone: nobody can end this worker
+            if kind in ("held", "refused"):
+                answers.put((kind, value))
             else:
                 loop.call_soon_threadsafe(stop.set)
 
     spawn = _core._spawn_core
 
     def held_spawn(core):
-        # Not reaped before the constructor returns, so the PID is the core's.
-        launch = spawn(core)
-        reports.send(("core", launch[0].pid))
-        try:
-            held.get(timeout=HOLD_BOUND)
-        except queue.Empty:
-            pass  # the test reports the core it could not hold
-        return launch
+        # Called by the constructor of `launched[-1]`, which publishes the
+        # core only after this returns, so nothing reaps it meanwhile.
+        process = launched[-1]
+        with guard:
+            popen, pipes = spawn(core)
+            process.spawned = popen
+        reports.send(("core", popen.pid))
+        answer = _answer(answers, popen.pid, hold_bound)
+        if answer == "held":
+            return popen, pipes
+        _kill(process)
+        for pipe in pipes:
+            pipe.close()
+        if answer is None:
+            reports.send(("unheld", popen.pid))
+            # The test may still be opening a handle on this PID, so the core
+            # stays unreaped, its PID reserved, until the test answered.
+            _answer(answers, popen.pid, None)
+        _reap(process)
+        raise RuntimeError(f"the test did not hold core {popen.pid}")
 
     class Launched(_core._CoreProcess):
         def __init__(self, *args):
+            self.spawned = None
+            with guard:
+                launched.append(self)
             super().__init__(*args)
-            launched.append(self)
 
     _core._spawn_core = held_spawn
     _core._CoreProcess = Launched
     if spec["fault"] == "never_publish":
         Session._publish = lambda session, finished: None
+    elif spec["fault"] == "slow_reap":
+        _slow_reaps(reports)
     threading.Thread(target=listen, name="public-case-commands", daemon=True).start()
     reports.send(("started", None))
     task = asyncio.ensure_future(_case(spec))
@@ -110,6 +142,78 @@ async def _serve(commands, reports, spec: dict) -> None:
     while not task.done():
         task.cancel()
         await asyncio.wait({task}, timeout=0.1)
+
+
+# On POSIX a core's owner lock (`_CoreProcess._lock`) is held by every reap
+# of the core, the owner's own and `_reap`, so a kill under it that finds
+# the core unreaped signals the core's own PID. Windows kills through the
+# process handle `Popen` keeps, which no reap invalidates.
+
+
+def _kill(process: "_core._CoreProcess") -> None:
+    """Kill a launched core unless it was reaped, without reaping it."""
+    popen = process.spawned
+    if popen is None:
+        return  # not started yet; the guard keeps it from starting now
+    with process._lock:
+        if popen.returncode is not None:
+            return
+        try:
+            if os.name == "nt":
+                popen.kill()  # through the process handle, which Popen keeps
+            else:
+                os.kill(popen.pid, signal.SIGKILL)  # Popen.kill would poll, and so reap
+        except OSError:
+            pass  # the test confirms the core's exit by identity
+
+
+def _reap(process: "_core._CoreProcess") -> None:
+    """Reap a core that was never published, under its owner's lock and without blocking in it."""
+    while True:
+        with process._lock:
+            if process.spawned.poll() is not None:
+                return
+        time.sleep(0.01)
+
+
+def _slow_reaps(reports) -> None:
+    """The "slow_reap" fault: every reap reports ("reaping", pid) and takes a second.
+
+    A signal sent to a PID meanwhile is reported as ("signalled_reaped", pid).
+    POSIX only: Windows reaps nothing, and its `Popen` has no exit status
+    handler to slow.
+    """
+    if os.name == "nt":
+        raise ValueError("the slow_reap fault exists on POSIX only")
+    reaping: set[int] = set()
+    handle_exitstatus, kill = subprocess.Popen._handle_exitstatus, os.kill
+
+    def slow_handle_exitstatus(popen, *args, **kwargs):
+        reaping.add(popen.pid)  # waitpid already returned the status
+        reports.send(("reaping", popen.pid))
+        time.sleep(1.0)
+        return handle_exitstatus(popen, *args, **kwargs)
+
+    def traced_kill(pid, sig):
+        if pid in reaping:
+            reports.send(("signalled_reaped", pid))
+        return kill(pid, sig)
+
+    subprocess.Popen._handle_exitstatus = slow_handle_exitstatus
+    os.kill = traced_kill
+
+
+def _answer(answers: queue.Queue, pid: int, bound: float | None) -> str | None:
+    """The test's answer for core `pid` within `bound` (None: however long): "held", "refused" or None."""
+    give_up = None if bound is None else time.monotonic() + bound
+    while True:
+        try:
+            timeout = None if give_up is None else max(0.0, give_up - time.monotonic())
+            kind, value = answers.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if value == pid:
+            return kind
 
 
 async def _case(spec: dict):
