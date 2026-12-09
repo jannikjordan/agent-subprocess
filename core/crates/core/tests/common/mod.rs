@@ -360,7 +360,7 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
 
 /// Write `data` to `sink` on a helper thread and wait at most `limit`.
 /// Returns the sink when the write finished in time; on a timeout the
-/// helper keeps it until the write fails, which killing the reader causes.
+/// helper keeps it until the write fails, which killing the core causes.
 pub fn write_within<W: Write + Send + 'static>(
     mut sink: W,
     data: Vec<u8>,
