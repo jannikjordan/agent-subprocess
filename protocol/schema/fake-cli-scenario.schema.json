@@ -238,6 +238,11 @@
           "description": "How long the fake waits for stdin to close after the script. Defaults to 10000.",
           "type": "integer",
           "minimum": 0
+        },
+        "reader_publish_delay_ms": {
+          "description": "Test hook: delay between recording a received frame and passing it to the script. Completion still sees every recorded frame.",
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [

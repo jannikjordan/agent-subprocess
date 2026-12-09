@@ -27,9 +27,9 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,7 @@ struct Session<'a> {
     allow_unexpected: bool,
     stop_reading: Arc<AtomicBool>,
     buffered: Arc<AtomicU64>,
+    finished: Arc<Mutex<bool>>,
 }
 
 /// Run the `session` section and return the exit code.
@@ -93,20 +94,30 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
         .ok_or("session.script must be a list of steps")?;
     let stop_reading = Arc::new(AtomicBool::new(false));
     let buffered = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(Mutex::new(false));
+    let publish_delay = count(spec, "reader_publish_delay_ms")?.unwrap_or(0);
     let mut vars = default_vars();
     if let Some(Value::Object(extra)) = spec.get("vars") {
         vars.extend(extra.clone());
     }
+    let inbox = start_reader(Reader {
+        observer: observer.clone(),
+        stop: stop_reading.clone(),
+        buffered: buffered.clone(),
+        finished: finished.clone(),
+        publish_delay: Duration::from_millis(publish_delay),
+    });
     let mut session = Session {
         base,
         observer,
         vars,
         queued: VecDeque::new(),
-        inbox: start_reader(observer.clone(), stop_reading.clone(), buffered.clone()),
+        inbox,
         closed: false,
         allow_unexpected: spec.get("allow_unexpected") == Some(&Value::Bool(true)),
         stop_reading,
         buffered,
+        finished,
     };
     for (index, step) in script.iter().enumerate() {
         observer.record(json!({ "step": index }))?;
@@ -121,33 +132,44 @@ pub fn run(base: &Path, observer: &Observer, spec: &Map<String, Value>) -> Resul
 }
 
 /// Read stdin lines on their own thread, so input that arrives while the
-/// script sleeps or writes is recorded at once, never lost.
-fn start_reader(
-    observer: Observer,
-    stop: Arc<AtomicBool>,
-    buffered: Arc<AtomicU64>,
-) -> Receiver<Inbound> {
+/// script sleeps or writes is recorded at once, never lost. Recording and
+/// passing on a line happen under `finished`, which `complete` holds while it
+/// checks the input, so a frame is either seen by that check or never
+/// recorded after the script ended. `publish_delay` widens the window
+/// between the two for tests.
+fn start_reader(reader: Reader) -> Receiver<Inbound> {
     let (sender, inbox) = mpsc::channel();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
-            let inbound = match read_line(&mut input, &observer) {
-                Inbound::Frame(_, size)
-                    if buffered.fetch_add(size, Ordering::SeqCst) + size > MAX_BUFFERED_BYTES =>
-                {
-                    Inbound::Invalid(format!(
-                        "unconsumed input exceeds {MAX_BUFFERED_BYTES} bytes"
-                    ))
-                }
-                inbound => inbound,
+            let (inbound, record) = read_line(&mut input);
+            let finished = lock(&reader.finished);
+            if *finished {
+                return;
+            }
+            let inbound = match reader.observer.record(record) {
+                Err(error) => Inbound::Invalid(error),
+                Ok(()) => match inbound {
+                    Inbound::Frame(_, size)
+                        if reader.buffered.fetch_add(size, Ordering::SeqCst) + size
+                            > MAX_BUFFERED_BYTES =>
+                    {
+                        Inbound::Invalid(format!(
+                            "unconsumed input exceeds {MAX_BUFFERED_BYTES} bytes"
+                        ))
+                    }
+                    inbound => inbound,
+                },
             };
+            thread::sleep(reader.publish_delay);
             let last = !matches!(inbound, Inbound::Frame(..));
             if sender.send(inbound).is_err() || last {
                 return;
             }
+            drop(finished);
             // The flag is checked between lines, so a reader already blocked
             // in a read takes at most one more line.
-            if stop.load(Ordering::SeqCst) {
+            if reader.stop.load(Ordering::SeqCst) {
                 loop {
                     thread::park();
                 }
@@ -157,9 +179,21 @@ fn start_reader(
     inbox
 }
 
-/// Read and record one line. A failed record ends the input as invalid, so
-/// a missing observation can never pass for a quiet conversation.
-fn read_line(input: &mut impl BufRead, observer: &Observer) -> Inbound {
+/// What the reader thread shares with the script.
+struct Reader {
+    observer: Observer,
+    stop: Arc<AtomicBool>,
+    buffered: Arc<AtomicU64>,
+    finished: Arc<Mutex<bool>>,
+    publish_delay: Duration,
+}
+
+fn lock(finished: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    finished.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Read one line and the observation that records it.
+fn read_line(input: &mut impl BufRead) -> (Inbound, Value) {
     let mut line = String::new();
     let read = input.by_ref().take(MAX_LINE_BYTES + 1).read_line(&mut line);
     let inbound = match read {
@@ -173,15 +207,12 @@ fn read_line(input: &mut impl BufRead, observer: &Observer) -> Inbound {
         },
         Err(error) => Inbound::Invalid(format!("reading stdin failed: {error}")),
     };
-    let record = observer.record(match &inbound {
+    let record = match &inbound {
         Inbound::Frame(frame, _) => json!({ "received": frame }),
         Inbound::Invalid(_) => json!({ "received_invalid": line }),
         Inbound::Eof => json!({ "stdin_eof": true }),
-    });
-    match record {
-        Ok(()) => inbound,
-        Err(error) => Inbound::Invalid(error),
-    }
+    };
+    (inbound, record)
 }
 
 impl Session<'_> {
@@ -191,13 +222,20 @@ impl Session<'_> {
             self.send(step, frame)?;
         } else if let Some(pattern) = step.get("expect") {
             let pattern = resolve(pattern, &self.vars)?;
-            let exact = step.get("exact") == Some(&Value::Bool(true));
-            let defer = match step.get("defer") {
-                Some(patterns) => resolve(patterns, &self.vars)?,
-                None => json!([]),
+            let exact = match step.get("exact") {
+                None => false,
+                Some(Value::Bool(exact)) => *exact,
+                Some(other) => return Err(format!("exact must be a boolean, got {other}")),
             };
-            let defer = defer.as_array().map_or(&[][..], Vec::as_slice);
-            let frame = self.expect(&pattern, exact, defer, timeout(step)?)?;
+            let defer = match step.get("defer") {
+                None => Vec::new(),
+                Some(Value::Array(patterns)) => patterns
+                    .iter()
+                    .map(|pattern| resolve(pattern, &self.vars))
+                    .collect::<Result<_, _>>()?,
+                Some(other) => return Err(format!("defer must be a list, got {other}")),
+            };
+            let frame = self.expect(&pattern, exact, &defer, timeout(step)?)?;
             self.capture(step, &frame)?;
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
@@ -295,6 +333,10 @@ impl Session<'_> {
     /// Finish after checking the input that already arrived, then record
     /// that the script ran to its end.
     fn complete(&mut self, code: i32) -> Result<i32, String> {
+        // Held to the end: the reader cannot record a frame this check misses.
+        let finished = self.finished.clone();
+        let mut finished = lock(&finished);
+        *finished = true;
         loop {
             match self.inbox.try_recv() {
                 Ok(Inbound::Frame(frame, size)) => self.unexpected((frame, size))?,

@@ -91,6 +91,14 @@ impl Conversation {
         stdin.flush().unwrap();
     }
 
+    /// Send several frames in one write.
+    fn send_all(&mut self, frames: &[Value]) {
+        let text: String = frames.iter().map(|frame| format!("{frame}\n")).collect();
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
     fn read(&self) -> Value {
         self.lines.recv_timeout(LIMIT).expect("a frame")
     }
@@ -345,72 +353,77 @@ fn claude_approvals(path: &Value) -> Vec<(&'static str, Value, Vec<Value>)> {
     ]
 }
 
+/// The request keys S1 recorded (C2, C10), the input the request must carry
+/// and the frames that end the turn after the reply, per request template.
+fn claude_request_shape(name: &str, cwd: &str) -> (&'static str, Value, Vec<Value>) {
+    let finished = vec![template("claude.tool_result"), template("claude.result")];
+    match name {
+        "claude.can_use_tool" => (
+            "description display_name input permission_suggestions subtype tool_name tool_use_id",
+            json!({ "file_path": format!("{cwd}/notes.txt"), "content": "Synthetic content.\n" }),
+            finished,
+        ),
+        "claude.ask_user_question" => (
+            "description display_name input subtype tool_name tool_use_id",
+            json!({ "questions": [{ "header": "Color", "question": "Which color?",
+                "multiSelect": false, "options": [{ "label": "Red", "description": "Warm" },
+                                                  { "label": "Blue", "description": "Cool" }] }] }),
+            finished,
+        ),
+        _ => (
+            "auto_mode_offered description display_name input requires_user_interaction subtype \
+             tool_name tool_use_id",
+            json!({ "plan": "1. Synthetic step.", "planFilePath": format!("{cwd}/plan.md") }),
+            // C10: deny with interrupt ends the turn as aborted.
+            vec![template("claude.result_interrupted")],
+        ),
+    }
+}
+
 #[test]
 fn claude_approval_replies_must_be_exact() {
     let in_cwd = json!({ "$concat": [{ "$var": "cwd" }, "/notes.txt"] });
     let scripted = claude_approvals(&in_cwd);
     for (index, (name, expected, _)) in scripted.into_iter().enumerate() {
-        let script = vec![
+        let mut script = vec![
             expect(json!({ "type": "user" })),
             template("claude.system_init"),
             template(name),
             exact(claude_reply("fake-approval-1", expected)),
-            template("claude.tool_result"),
-            template("claude.result"),
         ];
+        script.extend(claude_request_shape(name, "").2);
         let attempt = |pick: &dyn Fn(Vec<Value>, Value) -> Value| {
             let mut conversation = start_claude(script.clone(), json!({}));
             conversation.send(&user("go"));
             assert_eq!(conversation.read()["subtype"], "init");
             let request = conversation.read();
+            let cwd = conversation.cwd();
+            let (keys, input, _) = claude_request_shape(name, &cwd);
+            let mut actual: Vec<&String> = request["request"].as_object().unwrap().keys().collect();
+            actual.sort_unstable();
+            assert_eq!(actual, keys.split_whitespace().collect::<Vec<_>>());
             assert_eq!(request["request_id"], "fake-approval-1");
-            let path = json!(format!("{}/notes.txt", conversation.cwd()));
+            assert_eq!(request["request"]["input"], input);
+            let path = json!(format!("{cwd}/notes.txt"));
             let (_, good, bad) = claude_approvals(&path).swap_remove(index);
             conversation.send(&claude_reply("fake-approval-1", pick(bad, good)));
-            (conversation, request)
+            conversation
         };
-        let (conversation, request) = attempt(&|_, good| good);
-        let keys = request["request"].as_object().unwrap().keys();
-        let mut keys: Vec<&str> = keys.map(String::as_str).collect();
-        keys.sort_unstable();
-        let expected_keys: &[&str] = match name {
-            "claude.can_use_tool" => &[
-                "description",
-                "display_name",
-                "input",
-                "permission_suggestions",
-                "subtype",
-                "tool_name",
-                "tool_use_id",
-            ],
-            "claude.exit_plan_mode" => &[
-                "auto_mode_offered",
-                "description",
-                "display_name",
-                "input",
-                "requires_user_interaction",
-                "subtype",
-                "tool_name",
-                "tool_use_id",
-            ],
-            _ => &[
-                "description",
-                "display_name",
-                "input",
-                "subtype",
-                "tool_name",
-                "tool_use_id",
-            ],
-        };
-        assert_eq!(keys, expected_keys);
-        let rest = conversation.read_many(2);
-        assert!(rest[0]["tool_use_result"].is_object());
-        assert!(rest[0]["tool_result_meta"].is_object());
-        assert_eq!(rest[1]["type"], "result");
+        let conversation = attempt(&|_, good| good);
+        if name == "claude.exit_plan_mode" {
+            let ended = conversation.read();
+            assert_eq!(ended["subtype"], "error_during_execution");
+            assert_eq!(ended["terminal_reason"], "aborted_tools");
+        } else {
+            let rest = conversation.read_many(2);
+            assert!(rest[0]["tool_use_result"].is_object());
+            assert!(rest[0]["tool_result_meta"].is_object());
+            assert_eq!(rest[1]["subtype"], "success");
+        }
         conversation.finish_ok();
         let wrong = claude_approvals(&json!("")).swap_remove(index).2.len();
         for choice in 0..wrong {
-            let (conversation, _) = attempt(&|bad, _| bad[choice].clone());
+            let conversation = attempt(&|bad, _| bad[choice].clone());
             assert_failed(conversation.finish(), "expected a frame like");
         }
     }
@@ -577,7 +590,7 @@ fn codex_turn_script() -> Vec<Value> {
         vec![template("codex.thread_name_updated")],
         answer(
             "turn/start",
-            json!({ "threadId": thread, "input": [{ "type": "text" }] }),
+            json!({ "threadId": thread, "input": [{ "type": "text", "text": "go" }] }),
             "codex.turn_response",
         )
         .to_vec(),
@@ -599,6 +612,11 @@ fn codex_turn_script() -> Vec<Value> {
                                "params": { "turn": { "status": "interrupted" } } } })],
     ]
     .concat()
+}
+
+/// A complete `turn/start` text input (`UserInput` of 0.175.0).
+fn text_input() -> Value {
+    json!([{ "type": "text", "text": "go", "text_elements": [] }])
 }
 
 fn thread_start(cwd: &str) -> Value {
@@ -629,7 +647,7 @@ fn codex_session_runs_a_turn_with_a_command_approval() {
         conversation.read()["params"],
         json!({ "threadId": THREAD, "threadName": TITLE })
     );
-    let input = json!([{ "type": "text", "text": "go", "text_elements": [] }]);
+    let input = text_input();
     conversation.send(&rpc(
         3,
         "turn/start",
@@ -664,43 +682,55 @@ fn codex_session_runs_a_turn_with_a_command_approval() {
 
 #[test]
 fn codex_requests_out_of_order_or_incomplete_fail() {
-    // turn/start before initialized: the next frame in wire order must match.
+    // turn/start before initialized, in one write: the wire order decides.
     let mut reversed = Conversation::start(codex_session(codex_turn_script()), &CODEX_ARGS);
     reversed.send(&rpc(0, "initialize", json!({})));
     reversed.read();
-    reversed.send(&rpc(
+    let early = rpc(
         1,
         "turn/start",
-        json!({ "threadId": THREAD, "input": [] }),
-    ));
-    reversed.send(&json!({ "method": "initialized" }));
+        json!({ "threadId": THREAD, "input": text_input() }),
+    );
+    reversed.send_all(&[early, json!({ "method": "initialized" })]);
     assert_failed(reversed.finish(), "expected a frame like");
+    let started = |cwd_name: bool| {
+        let mut conversation = start_codex(codex_turn_script());
+        let cwd = conversation.cwd();
+        conversation.send(&thread_start(&cwd));
+        conversation.read();
+        let thread = if cwd_name { THREAD } else { "other" };
+        conversation.send(&rpc(
+            2,
+            "thread/name/set",
+            json!({ "threadId": thread, "name": TITLE }),
+        ));
+        conversation
+    };
     // A request naming another thread.
-    let mut missing = start_codex(codex_turn_script());
-    let cwd = missing.cwd();
-    missing.send(&thread_start(&cwd));
-    missing.read();
-    missing.send(&rpc(
-        2,
-        "thread/name/set",
-        json!({ "threadId": "other", "name": TITLE }),
+    assert_failed(started(false).finish(), "expected a frame like");
+    // A text input without its text fails before any approval.
+    let mut textless = started(true);
+    textless.read_many(2);
+    let input = json!([{ "type": "text", "text_elements": [] }]);
+    textless.send(&rpc(
+        3,
+        "turn/start",
+        json!({ "threadId": THREAD, "input": input }),
     ));
-    assert_failed(missing.finish(), "expected a frame like");
-    // A decision with an extra grant.
-    let mut extra = start_codex(codex_turn_script());
-    let cwd = extra.cwd();
-    extra.send(&thread_start(&cwd));
-    extra.read();
-    extra.send(&rpc(
-        2,
-        "thread/name/set",
-        json!({ "threadId": THREAD, "name": TITLE }),
-    ));
+    let next = textless.lines.recv_timeout(LIMIT);
+    assert_eq!(
+        next,
+        Err(RecvTimeoutError::Disconnected),
+        "no approval may follow"
+    );
+    assert_failed(textless.finish(), "expected a frame like");
+    // A valid turn, then a decision with an extra grant.
+    let mut extra = started(true);
     extra.read_many(2);
     extra.send(&rpc(
         3,
         "turn/start",
-        json!({ "threadId": THREAD, "input": [{ "type": "text" }] }),
+        json!({ "threadId": THREAD, "input": text_input() }),
     ));
     extra.read_many(6);
     extra.send(&json!({ "id": 5, "result": { "decision": "decline", "grant": true } }));
@@ -785,11 +815,17 @@ fn codex_file_change_items_carry_timestamps_and_the_approval_waits() {
     let started = conversation.read()["params"].clone();
     assert_eq!(started["item"]["changes"][0]["kind"]["type"], "add");
     assert!(started["startedAtMs"].is_u64());
+    assert!(
+        started["item"]["startedAtMs"].is_u64(),
+        "S1 X2 saw the item timestamps"
+    );
     assert_eq!(conversation.read()["params"]["grantRoot"], Value::Null);
     conversation.quiet();
     conversation.send(&json!({ "id": 0, "result": { "decision": "accept" } }));
     let completed = conversation.read()["params"].clone();
     assert!(completed["completedAtMs"].is_u64());
+    assert!(completed["item"]["startedAtMs"].is_u64());
+    assert!(completed["item"]["completedAtMs"].is_u64());
     assert_eq!(completed["item"]["status"], "completed");
     assert_eq!(conversation.read()["params"]["turn"]["status"], "completed");
     conversation.finish_ok();
@@ -990,20 +1026,32 @@ fn a_provider_can_ask_for_approval_while_closing() {
         script.extend(end);
         script
     };
-    let drain = |end: Vec<Value>, replies: usize| {
-        let mut conversation = start_claude(script(end), json!({}));
+    let drain = |end: Vec<Value>, replies: usize, publish_delay_ms: u64| {
+        let mut scenario = claude_session(script(end), json!({}));
+        scenario["session"]["reader_publish_delay_ms"] = json!(publish_delay_ms);
+        let mut conversation = Conversation::start(scenario, &CLAUDE_ARGS);
+        conversation.send(&control("init-1", "initialize"));
+        conversation.read();
         conversation.send(&control("drain", "interrupt"));
         conversation.read();
         assert_eq!(conversation.read()["request"]["subtype"], "can_use_tool");
-        for _ in 0..replies {
-            conversation.send(&deny);
-        }
+        conversation.send_all(&vec![deny.clone(); replies]);
         conversation
     };
-    drain(vec![json!({ "expect_eof": true, "timeout_ms": 5000 })], 1).finish_ok();
+    let closing = vec![json!({ "expect_eof": true, "timeout_ms": 5000 })];
+    drain(closing, 1, 0).finish_ok();
     // A duplicate reply that arrived before a scripted exit fails the run.
-    let duplicate = drain(vec![json!({ "sleep_ms": 200 }), json!({ "exit": 0 })], 2);
-    assert_failed(duplicate.settle(false), "unexpected frame");
+    let exit = || vec![json!({ "sleep_ms": 100 }), json!({ "exit": 0 })];
+    assert_failed(drain(exit(), 2, 0).settle(false), "unexpected frame");
+    // The reader records the duplicate at once but publishes it only 300 ms
+    // later, after the exit step began: completion must wait for it.
+    let (code, observations) = drain(exit(), 2, 300).settle(false);
+    let denies = received(&observations)
+        .into_iter()
+        .filter(|frame| **frame == deny)
+        .count();
+    assert_eq!(denies, 2, "{observations:?}");
+    assert_failed((code, observations), "unexpected frame");
 }
 
 #[test]
@@ -1075,6 +1123,18 @@ fn scenario_mistakes_fail_with_an_assertion() {
         let conversation = Conversation::spawn(&scenario, &CODEX_ARGS, true);
         assert_failed(conversation.finish(), "script");
     }
+    // A non-boolean exact would otherwise accept a reply with extra fields.
+    let loose = claude_session(
+        vec![json!({ "expect": { "type": "user" }, "exact": "true" })],
+        json!({}),
+    );
+    let registry = registry();
+    assert!(!validator(&registry, "fake-cli-scenario.schema.json").is_valid(&loose));
+    let mut loose = Conversation::spawn(&loose, &CLAUDE_ARGS, true);
+    loose.send(&control("init-1", "initialize"));
+    loose.read();
+    loose.send(&json!({ "type": "user", "extra": true }));
+    assert_failed(loose.finish(), "exact must be a boolean");
     let unknown = start_claude(vec![template("claude.nothing")], json!({}));
     assert_failed(unknown.finish(), "no template");
     let late = start_claude(
