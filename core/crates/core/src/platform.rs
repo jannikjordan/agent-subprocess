@@ -196,7 +196,6 @@ fn account_home() -> Option<OsString> {
 /// Read a folder from the current Windows user profile.
 #[cfg(windows)]
 pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
 
@@ -212,20 +211,30 @@ pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     };
     let directory = if status >= 0 && !path.is_null() {
         // SAFETY: success returned a NUL-terminated UTF-16 allocation.
-        let wide = unsafe {
-            let mut end = path;
-            while *end != 0 {
-                end = end.add(1);
-            }
-            std::slice::from_raw_parts(path, end.offset_from(path) as usize)
-        };
-        Some(PathBuf::from(OsString::from_wide(wide)))
+        Some(PathBuf::from(unsafe { wide_string(path) }))
     } else {
         None
     };
     // SAFETY: the API requires freeing the returned allocation even on failure.
     unsafe { CoTaskMemFree(path.cast()) };
     directory
+}
+
+/// Copy a live NUL-terminated Windows string.
+#[cfg(windows)]
+pub(crate) unsafe fn wide_string(path: *const u16) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the caller guarantees the allocation extends through the NUL.
+    unsafe {
+        let mut end = path;
+        while *end != 0 {
+            end = end.add(1);
+        }
+        OsString::from_wide(std::slice::from_raw_parts(
+            path,
+            end.offset_from(path) as usize,
+        ))
+    }
 }
 
 /// Where temporary directories may go, in the order Python's `tempfile`
@@ -319,42 +328,64 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
-    // Full access for SYSTEM, Administrators and the owner, nothing inherited.
-    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: the string is NUL-terminated and the out pointer is valid.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
-    };
-    if converted == 0 {
+    let descriptor =
+        SecurityDescriptor::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")?;
+    let path = wide_path(path);
+    // SAFETY: the path and security attributes remain alive through this call.
+    if unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let wide: Vec<u16> = extended_length(path).into_iter().chain([0]).collect();
-    // SAFETY: the path is NUL-terminated and the attributes stay alive.
-    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
-    let error = io::Error::last_os_error();
-    // SAFETY: the descriptor came from the conversion above.
-    unsafe { LocalFree(descriptor) };
-    if created == 0 { Err(error) } else { Ok(()) }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) struct SecurityDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl SecurityDescriptor {
+    pub(crate) fn new(sddl: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: the string is NUL-terminated and the out pointer is valid.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+
+    pub(crate) fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor came from the conversion above.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
+    extended_length(path).into_iter().chain([0]).collect()
 }
 
 /// An absolute path in the extended-length form, so a direct Win32 call
@@ -376,11 +407,11 @@ fn extended_length(path: &Path) -> Vec<u16> {
 
 /// A directory's file-system identity, without following a final link.
 #[derive(Debug, PartialEq, Eq)]
-struct Identity(u64, u64);
+pub(crate) struct Identity(pub(crate) u64, pub(crate) u64);
 
 impl Identity {
     #[cfg(unix)]
-    fn of(path: &Path) -> io::Result<Self> {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::symlink_metadata(path)?;
         if !metadata.is_dir() {
@@ -390,7 +421,7 @@ impl Identity {
     }
 
     #[cfg(windows)]
-    fn of(path: &Path) -> io::Result<Self> {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -549,40 +580,24 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolve the longest existing ancestor and keep the missing remainder.
 pub fn resolve_lenient(path: &Path) -> PathBuf {
-    resolve_ancestors(path, true).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Resolve the path even when its final components do not yet exist.
-pub(crate) fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
-    resolve_ancestors(path, false)
-}
-
-fn resolve_ancestors(path: &Path, lenient: bool) -> io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
     let mut existing = absolute.as_path();
     let mut missing = Vec::new();
     loop {
-        let error = match resolve(existing) {
-            Ok(resolved) => {
-                return Ok(missing
-                    .iter()
-                    .rev()
-                    .fold(resolved, |path, name| path.join(name)));
-            }
-            Err(error) if lenient || error.kind() == io::ErrorKind::NotFound => error,
-            Err(error) => return Err(error),
-        };
-        // A dangling link can later resolve somewhere other than the lexical path.
-        if !lenient && std::fs::symlink_metadata(existing).is_ok() {
-            return Err(error);
+        if let Ok(resolved) = resolve(existing) {
+            return missing
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name));
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_os_string());
                 existing = parent;
             }
-            _ if lenient => return Ok(absolute),
-            _ => return Err(error),
+            _ => return absolute,
         }
     }
 }

@@ -179,7 +179,8 @@ Expected codes include `cli_missing`, `invalid_request`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
 `protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
 sessions only, `session_not_found` and `session_busy`. `core_error`
-means the core is missing, failed the protocol, or missed the watchdog.
+covers a missing core, a protocol failure, a missed watchdog, or a store
+resolution or writer claim setup failure.
 Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized

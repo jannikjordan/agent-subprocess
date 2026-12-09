@@ -1,19 +1,41 @@
 //! Exclusive writer claims shared by persistent runs and interactive sessions.
 
 mod sha256;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix::Namespace;
+#[cfg(windows)]
+use windows::Namespace;
 
 use crate::failure::Failure;
-use crate::platform;
+use crate::platform::{self, Identity};
 use crate::providers::{Provider, is_session_id};
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, PathBuf};
 
 /// Keep the file open until the provider and its children have been cleaned up.
 pub(crate) struct Claim {
-    _file: File,
+    file: File,
     id: String,
+}
+
+impl Claim {
+    pub(crate) fn release(claim: Option<Self>) -> Result<(), Failure> {
+        if let Some(claim) = claim {
+            claim.unlock()?;
+        }
+        Ok(())
+    }
+
+    fn unlock(&self) -> Result<(), Failure> {
+        // Windows can defer releasing a lock when its handle closes.
+        self.file.unlock().map_err(|_| claim_error())
+    }
 }
 
 /// The store used by an adapter, before the native session ID is known.
@@ -27,22 +49,34 @@ impl Store {
         Self { provider, path }
     }
 
-    pub(crate) fn acquire(&self, id: &str) -> Result<Claim, Failure> {
+    pub(crate) fn resume(&self, id: &str) -> Result<Claim, Failure> {
+        self.acquire(id, true)
+    }
+
+    fn acquire(&self, id: &str, resume: bool) -> Result<Claim, Failure> {
         if !is_session_id(id) {
             return Err(Failure::protocol(
                 "The provider reported an invalid session ID.",
             ));
         }
         let path = self.path.as_deref().ok_or_else(store_error)?;
-        // A missing default store must still let the provider report session_not_found.
-        let canonical = platform::resolve_missing(path).map_err(|_| store_error())?;
-        let key = claim_key(self.provider, &canonical, id);
-        let directory = claim_directory().ok_or_else(claim_error)?;
-        prepare_directory(&directory).map_err(|_| claim_error())?;
-        let file = open_file(&directory.join(key)).map_err(|_| claim_error())?;
+        let identity = platform::resolve(path)
+            .and_then(|path| Identity::of(&path))
+            .map_err(|error| {
+                if resume && error.kind() == io::ErrorKind::NotFound {
+                    Failure::new(
+                        "session_not_found",
+                        "The provider's session store does not exist.",
+                    )
+                } else {
+                    store_error()
+                }
+            })?;
+        let key = claim_key(self.provider, &identity, id);
+        let file = open_claim(&key).map_err(|_| claim_error())?;
         match file.try_lock() {
             Ok(()) => Ok(Claim {
-                _file: file,
+                file,
                 id: id.into(),
             }),
             Err(TryLockError::WouldBlock) => Err(Failure::new(
@@ -63,7 +97,7 @@ impl Store {
                 ));
             }
         } else if let Some(id) = id {
-            *claim = Some(self.acquire(id)?);
+            *claim = Some(self.acquire(id, false)?);
         }
         Ok(())
     }
@@ -83,108 +117,113 @@ fn claim_error() -> Failure {
     )
 }
 
-fn claim_directory() -> Option<PathBuf> {
-    let base = crate::hooks::get(crate::hooks::CONFINE)
-        .map(PathBuf::from)
-        .or_else(account_state_directory)?;
-    Some(base.join("agent-subprocess").join("claims"))
+fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
+    crate::hooks::get(crate::hooks::CONFINE)
+        .map(|path| {
+            let path = PathBuf::from(path);
+            (path.clone(), path)
+        })
+        .or_else(Namespace::account_paths)
 }
 
-#[cfg(unix)]
-fn account_state_directory() -> Option<PathBuf> {
-    let home = PathBuf::from(platform::account_home()?);
-    let relative = if cfg!(target_os = "macos") {
-        "Library/Application Support"
-    } else {
-        ".local/state"
-    };
-    home.is_absolute().then(|| home.join(relative))
-}
-
-#[cfg(windows)]
-fn account_state_directory() -> Option<PathBuf> {
-    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
-    platform::known_folder(&FOLDERID_LocalAppData)
-}
-
-fn prepare_directory(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    match platform::create_private_directory(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: getuid takes no arguments and returns the current real UID.
-        if metadata.mode() & 0o777 != 0o700 || metadata.uid() != unsafe { libc::getuid() } {
+fn open_claim(key: &str) -> io::Result<File> {
+    let (mut anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
+    let relative = base
+        .strip_prefix(&anchor)
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let security = Namespace::new()?;
+    security.verify_directory(&anchor, false)?;
+    for part in relative.components().chain(
+        ["agent-subprocess", "claims"]
+            .into_iter()
+            .map(|name| Component::Normal(name.as_ref())),
+    ) {
+        let Component::Normal(name) = part else {
             return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    Ok(())
-}
-
-fn open_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    // Keep an empty file at a stable pathname between operations. Unlinking
-    // it could let two processes lock different inodes for the same key.
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        options
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        anchor.push(name);
+        let private = !base.starts_with(&anchor);
+        match security.verify_directory(&anchor, private) {
+            Ok(()) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match security.create_directory(&anchor) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        security.verify_directory(&anchor, private)?;
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
+    security.open_file(&anchor.join(key))
 }
 
-fn claim_key(provider: Provider, store: &Path, id: &str) -> String {
-    let mut bytes = Vec::new();
-    let path = path_bytes(store.as_os_str());
-    for field in [provider.name().as_bytes(), &path, id.as_bytes()] {
-        bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(field);
-    }
+fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
+    let mut bytes = provider.name().as_bytes().to_vec();
+    bytes.push(0);
+    bytes.extend_from_slice(&store.0.to_le_bytes());
+    bytes.extend_from_slice(&store.1.to_le_bytes());
+    bytes.extend_from_slice(id.as_bytes());
     format!("{}.lock", sha256::hex(bytes))
 }
 
-#[cfg(unix)]
-fn path_bytes(path: &OsStr) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_bytes().to_vec()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
 
-#[cfg(windows)]
-fn path_bytes(path: &OsStr) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    path.encode_wide().flat_map(u16::to_le_bytes).collect()
-}
+    #[test]
+    fn production_namespace_probe() {
+        if std::env::var_os("WRITER_CLAIM_PROBE").is_some() {
+            println!("path={:?}", namespace_paths().expect("account namespace"));
+        }
+    }
 
-#[test]
-fn claim_keys_distinguish_provider_store_and_session() {
-    let store = Path::new("one");
-    let key = claim_key(Provider::Claude, store, "id");
-    assert_ne!(key, claim_key(Provider::Codex, store, "id"));
-    assert_ne!(key, claim_key(Provider::Claude, Path::new("two"), "id"));
-    assert_ne!(key, claim_key(Provider::Claude, store, "other"));
+    #[test]
+    fn production_namespace_ignores_environment() {
+        let probe = |home: &str| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "claims::tests::production_namespace_probe",
+                    "--nocapture",
+                ])
+                .env_remove(crate::hooks::CONFINE)
+                .env("WRITER_CLAIM_PROBE", "1")
+                .envs(
+                    ["HOME", "XDG_STATE_HOME", "USERPROFILE", "LOCALAPPDATA"]
+                        .map(|key| (key, home)),
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            stdout
+                .lines()
+                .find(|line| line.starts_with("path="))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(probe("synthetic-one") == probe("synthetic-two"));
+    }
+
+    #[test]
+    fn explicit_unlock_releases_a_live_handle() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let path = directory.path().join("claim");
+        let writer = fs::File::create(&path).unwrap();
+        writer.try_lock().unwrap();
+        let claim = Claim {
+            file: writer,
+            id: String::new(),
+        };
+        claim.unlock().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        drop(claim);
+    }
 }

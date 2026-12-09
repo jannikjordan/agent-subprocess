@@ -233,7 +233,7 @@ pub(crate) async fn run(
         let claim = request
             .resume
             .as_deref()
-            .map(|id| store.acquire(id))
+            .map(|id| store.resume(id))
             .transpose()?;
         Ok((adapter, request, startup, store, claim))
     }
@@ -288,7 +288,7 @@ pub(crate) async fn run(
                 let _ = task.await;
             }
             crate::process::settle_orphans().await;
-            drop(session.claim);
+            let outcome = outcome.and(Claim::release(session.claim));
             #[cfg(debug_assertions)]
             let outcome = outcome.and(scripted::record_admitted(
                 &transport.admission_dir,

@@ -54,7 +54,11 @@ impl Provider {
                 .map(|(_, value)| value.clone())
                 .filter(|value| !value.is_empty())
         };
-        let path = match get(variable) {
+        // Codex 0.175.0 reads CODEX_HOME with std::env::var and ignores non-Unicode values.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/home-dir/src/lib.rs
+        let configured =
+            get(variable).filter(|path| self != Self::Codex || path.to_str().is_some());
+        let path = match configured {
             Some(path) => path.into(),
             None => self.store_home(&get)?.join(directory),
         };
@@ -75,7 +79,8 @@ impl Provider {
         // Codex uses the profile folder even when USERPROFILE is overridden.
         let home = match self {
             Self::Claude => get("USERPROFILE").map(PathBuf::from),
-            Self::Codex => None,
+            Self::Codex => crate::hooks::get(crate::hooks::CONFINE)
+                .map(|root| PathBuf::from(root).join("elsewhere")),
         };
         home.or_else(|| platform::known_folder(&FOLDERID_Profile))
     }
@@ -1549,4 +1554,25 @@ mod tests {
         );
         assert!(recognized_error("something else").is_none());
     }
+}
+
+#[test]
+fn non_unicode_codex_home_uses_the_same_store_as_the_restricted_launch() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+    #[cfg(unix)]
+    let invalid = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = OsString::from_wide(&[0xd800]);
+
+    let cwd = std::env::current_dir().unwrap();
+    let restricted = [("HOME".into(), cwd.clone().into_os_string())];
+    let mut interactive = restricted.to_vec();
+    interactive.push(("CODEX_HOME".into(), invalid));
+    assert_eq!(
+        Provider::Codex.store(&interactive, &cwd),
+        Provider::Codex.store(&restricted, &cwd),
+    );
 }

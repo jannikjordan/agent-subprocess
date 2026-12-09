@@ -89,7 +89,11 @@ def needs_hooks(case: dict) -> bool:
     setup = case.get("setup", {})
     sets_hook = any(key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {}))
     needs_seam = bool(set(case.get("requires", ())) & set(CORE_FEATURES["debug_only"]))
-    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook or needs_seam)
+    request = case.get("request", {})
+    needs_fake_profile = os.name == "nt" and request.get("provider") == "codex" and "resume_session_id" in request
+    return case["operation"] != "discover" and (
+        "path_executables" in setup or sets_hook or needs_seam or needs_fake_profile
+    )
 
 
 def exclusion(case: dict) -> str | None:
@@ -545,6 +549,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if setup.get("codex_config_in_parent"):
             (self.root / ".codex").mkdir()
         spec = case["request"]
+        if "resume_session_id" in spec:
+            (self.root / "elsewhere" / f".{spec['provider']}").mkdir(parents=True, exist_ok=True)
         request = RunRequest(
             spec["provider"],
             workspace,

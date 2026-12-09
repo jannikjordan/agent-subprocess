@@ -5,8 +5,8 @@
 ### Added
 
 - Persistent resumes and interactive sessions share a per-user writer claim
-  keyed by provider, canonical store and native session ID. A competing
-  library operation receives `session_busy`. Cleanup releases the claim
+  keyed by provider, store directory identity and native session ID.
+  A competing library operation receives `session_busy`. Cleanup releases the claim
   before `finished`.
 - Protocol 1 defines the opt-in `interactive` feature on the wire (no core
   or SDK implements it yet): the `open_session` frame, the session commands

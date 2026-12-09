@@ -67,9 +67,10 @@ const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
 const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
+    ("session_busy", "resume_session_id"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -193,8 +194,14 @@ fn needs_debug_core(case: &Value) -> bool {
         .flatten()
         .filter_map(Value::as_str)
         .any(|feature| debug_only.iter().any(|listed| listed == feature));
+    let needs_fake_profile = cfg!(windows)
+        && case["request"]["provider"] == "codex"
+        && case["request"].get("resume_session_id").is_some();
     case["operation"] != "discover"
-        && (setup.get("path_executables").is_some() || sets_hook || needs_seam)
+        && (setup.get("path_executables").is_some()
+            || sets_hook
+            || needs_seam
+            || needs_fake_profile)
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -472,7 +479,13 @@ impl Case<'_> {
         }
         // Every discovery root and, without PATH entries, PATH itself point
         // here: an empty directory that belongs to the case.
-        fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
+        let home = self.root.path.join("elsewhere");
+        fs::create_dir_all(&home).unwrap();
+        if self.case.get("adapter").is_some() {
+            for store in [".claude", ".codex"] {
+                fs::create_dir_all(home.join(store)).unwrap();
+            }
+        }
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
@@ -558,6 +571,15 @@ impl Case<'_> {
         }
         let request = &self.case["request"];
         let provider = request["provider"].as_str().unwrap();
+        if request.get("resume_session_id").is_some() {
+            fs::create_dir_all(
+                self.root
+                    .path
+                    .join("elsewhere")
+                    .join(format!(".{provider}")),
+            )
+            .unwrap();
+        }
         let run_id = run_id();
         let mut frame = json!({
             "type": "run",
@@ -2972,6 +2994,7 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
         (result(json!({ "structured_output": {} })), "output_schema"),
         (failed("output_invalid"), "output_schema"),
         (failed("session_not_found"), "resume_session_id"),
+        (failed("session_busy"), "resume_session_id"),
         (inventory, "resume_session_id"),
     ] {
         assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");

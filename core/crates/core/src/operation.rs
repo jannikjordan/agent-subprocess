@@ -234,7 +234,7 @@ async fn execute(
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = Store::new(provider, provider.store(&child_environment(), &cwd));
-        state.claim = Some(store.acquire(id)?);
+        state.claim = Some(store.resume(id)?);
     }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
@@ -308,11 +308,11 @@ impl RunOutcome {
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
     pub fn finish(self, stop: &Stop) -> Value {
-        drop(self.claim);
+        let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error
+            self.error.or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",

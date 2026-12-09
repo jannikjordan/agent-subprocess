@@ -163,6 +163,7 @@ fn override_store(store: &Path) -> (&'static str, String) {
 #[test]
 fn simultaneous_persistent_resumes_admit_one_writer() {
     let fixture = Fixture::new();
+    fixture.dir("default-home/.claude");
     let marker = fixture.0.path.join("settling");
     let mut winner = fixture.run(
         "winner",
@@ -233,14 +234,51 @@ fn fresh_interactive_claim_matches_restricted_default_store_through_alias() {
         "session_busy"
     );
 
+    #[cfg(target_os = "macos")]
+    {
+        let volume_alias =
+            Path::new("/System/Volumes/Data").join(default_store.strip_prefix("/").unwrap());
+        if volume_alias.exists() {
+            assert_ne!(common::canonical(&volume_alias), default_store);
+            let via_volume = fixture.session(
+                "volume-alias",
+                "different-home",
+                true,
+                json!([{"exit": {}}]),
+                &[override_store(&volume_alias)],
+            );
+            assert_eq!(
+                finish(&via_volume)["session"]["error"]["code"],
+                "session_busy"
+            );
+        }
+    }
+
+    let separate = fixture.session(
+        "independent",
+        "different-home",
+        true,
+        json!([{"report": {}}, {"exit": {}}]),
+        &[override_store(&fixture.dir("other-store"))],
+    );
+    next_frame(&separate, |frame| frame["kind"] == "session");
+    assert_eq!(
+        finish(&separate)["session"]["error"]["code"],
+        "provider_error"
+    );
     interactive.send(&json!({"type": "close", "command_id": "done"}));
     assert_eq!(finish(&interactive)["session"]["status"], "closed");
     assert!(!lock_held(&claim));
+    assert_eq!(
+        finish(&fixture.run("after-close", false, &[]))["result"]["status"],
+        "succeeded"
+    );
 }
 
 #[test]
 fn provider_error_keeps_claim_through_cleanup() {
     let fixture = Fixture::new();
+    fixture.dir("default-home/.claude");
     let marker = fixture.0.path.join("settling");
     let interactive = fixture.session(
         "error",
@@ -260,4 +298,58 @@ fn provider_error_keeps_claim_through_cleanup() {
     assert!(!lock_held(&claim));
     let retry = fixture.run("after-error", false, &[]);
     assert_eq!(finish(&retry)["result"]["status"], "succeeded");
+}
+
+fn permit_other_writers(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:(F)"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn unsafe_namespace_entries_refuse_before_taking_a_claim() {
+    for unsafe_entry in ["ancestor", "redirected", "file"] {
+        let fixture = Fixture::new();
+        fixture.dir("default-home/.claude");
+        let parent = fixture.0.path.join("agent-subprocess");
+        match unsafe_entry {
+            "ancestor" => permit_other_writers(&fixture.dir("agent-subprocess")),
+            "redirected" => fake_cli::executable::link_directory(&parent, &fixture.dir("target")),
+            _ => {
+                let setup = fixture.run("setup", false, &[]);
+                assert_eq!(finish(&setup)["result"]["status"], "succeeded");
+                permit_other_writers(&fixture.claim_file());
+            }
+        }
+        let run = fixture.run("unsafe", false, &[]);
+        assert_eq!(
+            finish(&run)["result"]["error"]["code"],
+            "core_error",
+            "{unsafe_entry}"
+        );
+        if unsafe_entry != "file" {
+            assert!(!parent.join("claims").exists());
+        }
+    }
+}
+
+#[test]
+fn a_missing_store_never_creates_a_claim_or_store() {
+    let fixture = Fixture::new();
+    let run = fixture.run("missing", false, &[]);
+    assert_eq!(finish(&run)["result"]["error"]["code"], "session_not_found");
+    assert!(!fixture.0.path.join("default-home/.claude").exists());
+    assert!(!fixture.0.path.join("agent-subprocess").exists());
 }

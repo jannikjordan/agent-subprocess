@@ -206,12 +206,16 @@ A cancelled run whose core writer queue overflowed:
 
 The core claims a native session before launching a persistent resume.
 Interactive sessions use the same claim on resume and take it as soon as
-the provider reports a fresh native ID. A conflicting library operation
-finishes with `session_busy`. The core releases the claim after provider
-cleanup and before it sends `finished`, even when the operation fails.
+the provider has created the store and reported a fresh native ID. A
+resume of a missing store returns `session_not_found`. A conflicting
+library operation finishes with `session_busy`. The core releases the
+claim after provider cleanup and before it sends `finished`, even when
+the operation fails.
 
-The key hashes the provider, canonical store path and native ID. The
-store comes from the effective launch environment. Claude uses
+The key hashes the provider, the store directory's filesystem identity
+and the native ID. The core uses the device and inode on POSIX and the
+volume serial number and file index on Windows. The store comes from
+the effective launch environment. Claude uses
 `CLAUDE_CONFIG_DIR` or `.claude` in its default home. Codex uses
 `CODEX_HOME` or `.codex` in its default home. Restricted launches omit
 the store overrides and use the provider's default. Aliases that
@@ -222,7 +226,11 @@ is `Library/Application Support/agent-subprocess/claims` under the account
 home on macOS, `.local/state/agent-subprocess/claims` under the account
 home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
 known folder. The core takes an exclusive, non-blocking OS lock on the
-file. If it cannot establish a claim, it fails with `core_error`.
+file. POSIX claim directories and files use modes 0700 and 0600. The core
+refuses symbolic links and writable ancestors outside the account's
+control. On Windows it rejects reparse points and verifies ownership
+and write permissions. A store resolution or writer claim setup failure
+returns `core_error`.
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 
@@ -781,7 +789,7 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
-| `session_not_found` | Opt-in (`resume_session_id`). The CLI found no session with the requested ID. |
+| `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
 | `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the writer claim for the native session. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
@@ -1045,7 +1053,9 @@ included, is the [SDK runner contract](sdk-conformance.md).
   and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable,
   and a session or frames case is eligible when it also requires no
   `debug_only` feature of `protocol/conformance/core-features.json` (the
-  test seam).
+  test seam). Windows Codex resume fixtures also require a debug core,
+  which directs them to a scratch profile instead of the OS account's
+  Codex store.
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets
