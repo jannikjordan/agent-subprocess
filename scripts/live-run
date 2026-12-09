@@ -180,6 +180,14 @@ def take_lock(state: Path, holder: str, run_path: Path) -> None:
         json.dump(record, file)
 
 
+def locked_run(state: Path, lock: dict) -> Path:
+    """The run directory a lock names, which must be a direct child of the state directory."""
+    path = Path(lock["run"])
+    if path.parent != state or path.is_symlink():
+        raise HarnessError(f"The lock names {path}, which is not a run directory.")
+    return path
+
+
 def held_lock(state: Path, holder: str) -> dict:
     """Return the lock record when `holder` holds it."""
     lock = read_lock(state)
@@ -262,10 +270,11 @@ class Run:
     @classmethod
     def current(cls) -> "Run":
         """The run of the current `live-cli` lock."""
-        lock = read_lock(state_dir())
+        state = state_dir()
+        lock = read_lock(state)
         if lock is None:
             raise HarnessError("The live-cli lock is free; start a run first.")
-        return cls.load(Path(lock["run"]))
+        return cls.load(locked_run(state, lock))
 
     def save(self) -> None:
         data = {**asdict(self), "path": str(self.path)}
@@ -281,11 +290,14 @@ class Run:
         self.launches += 1
         self.save()
         guard = ConfigGuard(workspace, env)
-        with guard:
-            yield guard
-        if not guard.unchanged:
-            self.config_changes += 1
-            self.save()
+        try:
+            with guard:
+                yield guard
+        finally:
+            # A failed launch may still have changed settings; count it too.
+            if not guard.unchanged:
+                self.config_changes += 1
+                self.save()
 
     def record_codex_thread(self, thread_id: str) -> None:
         """Remember a Codex thread so `finish` archives it."""
@@ -536,9 +548,9 @@ def status() -> None:
     else:
         print(f"Lock: held by {lock['holder']}")
         try:
-            run = Run.load(Path(lock["run"]))
-        except FileNotFoundError:
-            print("Run: directory missing")
+            run = Run.load(locked_run(state, lock))
+        except (FileNotFoundError, HarnessError) as error:
+            print(f"Run: {error if isinstance(error, HarnessError) else 'directory missing'}")
         else:
             print(f"Launches: {run.launches} of {run.max_launches}")
             print(f"Minutes: {run.minutes_used():.0f} of {run.max_minutes}")
@@ -550,10 +562,8 @@ def status() -> None:
 def finish(holder: str, dry_run: bool) -> None:
     """Archive the run's Codex threads, remove the run directory, release the lock."""
     state = state_dir()
-    path = Path(held_lock(state, holder)["run"])
+    path = locked_run(state, held_lock(state, holder))
     private_dir(state)
-    if path.parent != state or path.is_symlink():
-        raise HarnessError(f"The lock names {path}, which is not a run directory.")
     run = Run.load(path) if (path / RUN_FILE).is_file() else None
     threads = list(run.codex_threads) if run else []
     if dry_run:

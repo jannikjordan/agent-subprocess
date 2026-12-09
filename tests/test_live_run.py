@@ -286,6 +286,10 @@ class HarnessTest(unittest.TestCase):
             json.dumps({"holder": "a", "run": str(self.home / ".codex"), "since": 0})
         )
         self.assertIn("not a run directory", self.harness("finish", "--holder", "a", code=1))
+        self.assertIn("not a run directory", self.harness("status"))
+        self.in_harness_env()
+        with self.assertRaisesRegex(live_run.HarnessError, "not a run directory"):
+            live_run.Run.current()
         self.assert_homes_untouched()
 
 
@@ -318,6 +322,15 @@ class RunBudgetTest(unittest.TestCase):
             (self.path / ".claude").mkdir()
             (self.path / ".claude" / "settings.local.json").write_text("{}")
         self.assertFalse(guard.unchanged)
+        self.assertEqual(live_run.Run.load(self.path).config_changes, 1)
+
+    def test_a_failed_launch_that_changes_settings_is_counted(self):
+        run = live_run.Run(self.path, "a", time.time(), max_launches=5, max_minutes=5)
+        with self.assertRaises(OSError):
+            with run.launch(self.path, self.env):
+                (self.path / ".codex").mkdir()
+                (self.path / ".codex" / "config.toml").write_text("x")
+                raise OSError("launch failed")
         self.assertEqual(live_run.Run.load(self.path).config_changes, 1)
 
 
