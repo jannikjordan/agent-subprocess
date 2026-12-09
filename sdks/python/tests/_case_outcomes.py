@@ -4,8 +4,9 @@ Both conformance runners name a test after its case path and record the
 path only once the case's check passed, so a skip raised mid-test, a failure
 or a test that never ran all leave it out. At the end of a run each runner
 derives one exclusion reason per case and `Outcomes.check` requires the
-passed set to equal the rest exactly (docs/sdk-conformance.md S5). In
-required mode (CI and the release smoke) that holds even when no case ran.
+passed set to equal the rest exactly (docs/sdk-conformance.md S5), in
+every mode. Only outside required mode (CI and the release smoke) may a
+missing fixture excuse a case, and the case is then named as fixture-skipped.
 """
 
 import json
