@@ -292,6 +292,7 @@ fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
         frame["session"]["status"],
         match code {
             Some("timeout") => "timed_out",
+            Some("cancelled") => "cancelled",
             Some(_) => "failed",
             None => "closed",
         }
@@ -312,6 +313,28 @@ fn close(core: &mut Core) {
 
 fn approval(core: &Core) -> Value {
     until(core, |frame| frame["kind"] == "approval_request")["data"].clone()
+}
+
+#[test]
+fn session_frame_type_controls_which_repeated_members_are_rejected() {
+    for (raw, code) in [
+        (
+            r#"{"type":"cancel","command_id":"extension","command_id":"ignored","extra":0,"extra":1}"#,
+            "cancelled",
+        ),
+        (
+            r#"{"type":"open_session","command_id":"extension","extra":0,"extra":1}"#,
+            "invalid_request",
+        ),
+    ] {
+        let work = Workspace::new();
+        let script = work.script(initialize(Some("default")), "manual", false);
+        let mut core = work.open(&script, json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        work.wait_for_output(false);
+        core.send_raw(format!("{raw}\n").as_bytes()).unwrap();
+        finish(core, Some(code), "command_result");
+    }
 }
 
 #[test]
@@ -1069,7 +1092,7 @@ fn rejected_permission_switches_leave_the_original_provider_usable() {
             "duplicate-text",
             r#","text":1e309,"text":"unexpected""#,
         ),
-        ("close", "duplicate-close-member", r#","extra":0,"extra":1"#),
+        ("close", "duplicate-close-type", r#","type":"cancel""#),
         ("set_mode", "missing-mode", ""),
         ("set_mode", "mode-range", r#","approval_mode":1e309"#),
         (

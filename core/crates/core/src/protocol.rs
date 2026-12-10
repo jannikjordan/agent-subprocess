@@ -9,7 +9,7 @@ use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -281,19 +281,18 @@ impl<'de> Visitor<'de> for Members<'_> {
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut members = Map::new();
-        let mut seen = HashSet::new();
         while let Some(key) = access.next_key::<String>()? {
+            let Some(field) = self.fields.iter().find(|field| field.name == key) else {
+                access.next_value::<IgnoredAny>()?;
+                continue;
+            };
             if let Some(repeated) = self.repeated.as_deref_mut()
-                && !seen.insert(key.clone())
+                && members.contains_key(&key)
             {
                 *repeated = true;
                 access.next_value::<IgnoredAny>()?;
                 continue;
             }
-            let Some(field) = self.fields.iter().find(|field| field.name == key) else {
-                access.next_value::<IgnoredAny>()?;
-                continue;
-            };
             let value = match field.projection {
                 Projection::Value => access.next_value()?,
                 Projection::Object(inner) => Value::Object(access.next_value_seed(Members {
@@ -358,14 +357,17 @@ const OPEN_SESSION: &[Field] = &[
     plain("env_passthrough"),
     consent("trust_workspace"),
 ];
-const COMMAND_HEADER: &[Field] = &[payload("type"), payload("command_id")];
-const SEND: &[Field] = &[payload("text")];
+const TYPE_HEADER: &[Field] = &[payload("type")];
+const COMMAND_ID: Field = payload("command_id");
+const SEND: &[Field] = &[COMMAND_ID, payload("text")];
 const SET_MODE: &[Field] = &[
+    COMMAND_ID,
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
 ];
-const SET_TITLE: &[Field] = &[payload("title")];
+const SET_TITLE: &[Field] = &[COMMAND_ID, payload("title")];
 const APPROVAL_REPLY: &[Field] = &[
+    COMMAND_ID,
     payload("request_id"),
     Field {
         name: "review_id",
@@ -378,44 +380,47 @@ const APPROVAL_REPLY: &[Field] = &[
 ];
 
 fn parse_session_frame(text: &str) -> Inbound {
-    // Attribute duplicate members to the first command ID before projecting any payload.
+    // The frame type decides which fields can affect the operation.
     let mut repeated = false;
     let header = Members {
-        fields: COMMAND_HEADER,
+        fields: TYPE_HEADER,
         repeated: Some(&mut repeated),
     };
-    let Some(mut header) = header.read(text) else {
+    let Some(header) = header.read(text) else {
         return Inbound::Invalid;
     };
-    let kind = header.remove("type");
-    let kind = kind.as_ref().and_then(Value::as_str);
-    if kind == Some("cancel") && !repeated {
-        return Inbound::Cancel;
-    }
-    let Some(Value::String(id)) = header.remove("command_id") else {
+    let kind = header
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let fields = match kind {
+        "cancel" if !repeated => return Inbound::Cancel,
+        "send" => SEND,
+        "set_mode" => SET_MODE,
+        "set_title" => SET_TITLE,
+        "approval_reply" => APPROVAL_REPLY,
+        "interrupt" | "close" => &[COMMAND_ID],
+        _ => return Inbound::Invalid,
+    };
+    let command = Members {
+        fields,
+        repeated: Some(&mut repeated),
+    };
+    let Some(mut frame) = command.read(text) else {
+        return Inbound::Invalid;
+    };
+    let Some(Value::String(id)) = frame.remove("command_id") else {
         return Inbound::Invalid;
     };
     if !is_wire_id(&id) {
         return Inbound::Invalid;
     }
     if repeated {
-        return Inbound::Command(id, Map::new());
-    }
-    let Some(kind) = kind else {
-        return Inbound::Invalid;
-    };
-    let fields = match kind {
-        "send" => SEND,
-        "set_mode" => SET_MODE,
-        "set_title" => SET_TITLE,
-        "approval_reply" => APPROVAL_REPLY,
-        "interrupt" | "close" => &[],
-        _ => return Inbound::Invalid,
-    };
-    members(text, fields).map_or(Inbound::Invalid, |mut frame| {
+        frame.clear();
+    } else {
         frame.insert("type".to_owned(), json!(kind));
-        Inbound::Command(id, frame)
-    })
+    }
+    Inbound::Command(id, frame)
 }
 const RUN: &[Field] = &[
     plain("type"),
@@ -1187,7 +1192,7 @@ mod tests {
 
     #[test]
     fn close_ignores_extensions_owned_by_other_command_variants() {
-        let close = br#"{"type":"close","command_id":"c1","text":1e999,"approval_mode":1e999,"provider":1e999}"#;
+        let close = br#"{"type":"close","command_id":"c1","text":1e999,"text":0,"approval_mode":1e999,"provider":1e999}"#;
         let Inbound::Command(id, frame) = parse_operation_frame(close, false, true) else {
             panic!("close was refused");
         };
@@ -1198,7 +1203,6 @@ mod tests {
     #[test]
     fn repeated_command_members_keep_the_first_id_and_no_dispatchable_kind() {
         for raw in [
-            r#"{"type":"close","command_id":"c1","extra":0,"extra":1}"#,
             r#"{"type":"interrupt","command_id":"c1","command_id":"c2"}"#,
             r#"{"type":"close","command_id":"c1","\u0074ype":"cancel"}"#,
         ] {
@@ -1209,6 +1213,15 @@ mod tests {
             assert_eq!(id, "c1", "{raw}");
             assert!(frame.is_empty(), "{frame:?}");
         }
+    }
+
+    #[test]
+    fn out_of_order_frame_type_cannot_be_attributed_as_a_command() {
+        let raw = br#"{"type":"open_session","command_id":"extension","command_id":"repeated"}"#;
+        assert!(matches!(
+            parse_operation_frame(raw, false, true),
+            Inbound::Invalid
+        ));
     }
 
     #[test]
