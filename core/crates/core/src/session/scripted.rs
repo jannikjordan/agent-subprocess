@@ -24,6 +24,7 @@ pub(super) struct Script {
     stop_reading: bool,
     environment: Vec<(OsString, OsString)>,
     contain_fake_process: bool,
+    mark_cleanup: bool,
     replies: Vec<Value>,
     interrupted: bool,
 }
@@ -144,6 +145,7 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         stop_reading: false,
         environment: crate::platform::environment().into_iter().collect(),
         contain_fake_process,
+        mark_cleanup: script.get("mark_cleanup").and_then(Value::as_bool) == Some(true),
         replies: Vec::new(),
         interrupted: false,
     })
@@ -187,7 +189,7 @@ impl Adapter for Script {
         });
         let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
         let admission_dir = self.directory.clone();
-        let cleanup = self.contain_fake_process.then(|| {
+        let process_cleanup = self.contain_fake_process.then(|| {
             let (signal, stop) = crate::process::stop_channel();
             let argv = request.executable.clone().unwrap_or_default();
             let cwd = PathBuf::from(&request.cwd);
@@ -210,6 +212,21 @@ impl Adapter for Script {
             async move {
                 signal.request(crate::process::StopReason::Cancel);
                 let _ = task.await;
+            }
+        });
+        let cleanup = (self.mark_cleanup || process_cleanup.is_some()).then(|| {
+            let marker = self
+                .mark_cleanup
+                .then(|| self.directory.join("cleanup-started"));
+            async move {
+                // Release the wire reader after drain, before waiting for the
+                // process tree. A post-cleanup marker could hide early settlement.
+                if let Some(marker) = marker {
+                    let _ = fs::write(marker, []);
+                }
+                if let Some(cleanup) = process_cleanup {
+                    cleanup.await;
+                }
             }
         });
         let reader = tokio::spawn(async move {

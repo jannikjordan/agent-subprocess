@@ -240,7 +240,11 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   adapter completion from one file barrier), and `release_reading`, with
   paths confined to the case directory. With `hold_reading` the runner
   reads nothing after `hello` until `release_reading` or the last step,
-  so the core's writes block and its event lane fills. The runner keeps
+  so the core's writes block and its event lane fills. A case with
+  `held_terminal_max_bytes` samples the unread pipe at release and
+  measures the original JSON-lines bytes through `finished`. Only one
+  ordinary write may extend beyond the sampled pipe prefix. The remaining
+  control and terminal bytes must fit the case's bound. The runner keeps
   stdin open until the core's stdout ends, within one budget that also bounds every
   write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
   frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
@@ -295,3 +299,11 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   with `consumer_stalled`, closes the core's stdin and settles under the
   watchdog: on POSIX the SDK never kills the core; on Windows it kills the
   core at expiry.
+
+The Python session conformance tests exercise the private queue before the
+public interactive API ships. Unread turns exercise each reserve limit with
+decoded wire frames. The `close_without_consumer` fixture waits for event
+lane overflow before closing. Its wire reader resumes at the debug adapter's
+`cleanup-started` marker, before the core awaits provider cleanup. The Python
+test holds public consumption until `finished`, checks the provider lock at
+receipt, and accounts for every offered snapshot in the combined discard notice.

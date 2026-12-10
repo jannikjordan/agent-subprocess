@@ -877,26 +877,28 @@ impl Case<'_> {
             },
         ));
         let mut written = Vec::new();
+        let mut wire_sizes = Vec::new();
         // The command IDs written so far: a result for any other command is
         // an early reply, which a later barrier must never take as its own.
         let mut sent = HashMap::new();
         let opened = Instant::now();
-        let read = |core: &Core,
-                    written: &mut Vec<Value>,
-                    sent: &HashMap<String, SentCommand>|
+        let mut read = |core: &Core,
+                        written: &mut Vec<Value>,
+                        sent: &HashMap<String, SentCommand>|
          -> Result<bool, String> {
-            match core.next_line(remaining()) {
-                Some(Line::Frame(frame)) => {
+            match core.next_line_with_size(remaining()) {
+                Some((Line::Frame(frame), size)) => {
                     check_solicited(&frame, &opted)?;
                     check_reply_sent(&frame, sent)?;
                     if frame["type"] == "finished" {
                         self.released()?;
                     }
+                    wire_sizes.push(size);
                     written.push(frame);
                     Ok(true)
                 }
-                Some(Line::Eof) => Ok(false),
-                Some(other) => Err(format!("core stdout: {other:?}")),
+                Some((Line::Eof, _)) => Ok(false),
+                Some((other, _)) => Err(format!("core stdout: {other:?}")),
                 None => Err("stdout did not end within the case budget".to_owned()),
             }
         };
@@ -995,6 +997,14 @@ impl Case<'_> {
         }
         hold.0.open();
         while read(&core, &mut written, &sent)? {}
+        if let Some(max) = self.expect()["held_terminal_max_bytes"].as_u64() {
+            let buffered = hold
+                .0
+                .buffered()
+                .filter(|&bytes| bytes > 0)
+                .ok_or("no buffered bytes at the held reader boundary")?;
+            check_held_wire(&written, &wire_sizes, buffered, max as usize)?;
+        }
         let settled = Instant::now();
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
@@ -2011,17 +2021,6 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
             "{command}: {} command results",
             results.len()
         );
-        if let Some(max) = expect["result_prefix_max_bytes"][command].as_u64() {
-            let bytes: usize = before
-                .iter()
-                .take_while(|frame| !std::ptr::eq(*frame, results[0]))
-                .map(|frame| frame.to_string().len() + 1)
-                .sum();
-            ensure!(
-                bytes as u64 <= max,
-                "{command} followed {bytes} bytes, bound {max}"
-            );
-        }
         let data = &results[0]["data"];
         let actual = json!({"outcome": data["outcome"], "code": data["error"]["code"], "reason": data["error"]["reason"]});
         let matched = outcome.as_array().map_or_else(
@@ -2033,6 +2032,40 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
             },
         );
         ensure!(matched, "{command}: {actual} did not match {outcome}");
+    }
+    Ok(())
+}
+
+fn check_held_wire(
+    written: &[Value],
+    sizes: &[usize],
+    buffered: usize,
+    terminal_bytes: usize,
+) -> Outcome {
+    let mut offset = 0;
+    let mut prefix = buffered;
+    for (frame, size) in written.iter().zip(sizes) {
+        let start = offset;
+        offset += size;
+        if frame["type"] == "finished" {
+            ensure!(
+                offset <= prefix + terminal_bytes,
+                "finished ended at wire byte {offset}, bound {}",
+                prefix + terminal_bytes
+            );
+        } else if !matches!(
+            frame["kind"].as_str(),
+            Some("command_result" | "turn_started" | "turn_finished" | "notice"),
+        ) {
+            // The writer can have selected one frame whose write has not
+            // started or completed. Further ordinary frames were queued.
+            ensure!(
+                start <= buffered,
+                "ordinary {} at wire byte {start} overtook control after the held boundary ({buffered} bytes)",
+                frame["kind"]
+            );
+            prefix = prefix.max(offset);
+        }
     }
     Ok(())
 }

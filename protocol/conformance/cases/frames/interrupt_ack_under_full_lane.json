@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "While SDK stdout is held, the full progress lane cannot cause an interrupt result before the provider acknowledges it or delay the result behind the queued progress.",
+  "description": "The reader stays held through the interrupt acknowledgement and the close discard cutoff. Only the bytes already in the pipe and one in-flight frame can precede control.",
   "operation": "frames",
   "requires": ["x_test_interactive", "x_test_interactive_control"],
   "request": {"hold_reading": true, "frames": [
@@ -9,27 +9,30 @@
     {"wait_for_file":{"path":"filled"}},
     {"type":"interrupt","command_id":"c2"},
     {"wait_for_file":{"path":"result-queued"}},
-    {"release_reading":true},
-    {"await_frame":{"kind":"command_result","data":{"command_id":"c2"}}},
-    {"type":"close","command_id":"c3"}
+    {"type":"close","command_id":"c3"},
+    {"wait_for_file":{"path":"cleanup-started"}},
+    {"release_reading":true}
   ]},
-  "adapter": {"start":[{"report":{}}],"turns":[[
+  "adapter": {"mark_cleanup":true,"start":[{"report":{}}],"turns":[[
     {"updates":{"count":600,"text_bytes":16384}},
     {"touch":"filled"},
     {"await_interrupt_request":{}},
     {"assert_core_pending":{"command_result":"c2"}},
     {"ack_interrupt":{}},
     {"await_core":{"command_result":"c2"}},
-    {"touch":"result-queued"}
+    {"touch":"result-queued"},
+    {"await_core":{"command_result":"c3"}},
+    {"stop_reading":{}}
   ]]},
   "expect": {
-    "result_prefix_max_bytes":{"c2":1114112},
+    "held_terminal_max_bytes":2048,
     "commands":{"c1":{"outcome":"accepted"},"c2":{"outcome":"accepted"},"c3":{"outcome":"accepted"}},
-    "counts":{"turn_started":1,"turn_finished":1,"notice":1},
+    "counts":{"turn_started":1,"turn_finished":1,"notice":2},
     "frames":[
       {"kind":"command_result","data":{"command_id":"c2"}},
-      {"kind":"answer_delta"},
+      {"kind":"command_result","data":{"command_id":"c3"}},
       {"kind":"turn_finished","data":{"outcome":"interrupted"}},
+      {"kind":"notice","data":{"reason":"events_discarded"}},
       {"kind":"notice","data":{"reason":"updates_dropped"}}
     ],
     "finished":{"type":"finished","session":{"status":"closed","error":null}}

@@ -1,18 +1,20 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A stalled consumer cannot delay close cleanup or leave a non-reading provider alive. The wire reader resumes only to await the close result after the provider's lock is gone.",
+  "description": "Close with a saturated core event lane. Resume wire reads at the discard cutoff while public consumption stays paused through terminal settlement.",
   "operation": "session",
   "requires": ["x_test_interactive", "x_test_interactive_control"],
   "request": {"provider":"codex","approval_mode":"ask"},
   "adapter": {
+    "mark_cleanup":true,
     "contain_fake_process":{"run":{"steps":[
       {"hold_lock":"provider.lock"},
       {"touch":"holding-lock"},
-      {"sleep_ms":60000}
+      {"wait_for_file":"release-provider","timeout_ms":60000}
     ]}},
     "start":[{"report":{}}],
     "turns":[[
-      {"snapshots":{"count":200,"text_bytes":16384}},
+      {"snapshots":{"count":600,"text_bytes":16384}},
+      {"await_interrupt_request":{}},
       {"stop_reading":{}},
       {"touch":"filled"}
     ]]
@@ -23,7 +25,7 @@
     {"wait_for_file":{"path":"holding-lock"}},
     {"wait_for_file":{"path":"filled"}},
     {"close":{},"as":"close","wait":false},
-    {"wait_for_file":{"path":"admitted-commands.json"}},
+    {"wait_for_file":{"path":"cleanup-started"}},
     {"await_command":"close"}
   ],
   "expect":{

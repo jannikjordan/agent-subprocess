@@ -131,6 +131,10 @@
           "description": "A fake CLI to hold OS resources until the session fallback settles its process tree.",
           "$ref": "fake-cli-scenario.schema.json"
         },
+        "mark_cleanup": {
+          "description": "Touch cleanup-started after draining and before awaiting process-tree cleanup.",
+          "const": true
+        },
         "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
         "turns": {
           "description": "Actions per accepted send, in order; a turn without an entry completes at once.",
@@ -485,10 +489,10 @@
         },
         "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
         "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
-        "result_prefix_max_bytes": {
-          "description": "Maximum re-encoded JSON-lines bytes after hello and before each named command result.",
-          "type": "object",
-          "additionalProperties": {"type": "integer", "minimum": 1}
+        "held_terminal_max_bytes": {
+          "description": "With hold_reading, maximum additional JSON-lines bytes through finished above the pipe bytes sampled at release and the remainder of one in-flight ordinary frame. Further ordinary frames may not pass either control or finished.",
+          "type": "integer",
+          "minimum": 1
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
         "timing": {"$ref": "#/$defs/settlement_timing"},
