@@ -116,9 +116,13 @@ impl Adapter for AppServer {
             resume: request.resume.clone(),
             title: request.title.clone(),
         };
-        transport::worker(events, true, move |controls, events, stop| {
-            Box::pin(async move { self.run(requested, startup, controls, events, stop).await })
-        })
+        transport::worker(
+            events,
+            crate::session::TitleControl::Independent,
+            move |controls, events, stop| {
+                Box::pin(async move { self.run(requested, startup, controls, events, stop).await })
+            },
+        )
     }
 }
 

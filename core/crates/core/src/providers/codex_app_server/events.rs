@@ -1,113 +1,21 @@
 use super::approvals;
 use crate::failure::Result;
 use crate::protocol::is_wire_id;
-use crate::session::{ProviderEvent, ProviderEvents};
+use crate::providers::session_events::{
+    self, DATA, IdHistory, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
+};
+#[cfg(test)]
+use crate::providers::session_events::{EXACT_HISTORY_IDS, IdFilter, json_prefix};
+use crate::session::ProviderEvents;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::collections::HashMap;
 
-const TEXT: usize = 256 * 1024;
-const DATA: usize = 1024 * 1024;
 const OUTPUT_SLOTS: usize = 16;
-const EXACT_OUTPUT_HISTORY_IDS: usize = 256;
-const OUTPUT_HISTORY_WORDS: usize = 512;
-
-#[derive(Default)]
-struct TextPrefix {
-    text: String,
-    truncated: bool,
-}
-
-impl TextPrefix {
-    fn append(&mut self, text: &str) {
-        if !self.truncated {
-            let chunk = prefix(text, TEXT - self.text.len());
-            self.text.push_str(chunk);
-            self.truncated = chunk.len() < text.len();
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct TurnEvents {
     // A reserved command has no prefix until its first delta arrives.
     output: HashMap<String, Option<TextPrefix>>,
-    output_history: OutputHistory,
-}
-
-// Keep evidence for the entire turn, including completed IDs whose cache was freed.
-enum OutputHistory {
-    Exact(HashSet<String>),
-    Filtered(OutputFilter),
-}
-
-impl Default for OutputHistory {
-    fn default() -> Self {
-        Self::Exact(HashSet::new())
-    }
-}
-
-impl OutputHistory {
-    fn may_contain(&self, id: &str) -> bool {
-        match self {
-            Self::Exact(ids) => ids.contains(id),
-            Self::Filtered(filter) => filter.may_contain(id),
-        }
-    }
-
-    fn remember(&mut self, id: &str) {
-        match self {
-            Self::Exact(ids) if ids.contains(id) => {}
-            Self::Exact(ids) if ids.len() < EXACT_OUTPUT_HISTORY_IDS => {
-                ids.insert(id.to_owned());
-            }
-            Self::Exact(ids) => {
-                let mut filter = OutputFilter::new();
-                for previous in ids.drain() {
-                    filter.insert(&previous);
-                }
-                filter.insert(id);
-                *self = Self::Filtered(filter);
-            }
-            Self::Filtered(filter) => filter.insert(id),
-        }
-    }
-}
-
-// The Bloom filter never forgets an ID. Collisions can suppress a valid fallback,
-// but cannot allow an incomplete stream to be reported as complete.
-struct OutputFilter {
-    words: Box<[u64; OUTPUT_HISTORY_WORDS]>,
-    hash: RandomState,
-}
-
-impl OutputFilter {
-    fn new() -> Self {
-        Self {
-            words: Box::new([0; OUTPUT_HISTORY_WORDS]),
-            hash: RandomState::new(),
-        }
-    }
-
-    fn locations(&self, id: &str) -> [(usize, u64); 3] {
-        let hash = self.hash.hash_one(id);
-        [0, 16, 32].map(|shift| {
-            let bit = ((hash >> shift) as usize) % (OUTPUT_HISTORY_WORDS * 64);
-            (bit / 64, 1 << (bit % 64))
-        })
-    }
-
-    fn may_contain(&self, id: &str) -> bool {
-        self.locations(id)
-            .into_iter()
-            .all(|(word, mask)| self.words[word] & mask != 0)
-    }
-
-    fn insert(&mut self, id: &str) {
-        for (word, mask) in self.locations(id) {
-            self.words[word] |= mask;
-        }
-    }
+    output_history: IdHistory,
 }
 
 impl TurnEvents {
@@ -119,12 +27,8 @@ impl TurnEvents {
         events: &ProviderEvents,
     ) -> Result<()> {
         if method == "item/agentMessage/delta" {
-            if let Some(mut text) = params["delta"].as_str() {
-                while !text.is_empty() {
-                    let chunk = prefix(text, TEXT);
-                    emit(events, turn, "answer_delta", json!({"text":chunk})).await?;
-                    text = &text[chunk.len()..];
-                }
+            if let Some(text) = params["delta"].as_str() {
+                deltas(events, turn, text).await?;
             }
             return Ok(());
         }
@@ -254,101 +158,23 @@ fn patch_event(id: &Value, status: &str, changes: &Value) -> Option<(&'static st
     let changes = approvals::changes(changes)?;
     let id = id.as_str().filter(|id| is_wire_id(id))?;
     let mut data = tool(id, "apply_patch", "edit", status);
-    let mut remaining = DATA - r#"{"changes":[]}"#.len();
-    let mut retained = Vec::new();
-    let mut paths = Vec::new();
-    let mut combined = TextPrefix::default();
-    for mut change in changes {
-        let Value::String(diff) = std::mem::replace(&mut change["diff"], json!("")) else {
-            return None;
-        };
-        let bytes = change.to_string().len() + usize::from(!retained.is_empty());
-        if bytes > remaining {
-            data["truncated"] = json!(true);
-            continue;
-        }
-        remaining -= bytes;
-        paths.push(change["path"].clone());
-        if let Some(destination) = change.get("move_path") {
-            paths.push(destination.clone());
-        }
-        if !combined.text.is_empty() && !combined.text.ends_with('\n') {
-            combined.append("\n");
-        }
-        combined.append(&diff);
-        retained.push((change, diff));
-    }
-    let typed = allocate_patch_diffs(retained, &mut remaining, &mut data);
-    data["input"] = json!({"changes":typed});
-    data["paths"] = json!(paths);
-    tool_text(&mut data, "diff", &combined.text, &mut remaining);
-    if combined.truncated {
-        data["truncated"] = json!(true);
-    }
+    let mut remaining = DATA;
+    file_changes(&mut data, changes, &mut remaining);
     Some(("tool_call", data))
 }
 
-fn allocate_patch_diffs(
-    mut changes: Vec<(Value, String)>,
-    remaining: &mut usize,
-    data: &mut Value,
-) -> Vec<Value> {
-    // Budget all identities first, then fit complete diffs from smallest to largest.
-    // The remaining bytes go to prefixes in provider order, which the wire preserves.
-    let mut complete = changes
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, diff))| diff.len() <= TEXT)
-        .map(|(index, (_, diff))| (json_prefix(diff, usize::MAX).1, index))
-        .collect::<Vec<_>>();
-    complete.sort_unstable();
-    for (bytes, index) in complete {
-        if bytes > *remaining {
-            break;
-        }
-        *remaining -= bytes;
-        let (change, diff) = &mut changes[index];
-        change["diff"] = Value::String(std::mem::take(diff));
-    }
-
-    changes
-        .into_iter()
-        .map(|(mut change, diff)| {
-            if !diff.is_empty() {
-                let (chunk, bytes) = json_prefix(&diff, *remaining);
-                *remaining -= bytes;
-                change["diff"] = json!(chunk);
-                data["truncated"] = json!(true);
-            }
-            change
-        })
-        .collect()
-}
-
 fn plan(plan: &Value) -> Option<Value> {
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    let mut bytes = 0;
-    for entry in plan.as_array()? {
-        let Some(text) = entry["step"].as_str() else {
-            continue;
-        };
-        let status = match entry["status"].as_str() {
-            Some("inProgress") => "in_progress",
-            Some(status @ ("pending" | "completed")) => status,
-            _ => continue,
-        };
-        let chunk = prefix(text, TEXT);
-        let entry = json!({"text":chunk,"status":status});
-        bytes += entry.to_string().len() + 1;
-        if bytes > DATA {
-            truncated = true;
-            break;
-        }
-        truncated |= chunk.len() < text.len();
-        entries.push(entry);
-    }
-    Some(json!({"entries":entries,"truncated":truncated}))
+    Some(session_events::plan(plan.as_array()?.iter().filter_map(
+        |entry| {
+            let text = entry["step"].as_str()?;
+            let status = match entry["status"].as_str() {
+                Some("inProgress") => "in_progress",
+                Some(status @ ("pending" | "completed")) => status,
+                _ => return None,
+            };
+            Some((text, status))
+        },
+    )))
 }
 
 fn usage(total: &Value) -> Value {
@@ -368,65 +194,6 @@ fn usage(total: &Value) -> Value {
     json!({"usage":usage})
 }
 
-fn tool(id: &str, tool: &str, category: &str, status: &str) -> Value {
-    json!({"call_id":id,"tool":tool,"category":category,"status":status})
-}
-
-fn prefix(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn text_field(data: &mut Value, field: &str, text: &Value) {
-    if let Some(text) = text.as_str() {
-        let chunk = prefix(text, TEXT);
-        data[field] = json!(chunk);
-        if chunk.len() < text.len() {
-            data["truncated"] = json!(true);
-        }
-    }
-}
-
-// Count the JSON string contents. The caller budgets its quotes separately.
-fn json_prefix(text: &str, budget: usize) -> (&str, usize) {
-    let text = prefix(text, TEXT);
-    let mut bytes = 0;
-    for (index, ch) in text.char_indices() {
-        let cost = match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
-            '\0'..='\u{1f}' => 6,
-            _ => ch.len_utf8(),
-        };
-        if bytes + cost > budget {
-            return (&text[..index], bytes);
-        }
-        bytes += cost;
-    }
-    (text, bytes)
-}
-
-fn tool_text(data: &mut Value, field: &str, text: &str, budget: &mut usize) {
-    if let Some(available) = budget.checked_sub(2) {
-        let (chunk, bytes) = json_prefix(text, available);
-        *budget -= bytes + 2;
-        data[field] = json!(chunk);
-        if chunk.len() == text.len() {
-            return;
-        }
-    }
-    data["truncated"] = json!(true);
-}
-
-async fn emit(events: &ProviderEvents, turn: u64, kind: &str, data: Value) -> Result<()> {
-    events
-        .send(ProviderEvent::Event(turn, kind.to_owned(), data))
-        .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +201,7 @@ mod tests {
     #[test]
     fn replayed_starts_keep_lost_output_incomplete_after_history_overflow() {
         let mut turn = TurnEvents::default();
-        let overflow_id = OUTPUT_SLOTS + EXACT_OUTPUT_HISTORY_IDS;
+        let overflow_id = OUTPUT_SLOTS + EXACT_HISTORY_IDS;
         for id in 0..=overflow_id + 1 {
             let started = id == OUTPUT_SLOTS;
             let id = id.to_string();
@@ -462,14 +229,14 @@ mod tests {
     #[test]
     fn output_history_allows_fresh_commands_and_keeps_completed_ids_retired() {
         let mut turn = TurnEvents::default();
-        for id in 0..=OUTPUT_SLOTS + EXACT_OUTPUT_HISTORY_IDS {
+        for id in 0..=OUTPUT_SLOTS + EXACT_HISTORY_IDS {
             turn.record_output(&id.to_string(), "prefix");
         }
         turn.command("0", "completed", &Value::Null, true);
-        assert!(matches!(turn.output_history, OutputHistory::Filtered(_)));
+        assert!(matches!(turn.output_history, IdHistory::Filtered(_)));
 
         // A genuine new ID can collide with the filter. Select one proven absent.
-        let fresh = (0..EXACT_OUTPUT_HISTORY_IDS)
+        let fresh = (0..EXACT_HISTORY_IDS)
             .map(|index| format!("fresh-{index}"))
             .find(|id| !turn.output_history.may_contain(id))
             .expect("fresh ID outside the loss history");
@@ -499,14 +266,14 @@ mod tests {
     #[test]
     fn fresh_start_keeps_its_output_slot_after_a_history_collision() {
         let mut turn = TurnEvents {
-            output_history: OutputHistory::Filtered(OutputFilter::new()),
+            output_history: IdHistory::Filtered(IdFilter::new()),
             ..TurnEvents::default()
         };
         assert!(!turn.output_history.may_contain("fresh"));
         turn.command("fresh", "started", &Value::Null, false);
 
         // Set the bits unrelated IDs could set before the command's first delta.
-        let OutputHistory::Filtered(filter) = &mut turn.output_history else {
+        let IdHistory::Filtered(filter) = &mut turn.output_history else {
             panic!("expected a history filter");
         };
         for (word, mask) in filter.locations("fresh") {
@@ -525,9 +292,9 @@ mod tests {
         let mut turn = TurnEvents::default();
         turn.record_output("cached", "known output");
         turn.command("silent", "started", &Value::Null, false);
-        let mut filter = OutputFilter::new();
+        let mut filter = IdFilter::new();
         filter.words.fill(u64::MAX);
-        turn.output_history = OutputHistory::Filtered(filter);
+        turn.output_history = IdHistory::Filtered(filter);
         turn.command("uncertain", "started", &Value::Null, false);
         turn.record_output("uncertain", "unverified");
         let data = turn.command("uncertain", "completed", &Value::Null, true);

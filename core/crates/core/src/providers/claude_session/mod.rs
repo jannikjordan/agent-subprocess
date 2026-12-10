@@ -1,6 +1,9 @@
 //! Claude Code's persistent stream-json adapter.
 
 mod codec;
+mod events;
+mod handoff;
+mod replay;
 
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::claims::Store;
@@ -10,11 +13,11 @@ use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Replacement, Transport, transport,
+    Replacement, TitleControl, Transport, transport,
 };
-use codec::Approval;
+use codec::{Approval, PromptIds};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 const STORE_FAILURE: &str = "The Claude session store lookup failed.";
+const RENAME_NOTICE_IDS: usize = 4096;
 
 fn native_mode(mode: &str) -> &str {
     match mode {
@@ -61,10 +65,15 @@ pub(crate) fn requirements() -> Launch {
         model: Some(String::new()),
         effort: Some(String::new()),
     };
-    launch("ask", &selection, Some(""))
+    launch("ask", &selection, Some(""), None)
 }
 
-fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launch {
+fn launch(
+    mode: &str,
+    selection: &ModelSelection,
+    resume: Option<&str>,
+    title: Option<&str>,
+) -> Launch {
     let mut args = [
         "--print",
         "--input-format",
@@ -72,6 +81,7 @@ fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launc
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--permission-prompts",
         "host",
         "--permission-mode",
@@ -83,6 +93,7 @@ fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launc
         ("--model", selection.model.as_deref()),
         ("--effort", selection.effort.as_deref()),
         ("--resume", resume),
+        ("--name", title),
     ] {
         if let Some(value) = value {
             args.extend([flag.to_owned(), value.to_owned()]);
@@ -105,11 +116,20 @@ pub(crate) async fn prepare(
     let executable = request.executable.as_deref();
     check_executable(executable)?;
     let cwd = Path::new(&request.cwd);
+    if let Some(title) = &request.title
+        && (!valid_title(title) || title.starts_with('-'))
+    {
+        return Err(invalid_title());
+    }
+    let mut requirements = requirements();
+    if request.title.is_some() {
+        requirements.args.push("--name".into());
+    }
     let installation = find_installation(
         Provider::Claude,
         platform,
         executable,
-        &[&requirements()],
+        &[&requirements],
         cwd,
         stop,
         startup,
@@ -143,6 +163,7 @@ struct Settings {
     environment: Vec<(OsString, OsString)>,
     mode: String,
     resume: Option<String>,
+    title: Option<String>,
     generation: u64,
 }
 
@@ -153,6 +174,7 @@ enum Next {
         deadline: Instant,
         id: String,
         selection: ModelSelection,
+        title: Option<String>,
     },
 }
 
@@ -173,15 +195,62 @@ impl Adapter for Claude {
             environment: request.environment.clone(),
             mode: request.mode.clone(),
             resume: request.resume.clone(),
+            title: request.title.clone(),
             generation: 1,
         };
-        transport::worker(events, false, move |controls, events, stop| {
-            Box::pin(async move { self.run(settings, startup, controls, events, stop).await })
-        })
+        let (probe, cleanup) = settings.resume.as_ref().map_or((None, None), |id| {
+            let (probe, cleanup) = handoff::prepare(
+                self.executable.clone(),
+                PathBuf::from(&settings.cwd),
+                self.launch_environment(&settings.environment).0,
+                id.clone(),
+            );
+            (Some(probe), Some(cleanup))
+        });
+        let transport = transport::worker(
+            events,
+            TitleControl::Prompt,
+            move |controls, events, stop| {
+                Box::pin(async move {
+                    self.run(settings, startup, controls, events, stop, probe)
+                        .await
+                })
+            },
+        );
+        if let Some(cleanup) = cleanup {
+            transport.with_cleanup(cleanup)
+        } else {
+            transport
+        }
     }
 }
 
 impl Claude {
+    fn launch_environment(
+        &self,
+        configured: &[(OsString, OsString)],
+    ) -> (Vec<(OsString, OsString)>, bool) {
+        let mut environment = configured.to_vec();
+        let config = environment
+            .iter_mut()
+            .rfind(|(key, _)| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case(OsStr::new("CLAUDE_CONFIG_DIR"))
+                } else {
+                    key == "CLAUDE_CONFIG_DIR"
+                }
+            })
+            .filter(|(_, path)| !path.is_empty());
+        // Explicit stores can be pinned to the identity acquired by the claim.
+        let pinned = config
+            .zip(self.store.bound_path())
+            .is_some_and(|((_, setting), path)| {
+                *setting = path.as_os_str().to_owned();
+                true
+            });
+        (environment, pinned)
+    }
+
     async fn run(
         &self,
         mut settings: Settings,
@@ -189,60 +258,68 @@ impl Claude {
         controls: &mut mpsc::Receiver<Control>,
         events: &Arc<ProviderEvents>,
         stop: &Stop,
+        mut probe: Option<handoff::Probe>,
     ) -> Result<()> {
+        let mut advisory_busy = false;
         loop {
             let store = self.store.clone();
-            let stage = if settings.generation == 1 {
+            let stage = if probe.is_some() {
+                "claude-store-probe"
+            } else if settings.generation == 1 {
                 "claude-store-spawn"
             } else {
                 "claude-store-reopen"
             };
-            let explicit = settings
-                .environment
-                .iter()
-                .rposition(|(key, _)| {
-                    if cfg!(windows) {
-                        key.eq_ignore_ascii_case(OsStr::new("CLAUDE_CONFIG_DIR"))
-                    } else {
-                        key == "CLAUDE_CONFIG_DIR"
-                    }
-                })
-                .filter(|&index| !settings.environment[index].1.is_empty());
-            let config = tokio::select! {
+            tokio::select! {
                 biased;
-                command = controls.recv() => {
-                    if !matches!(command, Some(Control::Close) | None) {
-                        return Err(codec::invalid().into());
-                    }
-                    events.close_input(|| {}).await?;
-                    return Ok(());
-                }
+                command = controls.recv() => return closed_before_spawn(command, events).await,
                 () = stop.wait() => return Ok(()),
                 checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || {
                     store.verify_launch_path()?;
-                    // Canonical explicit paths remove alias indirection on all hosts. Claude
-                    // resolves an implicit home itself, so recheck its identity before sending
-                    // input and on system/init without introducing an override.
-                    let config = explicit.and_then(|_| store.bound_path()).map(|path| path.as_os_str().to_owned());
                     if stage == "claude-store-reopen" {
                         crate::hooks::exit_gate("claude-reopen-config-checked");
                     }
-                    Ok(config)
+                    Ok(())
                 }) => checked?,
-            };
-            let mut env = settings.environment.clone();
-            let pinned = config.is_some();
-            if let Some((index, path)) = explicit.zip(config) {
-                env[index].1 = path;
+            }
+            if let Some(probe) = probe.take() {
+                let active = tokio::select! {
+                    biased;
+                    command = controls.recv() => return closed_before_spawn(command, events).await,
+                    () = stop.wait() => return Ok(()),
+                    active = probe.active(startup) => active,
+                };
+                advisory_busy = active == Some(true);
+                if active.is_none() {
+                    events
+                        .send(ProviderEvent::SessionEvent(
+                            "notice",
+                            json!({"reason":"claim_check_unavailable"}),
+                        ))
+                        .await?;
+                }
+                continue;
+            }
+            if advisory_busy {
+                return Err(Failure::new(
+                    "session_busy",
+                    "Claude listed an active writer for the session.",
+                )
+                .into());
             }
             let launch = launch(
                 &settings.mode,
                 &settings.selection,
                 settings.resume.as_deref(),
+                settings
+                    .title
+                    .as_deref()
+                    .filter(|_| settings.generation == 1),
             );
             let mut argv = process::command(&self.executable, launch.argv());
             // S1 C2 established stdio routing for this hidden option.
             argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
+            let (env, pinned) = self.launch_environment(&settings.environment);
             let spec = Spec {
                 argv,
                 env,
@@ -286,10 +363,12 @@ impl Claude {
                     deadline,
                     id,
                     selection,
+                    title,
                 } => {
                     settings.mode = mode;
                     settings.resume = Some(id);
                     settings.selection = selection;
+                    settings.title = title;
                     settings.generation += 1;
                     startup = deadline;
                 }
@@ -298,18 +377,59 @@ impl Claude {
     }
 }
 
+async fn closed_before_spawn(command: Option<Control>, events: &ProviderEvents) -> Result<()> {
+    if !matches!(command, Some(Control::Close) | None) {
+        return Err(codec::invalid().into());
+    }
+    events.close_input(|| {}).await?;
+    Ok(())
+}
+
 struct Turn {
     id: u64,
+    prompt_id: String,
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
 }
 
+struct Rename {
+    title: String,
+    prompt_id: String,
+    deadline: Instant,
+    notified: bool,
+}
+
+fn valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title == title.trim()
+        && title.len() <= super::session_events::TEXT
+        && !title.chars().any(char::is_control)
+}
+
+fn rename_unavailable() -> Failure {
+    Failure::new(
+        "unsupported_operation",
+        "Claude did not advertise a local rename command.",
+    )
+}
+
+fn invalid_title() -> Failure {
+    Failure::new(
+        "invalid_request",
+        "Choose a nonempty single-line Claude session title.",
+    )
+}
+
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+enum Input {
+    Turn(u64, String),
+    Rename(String),
+}
+
 struct Prompt {
-    turn: u64,
-    text: String,
+    input: Input,
     deadline: Instant,
     check: Option<StoreCheck>,
 }
@@ -338,8 +458,17 @@ struct Connection<'a> {
     reader: transport::Reader<BufReader<ChildOutput>, Value>,
     native_id: Option<String>,
     model: Option<String>,
+    title: Option<String>,
+    rename: Option<Rename>,
+    rename_builtin: bool,
+    pending_commands: Option<(Option<String>, bool)>,
+    prompt_ids: PromptIds,
+    // At most one terminal result per admitted command.
+    result_ids: HashSet<String>,
+    rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
+    output: events::Events,
     held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
@@ -383,8 +512,16 @@ impl<'a> Connection<'a> {
             reader: transport::Reader::new(BufReader::new(stdout)),
             native_id: settings.resume.clone(),
             model: None,
+            title: settings.title.clone(),
+            rename: None,
+            rename_builtin: false,
+            pending_commands: None,
+            prompt_ids: PromptIds::default(),
+            result_ids: HashSet::new(),
+            rename_notice_ids: HashSet::new(),
             effort: settings.selection.effort.clone(),
             turn: None,
+            output: events::Events::default(),
             held: HashMap::new(),
             pending: HashMap::new(),
             attest_by: None,
@@ -464,9 +601,13 @@ impl<'a> Connection<'a> {
                     if let Some(mode) = body.get("current_permission_mode") {
                         check_mode(&self.settings.mode, mode)?;
                     }
+                    self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
                 }
                 Some("control_request") => self.approval(frame, false).await?,
+                Some("system") if frame["subtype"] == "commands_changed" => {
+                    self.observe_commands(&frame)
+                }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?
                 }
@@ -478,7 +619,8 @@ impl<'a> Connection<'a> {
     fn report(&self, state: &str) -> Value {
         json!({
             "native_session_id":self.native_id, "state":state, "approval_mode":self.settings.mode,
-            "model":self.model, "cwd":self.settings.cwd, "title":null, "title_source":"unknown",
+            "model":self.model, "cwd":self.settings.cwd, "title":self.title,
+            "title_source":if self.title.is_some() { "set" } else { "unknown" },
         })
     }
 
@@ -512,6 +654,7 @@ impl<'a> Connection<'a> {
             }
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
+            let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
             let prompt_ready = self.verification.is_none()
                 && self
                     .prompt
@@ -521,15 +664,17 @@ impl<'a> Connection<'a> {
                 biased;
                 error = self.writer.failure() => return Err(error.into()),
                 command = controls.recv() => match command {
-                    Some(Control::Send { turn, text }) if !self.failed && !closing && self.turn.is_none() => {
-                        self.queue_prompt(turn, text);
+                    Some(Control::Send { turn, text }) if !self.failed && !closing && self.turn.is_none()
+                        && self.rename.is_none() && self.prompt.is_none() => {
+                        self.queue_input(Input::Turn(turn, text), "claude-first-prompt-store", "claude-attestation");
                     }
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
                         let selection = ModelSelection { model: self.model, effort: self.effort };
                         self.writer.finish().await?;
-                        return Ok(Next::Reopen { mode, deadline, id, selection });
+                        return Ok(Next::Reopen { mode, deadline, id, selection, title: self.title });
                     }
+                    Some(Control::SetTitle(title)) if !self.failed && !closing => self.rename(title).await?,
                     Some(Control::Interrupt(id)) => self.interrupt(id).await?,
                     Some(Control::Approval(dispatch)) => {
                         let input = self.pending.get(&dispatch.reply.key.request).cloned();
@@ -568,6 +713,9 @@ impl<'a> Connection<'a> {
                 () = sleep_until(prompt_by.unwrap_or_else(Instant::now)), if prompt_by.is_some() => {
                     self.fail(Failure::timeout().into()).await?;
                 }
+                () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
+                    self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
+                }
                 frame = self.reader.next() => {
                     let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
                     if let Err(error) = self.receive(frame, closing).await {
@@ -576,7 +724,7 @@ impl<'a> Connection<'a> {
                 }
                 // A buffered early init takes precedence over prompt dispatch.
                 () = std::future::ready(()), if prompt_ready && !self.reader.has_partial() => {
-                    if !self.reader.has_partial() && let Err(error) = self.start_turn() {
+                    if !self.reader.has_partial() && let Err(error) = self.start_input().await {
                         self.fail(error).await?;
                     }
                 }
@@ -584,37 +732,40 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn queue_prompt(&mut self, turn: u64, text: String) {
-        let deadline = control_deadline("claude-attestation");
+    fn queue_input(&mut self, input: Input, stage: &'static str, timer: &str) {
+        let deadline = control_deadline(timer);
         let store = self.store.clone();
         let pinned = self.pinned;
         let check = Box::pin(process::bounded_fs(
-            "claude-first-prompt-store",
+            stage,
             deadline,
             STORE_FAILURE,
             move || verify_child_store(&store, pinned),
         ));
         self.prompt = Some(Prompt {
-            turn,
-            text,
+            input,
             deadline,
             check: Some(check),
         });
     }
 
-    fn start_turn(&mut self) -> Result<()> {
+    async fn start_input(&mut self) -> Result<()> {
         let Prompt {
-            turn: id,
-            text,
-            deadline,
-            ..
+            input, deadline, ..
         } = self.prompt.take().expect("ready prompt");
         process::check_deadline(deadline)?;
-        if self.events.send_if_active(id, || {
-            self.send(codec::user(text, self.native_id.as_deref()))
+        let (id, text) = match input {
+            Input::Turn(id, text) => (id, text),
+            Input::Rename(title) => return self.start_rename(title, deadline).await,
+        };
+        let prompt_id = self.prompt_ids.next();
+        if self.events.send_if_active(Some(id), || {
+            self.send(codec::user(text, self.native_id.as_deref(), &prompt_id))
         })? {
+            self.output.start_turn();
             self.turn = Some(Turn {
                 id,
+                prompt_id,
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
@@ -628,6 +779,7 @@ impl<'a> Connection<'a> {
         self.failed = true;
         self.verification = None;
         self.prompt = None;
+        self.rename = None;
         self.refuse_held()?;
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
@@ -636,7 +788,11 @@ impl<'a> Connection<'a> {
     }
 
     async fn interrupt(&mut self, id: u64) -> Result<()> {
-        if self.prompt.as_ref().is_some_and(|prompt| prompt.turn == id) {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| matches!(prompt.input, Input::Turn(turn, _) if turn == id))
+        {
             self.prompt = None;
         }
         self.refuse_held()?;
@@ -658,8 +814,55 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn observe_commands(&mut self, frame: &Value) {
+        let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
+        let builtin = codec::supports_rename(&frame["commands"]);
+        if self.attested {
+            if id.is_some() && id == self.native_id.as_deref() {
+                self.rename_builtin &= builtin;
+            }
+        } else {
+            // Reconcile the latest list at attestation and retain any conflict.
+            let consistent = self
+                .pending_commands
+                .as_ref()
+                .is_none_or(|(previous, builtin)| previous.as_deref() == id && *builtin);
+            self.pending_commands = Some((id.map(str::to_owned), builtin && consistent));
+        }
+    }
+
+    fn observe_title(&mut self, frame: &Value) {
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return;
+        };
+        if self.rename_notice_ids.contains(id) {
+            return;
+        }
+        let can_record = self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if can_record {
+            self.rename_notice_ids.insert(id.to_owned());
+        }
+        // A full history cannot vouch for a later notice.
+        self.rename_builtin &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if let Some(rename) = &mut self.rename
+            && codec::prompt_match(frame, &rename.prompt_id) != Some(false)
+        {
+            rename.notified = can_record && frame["title"] == rename.title;
+        }
+    }
+
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
         match frame["type"].as_str() {
+            Some("system") if frame["subtype"] == "commands_changed" => {
+                self.observe_commands(&frame)
+            }
+            Some("system")
+                if frame["subtype"] == "session_title_changed"
+                    && self.native_id.is_some()
+                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
+            {
+                self.observe_title(&frame);
+            }
             Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
@@ -693,7 +896,16 @@ impl<'a> Connection<'a> {
                     turn.interrupt_ack = true;
                 }
             }
-            Some("result") if self.turn.is_some() => {
+            Some("result")
+                if frame["session_id"].as_str() == self.native_id.as_deref()
+                    && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
+            Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
+            Some("result")
+                if self.turn.as_ref().is_some_and(|turn| {
+                    turn.outcome.is_none()
+                        && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
+                }) =>
+            {
                 self.refuse_held()?;
                 if self
                     .native_id
@@ -715,13 +927,133 @@ impl<'a> Connection<'a> {
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
+                if let Ok(id) = codec::id(&frame["uuid"]) {
+                    self.result_ids.insert(id.to_owned());
+                }
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
+                if !closing && let Some(usage) = super::usage(frame.get("usage")) {
+                    super::session_events::emit(
+                        self.events,
+                        turn.id,
+                        "usage",
+                        json!({"usage":usage}),
+                    )
+                    .await?;
+                }
+            }
+            _ if !closing
+                && !self.failed
+                && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
+                && self.native_id.is_some()
+                && frame["session_id"].as_str() == self.native_id.as_deref() =>
+            {
+                self.output
+                    .receive(self.events, turn.id, &turn.prompt_id, &frame)
+                    .await?;
             }
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    async fn rename(&mut self, title: String) -> Result<()> {
+        let failure = if self.turn.is_some() || self.prompt.is_some() {
+            Failure::new(
+                "turn_active",
+                "Wait for the Claude turn to finish before renaming.",
+            )
+        } else if !self.attested || self.verification.is_some() {
+            Failure::new(
+                "unsupported_operation",
+                "Claude has not attested the session.",
+            )
+        } else if !self.rename_builtin {
+            rename_unavailable()
+        } else if !valid_title(&title) {
+            invalid_title()
+        } else {
+            self.queue_input(Input::Rename(title), "claude-rename-store", "claude-title");
+            return Ok(());
+        };
+        self.events
+            .send(ProviderEvent::TitleResult(Err(failure)))
+            .await?;
+        Ok(())
+    }
+
+    async fn start_rename(&mut self, title: String, deadline: Instant) -> Result<()> {
+        if !self.rename_builtin {
+            self.events
+                .send(ProviderEvent::TitleResult(Err(rename_unavailable())))
+                .await?;
+            return Ok(());
+        }
+        let prompt_id = self.prompt_ids.next();
+        if self.events.send_if_active(None, || {
+            self.send(codec::user(
+                format!("/rename {title}"),
+                self.native_id.as_deref(),
+                &prompt_id,
+            ))
+        })? {
+            self.rename = Some(Rename {
+                title,
+                prompt_id,
+                deadline,
+                notified: false,
+            });
+        }
+        Ok(())
+    }
+
+    async fn finish_rename(&mut self, frame: &Value) -> Result<()> {
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return Ok(());
+        };
+        if frame["session_id"].as_str() != self.native_id.as_deref()
+            || frame
+                .get("local_command")
+                .is_some_and(|name| !matches!(name.as_str(), Some("rename" | "/rename")))
+        {
+            return Ok(());
+        }
+        let rename = self.rename.as_ref().expect("pending rename");
+        let confirmed = rename.notified
+            && frame["subtype"] == "success"
+            && frame["is_error"] == false
+            && frame["result"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Session renamed to: "))
+                == Some(&rename.title);
+        let local =
+            frame["duration_api_ms"].as_u64() == Some(0) && frame["num_turns"].as_u64() == Some(0);
+        match codec::prompt_match(frame, &rename.prompt_id) {
+            Some(false) => return Ok(()),
+            Some(true) if !local => return Err(codec::invalid().into()),
+            Some(true) => {}
+            // Older versions can confirm a title with both native signals.
+            // A refusal without an input echo leaves the stream fenced.
+            None if !(confirmed && local && frame["origin"].is_null()) => return Ok(()),
+            None => {}
+        }
+        let rename = self.rename.take().expect("pending rename");
+        self.result_ids.insert(id.to_owned());
+        let outcome = if confirmed {
+            let data = json!({"title":rename.title,"title_source":"set"});
+            self.title = Some(rename.title);
+            Ok(data)
+        } else {
+            Err(Failure::new(
+                "provider_error",
+                "Claude did not confirm the title change.",
+            ))
+        };
+        self.events
+            .send(ProviderEvent::TitleResult(outcome))
+            .await?;
+        Ok(())
     }
 
     async fn finish_turn(&mut self) -> Result<()> {
@@ -776,6 +1108,11 @@ impl<'a> Connection<'a> {
             return Err(selection_mismatch().into());
         }
         self.observe_effort(&frame["effort"])?;
+        // A pre-prompt report can reject a reopen early. The new turn still
+        // owes its own workspace attestation before any approvals are exposed.
+        if self.settings.generation > 1 && !self.attested && self.turn.is_none() {
+            return Ok(());
+        }
         if self.verification.is_none() {
             let store = self.store.clone();
             let events = Arc::clone(self.events);
@@ -811,6 +1148,9 @@ impl<'a> Connection<'a> {
 
     async fn complete_attestation(&mut self) -> Result<()> {
         let first = !self.attested;
+        if let Some((id, builtin)) = self.pending_commands.take() {
+            self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
+        }
         self.attested = true;
         if !self.ready {
             self.report_ready().await?;
@@ -829,7 +1169,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn publish(&mut self, id: String, approval: Approval) -> Result<()> {
+    async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
+        if approval.request.preview["kind"] == "plan_exit" && self.can_reopen().is_none() {
+            approval.request.preview["decisions"] = json!(["deny"]);
+        }
         if let Err(error) = self
             .events
             .send(ProviderEvent::Approval(approval.request))
@@ -855,9 +1198,9 @@ impl<'a> Connection<'a> {
             .as_str()
             .filter(|name| crate::protocol::is_wire_id(name))
             .unwrap_or("control_request");
-        let tool = data["tool_name"]
-            .as_str()
-            .filter(|tool| !tool.is_empty() && *tool != "ExitPlanMode");
+        let tool = data["tool_name"].as_str().filter(|tool| {
+            !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
+        });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
             self.send(codec::deny(&id, None, false))?;
             let notice = json!({"reason":"unsupported_request", "method":method});
@@ -875,6 +1218,7 @@ impl<'a> Connection<'a> {
                 && !closing
                 && turn.outcome.is_none()
                 && turn.interrupt.is_none()
+                && !self.events.grants_stopped(turn.id)
         }) else {
             return self.send(codec::deny(&id, None, false));
         };
