@@ -32,7 +32,6 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     pub key: Key,
     pub decision: String,
-    #[cfg(debug_assertions)]
     pub fields: Map<String, Value>,
     pub credit: Option<OwnedSemaphorePermit>,
 }
@@ -179,6 +178,10 @@ fn capped(value: &Value) -> bool {
     }
 }
 
+pub(crate) fn over_preview_cap(value: &Value) -> bool {
+    capped(value) || value.to_string().len() > 1024 * 1024
+}
+
 impl Request {
     pub fn normalize(&mut self) -> Result<()> {
         let (deny, allowed, required) = policy(&self.preview["kind"]);
@@ -188,9 +191,7 @@ impl Request {
         if allowed.is_empty() || !action.is_object() {
             return Err(malformed());
         }
-        let truncated = self.preview["truncated"] == true
-            || capped(action)
-            || action.to_string().len() > 1024 * 1024;
+        let truncated = self.preview["truncated"] == true || over_preview_cap(action);
         let complete = !truncated
             && self.preview["preview_complete"] == true
             && complete_action(action, required);
@@ -227,22 +228,13 @@ impl Request {
     }
 
     pub fn denial(&self) -> Reply {
-        self.reply(
-            self.refusal(),
-            #[cfg(debug_assertions)]
-            None,
-        )
+        self.reply(self.refusal(), None)
     }
 
-    fn reply(
-        &self,
-        decision: &str,
-        #[cfg(debug_assertions)] field: Option<(&str, &Value)>,
-    ) -> Reply {
+    fn reply(&self, decision: &str, field: Option<(&str, &Value)>) -> Reply {
         Reply {
             key: self.key.clone(),
             decision: decision.to_owned(),
-            #[cfg(debug_assertions)]
             fields: field
                 .into_iter()
                 .map(|(key, value)| (key.to_owned(), value.clone()))
@@ -313,7 +305,6 @@ impl Pending {
         }
         Ok(self.request.reply(
             decision,
-            #[cfg(debug_assertions)]
             permitted.and_then(|key| frame.get(key).map(|value| (key, value))),
         ))
     }

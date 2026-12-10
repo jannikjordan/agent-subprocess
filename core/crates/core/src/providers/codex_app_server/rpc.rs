@@ -21,7 +21,7 @@ pub(crate) enum RequestId {
 }
 
 impl RequestId {
-    fn decode(value: Value) -> Option<Self> {
+    pub(super) fn decode(value: Value) -> Option<Self> {
         match value {
             Value::String(text) => Some(Self::Text(text)),
             Value::Number(number) => number.as_i64().map(Self::Number),
@@ -29,7 +29,7 @@ impl RequestId {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
         match self {
             Self::Number(number) => Value::from(*number),
             Self::Text(text) => Value::from(text.as_str()),
@@ -251,11 +251,22 @@ impl Writer {
         self.enqueue(json!({ "id": id.to_json(), "result": result }), None)
     }
 
-    fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
+    pub(super) fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
         self.enqueue(
             json!({ "id": id.to_json(), "error": { "code": -32601, "message": "Method not found" } }),
             None,
         )
+    }
+
+    /// Deliver queued refusals before closing provider stdin.
+    pub(super) async fn finish(mut self) -> io::Result<()> {
+        let (replacement, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut self.queue, replacement));
+        let worker = self.worker.as_mut().ok_or_else(writer_closed)?;
+        tokio::time::timeout(crate::session::CLOSE_GRACE / 2, worker)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Codex RPC close timed out"))?
+            .map_err(|_| writer_closed())?
     }
 }
 
@@ -321,11 +332,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     writer: &mut Writer,
     handled_methods: &[&str],
 ) -> Result<Option<Received>, ExchangeError> {
-    let message = tokio::select! {
-        biased;
-        error = writer.failure() => return Err(ExchangeError::Write(error)),
-        result = reader.next() => result.map_err(ExchangeError::Read)?,
-    };
+    let message = receive_raw(reader, writer).await?;
     let Some(message) = message else {
         return Ok(None);
     };
@@ -335,6 +342,17 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
             Ok(Some(Received::UnsupportedRequest { method }))
         }
         message => Ok(Some(Received::Message(message))),
+    }
+}
+
+pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+    reader: &mut Reader<R>,
+    writer: &mut Writer,
+) -> Result<Option<Message>, ExchangeError> {
+    tokio::select! {
+        biased;
+        error = writer.failure() => Err(ExchangeError::Write(error)),
+        result = reader.next() => result.map_err(ExchangeError::Read),
     }
 }
 

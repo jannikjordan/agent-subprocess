@@ -4,6 +4,9 @@ use super::{
 use super::{Value, hooks_ignored, json, observations, write_scenario};
 use std::time::{Duration, Instant};
 
+#[path = "codex_session/interactions.rs"]
+mod interactions;
+
 const ID: &str = "00000000-0000-7000-8000-00000000c0de";
 const OTHER_ID: &str = "00000000-0000-7000-8000-00000000c0df";
 const TURN_ID: &str = "00000000-0000-7000-8000-0000000000a1";
@@ -910,11 +913,15 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                 config,
             ]);
         } else {
-            steps.extend([config, expect_thread(&work, true, true),
+            steps.extend([
+                config,
+                expect_thread(&work, true, true),
                 json!({"send":{"$template":"codex.command_approval"}}),
-                json!({"expect":{"id":0,"error":{"code":-32601,"message":"Method not found"}},"exact":true}),
-                json!({"touch":"reopen-attesting"}), json!({"wait_for_file":"finish-attestation"}),
-                json!({"send":attested(&work, !mismatch)})]);
+                json!({"expect":{"id":0,"result":{"decision":"decline"}},"exact":true}),
+                json!({"touch":"reopen-attesting"}),
+                json!({"wait_for_file":"finish-attestation"}),
+                json!({"send":attested(&work, !mismatch)}),
+            ]);
         }
         if !identity_changed && !mismatch {
             let completion = json!({"send":{"$template":"codex.turn_completed"}});

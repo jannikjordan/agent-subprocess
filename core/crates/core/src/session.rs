@@ -36,8 +36,7 @@ pub(crate) struct OpenSession {
     pub(crate) executable: Option<Vec<String>>,
     pub(crate) mode: String,
     pub(crate) selection: ModelSelection,
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     pub(crate) resume: Option<String>,
     pub(crate) trust_workspace: bool,
     pub(crate) environment: Vec<(OsString, OsString)>,
@@ -146,6 +145,7 @@ pub(crate) enum Control {
     Send { turn: u64, text: String },
     Interrupt(u64),
     SetMode { mode: String, deadline: Instant },
+    SetTitle(String),
     Approval(approval::Dispatch),
     Close,
 }
@@ -155,6 +155,8 @@ pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value, Option<u64>),
     Event(u64, String, Value),
+    SessionEvent(&'static str, Value),
+    TitleResult(Option<Failure>),
     Approval(approval::Request),
     Withdraw(approval::Key),
     ApprovalDispatched(u64, approval::Outcome),
@@ -218,6 +220,9 @@ impl ProviderEvents {
                 state.live.push(request.key.clone());
             }
             ProviderEvent::Withdraw(key) => state.live.retain(|live| live != key),
+            ProviderEvent::ApprovalDispatched(instance, approval::Outcome::Unwritable(_)) => {
+                state.live.retain(|key| key.instance != *instance);
+            }
             ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
                 state.grants_closed_through = state.grants_closed_through.max(*turn);
             }
@@ -229,7 +234,7 @@ impl ProviderEvents {
 
     // The closure applies the reply to this instance at the provider's input
     // boundary. A writer must never reinterpret the reply using a reused ID.
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         dispatch: approval::Dispatch,
         apply: impl FnOnce(&approval::Reply) -> Result<()>,
@@ -262,21 +267,47 @@ impl ProviderEvents {
                     };
                     if reason != dispatch.reason {
                         reply.decision = dispatch.refusal.to_owned();
-                        #[cfg(debug_assertions)]
                         reply.fields.clear();
                     }
-                    apply(&reply)?;
+                    let applied = apply(&reply);
+                    state.live.swap_remove(index);
+                    if let Err(failure) = applied {
+                        permit.send(ProviderEvent::ApprovalDispatched(
+                            instance,
+                            Outcome::Unwritable(reason),
+                        ));
+                        return Err(failure);
+                    }
                     if reply.decision == "cancel" {
                         state.grants_closed_through =
                             state.grants_closed_through.max(reply.key.turn);
                     }
-                    state.live.swap_remove(index);
                     Outcome::Applied(reason, reply.decision)
                 }
             };
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
             Ok(())
         })
+    }
+
+    /// Withdraw the current instance of the native request, if it is still live.
+    pub(crate) async fn withdraw_request(&self, generation: u64, request: &str) -> Result<()> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let mut state = self.gate.lock().unwrap();
+        if let Some(index) = state
+            .live
+            .iter()
+            .position(|key| key.generation == generation && key.request == request)
+        {
+            permit.send(ProviderEvent::Withdraw(state.live.swap_remove(index)));
+        }
+        Ok(())
+    }
+
+    /// Once the native turn is ending, queued replies can only refuse.
+    pub(crate) fn stop_grants(&self, turn: u64) {
+        let mut state = self.gate.lock().unwrap();
+        state.grants_closed_through = state.grants_closed_through.max(turn);
     }
 
     // Keep input writable if a newly published instance still needs a refusal.
@@ -325,6 +356,7 @@ pub(crate) trait Adapter {
 
 pub(crate) struct Transport {
     control: mpsc::Sender<Control>,
+    supports_title: bool,
     tasks: Vec<JoinHandle<()>>,
     // The adapter retains its containment owner until the session asks it to settle.
     cleanup: Option<Pin<Box<dyn Future<Output = Result<()>>>>>,
@@ -339,10 +371,12 @@ pub(crate) struct Transport {
 impl Transport {
     pub(crate) fn managed(
         control: mpsc::Sender<Control>,
+        supports_title: bool,
         cleanup: impl Future<Output = ()> + 'static,
     ) -> Self {
         Self {
             control,
+            supports_title,
             tasks: Vec::new(),
             // A managed adapter's worker contains its own process, so its
             // cleanup has no failure for the session to report.
@@ -633,6 +667,8 @@ struct Session<'a> {
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Command, String)>,
+    pending_title: Option<(Command, Option<String>)>,
+    supports_title: bool,
     mode_changes_after: Option<u64>,
     turn: Option<Turn>,
     turn_count: u64,
@@ -782,6 +818,8 @@ impl<'a> Session<'a> {
             commands: HashSet::new(),
             pending_send: None,
             pending_mode: None,
+            pending_title: None,
+            supports_title: transport.supports_title,
             mode_changes_after: None,
             turn: None,
             turn_count: 0,
@@ -963,7 +1001,8 @@ impl<'a> Session<'a> {
                         .mode_changes_after
                         .is_some_and(|minimum| self.turn_count >= minimum)
                         && self.startup.is_none()
-                        && self.pending_mode.is_none() =>
+                        && self.pending_mode.is_none()
+                        && self.pending_title.is_none() =>
                 {
                     self.pending_mode = Some((command, mode.to_owned()));
                     self.idle = None;
@@ -971,14 +1010,23 @@ impl<'a> Session<'a> {
                 }
                 Ok(_) => unsupported(),
             },
-            "set_title"
-                if frame
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty) =>
+            "set_title" => match frame["title"]
+                .as_str()
+                .filter(|title| !title.trim().is_empty())
             {
-                invalid()
-            }
+                None => invalid(),
+                Some(title)
+                    if self.supports_title
+                        && self.startup.is_none()
+                        && self.pending_mode.is_none()
+                        && self.pending_title.is_none() =>
+                {
+                    self.pending_title = Some((command, Some(title.to_owned())));
+                    self.idle = None;
+                    return Ok(());
+                }
+                Some(_) => unsupported(),
+            },
             "approval_reply" => return self.approval_reply(command, &frame),
             _ => unsupported(),
         };
@@ -1017,7 +1065,10 @@ impl<'a> Session<'a> {
     }
 
     fn reset_idle(&mut self) {
-        self.idle = (self.startup.is_none() && self.turn.is_none() && !self.closing)
+        self.idle = (self.startup.is_none()
+            && self.turn.is_none()
+            && self.pending_title.is_none()
+            && !self.closing)
             .then(|| {
                 self.request
                     .idle
@@ -1084,7 +1135,9 @@ impl<'a> Session<'a> {
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
-        if let Some((command, _)) = self.pending_mode.take() {
+        let mode = self.pending_mode.take().map(|(command, _)| command);
+        let title = self.pending_title.take().map(|(command, _)| command);
+        for command in mode.into_iter().chain(title) {
             self.result(
                 command,
                 Some(outcome.as_ref().err().unwrap_or(&session_closing())),
@@ -1147,6 +1200,10 @@ impl<'a> Session<'a> {
                 self.approvals.is_empty()
             } else {
                 self.pending_send.is_some()
+                    || self
+                        .pending_title
+                        .as_ref()
+                        .is_some_and(|(_, title)| title.is_some())
             }
     }
 
@@ -1192,6 +1249,7 @@ impl<'a> Session<'a> {
                 && let Some(turn) = &self.turn
             {
                 permit.send(Control::Interrupt(turn.id));
+                state.grants_closed_through = state.grants_closed_through.max(turn.id);
                 interrupt.sent = true;
             } else if self.closing
                 && (eof || self.turn.is_none() || self.interrupt_ack)
@@ -1208,6 +1266,12 @@ impl<'a> Session<'a> {
                         mode: mode.clone(),
                         deadline,
                     });
+                } else if let Some(title) = self
+                    .pending_title
+                    .as_mut()
+                    .and_then(|(_, title)| title.take())
+                {
+                    permit.send(Control::SetTitle(title));
                 } else {
                     self.begin_turn(permit);
                 }
@@ -1306,6 +1370,18 @@ impl<'a> Session<'a> {
                 ) {
                     self.backlog = true;
                     self.interrupt(None)?;
+                }
+            }
+            ProviderEvent::SessionEvent(kind, data) => {
+                if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
+                    self.backlog = true;
+                    self.interrupt(None)?;
+                }
+            }
+            ProviderEvent::TitleResult(error) => {
+                if let Some((command, _)) = self.pending_title.take() {
+                    self.result(command, error.as_ref());
+                    self.reset_idle();
                 }
             }
             ProviderEvent::Approval(request) => self.approval(request)?,
@@ -1694,6 +1770,7 @@ mod tests {
         let (control, controls) = mpsc::channel(1);
         let transport = Transport {
             control,
+            supports_title: false,
             tasks: Vec::new(),
             cleanup: None,
             trace_cleanup: false,
