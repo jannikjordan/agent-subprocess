@@ -44,12 +44,15 @@ async fn initialize_waits_for_matching_reply_and_negotiates_only_stable_rpc() {
     );
     let (writer, mut peer) = outgoing(4096);
     let mut observed = Vec::new();
-    let (_, _writer, result) =
-        initialize(Reader::new(input.as_bytes()), writer, deadline(), |event| {
-            observed.push(event)
-        })
-        .await
-        .unwrap();
+    let (_, _writer, result) = initialize(
+        Reader::new(input.as_bytes()),
+        writer,
+        deadline(),
+        false,
+        |event| observed.push(event),
+    )
+    .await
+    .unwrap();
     assert_eq!(result.codex_home, "/scratch/codex");
     assert_eq!(result.user_agent, "fake");
     assert_eq!(result.platform_family, "unix");
@@ -84,6 +87,7 @@ async fn bad_or_missing_initialize_response_never_sends_initialized() {
                 Reader::new(BufReader::new(input_pipe)),
                 Writer::new(output_pipe),
                 deadline(),
+                false,
                 |_| {}
             ),
             async {
@@ -262,6 +266,7 @@ async fn initialize_times_out_with_a_silent_peer() {
             Reader::new(BufReader::new(input)),
             writer,
             Instant::now() + Duration::from_millis(100),
+            false,
             |_| {},
         ),
         async {
@@ -290,6 +295,7 @@ async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
             Reader::new(BufReader::new(input)),
             writer,
             Instant::now() + Duration::from_millis(100),
+            false,
             |_| {},
         ),
     )
@@ -315,6 +321,7 @@ async fn initialize_times_out_if_the_final_notification_cannot_flush() {
             Reader::new(BufReader::new(stdout)),
             writer,
             Instant::now() + Duration::from_millis(100),
+            false,
             |_| {},
         ),
         async {
@@ -347,6 +354,7 @@ async fn initialize_dispatches_stdout_before_finishing_a_blocked_flush() {
             Reader::new(BufReader::new(stdout)),
             writer,
             deadline(),
+            false,
             |event| match event {
                 Received::UnsupportedRequest { method } => observed.push(method),
                 Received::Message(Message::Notification { method, .. }) => {

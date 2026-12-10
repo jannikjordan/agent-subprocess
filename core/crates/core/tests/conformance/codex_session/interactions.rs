@@ -10,12 +10,16 @@ const PERMISSIONS: &str = "item/permissions/requestApproval";
 const QUESTION: &str = "item/tool/requestUserInput";
 
 fn start_turn(work: &Workspace, body: Vec<Value>) -> Core {
-    start_turn_with(work, feature_query(6, Some(false)), body)
+    start_turn_with(work, Value::Null, body)
 }
 
-fn start_turn_with(work: &Workspace, features: [Value; 2], body: Vec<Value>) -> Core {
+fn start_turn_with(work: &Workspace, requirements: Value, body: Vec<Value>) -> Core {
     let mut steps = open_trusted(work, attested(work, false));
-    steps.extend(features);
+    steps[4]["send"]["result"]["requirements"] = requirements;
+    start_turn_from(work, steps, body)
+}
+
+fn start_turn_from(work: &Workspace, mut steps: Vec<Value>, body: Vec<Value>) -> Core {
     steps.push(turn_start(7, TEXT));
     steps.extend(body);
     let mut core = work.start(true, &script(steps), json!({}));
@@ -128,86 +132,601 @@ fn hold_writer(work: &mut Workspace) {
     ));
 }
 
+fn command_request(work: &Workspace, id: Value, decisions: Value) -> Value {
+    request(
+        id,
+        COMMAND,
+        json!({
+            "kind":"command", "command":"printf '%s' 'some notes'", "cwd": work.cwd,
+            "reason":"Show the summary", "environmentId":"local",
+            "commandActions":[{"type":"unknown", "command":"printf '%s' 'some notes'"}],
+            "availableDecisions":decisions,
+        }),
+    )
+}
+
+fn flushed_turn() -> [Value; 2] {
+    [completed(), json!({"touch":"turn-flushed"})]
+}
+
+fn close_after_flushed_turn(work: &Workspace, core: Core) {
+    event(&core, "turn_finished");
+    work.wait("turn-flushed");
+    close(core);
+}
+
 #[test]
-fn command_approvals_refuse_even_when_the_reloaded_flags_report_off() {
+fn codex_command_approval_requires_confirmed_experimental_transport() {
     if hooks_ignored() {
         return;
     }
-    for case in ["reloaded", "enabled", "unknown", "turn_grants", "rpc_error"] {
+    for case in ["rejected", "rejected-null-decisions", "malformed", "late"] {
         let work = Workspace::new();
         let mut steps = open_trusted(&work, attested(&work, false));
-        // Managed policy can start a thread with the feature enabled, while a
-        // later feature query reports the now-disabled backing configuration.
-        if case == "reloaded" {
-            steps[6]["send"]["result"]["config"]["features"] =
-                json!({"exec_permission_approvals":true});
+        let mut body = vec![start_response()];
+        let proof = steps.pop().unwrap();
+        match case {
+            "rejected" | "rejected-null-decisions" => steps.push(json!({"send":{"id":6,"error":{
+                "code":-32600,"message":"collaborationMode/list requires experimentalApi"
+            }}})),
+            "malformed" => steps.push(json!({"send":{"id":6,"result":{"data":null}}})),
+            // A native turn/start acts as a barrier after the startup probe deadline.
+            _ => body.push(proof),
         }
-        let mut features = feature_query(
-            6,
-            match case {
-                "enabled" => Some(true),
-                "unknown" => None,
-                _ => Some(false),
-            },
-        );
-        if case == "turn_grants" {
-            features[1]["send"]["result"]["data"][0]["enabled"] = json!(true);
-        } else if case == "rpc_error" {
-            features[1] = json!({"send":{"id":6,"error":{"code":-32601,"message":"Unsupported"}}});
-        }
-        let [query, report] = features;
-        steps.extend([
-            query,
-            json!({"touch":"feature-query"}),
-            json!({"wait_for_file":"report-current-config"}),
-            report,
-            turn_start(7, TEXT),
-            start_response(),
-            request(json!("rpc-0"), COMMAND, json!({
-                "command":"printf notes","cwd":work.cwd,
-                "availableDecisions":["accept","acceptForSession",
-                    {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf","notes"]}},
-                    "cancel"],
-            })),
-            response(json!("rpc-0"), json!({"decision":"decline"})),
-            completed(),
+        // Stable Codex strips additionalPermissions and leaves these decisions intact.
+        let offered = if case == "rejected-null-decisions" {
+            Value::Null
+        } else {
+            json!(["accept", "acceptForSession", "cancel"])
+        };
+        let refusals = if offered.is_null() {
+            json!(["decline"])
+        } else {
+            json!(["decline", "cancel"])
+        };
+        body.extend([
+            command_request(&work, json!(1), offered),
+            response(json!(1), json!({"decision":"decline"})),
         ]);
-        let mut core = work.start(true, &script(steps), json!({}));
-        await_mode(&core, "ask");
-        work.wait("feature-query");
-        work.touch("report-current-config");
-        send(&mut core, "send", TEXT);
-        result(&core, "send", None);
-
+        body.extend(flushed_turn());
+        let mut core = start_turn_from(&work, steps, body);
         let approval = event(&core, "approval_request");
-        let preview = &approval["data"];
-        assert_eq!(preview["kind"], "command");
-        assert_eq!(preview["preview_complete"], false, "{case}");
-        assert_eq!(preview["action"], json!({}), "{case}");
+        assert_eq!(approval["data"]["preview_complete"], false, "{case}");
+        assert_eq!(approval["data"]["decisions"], refusals, "{case}");
+        for decision in ["accept", "accept_for_session"] {
+            reply(&mut core, &approval, decision, decision, None);
+            result(&core, decision, Some("invalid_request"));
+        }
+        reply(&mut core, &approval, "decline", "decline", None);
+        result(&core, "decline", None);
+        close_after_flushed_turn(&work, core);
+    }
+}
+
+#[test]
+fn codex_network_approvals_show_the_destination_and_filter_amendments() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut body = vec![start_response()];
+    let context = json!({"host":"example.invalid","protocol":"https"});
+    let amendment = json!({"host":"example.invalid","action":"allow"});
+    let offered = json!(["accept", "acceptForSession", {
+        "applyNetworkPolicyAmendment":{"network_policy_amendment":amendment}
+    }, "cancel"]);
+    let cases = [
+        ("accept", "accept", Some(offered.clone())),
+        ("accept_for_session", "acceptForSession", Some(offered)),
+        ("accept_for_session", "acceptForSession", None),
+        ("accept_for_session", "acceptForSession", Some(Value::Null)),
+    ];
+    for (id, (_, native, offered)) in cases.iter().enumerate() {
+        let mut params = network_approval_params();
+        params["proposedNetworkPolicyAmendments"] = json!([amendment]);
+        if let Some(offered) = offered {
+            params["availableDecisions"] = offered.clone();
+        }
+        body.extend([
+            request(json!(id), COMMAND, params),
+            response(json!(id), json!({"decision":native})),
+        ]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for (id, (decision, _, _)) in cases.iter().enumerate() {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], true);
         assert_eq!(
-            preview["decisions"],
-            if case == "reloaded" {
-                json!(["decline", "cancel"])
-            } else {
-                json!(["decline"])
-            },
-            "{case}"
+            approval["data"]["action"],
+            json!({
+                "network":context, "reason":"Connect to the configured registry"
+            })
         );
-        for (index, decision) in [
-            "accept",
-            "accept_for_session",
-            "acceptWithExecpolicyAmendment",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = format!("unsafe-{index}");
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!(["accept", "accept_for_session", "cancel"])
+        );
+        let refuse_amendment = format!("amendment-{id}");
+        reply(
+            &mut core,
+            &approval,
+            &refuse_amendment,
+            "applyNetworkPolicyAmendment",
+            None,
+        );
+        result(&core, &refuse_amendment, Some("invalid_request"));
+        let approve = format!("approve-{id}");
+        reply(&mut core, &approval, &approve, decision, None);
+        result(&core, &approve, None);
+    }
+    close_after_flushed_turn(&work, core);
+}
+
+fn network_approval_params() -> Value {
+    json!({
+        "kind":"command", "environmentId":"local",
+        "networkApprovalContext":{"host":"example.invalid","protocol":"https"},
+        "reason":"Connect to the configured registry",
+    })
+}
+
+#[test]
+fn codex_command_approvals_validate_every_native_decision() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let cases = [
+        (json!({"applyNetworkPolicyAmendment":{}}), false),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"allow"}}}),
+            false,
+        ),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"maybe"}}}),
+            false,
+        ),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"deny"}}}),
+            true,
+        ),
+        (json!({"acceptWithExecpolicyAmendment":{}}), false),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf",4]}}),
+            false,
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf"]}}),
+            true,
+        ),
+        (json!("futureDecision"), false),
+    ];
+    let mut body = vec![start_response()];
+    for (id, (extra, valid)) in cases.iter().enumerate() {
+        let mut step = if extra.get("acceptWithExecpolicyAmendment").is_some() {
+            command_request(&work, json!(id), json!(["accept", "cancel"]))
+        } else {
+            request(json!(id), COMMAND, network_approval_params())
+        };
+        // Keep malformed decision payloads outside fixture schema validation.
+        step["send"]["params"]["availableDecisions"] = json!(["accept", extra, "cancel"]);
+        let decision = if *valid { "accept" } else { "decline" };
+        body.extend([step, response(json!(id), json!({"decision":decision}))]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for (id, (extra, valid)) in cases.iter().enumerate() {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], *valid, "{extra}");
+        let expected = if *valid { "accept" } else { "decline" };
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!([expected, "cancel"]),
+            "{extra}"
+        );
+        if !valid {
+            let attempted = format!("unsafe-{id}");
+            reply(&mut core, &approval, &attempted, "accept", None);
+            result(&core, &attempted, Some("invalid_request"));
+        }
+        let answer = format!("answer-{id}");
+        reply(&mut core, &approval, &answer, expected, None);
+        result(&core, &answer, None);
+    }
+    close_after_flushed_turn(&work, core);
+}
+
+#[test]
+fn codex_subcommand_callbacks_under_one_item_reach_their_own_rpcs() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let callbacks = [
+        (
+            "first-rpc",
+            "10000000-0000-4000-8000-000000000001",
+            "printf first",
+        ),
+        (
+            "second-rpc",
+            "10000000-0000-4000-8000-000000000002",
+            "printf second",
+        ),
+    ];
+    let mut body = vec![start_response()];
+    for (rpc, callback, command) in callbacks {
+        body.push(request(
+            json!(rpc),
+            COMMAND,
+            json!({
+                "kind":"command", "itemId":"same-item", "approvalId":callback,
+                "command":command, "cwd":work.cwd, "availableDecisions":["accept", "decline"],
+            }),
+        ));
+    }
+    body.extend([
+        response(json!("second-rpc"), json!({"decision":"accept"})),
+        response(json!("first-rpc"), json!({"decision":"decline"})),
+    ]);
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    let first = event(&core, "approval_request");
+    let second = event(&core, "approval_request");
+    for (approval, (_, _, command)) in [(&first, callbacks[0]), (&second, callbacks[1])] {
+        assert_eq!(approval["data"]["preview_complete"], true);
+        assert_eq!(approval["data"]["action"]["command"], command);
+    }
+    assert_ne!(first["data"]["request_id"], second["data"]["request_id"]);
+    reply(&mut core, &second, "approve-second", "accept", None);
+    result(&core, "approve-second", None);
+    reply(&mut core, &first, "decline-first", "decline", None);
+    result(&core, "decline-first", None);
+    close_after_flushed_turn(&work, core);
+}
+
+#[test]
+fn codex_legacy_command_uses_native_defaults_for_omitted_and_null_decisions() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut body = vec![
+        start_response(),
+        request(
+            json!(1),
+            COMMAND,
+            json!({"command":"printf notes","cwd":work.cwd}),
+        ),
+        response(json!(1), json!({"decision":"accept"})),
+        request(
+            json!(2),
+            COMMAND,
+            json!({
+                "command":"printf notes", "cwd":work.cwd,
+                "availableDecisions":null, "additionalPermissions":null, "approvalId":null,
+                "commandActions":null, "reason":null, "networkApprovalContext":null,
+                "proposedExecpolicyAmendment":null, "proposedNetworkPolicyAmendments":null,
+            }),
+        ),
+        response(json!(2), json!({"decision":"accept"})),
+    ];
+    for (id, kind) in [
+        (3, Value::Null),
+        (4, json!("writeStdin")),
+        (5, json!("humanCommand")),
+    ] {
+        // The kind field defaults on omission, but it is never nullable.
+        let mut step = request(
+            json!(id),
+            COMMAND,
+            json!({
+                "command":"printf notes", "cwd":work.cwd,
+                "approvalId":"10000000-0000-4000-8000-000000000001",
+            }),
+        );
+        step["send"]["params"]["kind"] = kind;
+        body.extend([step, response(json!(id), json!({"decision":"decline"}))]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for case in ["omitted", "null"] {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], true, "{case}");
+        assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+        let session = format!("{case}-session");
+        reply(&mut core, &approval, &session, "accept_for_session", None);
+        result(&core, &session, Some("invalid_request"));
+        let once = format!("{case}-once");
+        reply(&mut core, &approval, &once, "accept", None);
+        result(&core, &once, None);
+    }
+    read_until(&core, |frame| {
+        assert_ne!(frame["kind"], "approval_request", "{frame}");
+        frame["kind"] == "turn_finished"
+    });
+    work.wait("turn-flushed");
+    close(core);
+}
+
+#[test]
+fn codex_command_replies_match_the_preview_and_settle_after_the_write() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    hold_writer(&mut work);
+    let id = json!("command-approval");
+    let exec_amendment =
+        json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf"]}});
+    let network_amendment = json!({"applyNetworkPolicyAmendment":{
+        "network_policy_amendment":{"host":"example.invalid","action":"allow"}
+    }});
+    let mut core = start_turn(
+        &work,
+        vec![
+            // Codex can send the approval before acknowledging turn/start.
+            command_request(
+                &work,
+                id.clone(),
+                json!(["accept", exec_amendment, network_amendment, "cancel"]),
+            ),
+            start_response(),
+            response(id, json!({"decision":"accept"})),
+            completed(),
+        ],
+    );
+    let approval = event(&core, "approval_request");
+    assert_eq!(approval["data"]["preview_complete"], true);
+    assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+    assert_eq!(
+        approval["data"]["action"],
+        json!({
+            "command":"printf '%s' 'some notes'", "cwd": work.cwd, "reason":"Show the summary",
+            "command_actions":[{"type":"unknown", "command":"printf '%s' 'some notes'"}],
+        })
+    );
+    for (index, decision) in [
+        "accept_for_session",
+        "acceptWithExecpolicyAmendment",
+        "applyNetworkPolicyAmendment",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("unsafe-{index}");
+        reply(&mut core, &approval, &id, decision, None);
+        result(&core, &id, Some("invalid_request"));
+    }
+
+    reply(&mut core, &approval, "decision", "accept", None);
+    work.wait("exited");
+    command(
+        &mut core,
+        json!({"type":"set_mode","command_id":"barrier","approval_mode":"plan"}),
+    );
+    read_until(&core, |frame| {
+        assert_ne!(frame["kind"], "approval_resolved", "{frame}");
+        assert_ne!(frame["data"]["command_id"], "decision", "{frame}");
+        frame["data"]["command_id"] == "barrier"
+    });
+    work.touch("resume");
+    verify_reply_and_close(core);
+}
+
+#[test]
+fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let cases = [
+        ("availableDecisions", json!("accept")),
+        ("availableDecisions", json!(["accept", null])),
+        ("approvalId", json!(7)),
+        ("startedAtMs", Value::Null),
+        (
+            "commandActions",
+            json!([{"type":"read","command":"printf notes","name":"notes","path":null}]),
+        ),
+        ("proposedExecpolicyAmendment", json!(["printf", 7])),
+        ("additionalPermissions", json!({"network":{"enabled":true}})),
+        (
+            "additionalPermissions",
+            json!({"fileSystem":{"write":[work.repo]}}),
+        ),
+        (
+            "networkApprovalContext",
+            json!({"host":"example.invalid","protocol":"https"}),
+        ),
+        (
+            "proposedNetworkPolicyAmendments",
+            json!([{"host":"example.invalid","action":"allow"}]),
+        ),
+        ("grantRoot", json!(work.repo)),
+        ("writableRoots", json!([work.repo])),
+        ("environmentId", json!("remote")),
+        ("cwd", json!("relative")),
+        ("command", Value::Null),
+        ("reason", json!("r".repeat(256 * 1024 + 1))),
+    ];
+    let mut body = vec![start_response()];
+    for (index, (field, value)) in cases.iter().enumerate() {
+        let id = json!(index);
+        let mut step = command_request(
+            &work,
+            id.clone(),
+            json!(["accept", "acceptForSession", "decline", "cancel"]),
+        );
+        step["send"]["params"][field] = value.clone();
+        body.extend([step, response(id, json!({"decision":"decline"}))]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for (index, (field, _)) in cases.iter().enumerate() {
+        let approval = event(&core, "approval_request");
+        let data = &approval["data"];
+        assert_eq!(data["preview_complete"], false, "{field}");
+        assert_eq!(data["action"], json!({}), "{field}");
+        assert_eq!(
+            data["decisions"],
+            if *field == "availableDecisions" {
+                json!(["decline"])
+            } else {
+                json!(["decline", "cancel"])
+            },
+            "{field}"
+        );
+        assert_eq!(data["truncated"], *field == "reason", "{field}");
+        for decision in ["accept", "accept_for_session"] {
+            let id = format!("unsafe-{index}-{decision}");
             reply(&mut core, &approval, &id, decision, None);
             result(&core, &id, Some("invalid_request"));
         }
-        reply(&mut core, &approval, "decision", "decline", None);
+        let id = format!("decline-{index}");
+        reply(&mut core, &approval, &id, "decline", None);
+        result(&core, &id, None);
+    }
+    close_after_flushed_turn(&work, core);
+}
+
+#[test]
+fn codex_command_approvals_require_unambiguous_managed_feature_policy() {
+    if hooks_ignored() {
+        return;
+    }
+    for (requirements, accept) in [
+        (json!({"featureRequirements":null}), true),
+        (
+            json!({"featureRequirements":{
+                "exec_permission_approvals":false,"request_permissions_tool":false,"fast_mode":true
+            }}),
+            true,
+        ),
+        (
+            json!({"featureRequirements":{"exec_permission_approvals":true}}),
+            false,
+        ),
+        (
+            json!({"featureRequirements":{"request_permissions_tool":true}}),
+            false,
+        ),
+        (
+            json!({"featureRequirements":{"exec_permission_approvals":"false"}}),
+            false,
+        ),
+        (json!({"featureRequirements":[]}), false),
+        (json!({}), false),
+    ] {
+        let work = Workspace::new();
+        let mut core = start_turn_with(
+            &work,
+            requirements.clone(),
+            vec![
+                start_response(),
+                command_request(&work, json!(0), json!(["accept", "decline"])),
+                response(
+                    json!(0),
+                    json!({"decision":if accept {"accept"} else {"decline"}}),
+                ),
+                completed(),
+            ],
+        );
+        let approval = event(&core, "approval_request");
+        assert_eq!(
+            approval["data"]["preview_complete"], accept,
+            "{requirements}"
+        );
+        assert_eq!(
+            approval["data"]["decisions"],
+            if accept {
+                json!(["accept", "decline"])
+            } else {
+                json!(["decline"])
+            },
+            "{requirements}"
+        );
+        if !accept {
+            reply(&mut core, &approval, "unsafe", "accept", None);
+            result(&core, "unsafe", Some("invalid_request"));
+        }
+        reply(
+            &mut core,
+            &approval,
+            "decision",
+            if accept { "accept" } else { "decline" },
+            None,
+        );
         verify_reply_and_close(core);
     }
+}
+
+#[test]
+fn codex_session_command_approval_ends_on_mode_reopen() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let approval_id = json!(0);
+    let offered = json!(["acceptForSession", "decline"]);
+    let mut core = approval_turn(
+        &work,
+        command_request(&work, approval_id.clone(), offered.clone()),
+        json!({"decision":"acceptForSession"}),
+    );
+    let old = event(&core, "approval_request");
+    assert_eq!(
+        old["data"]["decisions"],
+        json!(["accept_for_session", "decline"])
+    );
+    reply(
+        &mut core,
+        &old,
+        "session-accept",
+        "accept_for_session",
+        None,
+    );
+    result(&core, "session-accept", None);
+    event(&core, "turn_finished");
+
+    let mut steps = preflight(&work, work.trusted());
+    steps[4]["send"]["result"]["requirements"] =
+        json!({"featureRequirements":{"request_permissions_tool":true}});
+    steps.extend([
+        expect_thread(&work, true, true),
+        json!({"send":attested(&work, true)}),
+    ]);
+    steps.extend(transport_probe(5));
+    steps.extend([
+        turn_start(6, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        command_request(&work, approval_id.clone(), offered),
+        response(approval_id, json!({"decision":"decline"})),
+        completed(),
+    ]);
+    work.replace(&script(steps));
+    command(
+        &mut core,
+        json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}),
+    );
+    await_mode(&core, "plan");
+    send(&mut core, "next", TEXT);
+    let new = event(&core, "approval_request");
+    assert_ne!(old["data"]["request_id"], new["data"]["request_id"]);
+    assert_eq!(new["data"]["decisions"], json!(["decline"]));
+    let processes: Vec<_> = work
+        .records()
+        .into_iter()
+        .filter(|record| record["received"]["method"] == "configRequirements/read")
+        .map(|record| record["pid"].clone())
+        .collect();
+    assert_eq!(processes.len(), 2);
+    assert_ne!(processes[0], processes[1]);
+    reply(&mut core, &old, "stale", "accept_for_session", None);
+    result(&core, "stale", Some("invalid_request"));
+    reply(&mut core, &new, "decision", "decline", None);
+    verify_reply_and_close(core);
 }
 
 #[test]
@@ -444,8 +963,7 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
         &work,
         vec![
             start_response(),
-            json!({"send":{"$template":"codex.file_change_started"}}),
-            request(json!(1), FILE, json!({})),
+            command_request(&work, json!(1), json!(["accept", "decline"])),
             json!({"wait_for_file":"withdraw"}),
             note(
                 "serverRequest/resolved",
@@ -458,7 +976,7 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
             ),
             json!({"wait_for_file":"withdraw-real"}),
             note("serverRequest/resolved", json!({"requestId":1})),
-            request(json!(1), FILE, json!({})),
+            command_request(&work, json!(1), json!(["accept", "decline"])),
             response(json!(1), json!({"decision":"decline"})),
             note("serverRequest/resolved", json!({"requestId":1})),
             completed(),
@@ -569,7 +1087,7 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
         &work,
         vec![
             start_response(),
-            request(json!(0), FILE, json!({})),
+            command_request(&work, json!(0), json!(["accept", "decline", "cancel"])),
             json!({"send":{"$template":"codex.file_change_started","params":{"item":{"id":"item-2"}}}}),
             request(json!(1), FILE, json!({"itemId":"item-2"})),
             response(json!(0), json!({"decision":"cancel"})),
@@ -608,7 +1126,7 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
         json!({"wait_for_file":"attested"}),
         json!({"send":attested(&work, true)}),
     ]);
-    steps.extend(feature_query(5, Some(false)));
+    steps.extend(transport_probe(5));
     steps.extend([
         turn_start(6, TEXT),
         json!({"send":{"$template":"codex.turn_response","id":6}}),
@@ -830,11 +1348,10 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
     let work = Workspace::new();
     let mut steps = open_trusted(&work, attested(&work, false));
     steps.extend([
-        expect_rename(6, "Initial"),
-        json!({"send":{"id":6,"result":{}}}),
+        expect_rename(7, "Initial"),
+        json!({"send":{"id":7,"result":{}}}),
         name_update(ID, json!("Initial")),
     ]);
-    steps.extend(feature_query(7, Some(false)));
     steps.extend([
         turn_start(8, TEXT),
         json!({"send":{"$template":"codex.turn_response","id":8}}),
