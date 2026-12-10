@@ -3,6 +3,9 @@ use super::{
     hooks_ignored, json, observations, write_scenario,
 };
 
+#[path = "claude_session/i2b.rs"]
+mod i2b;
+
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 const SECRET: &str = "synthetic-secret-value";
 const KEY: &str = "AS_I2A_SYNTHETIC";
@@ -128,6 +131,7 @@ impl Workspace {
             "--output-format",
             "stream-json",
             "--verbose",
+            "--include-partial-messages",
             "--permission-prompts",
             "host",
             "--permission-mode",
@@ -200,9 +204,9 @@ fn initialize(mode: Option<&str>) -> Vec<Value> {
 }
 
 fn user(text: &str, id: &str) -> Value {
-    expect(json!({
+    json!({"expect":{
         "type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":id,
-    }))
+    }})
 }
 
 fn init(mode: &str) -> Value {
@@ -276,9 +280,15 @@ fn status(core: &Core, command: &str, accepted: bool) -> Value {
     data
 }
 
-fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
+fn finish(core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
+    finish_with(core, code, |frame| {
+        assert_ne!(frame["kind"], forbidden_kind, "{frame}")
+    })
+}
+
+fn finish_with(mut core: Core, code: Option<&str>, mut check: impl FnMut(&Value)) -> Value {
     let frame = until(&core, |frame| {
-        assert_ne!(frame["kind"], forbidden_kind, "{frame}");
+        check(frame);
         assert!(!frame.to_string().contains(SECRET));
         frame["type"] == "finished"
     });

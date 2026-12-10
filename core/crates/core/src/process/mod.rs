@@ -310,17 +310,49 @@ pub async fn run_child(
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
+    run_child_in(
+        invocation,
+        on_record,
+        stop,
+        deadline,
+        on_started,
+        crate::providers::child_environment(),
+        std::convert::identity,
+    )
+    .await
+}
+
+/// Run a probe in the same environment as a managed provider session.
+/// Publish its outcome before waiting for confirmed process cleanup.
+pub(crate) async fn run_child_in<T>(
+    invocation: Invocation<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut (impl FnMut() + ?Sized)>,
+    env: Vec<(OsString, OsString)>,
+    on_exit: impl FnOnce(Result<Exit>) -> T,
+) -> T {
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),
-        env: crate::providers::child_environment(),
+        env,
         label: invocation.label,
     };
-    let mut child = start_child(spec, stop, deadline).await?;
+    let mut child = match start_child(spec, stop, deadline).await {
+        Ok(child) => child,
+        Err(error) => return on_exit(Err(error)),
+    };
     if let Some(started) = on_started {
         started();
     }
-    let outcome = interact(&mut child, invocation, on_record, stop, deadline).await;
+    #[cfg(debug_assertions)]
+    let label = invocation.label;
+    let outcome = on_exit(interact(&mut child, invocation, on_record, stop, deadline).await);
+    #[cfg(debug_assertions)]
+    if hooks::enabled(hooks::EXIT_GATE) {
+        hooks::pause_at(&format!("{label}-cleanup")).await;
+    }
     cleanup(&mut child).await;
     outcome
 }
@@ -443,7 +475,7 @@ enum Input {
 async fn interact(
     child: &mut Child,
     invocation: Invocation<'_>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Exit> {
@@ -561,7 +593,7 @@ fn is_blank(record: &[u8]) -> bool {
 
 async fn read_records(
     stdout: Option<ChildOutput>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<mpsc::UnboundedSender<Input>>,
     blank_records: bool,
     deadline: Instant,
@@ -607,7 +639,7 @@ async fn read_records(
 
 fn handle_record(
     record: &[u8],
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<&mpsc::UnboundedSender<Input>>,
 ) -> Result<()> {
     let reply = on_record(record)?;

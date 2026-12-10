@@ -242,7 +242,7 @@ impl Adapter for Script {
         });
         Transport {
             control,
-            supports_title: false,
+            title_control: super::TitleControl::Unsupported,
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             trace_cleanup,
