@@ -1,8 +1,14 @@
 //! Codex App Server's newline-delimited JSON-RPC transport.
 
+use super::approvals::Pending;
+use crate::failure::Failure;
 use crate::providers::{Shape, parse_object};
+use crate::session::{ApprovalWrite, ProviderEvents, approval};
 use serde_json::{Map, Value, json};
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -21,7 +27,7 @@ pub(crate) enum RequestId {
 }
 
 impl RequestId {
-    fn decode(value: Value) -> Option<Self> {
+    pub(super) fn decode(value: Value) -> Option<Self> {
         match value {
             Value::String(text) => Some(Self::Text(text)),
             Value::Number(number) => number.as_i64().map(Self::Number),
@@ -29,7 +35,7 @@ impl RequestId {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
         match self {
             Self::Number(number) => Value::from(*number),
             Self::Text(text) => Value::from(text.as_str()),
@@ -160,9 +166,13 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 }
 
-struct Outbound {
-    line: Vec<u8>,
-    flushed: Option<oneshot::Sender<()>>,
+enum Outbound {
+    Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    Approval(
+        Arc<ProviderEvents>,
+        Box<approval::Dispatch>,
+        Option<Pending>,
+    ),
 }
 
 /// Queue frames for the sole owner of provider stdin.
@@ -172,16 +182,52 @@ pub(crate) struct Writer {
     next_id: Option<i64>,
 }
 
+pub(super) trait Input: AsyncWrite + Unpin + Send + 'static {
+    #[cfg(windows)]
+    fn cancel_write(&mut self) {}
+
+    #[cfg(windows)]
+    fn abandon_write(&self) {}
+}
+
+#[cfg(unix)]
+impl<W: AsyncWrite + Unpin + Send + 'static> Input for W {}
+
+#[cfg(windows)]
+impl Input for crate::process::ChildInput {
+    fn cancel_write(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: this is the live outbound server handle. Only this writer
+        // submits writes, and Mio owns the overlapped state until completion.
+        // ERROR_NOT_FOUND can mean the write already completed.
+        unsafe { CancelIoEx(self.as_raw_handle(), std::ptr::null()) };
+    }
+
+    fn abandon_write(&self) {
+        // Dropping a Mio pipe permits pending writes to continue. Disconnect
+        // cancels them and closes the peer even if it never reads the prefix.
+        let _ = self.disconnect();
+    }
+}
+
 impl Writer {
     /// Start writing queued frames independently of provider stdout.
-    pub(crate) fn new<W: AsyncWrite + Unpin + Send + 'static>(mut output: W) -> Self {
+    pub(super) fn new(mut output: impl Input) -> Self {
         let (queue, mut pending) = mpsc::channel::<Outbound>(WRITE_QUEUE_CAPACITY);
         let worker = tokio::spawn(async move {
             while let Some(frame) = pending.recv().await {
-                output.write_all(&frame.line).await?;
-                output.flush().await?;
-                if let Some(flushed) = frame.flushed {
-                    let _ = flushed.send(());
+                match frame {
+                    Outbound::Frame(line, flushed) => {
+                        output.write_all(&line).await?;
+                        output.flush().await?;
+                        if let Some(flushed) = flushed {
+                            let _ = flushed.send(());
+                        }
+                    }
+                    Outbound::Approval(events, dispatch, pending) => {
+                        write_approval(&mut output, &events, *dispatch, pending.as_ref()).await?;
+                    }
                 }
             }
             Ok(())
@@ -194,19 +240,16 @@ impl Writer {
     }
 
     fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
-        }
-        self.queue
-            .try_send(Outbound { line, flushed })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => writer_closed(),
-            })
+        self.queue(Outbound::Frame(encode(message)?, flushed))
+    }
+
+    fn queue(&self, frame: Outbound) -> io::Result<()> {
+        self.queue.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
+            }
+            mpsc::error::TrySendError::Closed(_) => writer_closed(),
+        })
     }
 
     async fn failure(&mut self) -> io::Error {
@@ -251,12 +294,133 @@ impl Writer {
         self.enqueue(json!({ "id": id.to_json(), "result": result }), None)
     }
 
-    fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
+    pub(super) fn approval(
+        &self,
+        events: Arc<ProviderEvents>,
+        dispatch: approval::Dispatch,
+        pending: Option<Pending>,
+    ) -> io::Result<()> {
+        self.queue(Outbound::Approval(events, Box::new(dispatch), pending))
+    }
+
+    pub(super) fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
         self.enqueue(
             json!({ "id": id.to_json(), "error": { "code": -32601, "message": "Method not found" } }),
             None,
         )
     }
+
+    /// Deliver queued refusals before closing provider stdin.
+    pub(super) async fn finish(mut self) -> io::Result<()> {
+        let (replacement, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut self.queue, replacement));
+        let worker = self.worker.as_mut().ok_or_else(writer_closed)?;
+        tokio::time::timeout(crate::session::CLOSE_GRACE / 2, worker)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Codex RPC close timed out"))?
+            .map_err(|_| writer_closed())?
+    }
+}
+
+fn encode(message: Value) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    if line.len() > MAX_LINE_BYTES {
+        return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
+    }
+    Ok(line)
+}
+
+async fn write_approval(
+    output: &mut impl Input,
+    events: &ProviderEvents,
+    dispatch: approval::Dispatch,
+    pending: Option<&Pending>,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if crate::hooks::enabled(crate::hooks::EXIT_GATE) {
+        tokio::task::spawn_blocking(|| crate::hooks::exit_gate("codex-approval-write"))
+            .await
+            .map_err(io::Error::other)?;
+    }
+    let mut decision = String::new();
+    let mut line = Vec::new();
+    let mut offset = 0;
+    let mut end = 0;
+    #[cfg(windows)]
+    let mut cancelled = false;
+    let failed = || {
+        Failure::new(
+            "provider_error",
+            "The Codex approval reply could not be written.",
+        )
+    };
+    events
+        .dispatch_when_written(dispatch, |cx, step| {
+            let reply = match step {
+                ApprovalWrite::Reply(reply) => reply,
+                ApprovalWrite::Complete { cancel } => {
+                    #[cfg(windows)]
+                    {
+                        if cancel && !cancelled {
+                            output.cancel_write();
+                            cancelled = true;
+                        }
+                        // Mio reports the completion status on the next write.
+                        // A zero-byte probe observes it after CancelIoEx as well.
+                        ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
+                    }
+                    #[cfg(unix)]
+                    if cancel {
+                        return Poll::Ready(Err(Failure::timeout()));
+                    }
+                    return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
+                }
+                ApprovalWrite::Abandon => {
+                    return Poll::Ready(if offset == 0 {
+                        Ok(())
+                    } else {
+                        #[cfg(windows)]
+                        output.abandon_write();
+                        Err(failed())
+                    });
+                }
+            };
+            if decision != reply.decision {
+                if offset != 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                let pending = pending.ok_or_else(failed)?;
+                line = encode(json!({"id":pending.id.to_json(),"result":pending.response(reply)}))
+                    .map_err(|_| failed())?;
+                // On Windows make the closing brace a one-byte write. A
+                // cancelled short write must leave invalid JSON even at EOF.
+                end = line.len() - usize::from(cfg!(windows));
+                decision.clone_from(&reply.decision);
+            }
+            while offset < end {
+                // Leave the closing brace out of a partial frame. On Windows
+                // the pipe also waits for the prefix write before taking this tail.
+                let tail = line.len() - 2;
+                let chunk = if offset < tail { tail } else { end };
+                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..chunk]))
+                    .map_err(|_| failed())?;
+                if bytes == 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                offset += bytes;
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+        .map_err(|_| writer_closed())?;
+    #[cfg(windows)]
+    if offset != 0 {
+        // Codex reads a final unterminated line at EOF. Delimit the committed
+        // object before sending another frame on this byte stream.
+        output.write_all(&line[end..]).await?;
+    }
+    Ok(())
 }
 
 impl Drop for Writer {
@@ -321,11 +485,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     writer: &mut Writer,
     handled_methods: &[&str],
 ) -> Result<Option<Received>, ExchangeError> {
-    let message = tokio::select! {
-        biased;
-        error = writer.failure() => return Err(ExchangeError::Write(error)),
-        result = reader.next() => result.map_err(ExchangeError::Read)?,
-    };
+    let message = receive_raw(reader, writer).await?;
     let Some(message) = message else {
         return Ok(None);
     };
@@ -335,6 +495,17 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
             Ok(Some(Received::UnsupportedRequest { method }))
         }
         message => Ok(Some(Received::Message(message))),
+    }
+}
+
+pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+    reader: &mut Reader<R>,
+    writer: &mut Writer,
+) -> Result<Option<Message>, ExchangeError> {
+    tokio::select! {
+        biased;
+        error = writer.failure() => Err(ExchangeError::Write(error)),
+        result = reader.next() => result.map_err(ExchangeError::Read),
     }
 }
 

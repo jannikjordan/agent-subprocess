@@ -13,7 +13,7 @@
 //! the job, and confirms only when every handle has signaled, the job has no
 //! active process and no process joined during the check.
 
-use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
+use super::{Child, ChildOutput, Spec, poll_until};
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
 use std::collections::{HashMap, HashSet};
@@ -156,6 +156,7 @@ fn create_job() -> Result<Owned> {
 }
 
 static PIPE_SERIAL: AtomicU64 = AtomicU64::new(0);
+const PIPE_OUTPUT_BUFFER_BYTES: u32 = 65_536;
 
 /// A pipe whose parent end is an overlapped named pipe server and whose
 /// child end is an inheritable synchronous handle.
@@ -175,6 +176,7 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
         .pipe_mode(PipeMode::Byte)
         .access_inbound(!child_reads)
         .access_outbound(child_reads)
+        .out_buffer_size(PIPE_OUTPUT_BUFFER_BYTES)
         .create(&name)?;
     let access = if child_reads {
         GENERIC_READ | FILE_WRITE_ATTRIBUTES
@@ -216,6 +218,17 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
     };
     connected?;
     Ok((server, client))
+}
+
+#[cfg(test)]
+pub(crate) fn stdin_pipe_for_test() -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
+    use std::os::windows::io::FromRawHandle;
+    let (server, mut client) = pipe(true)?;
+    let handle = std::mem::replace(&mut client.0, ptr::null_mut());
+    // SAFETY: the live client handle is now owned exclusively by the file.
+    let client = unsafe { std::fs::File::from_raw_handle(handle) };
+    // The write-only server handle cannot query pipe information.
+    Ok((server, client, PIPE_OUTPUT_BUFFER_BYTES as usize))
 }
 
 /// Append one argument quoted the way the Microsoft C runtime parses it.
@@ -680,7 +693,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
     drop(Owned(information.hThread));
     let leader = Owned(information.hProcess);
     Ok(Child {
-        stdin: Some(Box::new(stdin_server) as ChildInput),
+        stdin: Some(stdin_server),
         stdout: Some(Box::new(stdout_server) as ChildOutput),
         stderr: Some(Box::new(stderr_server) as ChildOutput),
         tree: Tree {

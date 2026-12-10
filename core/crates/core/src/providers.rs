@@ -199,12 +199,14 @@ pub fn is_session_id(value: &str) -> bool {
 
 const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-const CODEX_TELEMETRY_CONFIG: [&str; 5] = [
+const CODEX_COMMON_CONFIG: [&str; 7] = [
     "analytics.enabled=false",
     "feedback.enabled=false",
     "otel.exporter='none'",
     "otel.trace_exporter='none'",
     "otel.metrics_exporter='none'",
+    "features.exec_permission_approvals=false",
+    "features.request_permissions_tool=false",
 ];
 
 /// Settings restricted Codex launches pin above user and profile configuration.
@@ -290,7 +292,7 @@ pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
     CODEX_RESTRICTED_STARTUP_CONFIG
         .iter()
-        .chain(&CODEX_TELEMETRY_CONFIG)
+        .chain(&CODEX_COMMON_CONFIG)
         .chain(&CODEX_RESTRICTED_CAPABILITY_CONFIG)
         .map(|setting| (*setting).to_owned())
         .chain(Some(project))

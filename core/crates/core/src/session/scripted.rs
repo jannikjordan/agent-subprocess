@@ -242,6 +242,7 @@ impl Adapter for Script {
         });
         Transport {
             control,
+            supports_title: false,
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             trace_cleanup,
@@ -286,7 +287,7 @@ impl Script {
                     self.record()?;
                     publish(events, ProviderEvent::Interrupted(turn)).await?
                 }
-                Control::SetMode { .. } => return Err(bad_script()),
+                Control::SetMode { .. } | Control::SetTitle(_) => return Err(bad_script()),
                 Control::Approval(dispatch) => {
                     events
                         .dispatch(dispatch, |reply| self.record_reply(reply))
