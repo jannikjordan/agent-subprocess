@@ -38,7 +38,7 @@ fn thread_result(sandbox: Value) -> Value {
 }
 
 #[test]
-fn app_server_argv_uses_stdio_and_only_the_five_shared_telemetry_overrides() {
+fn app_server_argv_uses_stdio_and_shared_restricting_overrides() {
     let launch = launch();
     let argv: Vec<_> = launch.argv().map(String::as_str).collect();
     assert_eq!(
@@ -57,6 +57,10 @@ fn app_server_argv_uses_stdio_and_only_the_five_shared_telemetry_overrides() {
             "otel.trace_exporter='none'",
             "-c",
             "otel.metrics_exporter='none'",
+            "-c",
+            "features.exec_permission_approvals=false",
+            "-c",
+            "features.request_permissions_tool=false",
         ]
     );
     let restricted = crate::providers::codex_config_options("/work", &[]);

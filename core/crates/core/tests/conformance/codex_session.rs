@@ -125,7 +125,8 @@ fn script(steps: Vec<Value>) -> Value {
         "session":{"script":steps, "expect_argv":{"equals":[
             "app-server","--listen","stdio://","-c","analytics.enabled=false",
             "-c","feedback.enabled=false","-c","otel.exporter='none'",
-            "-c","otel.trace_exporter='none'","-c","otel.metrics_exporter='none'"
+            "-c","otel.trace_exporter='none'","-c","otel.metrics_exporter='none'",
+            "-c","features.exec_permission_approvals=false","-c","features.request_permissions_tool=false"
         ]}}
     })
 }

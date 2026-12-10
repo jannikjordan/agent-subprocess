@@ -1,6 +1,6 @@
 use super::*;
 use tokio::io::{BufReader, DuplexStream, duplex, split};
-use tokio::time::timeout;
+use tokio::time::{advance, timeout};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -400,4 +400,135 @@ async fn reads_progress_while_a_method_not_found_reply_is_blocked() {
         Some(Received::Message(Message::Notification { method, .. })) if method == "ready",
     ));
     assert_eq!(frames(&mut peer, 1).await[0]["error"]["code"], -32601);
+}
+
+struct BlockedPipe {
+    pipe: DuplexStream,
+    blocked: Option<oneshot::Sender<()>>,
+}
+
+impl AsyncWrite for BlockedPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.pipe).poll_write(cx, bytes);
+        if result.is_pending()
+            && let Some(blocked) = self.blocked.take()
+        {
+            let _ = blocked.send(());
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal() {
+    use crate::providers::codex_app_server::approvals::Kind;
+    use crate::session::ProviderEvent;
+
+    for expires in [true, false] {
+        let (events, mut rx) = ProviderEvents::for_test();
+        events
+            .send(ProviderEvent::Approval(approval::Request {
+                key: approval::Key {
+                    instance: 0,
+                    generation: 1,
+                    turn: 1,
+                    request: "native".into(),
+                    item: None,
+                },
+                preview: json!({"kind":"file_change"}),
+                credit: None,
+            }))
+            .await
+            .unwrap();
+        let Some(ProviderEvent::Approval(request)) = rx.recv().await else {
+            panic!("expected a live approval");
+        };
+        let instance = request.key.instance;
+        let (pipe, mut peer) = duplex(1);
+        let (blocked, wait_for_blocked) = oneshot::channel();
+        let mut writer = Writer::new(BlockedPipe {
+            pipe,
+            blocked: Some(blocked),
+        });
+        writer
+            .approval(
+                Arc::clone(&events),
+                approval::Dispatch {
+                    reply: approval::Reply {
+                        key: request.key,
+                        decision: "accept".into(),
+                        fields: Default::default(),
+                        credit: request.credit,
+                    },
+                    reason: "answered",
+                    refusal: "decline",
+                    deadline: expires.then(|| Instant::now() + TEST_TIMEOUT * 2),
+                },
+                Some(Pending {
+                    id: RequestId::Number(1),
+                    kind: Kind::File,
+                    item: "item-1".into(),
+                }),
+            )
+            .unwrap();
+        timeout(TEST_TIMEOUT, wait_for_blocked)
+            .await
+            .unwrap()
+            .unwrap();
+
+        if expires {
+            advance(TEST_TIMEOUT * 2).await;
+        } else {
+            assert_eq!(
+                events
+                    .withdraw_requests(1, |id| id == "native")
+                    .await
+                    .unwrap(),
+                ["native"]
+            );
+            assert!(matches!(rx.recv().await, Some(ProviderEvent::Withdraw(_))));
+        }
+        // The peer supplies no pipe readiness. Only the invalidation or timer
+        // can wake the writer and abandon the partial RPC frame.
+        assert_eq!(
+            timeout(TEST_TIMEOUT, writer.failure())
+                .await
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let Some(ProviderEvent::ApprovalDispatched(id, outcome)) = rx.try_recv().ok() else {
+            panic!("expected an approval dispatch receipt");
+        };
+        assert_eq!(id, instance);
+        assert!(if expires {
+            matches!(outcome, approval::Outcome::Unwritable("timed_out"))
+        } else {
+            matches!(outcome, approval::Outcome::Gone)
+        });
+        let mut partial = Vec::new();
+        timeout(TEST_TIMEOUT, peer.read_to_end(&mut partial))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial, b"{");
+    }
 }

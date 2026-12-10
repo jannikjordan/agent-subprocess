@@ -1,4 +1,4 @@
-use super::rpc::RequestId;
+use super::rpc::{Message, RequestId};
 use crate::session::approval;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -9,6 +9,26 @@ const PERMISSIONS: &str = "item/permissions/requestApproval";
 const QUESTION: &str = "item/tool/requestUserInput";
 pub(super) const ELICITATION: &str = "mcpServer/elicitation/request";
 pub(super) const DYNAMIC: &str = "item/tool/call";
+
+/// Keep oversized permission requests correlatable without buffering their action.
+pub(super) fn cap_permission_request(message: &mut Message) {
+    if let Message::Request {
+        method,
+        params: Some(params),
+        ..
+    } = message
+        && method == PERMISSIONS
+        && approval::over_preview_cap(params)
+    {
+        let id = |field: &str| {
+            params[field]
+                .as_str()
+                .filter(|id| crate::protocol::is_wire_id(id))
+        };
+        *params = json!({"threadId":id("threadId"),"turnId":id("turnId"),
+            "itemId":id("itemId"),"truncated":true});
+    }
+}
 
 const DECISIONS: &[(&str, &str)] = &[
     ("accept", "accept"),
@@ -55,53 +75,26 @@ impl Kind {
         self,
         params: &Value,
         patch: Option<&Value>,
-        command_scope_known: bool,
+        command_flags_reported_off: bool,
     ) -> Value {
         let local = params["environmentId"].is_null() || params["environmentId"] == "local";
         let reason = &params["reason"];
         let (kind, action, decisions, complete) = match self {
             Self::Command => {
-                let network = &params["networkApprovalContext"];
-                let (command, cwd) = if network.is_null() {
-                    (params["command"].clone(), params["cwd"].clone())
-                } else {
-                    // The shared command shape has two required shell fields.
-                    // Codex omits them for network-only requests.
-                    (json!(""), json!(""))
-                };
-                let mut action =
-                    json!({"command":command,"cwd":cwd,"reason":reason,"network":network});
-                if !params["commandActions"].is_null() {
-                    action["command_actions"] = params["commandActions"].clone();
-                }
-                let complete = command_scope_known
-                    && params["additionalPermissions"].is_null()
-                    && if network.is_null() {
-                        nonempty(&command) && nonempty(&cwd)
-                    } else {
-                        nonempty(&network["host"])
-                            && nonempty(&network["protocol"])
-                            && network.as_object().is_some_and(|fields| fields.len() == 2)
-                            && params["command"].is_null()
-                            && params["cwd"].is_null()
-                            && params["commandActions"].is_null()
-                    };
+                // A fresh feature query cannot attest the session-static values:
+                // managed requirements can take precedence over the launch flags.
                 let offered = &params["availableDecisions"];
-                let choices: Vec<&str> = match offered {
-                    Value::Null if network.is_null() => vec!["accept", "cancel"],
-                    Value::Null => vec!["accept", "accept_for_session", "cancel"],
-                    Value::Array(choices) => choices
-                        .iter()
-                        .filter_map(|choice| {
-                            DECISIONS
-                                .iter()
-                                .find(|(native, _)| choice == native)
-                                .map(|(_, decision)| *decision)
-                        })
-                        .collect(),
-                    _ => Vec::new(),
+                let can_cancel = command_flags_reported_off
+                    && (offered.is_null()
+                        || offered.as_array().is_some_and(|choices| {
+                            choices.iter().any(|choice| choice == "cancel")
+                        }));
+                let choices = if can_cancel {
+                    json!(["decline", "cancel"])
+                } else {
+                    json!(["decline"])
                 };
-                ("command", action, json!(choices), complete)
+                ("command", json!({}), choices, false)
             }
             Self::File => {
                 let root = &params["grantRoot"];
@@ -138,7 +131,8 @@ impl Kind {
         json!({
             "kind":kind,"action":action,"decisions":decisions,
             "preview_complete":local && complete,
-            "truncated":self == Self::File && patch == Some(&Value::Null),
+            "truncated":(self == Self::File && patch == Some(&Value::Null))
+                || (self == Self::Permissions && params["truncated"] == true),
         })
     }
 }
@@ -146,7 +140,8 @@ impl Kind {
 impl Pending {
     pub fn response(&self, reply: &approval::Reply) -> Value {
         match (self.kind, reply.decision.as_str()) {
-            (Kind::Command | Kind::File, decision) => DECISIONS
+            (Kind::Command, "cancel") => json!({"decision":"cancel"}),
+            (Kind::File, decision) => DECISIONS
                 .iter()
                 .find(|(_, wire)| *wire == decision)
                 .map_or_else(

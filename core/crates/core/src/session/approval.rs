@@ -183,6 +183,10 @@ pub(crate) fn over_preview_cap(value: &Value) -> bool {
 }
 
 impl Request {
+    pub fn discard_action(&mut self) {
+        self.preview = serde_json::json!({"kind":self.preview["kind"]});
+    }
+
     pub fn normalize(&mut self) -> Result<()> {
         let (deny, allowed, required) = policy(&self.preview["kind"]);
         let action = &self.preview["action"];

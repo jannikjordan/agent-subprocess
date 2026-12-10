@@ -170,6 +170,7 @@ pub(crate) enum ProviderEvent {
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Key>,
+    approvals_changed: watch::Sender<()>,
     writing: Option<u64>,
     next_instance: u64,
     grants_closed_through: u64,
@@ -182,6 +183,7 @@ impl Default for ProviderState {
     fn default() -> Self {
         Self {
             live: Vec::new(),
+            approvals_changed: watch::channel(()).0,
             writing: None,
             next_instance: 0,
             grants_closed_through: 0,
@@ -189,6 +191,13 @@ impl Default for ProviderState {
             draining: false,
             input_closed: false,
         }
+    }
+}
+
+impl ProviderState {
+    fn stop_grants(&mut self, turn: u64) {
+        self.grants_closed_through = self.grants_closed_through.max(turn);
+        self.approvals_changed.send_replace(());
     }
 }
 
@@ -202,6 +211,19 @@ pub(crate) struct ProviderEvents {
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 impl ProviderEvents {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
+        let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
+        let provider = Self {
+            events,
+            gate: Arc::new(Mutex::new(ProviderState::default())),
+            approvals: Arc::new(Semaphore::new(4)),
+            stop: crate::process::stop_channel().1,
+            close: watch::channel(None).1,
+        };
+        (Arc::new(provider), rx)
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let mut state = self.gate.lock().unwrap();
@@ -209,6 +231,9 @@ impl ProviderEvents {
             ProviderEvent::Approval(request) => {
                 if state.input_closed {
                     return Ok(());
+                }
+                if state.draining {
+                    request.discard_action();
                 }
                 if state
                     .live
@@ -236,9 +261,17 @@ impl ProviderEvents {
                 state.live.retain(|key| key.instance != *instance);
             }
             ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
-                state.grants_closed_through = state.grants_closed_through.max(*turn);
+                state.stop_grants(*turn);
             }
             _ => {}
+        }
+        if matches!(
+            &event,
+            ProviderEvent::Approval(_)
+                | ProviderEvent::Withdraw(_)
+                | ProviderEvent::ApprovalDispatched(_, approval::Outcome::Unwritable(_))
+        ) {
+            state.approvals_changed.send_replace(());
         }
         permit.send(event);
         Ok(())
@@ -269,62 +302,88 @@ impl ProviderEvents {
         use approval::Outcome;
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let instance = dispatch.reply.key.instance;
-        let (mut outcome, mut result) = std::future::poll_fn(|cx| {
-            let mut state = self.gate.lock().unwrap();
-            let close = self.close.borrow();
-            self.stop.with_reason(|stop| {
-                let reply = &dispatch.reply;
-                let outcome = match state
-                    .live
-                    .iter()
-                    .position(|key| key.same_native(&reply.key))
-                {
-                    None => Outcome::Gone,
-                    Some(index) if state.live[index] != reply.key => Outcome::Replaced,
-                    Some(index) => {
-                        let reason = if state.draining || stop.is_some() || close.is_some() {
-                            "draining"
-                        } else if dispatch.deadline.is_some_and(|at| Instant::now() >= at) {
-                            "timed_out"
-                        } else if dispatch.reason == "answered"
-                            && reply.key.turn <= state.grants_closed_through
-                        {
-                            "turn_ended"
-                        } else {
-                            dispatch.reason
-                        };
-                        let refusal;
-                        let reply = if reason == dispatch.reason {
-                            reply
-                        } else {
-                            refusal = approval::Reply {
-                                key: reply.key.clone(),
-                                decision: dispatch.refusal.to_owned(),
-                                fields: Map::new(),
-                                credit: None,
+        let mut changes = self.approval_changes();
+        let mut close_signal = self.close.clone();
+        let mut stop_seen = false;
+        let mut deadline = dispatch.deadline;
+        let (mut outcome, mut result) = {
+            let writing = std::future::poll_fn(|cx| {
+                let mut state = self.gate.lock().unwrap();
+                let close = self.close.borrow();
+                self.stop.with_reason(|stop| {
+                    let reply = &dispatch.reply;
+                    let outcome = match state
+                        .live
+                        .iter()
+                        .position(|key| key.same_native(&reply.key))
+                    {
+                        None => Outcome::Gone,
+                        Some(index) if state.live[index] != reply.key => Outcome::Replaced,
+                        Some(index) => {
+                            let expired = dispatch.deadline.is_some_and(|at| Instant::now() >= at);
+                            let reason = if state.draining || stop.is_some() || close.is_some() {
+                                "draining"
+                            } else if expired {
+                                "timed_out"
+                            } else if dispatch.reason == "answered"
+                                && reply.key.turn <= state.grants_closed_through
+                            {
+                                "turn_ended"
+                            } else {
+                                dispatch.reason
                             };
-                            &refusal
-                        };
-                        if let Err(failure) = std::task::ready!(write(cx, Some(reply))) {
-                            state.live.swap_remove(index);
-                            return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
+                            let refusal;
+                            let reply = if reason == dispatch.reason {
+                                reply
+                            } else {
+                                refusal = approval::Reply {
+                                    key: reply.key.clone(),
+                                    decision: dispatch.refusal.to_owned(),
+                                    fields: Map::new(),
+                                    credit: None,
+                                };
+                                &refusal
+                            };
+                            let written = match write(cx, Some(reply)) {
+                                // An expired request cannot keep the whole stream blocked.
+                                Poll::Pending if expired => Err(Failure::timeout()),
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(result) => result,
+                            };
+                            if let Err(failure) = written {
+                                state.live.swap_remove(index);
+                                state.approvals_changed.send_replace(());
+                                return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
+                            }
+                            state.writing = Some(instance);
+                            if reply.decision == "cancel" {
+                                state.stop_grants(reply.key.turn);
+                            }
+                            Outcome::Applied(reason, reply.decision.clone())
                         }
-                        state.writing = Some(instance);
-                        if reply.decision == "cancel" {
-                            state.grants_closed_through =
-                                state.grants_closed_through.max(reply.key.turn);
-                        }
-                        Outcome::Applied(reason, reply.decision.clone())
-                    }
-                };
-                Poll::Ready((outcome, Ok(())))
-            })
-        })
-        .await;
+                    };
+                    Poll::Ready((outcome, Ok(())))
+                })
+            });
+            tokio::pin!(writing);
+            loop {
+                tokio::select! {
+                    result = &mut writing => break result,
+                    Ok(()) = changes.changed() => {},
+                    Ok(()) = close_signal.changed() => {},
+                    () = self.stop.wait(), if !stop_seen => stop_seen = true,
+                    () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => deadline = None,
+                }
+            }
+        };
         if let Outcome::Applied(reason, _) = outcome {
             // The complete frame has reached the native write call. On Windows,
             // the pipe may still be completing that write in the kernel.
-            result = std::future::poll_fn(|cx| write(cx, None)).await;
+            result = tokio::select! {
+                biased;
+                result = std::future::poll_fn(|cx| write(cx, None)) => result,
+                () = sleep_until(dispatch.deadline.unwrap_or_else(Instant::now)), if dispatch.deadline.is_some() => Err(Failure::timeout()),
+            };
             if result.is_err() {
                 outcome = Outcome::Unwritable(reason);
             }
@@ -332,6 +391,7 @@ impl ProviderEvents {
             state.writing = None;
             state.live.retain(|key| key.instance != instance);
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
+            state.approvals_changed.send_replace(());
         } else {
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
         }
@@ -347,14 +407,18 @@ impl ProviderEvents {
         let withdrawn: Vec<_> = {
             let mut state = self.gate.lock().unwrap();
             let writing = state.writing;
-            state
+            let withdrawn: Vec<_> = state
                 .live
                 .extract_if(.., |key| {
                     Some(key.instance) != writing
                         && key.generation == generation
                         && matches(&key.request)
                 })
-                .collect()
+                .collect();
+            if !withdrawn.is_empty() {
+                state.approvals_changed.send_replace(());
+            }
+            withdrawn
         };
         let mut requests = Vec::with_capacity(withdrawn.len());
         for key in withdrawn {
@@ -379,8 +443,11 @@ impl ProviderEvents {
 
     /// Once the native turn is ending, queued replies can only refuse.
     pub(crate) fn stop_grants(&self, turn: u64) {
-        let mut state = self.gate.lock().unwrap();
-        state.grants_closed_through = state.grants_closed_through.max(turn);
+        self.gate.lock().unwrap().stop_grants(turn);
+    }
+
+    pub(crate) fn approval_changes(&self) -> watch::Receiver<()> {
+        self.gate.lock().unwrap().approvals_changed.subscribe()
     }
 
     // Keep input writable if a newly published instance still needs a refusal.
@@ -390,6 +457,9 @@ impl ProviderEvents {
         let mut state = self.gate.lock().unwrap();
         if !state.live.is_empty() {
             return Ok(false);
+        }
+        if state.input_closed {
+            return Ok(true);
         }
         cutoff();
         state.input_closed = true;
@@ -1290,6 +1360,7 @@ impl<'a> Session<'a> {
         let mut state = gate.lock().unwrap();
         if self.closing && !state.draining {
             state.draining = true;
+            state.approvals_changed.send_replace(());
             self.buffered_at_drain =
                 events.len() + usize::from(self.staged_provider_event.is_some());
         }
@@ -1322,7 +1393,7 @@ impl<'a> Session<'a> {
                 && let Some(turn) = &self.turn
             {
                 permit.send(Control::Interrupt(turn.id));
-                state.grants_closed_through = state.grants_closed_through.max(turn.id);
+                state.stop_grants(turn.id);
                 interrupt.sent = true;
             } else if self.closing
                 && (eof || self.turn.is_none() || self.interrupt_ack)
@@ -1550,6 +1621,7 @@ impl<'a> Session<'a> {
             || self.interrupt.is_some()
             || !self.is_active_turn(turn)
         {
+            pending.request.discard_action();
             pending.terminal = Some(if self.closing {
                 "draining"
             } else {
@@ -2067,6 +2139,37 @@ mod tests {
                     let result = session.writer.take_session_event().unwrap();
                     assert_eq!(result["data"]["command_id"], id);
                     assert_eq!(result["data"]["outcome"], outcome);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn permission_requests_in_drain_keep_only_the_refusal_kind() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                for id in ["buffered", "late"] {
+                    let mut request = request(id);
+                    request.preview = json!({"kind":"permissions","decisions":["grant","deny"],
+                    "preview_complete":true,"action":{"permissions":{"fileSystem":{
+                        "read":["p".repeat(1024 * 1024 + 1)]
+                    }}}});
+                    provider
+                        .send(ProviderEvent::Approval(request))
+                        .await
+                        .unwrap();
+                    session.closing = true;
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Some(Control::Approval(dispatch)) = controls.recv().await else {
+                        panic!("expected an automatic refusal");
+                    };
+                    assert_eq!(dispatch.reply.decision, "deny");
+                    assert!(dispatch.reply.fields.is_empty());
+                    assert_eq!(
+                        session.approvals.last().unwrap().request.preview,
+                        json!({"kind":"permissions"})
+                    );
                 }
             });
         });

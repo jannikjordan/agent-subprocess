@@ -118,93 +118,83 @@ fn hold_writer(work: &mut Workspace) {
 }
 
 #[test]
-fn command_approvals_show_only_the_offered_action() {
+fn command_approvals_refuse_even_when_the_reloaded_flags_report_off() {
     if hooks_ignored() {
         return;
     }
-    let work = Workspace::new();
-    let command = "/bin/zsh -lc 'touch marker'";
-    for case in [
-        "explicit",
-        "default",
-        "network",
-        "decline",
-        "enabled",
-        "unknown",
-        "turn_grants",
-    ] {
-        let mut params = json!({"command":command,"cwd":work.cwd});
-        let (choices, decision, native) = match case {
-            "explicit" => {
-                params["commandActions"] = json!([{"type":"unknown","command":"touch marker"}]);
-                params["reason"] = json!("One marker");
-                params["proposedExecpolicyAmendment"] = json!(["touch", "marker"]);
-                params["availableDecisions"] = json!(["accept",
-                    {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["touch","marker"]}},
-                    "cancel"]);
-                (json!(["accept", "cancel"]), "accept", "accept")
-            }
-            "network" => {
-                params = json!({"networkApprovalContext":{"host":"example.invalid:443","protocol":"https"}});
-                (
-                    json!(["accept", "accept_for_session", "cancel"]),
-                    "accept_for_session",
-                    "acceptForSession",
-                )
-            }
-            "enabled" | "unknown" | "turn_grants" | "decline" => {
-                params["availableDecisions"] = if case == "decline" {
-                    json!(["decline"])
-                } else {
-                    json!(["accept", "decline"])
-                };
-                (json!(["decline"]), "decline", "decline")
-            }
-            _ => (json!(["accept", "cancel"]), "accept", "accept"),
-        };
-        let enabled = match case {
-            "enabled" => Some(true),
-            "unknown" => None,
-            _ => Some(false),
-        };
-        let request = request(json!("rpc-0"), COMMAND, params.clone());
-        let native = response(json!("rpc-0"), json!({"decision":native}));
-        let mut features = feature_query(6, enabled);
+    for case in ["reloaded", "enabled", "unknown", "turn_grants", "rpc_error"] {
+        let work = Workspace::new();
+        let mut steps = open_trusted(&work, attested(&work, false));
+        // Managed policy can start a thread with the feature enabled, while a
+        // later feature query reports the now-disabled backing configuration.
+        if case == "reloaded" {
+            steps[6]["send"]["result"]["config"]["features"] =
+                json!({"exec_permission_approvals":true});
+        }
+        let mut features = feature_query(
+            6,
+            match case {
+                "enabled" => Some(true),
+                "unknown" => None,
+                _ => Some(false),
+            },
+        );
         if case == "turn_grants" {
             features[1]["send"]["result"]["data"][0]["enabled"] = json!(true);
+        } else if case == "rpc_error" {
+            features[1] = json!({"send":{"id":6,"error":{"code":-32601,"message":"Unsupported"}}});
         }
-        let mut core = start_turn_with(
-            &work,
-            features,
-            vec![start_response(), request, native, completed()],
-        );
+        let [query, report] = features;
+        steps.extend([
+            query,
+            json!({"touch":"feature-query"}),
+            json!({"wait_for_file":"report-current-config"}),
+            report,
+            turn_start(7, TEXT),
+            start_response(),
+            request(json!("rpc-0"), COMMAND, json!({
+                "command":"printf notes","cwd":work.cwd,
+                "availableDecisions":["accept","acceptForSession",
+                    {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf","notes"]}},
+                    "cancel"],
+            })),
+            response(json!("rpc-0"), json!({"decision":"decline"})),
+            completed(),
+        ]);
+        let mut core = work.start(true, &script(steps), json!({}));
+        await_mode(&core, "ask");
+        work.wait("feature-query");
+        work.touch("report-current-config");
+        send(&mut core, "send", TEXT);
+        result(&core, "send", None);
+
         let approval = event(&core, "approval_request");
         let preview = &approval["data"];
         assert_eq!(preview["kind"], "command");
-        let complete = enabled == Some(false) && case != "turn_grants";
-        assert_eq!(preview["preview_complete"], complete, "{case}");
-        assert_eq!(preview["decisions"], choices);
-        if complete {
-            let action = &preview["action"];
-            assert_eq!(action["network"], params["networkApprovalContext"]);
-            assert_eq!(action["command"], params["command"].as_str().unwrap_or(""));
-            assert_eq!(action["cwd"], params["cwd"].as_str().unwrap_or(""));
-            assert_eq!(action["reason"], params["reason"]);
-            assert_eq!(action["command_actions"], params["commandActions"]);
-            assert!(action.get("proposedExecpolicyAmendment").is_none());
-        } else {
-            reply(&mut core, &approval, "unsafe", "accept", None);
-            result(&core, "unsafe", Some("invalid_request"));
-        }
-        reply(
-            &mut core,
-            &approval,
-            "amend",
-            "acceptWithExecpolicyAmendment",
-            None,
+        assert_eq!(preview["preview_complete"], false, "{case}");
+        assert_eq!(preview["action"], json!({}), "{case}");
+        assert_eq!(
+            preview["decisions"],
+            if case == "reloaded" {
+                json!(["decline", "cancel"])
+            } else {
+                json!(["decline"])
+            },
+            "{case}"
         );
-        result(&core, "amend", Some("invalid_request"));
-        reply(&mut core, &approval, "decision", decision, None);
+        for (index, decision) in [
+            "accept",
+            "accept_for_session",
+            "acceptWithExecpolicyAmendment",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("unsafe-{index}");
+            reply(&mut core, &approval, &id, decision, None);
+            result(&core, &id, Some("invalid_request"));
+        }
+        reply(&mut core, &approval, "decision", "decline", None);
         verify_reply_and_close(core);
     }
 }
@@ -439,13 +429,12 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
     }
     let mut work = Workspace::new();
     hold_writer(&mut work);
-    let call =
-        json!({"command":"printf notes","cwd":work.cwd,"availableDecisions":["accept","decline"]});
     let mut core = start_turn(
         &work,
         vec![
             start_response(),
-            request(json!(1), COMMAND, call.clone()),
+            json!({"send":{"$template":"codex.file_change_started"}}),
+            request(json!(1), FILE, json!({})),
             json!({"wait_for_file":"withdraw"}),
             note(
                 "serverRequest/resolved",
@@ -458,7 +447,7 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
             ),
             json!({"wait_for_file":"withdraw-real"}),
             note("serverRequest/resolved", json!({"requestId":1})),
-            request(json!(1), COMMAND, call),
+            request(json!(1), FILE, json!({})),
             response(json!(1), json!({"decision":"decline"})),
             note("serverRequest/resolved", json!({"requestId":1})),
             completed(),
@@ -565,13 +554,13 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
     }
     let mut work = Workspace::new();
     hold_writer(&mut work);
-    let cmd = json!({"command":"printf notes","cwd":work.cwd});
     let mut core = start_turn(
         &work,
         vec![
             start_response(),
             request(json!(0), FILE, json!({})),
-            request(json!(1), COMMAND, cmd.clone()),
+            json!({"send":{"$template":"codex.file_change_started","params":{"item":{"id":"item-2"}}}}),
+            request(json!(1), FILE, json!({"itemId":"item-2"})),
             response(json!(0), json!({"decision":"cancel"})),
             response(json!(1), json!({"decision":"decline"})),
             expect(
@@ -602,7 +591,7 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
     let mut steps = preflight(&work, work.trusted());
     steps.extend([
         expect_thread(&work, true, true),
-        request(json!(1), COMMAND, cmd.clone()),
+        request(json!(1), FILE, json!({})),
         response(json!(1), json!({"decision":"decline"})),
         json!({"touch":"attesting"}),
         json!({"wait_for_file":"attested"}),
@@ -612,7 +601,8 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
     steps.extend([
         turn_start(6, TEXT),
         json!({"send":{"$template":"codex.turn_response","id":6}}),
-        request(json!(1), COMMAND, cmd),
+        json!({"send":{"$template":"codex.file_change_started"}}),
+        request(json!(1), FILE, json!({})),
         response(json!(1), json!({"decision":"accept"})),
         completed(),
     ]);
@@ -641,21 +631,22 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
         return;
     }
     let work = Workspace::new();
-    let oversized = json!({"cwd":work.cwd,"permissions":{"fileSystem":{"read":[work.home.join("p".repeat(256 * 1024))]}}});
+    let oversized = json!({"cwd":work.cwd,"permissions":{"fileSystem":{"read":[work.home.join("p".repeat(1100 * 1024))]}}});
     let core = start_turn(
         &work,
         vec![
+            // Together these would exceed the pre-confirmation buffer.
+            request(json!(1), PERMISSIONS, oversized.clone()),
+            request(json!(2), PERMISSIONS, oversized),
             start_response(),
             request(
                 json!(0),
                 PERMISSIONS,
                 json!({"permissions":{"network":{"enabled":true}},"cwd":work.cwd}),
             ),
-            request(json!(1), PERMISSIONS, oversized.clone()),
-            request(json!(2), PERMISSIONS, oversized),
-            response(json!(0), json!({"permissions":{},"scope":"turn"})),
             response(json!(1), json!({"permissions":{},"scope":"turn"})),
             response(json!(2), json!({"permissions":{},"scope":"turn"})),
+            response(json!(0), json!({"permissions":{},"scope":"turn"})),
             expect(
                 json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
@@ -666,13 +657,61 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
             ),
         ],
     );
-    event(&core, "approval_request");
     for _ in 0..2 {
         let next = event(&core, "approval_request");
         assert_eq!(next["data"]["decisions"], json!(["deny"]));
         assert_eq!(next["data"]["truncated"], true);
+        assert_eq!(next["data"]["action"], json!({}));
     }
+    assert_eq!(
+        event(&core, "approval_request")["data"]["decisions"],
+        json!(["grant", "deny"])
+    );
     close(core);
+    assert!(
+        work.records()
+            .iter()
+            .any(|record| record["completed"] == true)
+    );
+}
+
+#[test]
+fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    hold_writer(&mut work);
+    let mut core = start_turn(
+        &work,
+        vec![
+            start_response(),
+            request(
+                json!(0),
+                PERMISSIONS,
+                json!({"permissions":{"network":{"enabled":true}},"cwd":work.cwd}),
+            ),
+            // Acknowledge the queued interrupt while the input writer is held.
+            json!({"wait_for_file":"interrupt-enqueued"}),
+            json!({"send":{"id":8,"result":{}}}),
+            note(
+                "turn/completed",
+                json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
+            ),
+            json!({"wait_for_file":"cutoff-pending"}),
+            response(json!(0), json!({"permissions":{},"scope":"turn"})),
+            expect(
+                json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
+            ),
+            json!({"expect_eof":true,"timeout_ms":2000}),
+        ],
+    );
+    event(&core, "approval_request");
+    command(&mut core, json!({"type":"close","command_id":"close"}));
+    work.wait("cutoff-pending");
+    work.touch("resume");
+    result(&core, "close", None);
+    finished(core, "closed", None, None);
     assert!(
         work.records()
             .iter()

@@ -131,18 +131,17 @@ pub fn settle_hold() -> Option<(std::time::Duration, std::path::PathBuf)> {
 
 /// Hold the thread at the [`EXIT_GATE`] for `label`, if the hook names it.
 pub fn exit_gate(label: &str) {
-    let Some(value) = get(EXIT_GATE).and_then(|value| value.into_string().ok()) else {
-        return;
-    };
-    let Some(directory) = value
-        .split_once(':')
-        .filter(|(hook_label, _)| *hook_label == label)
-        .map(|(_, directory)| std::path::PathBuf::from(directory))
-    else {
+    let Some(directory) = exit_gate_directory(label) else {
         return;
     };
     let _ = std::fs::write(directory.join("exited"), b"");
     wait_for_resume(&directory);
+}
+
+pub(crate) fn exit_gate_directory(label: &str) -> Option<std::path::PathBuf> {
+    let value = get(EXIT_GATE)?.into_string().ok()?;
+    let (hook_label, directory) = value.split_once(':')?;
+    (hook_label == label).then(|| std::path::PathBuf::from(directory))
 }
 
 /// Signal a complete-frame boundary before selecting any more frames.

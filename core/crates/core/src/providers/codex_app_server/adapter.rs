@@ -254,7 +254,7 @@ struct Connection<'a> {
     pending: HashMap<String, Pending>,
     rename: Option<Rename>,
     feature_request: Option<RequestId>,
-    command_scope_known: bool,
+    command_flags_reported_off: bool,
 }
 
 struct Rename {
@@ -303,7 +303,7 @@ impl<'a> Connection<'a> {
             pending: HashMap::new(),
             rename: None,
             feature_request: None,
-            command_scope_known: false,
+            command_flags_reported_off: false,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -519,10 +519,12 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self) -> Result<Message> {
-        rpc::receive_raw(&mut self.reader, &mut self.writer)
+        let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
             .await
             .and_then(|frame| frame.ok_or(ExchangeError::Eof))
-            .map_err(|error| exchange_failure(error).into())
+            .map_err(exchange_failure)?;
+        approvals::cap_permission_request(&mut message);
+        Ok(message)
     }
 
     async fn drive(
@@ -532,10 +534,19 @@ impl<'a> Connection<'a> {
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
         let mut closing = false;
+        let mut approval_changes = self.events.approval_changes();
+        #[cfg(debug_assertions)]
+        let writer_gate = crate::hooks::exit_gate_directory("codex-approval-write");
         loop {
-            if closing && self.events.close_input(|| {}).await? {
-                self.writer.finish().await.map_err(write_failure)?;
-                return Ok(Next::Close);
+            if closing {
+                if self.events.close_input(|| {}).await? {
+                    self.writer.finish().await.map_err(write_failure)?;
+                    return Ok(Next::Close);
+                }
+                #[cfg(debug_assertions)]
+                if let Some(directory) = &writer_gate {
+                    let _ = crate::hooks::touch(&directory.join("cutoff-pending"));
+                }
             }
             let control_by = turn
                 .as_ref()
@@ -544,6 +555,7 @@ impl<'a> Connection<'a> {
                 .chain(self.rename.as_ref().map(|rename| rename.deadline))
                 .min();
             tokio::select! {
+                Ok(()) = approval_changes.changed(), if closing => {}
                 () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
                     return Err(control_timeout().into());
                 }
@@ -617,6 +629,10 @@ impl<'a> Connection<'a> {
                             "threadId": self.thread, "turnId": id,
                         }),
                     )?);
+                    #[cfg(debug_assertions)]
+                    if let Some(directory) = &writer_gate {
+                        let _ = crate::hooks::touch(&directory.join("interrupt-enqueued"));
+                    }
                 }
                 if let Some(event) = active.finished() {
                     turn = None;
@@ -696,7 +712,7 @@ impl<'a> Connection<'a> {
             }
             Message::Response { id, result } if self.feature_request.as_ref() == Some(&id) => {
                 self.feature_request = None;
-                self.command_scope_known = command_scope_known(&result);
+                self.command_flags_reported_off = command_flags_reported_off(&result);
                 Ok(())
             }
             Message::Error { id, .. } if self.feature_request.as_ref() == Some(&id) => {
@@ -833,9 +849,13 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         };
-        let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_known);
+        let preview = kind.preview(
+            &params,
+            turn.patches.get(item),
+            self.command_flags_reported_off,
+        );
         let item = item.to_owned();
-        let request = approval::Request {
+        let mut request = approval::Request {
             key: approval::Key {
                 instance: 0,
                 generation: self.generation,
@@ -846,6 +866,7 @@ impl<'a> Connection<'a> {
             preview,
             credit: None,
         };
+        request.normalize()?;
         self.events.retain_live(self.generation, &mut self.pending);
         self.pending.insert(key, Pending { id, item, kind });
         self.events.send(ProviderEvent::Approval(request)).await?;
@@ -1009,7 +1030,7 @@ fn request_key(id: &RequestId) -> String {
     id.to_json().to_string()
 }
 
-fn command_scope_known(result: &Value) -> bool {
+fn command_flags_reported_off(result: &Value) -> bool {
     let Some(data) = result["data"].as_array() else {
         return false;
     };
