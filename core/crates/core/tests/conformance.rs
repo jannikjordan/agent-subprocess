@@ -869,36 +869,61 @@ impl Case<'_> {
         let hold = OpenOnDrop(Gate::closed());
         let held = self.case["request"]["hold_reading"] == true
             || self.case["script"][0]["consume"] == "stop";
+        let held_result = self.expect()["held_control_result"].as_str();
+        let park_writer = self.case["request"]["hold_writer_after_turn_started"] == true;
+        ensure!(
+            held_result.is_none() || park_writer,
+            "held control result requires a complete-frame writer barrier"
+        );
+        let mut launch = self.adapter_launch(held.then(|| hold.0.clone()))?;
+        if park_writer {
+            ensure!(
+                held && !hooks_ignored(),
+                "the writer barrier needs a held reader and debug core"
+            );
+            launch.native_env.push((
+                hooks::WRITER_GATE.into(),
+                self.root.path.clone().into_os_string(),
+            ));
+        }
         // The reader stops at the frame and byte caps itself, so a flood
         // while the runner waits at a barrier cannot grow memory without bound.
         let mut core = self.started(Core::start_capped(
-            self.adapter_launch(held.then(|| hold.0.clone()))?,
+            launch,
             Cap {
                 frames: MAX_RAW_FRAMES,
                 bytes: MAX_RAW_BYTES,
             },
         ));
         let mut written = Vec::new();
+        let mut wire_sizes = Vec::new();
         // The command IDs written so far: a result for any other command is
         // an early reply, which a later barrier must never take as its own.
         let mut sent = HashMap::new();
         let opened = Instant::now();
-        let read = |core: &Core,
-                    written: &mut Vec<Value>,
-                    sent: &HashMap<String, SentCommand>|
+        let mut read = |core: &Core,
+                        written: &mut Vec<Value>,
+                        sent: &HashMap<String, SentCommand>|
          -> Result<bool, String> {
-            match core.next_line(remaining()) {
-                Some(Line::Frame(frame)) => {
+            match core.next_line_with_size(remaining()) {
+                Some((Line::Frame(frame), size)) => {
                     check_solicited(&frame, &opted)?;
                     check_reply_sent(&frame, sent)?;
                     if frame["type"] == "finished" {
+                        if self.expect()["cleanup_before_finished"] == true {
+                            ensure!(
+                                frame["x_test_cleanup_complete"] == true,
+                                "finished was published before adapter cleanup completed"
+                            );
+                        }
                         self.released()?;
                     }
+                    wire_sizes.push(size);
                     written.push(frame);
                     Ok(true)
                 }
-                Some(Line::Eof) => Ok(false),
-                Some(other) => Err(format!("core stdout: {other:?}")),
+                Some((Line::Eof, _)) => Ok(false),
+                Some((other, _)) => Err(format!("core stdout: {other:?}")),
                 None => Err("stdout did not end within the case budget".to_owned()),
             }
         };
@@ -997,6 +1022,15 @@ impl Case<'_> {
         }
         hold.0.open();
         while read(&core, &mut written, &sent)? {}
+        let terminal_bytes = self.expect()["held_terminal_max_bytes"].as_u64();
+        if held_result.is_some() || terminal_bytes.is_some() {
+            let buffered = hold
+                .0
+                .buffered()
+                .filter(|&bytes| bytes > 0)
+                .ok_or("no buffered bytes at the held reader boundary")?;
+            check_held_wire(&written, &wire_sizes, buffered, held_result, terminal_bytes)?;
+        }
         let settled = Instant::now();
         core.close_stdin();
         let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
@@ -1731,6 +1765,44 @@ fn session_handoff_rejects_a_fifo_within_the_startup_budget() {
     );
 }
 
+fn check_cleanup_marker_rejection(prepare: impl FnOnce(&Path) -> PathBuf) {
+    if hooks_ignored() {
+        return;
+    }
+    let root = TempDir::new("occupied-cleanup-marker");
+    let target = prepare(&root.path.join("cleanup-started"));
+    let contents = b"existing fixture contents";
+    fs::write(&target, contents).unwrap();
+    let case = Case {
+        case: &json!({
+            "operation":"session",
+            "request":{"provider":"codex","approval_mode":"ask"},
+            "adapter":{"mark_cleanup":true,"start":[{"report":{}}]},
+            "script":[{"await_event":{"kind":"session"}},{"close":{},"as":"close"}],
+            "expect":{"result":{"status":"failed","error":{"code":"core_error"}}}
+        }),
+        root,
+    };
+    let result = case.session();
+    assert_eq!(fs::read(target).unwrap(), contents);
+    result.unwrap();
+}
+
+#[test]
+fn cleanup_rejects_an_existing_marker() {
+    check_cleanup_marker_rejection(Path::to_path_buf);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_rejects_a_marker_symlink_without_writing_its_target() {
+    check_cleanup_marker_rejection(|marker| {
+        let target = marker.with_file_name("preserved");
+        std::os::unix::fs::symlink(&target, marker).unwrap();
+        target
+    });
+}
+
 #[test]
 fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     if hooks_ignored() {
@@ -2013,17 +2085,6 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
             "{command}: {} command results",
             results.len()
         );
-        if let Some(max) = expect["result_prefix_max_bytes"][command].as_u64() {
-            let bytes: usize = before
-                .iter()
-                .take_while(|frame| !std::ptr::eq(*frame, results[0]))
-                .map(|frame| frame.to_string().len() + 1)
-                .sum();
-            ensure!(
-                bytes as u64 <= max,
-                "{command} followed {bytes} bytes, bound {max}"
-            );
-        }
         let data = &results[0]["data"];
         let actual = json!({"outcome": data["outcome"], "code": data["error"]["code"], "reason": data["error"]["reason"]});
         let matched = outcome.as_array().map_or_else(
@@ -2036,6 +2097,68 @@ fn check_frames(written: &[Value], expect: &Value) -> Outcome {
         );
         ensure!(matched, "{command}: {actual} did not match {outcome}");
     }
+    Ok(())
+}
+
+fn check_held_wire(
+    written: &[Value],
+    sizes: &[usize],
+    buffered: usize,
+    through_result: Option<&str>,
+    terminal_bytes: Option<u64>,
+) -> Outcome {
+    if through_result.is_some() {
+        let through_turn_start = written
+            .iter()
+            .position(|frame| frame["kind"] == "turn_started")
+            .map(|index| sizes[..=index].iter().sum());
+        ensure!(
+            through_turn_start == Some(buffered),
+            "held pipe contains {buffered} bytes, expected the complete prefix through turn_started ({through_turn_start:?})"
+        );
+    }
+    let mut offset = 0;
+    let mut prefix = buffered;
+    for (frame, size) in written.iter().zip(sizes) {
+        let start = offset;
+        offset += size;
+        if frame["kind"] == "command_result"
+            && through_result.is_some_and(|id| frame["data"]["command_id"] == id)
+        {
+            return Ok(());
+        }
+        if frame["type"] == "finished" {
+            if let Some(max) = terminal_bytes {
+                let extra = offset.saturating_sub(prefix) as u64;
+                ensure!(
+                    extra <= max,
+                    "finished took {extra} wire bytes beyond the held prefix, bound {max}"
+                );
+            }
+            break;
+        } else if !matches!(
+            frame["kind"].as_str(),
+            Some("command_result" | "turn_started" | "turn_finished" | "notice"),
+        ) {
+            // The control case parks between frames. The cutoff case can
+            // have one ordinary write in flight when the reader resumes.
+            let within_prefix = if through_result.is_some() {
+                offset <= buffered
+            } else {
+                start <= buffered
+            };
+            ensure!(
+                within_prefix,
+                "ordinary {} at wire byte {start} overtook control after the held boundary ({buffered} bytes)",
+                frame["kind"]
+            );
+            prefix = prefix.max(offset);
+        }
+    }
+    ensure!(
+        through_result.is_none(),
+        "no held command result for {through_result:?}"
+    );
     Ok(())
 }
 

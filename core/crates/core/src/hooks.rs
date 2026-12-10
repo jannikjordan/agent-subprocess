@@ -53,6 +53,8 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 /// until `resume` exists there, as if the core were descheduled across the
 /// deadline. Waits at most a minute.
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
+/// A case directory for parking the writer after the first flushed turn start.
+pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 /// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The S14 adapter handoff file for an interactive conformance case.
@@ -140,8 +142,31 @@ pub fn exit_gate(label: &str) {
         return;
     };
     let _ = std::fs::write(directory.join("exited"), b"");
+    wait_for_resume(&directory);
+}
+
+/// Signal a complete-frame boundary before selecting any more frames.
+#[cfg(debug_assertions)]
+pub(crate) fn writer_gate(directory: &std::path::Path) -> std::io::Result<()> {
+    touch(&directory.join("writer-paused"))?;
+    wait_for_resume(directory);
+    Ok(())
+}
+
+/// Create a new marker without overwriting an existing file or symlink.
+#[cfg(debug_assertions)]
+pub(crate) fn touch(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+}
+
+fn wait_for_resume(directory: &std::path::Path) {
+    let resume = directory.join("resume");
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !directory.join("resume").exists() && std::time::Instant::now() < end {
+    while !resume.exists() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
