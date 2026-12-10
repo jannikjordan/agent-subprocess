@@ -180,6 +180,14 @@ mod tests {
         assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
     }
 
+    #[test]
+    fn extra_allow_rule_cannot_forward_the_reserved_claude_setting() {
+        let name = OsStr::new(CLAUDE_SKIP_CRITICAL_PATH_PROMPT);
+        let source = [(name.to_owned(), "1".into())].into();
+        let env = build_child_environment(&source, |key| key == name);
+        assert!(env.iter().all(|(key, _)| key != name));
+    }
+
     #[cfg(unix)]
     #[test]
     fn child_environment_keeps_values_that_are_not_utf8() {

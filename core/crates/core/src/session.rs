@@ -1089,6 +1089,7 @@ struct Turn {
     terminal: OwnedSemaphorePermit,
     deadline: Option<Instant>,
     end: Option<(&'static str, Option<Failure>)>,
+    provider_failure: Option<Failure>,
     next_mode: Option<&'static str>,
 }
 
@@ -1559,6 +1560,7 @@ impl<'a> Session<'a> {
                 .turn
                 .map(|seconds| deadline_after(seconds, Instant::now())),
             end: None,
+            provider_failure: None,
             next_mode: None,
         });
     }
@@ -1991,7 +1993,15 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            ProviderEvent::Failed(error) => return Err(error),
+            ProviderEvent::Failed(error) => {
+                // A native result may still arrive while the failed connection drains.
+                if stop.is_none()
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.provider_failure.get_or_insert_with(|| error.clone());
+                }
+                return Err(error);
+            }
             _ => {}
         }
         Ok(())
@@ -2225,8 +2235,12 @@ impl<'a> Session<'a> {
     fn finish_turn(&mut self) -> Result<()> {
         if self.approvals.is_empty()
             && let Some(turn) = &mut self.turn
-            && let Some((outcome, error)) = turn.end.take()
+            && let Some(end) = turn.end.take()
         {
+            let (outcome, error) = turn
+                .provider_failure
+                .take()
+                .map_or(end, |failure| ("failed", Some(failure)));
             let next_mode = turn.next_mode;
             if next_mode.is_some() && outcome != "interrupted" {
                 let failure = error.unwrap_or_else(|| {
@@ -2399,6 +2413,7 @@ mod tests {
             terminal: writer.turn_slot().unwrap(),
             deadline: None,
             end: None,
+            provider_failure: None,
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);

@@ -555,7 +555,7 @@ impl<'a> Connection<'a> {
         initialized: &AtomicBool,
     ) -> Result<Next> {
         let deadline = startup.min(control_deadline("claude-initialize"));
-        tokio::select! {
+        let initialization = tokio::select! {
             biased;
             command = controls.recv() => {
                 if !matches!(command, Some(Control::Close) | None) {
@@ -565,14 +565,21 @@ impl<'a> Connection<'a> {
                 return Ok(Next::Close);
             }
             result = timeout_at(deadline, self.initialize(startup)) => match result {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) if Instant::now() >= startup => return Err(Failure::timeout().into()),
                 Err(_) => return Err(Failure::new("provider_error", "Claude did not answer initialize.")
                     .into()),
             }
+        };
+        match initialization {
+            Ok(()) => {
+                process::check_deadline(startup)?;
+                initialized.store(true, Ordering::Relaxed);
+            }
+            // Startup control refusals already queued on a writable child must flush.
+            Err(error) if error.code() == Some("unsupported_setting") => self.fail(error).await?,
+            Err(error) => return Err(error),
         }
-        process::check_deadline(startup)?;
-        initialized.store(true, Ordering::Relaxed);
         self.drive(controls).await
     }
 
@@ -661,7 +668,7 @@ impl<'a> Connection<'a> {
     }
 
     async fn drive(mut self, controls: &mut mpsc::Receiver<Control>) -> Result<Next> {
-        if self.verification.is_none() {
+        if !self.failed && self.verification.is_none() {
             self.report_ready().await?;
         }
         let mut changed = self.events.approval_changes();
@@ -715,7 +722,7 @@ impl<'a> Connection<'a> {
                     if let Err(error) = result {
                         self.fail(error).await?;
                     } else {
-                        self.complete_attestation().await?;
+                        self.complete_verification().await?;
                         self.finish_turn().await?;
                     }
                 }
@@ -799,11 +806,11 @@ impl<'a> Connection<'a> {
         self.verification = None;
         self.prompt = None;
         self.rename = None;
-        self.refuse_held()?;
+        let refusals = self.refuse_held();
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
-        Ok(())
+        refusals
     }
 
     async fn interrupt(&mut self, id: u64) -> Result<()> {
@@ -938,7 +945,7 @@ impl<'a> Connection<'a> {
                 }
                 let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
                     (Some("success"), Some(false))
-                        if self.attested || self.verification.is_some() =>
+                        if !self.failed && (self.attested || self.verification.is_some()) =>
                     {
                         "completed"
                     }
@@ -1153,11 +1160,6 @@ impl<'a> Connection<'a> {
             return Err(selection_mismatch().into());
         }
         self.observe_effort(&frame["effort"])?;
-        // A pre-prompt report can reject early. Strict startup still needs the
-        // first turn's workspace attestation before exposing approvals.
-        if self.settings.requires_initialize_mode() && !self.attested && self.turn.is_none() {
-            return Ok(());
-        }
         if self.verification.is_none() {
             let store = self.store.clone();
             let events = Arc::clone(self.events);
@@ -1191,7 +1193,16 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn complete_attestation(&mut self) -> Result<()> {
+    async fn complete_verification(&mut self) -> Result<()> {
+        // An early report claims the native ID before any user frame. A strict
+        // startup still needs a first-turn report before exposing approvals.
+        if self.settings.requires_initialize_mode() && !self.attested && self.turn.is_none() {
+            return if self.ready {
+                Ok(())
+            } else {
+                self.report_ready().await
+            };
+        }
         let first = !self.attested;
         if let Some((id, builtin)) = self.pending_commands.take() {
             self.rename_builtin &= id.is_some() && id == self.native_id && builtin;

@@ -517,10 +517,13 @@ in `initialize.response.current_permission_mode` before the first user
 frame. Every explicit resume and mode-change reopen requires a matching
 initialize mode, including legacy modes. Claude may omit this field only
 on a fresh legacy session. The core checks mode, workspace and native ID
-in `system/init` before exposing approval requests. It also checks mode
-reports in later `system/status` messages. On drift the core stops grants
-and turns, denies pending and arriving approvals while writable, and
-interrupts and drains to `unsupported_setting`. A startup hook or native
+in `system/init`. A valid pre-prompt report pins the ID and acquires the
+writer claim before any user frame. For resumes, reopens and opt-in modes, the
+core waits for the first turn's `system/init` before exposing approvals.
+It also checks mode reports in later `system/status` messages. On drift
+the core stops grants and turns, denies pending and arriving approvals
+while writable, and interrupts and drains to `unsupported_setting`.
+An active turn ends as `failed` with that error. A startup hook or native
 tool may already have run by the time the core sees a mismatch. A later
 `session` event reports attestation or reopen.
 

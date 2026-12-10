@@ -1,6 +1,7 @@
 use super::{review, *};
 
 pub(super) const CANDIDATES: &str = "claude:auto_review,claude:full_access";
+const FOREIGN_ID: &str = "00000000-0000-4000-8000-000000000c1b";
 
 fn candidate() -> Workspace {
     let mut work = Workspace::new();
@@ -135,15 +136,88 @@ fn mode_status(mode: &str) -> Value {
 }
 
 #[test]
+fn claude_early_candidate_init_claims_the_session_before_user_input() {
+    if hooks_ignored() {
+        return;
+    }
+    for before_response in [true, false] {
+        let work = candidate();
+        let mut holder = work.open(
+            &work.script(initialize(Some("default")), "manual", true),
+            request("ask", true),
+        );
+        session(&holder, "awaiting_attestation", "ask");
+        work.wait_for_output(true);
+
+        let mut steps = initialize(Some("auto"));
+        let response = steps.pop().unwrap()["send"].clone();
+        let early = json!({"type":"system","subtype":"init","session_id":ID,
+            "permissionMode":"auto","cwd":work.cwd,"model":"claude-haiku-5-5"});
+        let (first, second) = if before_response {
+            (early, response)
+        } else {
+            (response, early)
+        };
+        steps.push(json!({"stdout":format!("{first}\n{second}\n")}));
+        let mut contender = work.open(
+            &work.script(steps, "auto", false),
+            request("auto_review", false),
+        );
+        prompt(&mut contender, "must stay in core", "queued");
+        finish(contender, Some("session_busy"), "approval_request");
+        assert_eq!(launches(&work).len(), 2);
+        assert!(user_frames(&work).is_empty());
+
+        work.close_after_output(&mut holder, true);
+        finish(holder, None, "approval_request");
+    }
+}
+
+#[test]
+fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
+    let mut steps = initialize(Some("auto"));
+    let response = steps.pop().unwrap();
+    let approval = json!({"type":"control_request","request_id":TOOL,"request":{
+        "subtype":"can_use_tool","tool_name":"Write","tool_use_id":"startup-tool",
+        "input":{"file_path":"notes.txt"},
+    }});
+    let drift = json!({"type":"system","subtype":"status","status":null,
+        "permissionMode":"auto","session_id":ID});
+    // Keep the refusal queued when the reader observes either mismatch.
+    for rejected_report in [&response["send"], &drift] {
+        let work = Workspace::new();
+        let mut steps = steps.clone();
+        steps.extend([
+            json!({"stdout":format!("{approval}\n{rejected_report}\n")}),
+            deny(TOOL),
+            json!({"expect_eof":true}),
+        ]);
+        let mut core = work.open(&work.script(steps, "manual", false), request("ask", false));
+        prompt(&mut core, "must stay in core", "queued");
+        finish_with(core, Some("unsupported_setting"), |frame| {
+            assert_ne!(frame["kind"], "session", "{frame}");
+            assert_ne!(frame["kind"], "turn_started", "{frame}");
+        });
+        let records = work.records();
+        assert!(
+            records.iter().any(|entry| entry["completed"] == true),
+            "{records:?}"
+        );
+        assert!(user_frames(&work).is_empty());
+    }
+}
+
+#[test]
 fn claude_mode_drift_denies_held_published_and_arriving_approvals() {
     if hooks_ignored() {
         return;
     }
     let mut foreign_init = init("auto");
-    foreign_init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b");
+    foreign_init["send"]["session_id"] = json!(FOREIGN_ID);
     for (published, drift) in [
-        (false, init("bypassPermissions")),
         (true, mode_status("default")),
+        (false, init("bypassPermissions")),
+        (false, foreign_init.clone()),
         (true, foreign_init),
     ] {
         let work = candidate();
@@ -153,7 +227,7 @@ fn claude_mode_drift_denies_held_published_and_arriving_approvals() {
             // Even a matching pre-turn init cannot release first-turn grants.
             steps.insert(1, init("auto"));
         }
-        steps.push(user("hello", "default"));
+        steps.push(user("hello", if published { "default" } else { ID }));
         if published {
             steps.extend([init("auto"), template("system_status"), mode_status("auto")]);
         }
@@ -171,17 +245,33 @@ fn claude_mode_drift_denies_held_published_and_arriving_approvals() {
             arriving,
             deny("after-drift"),
             interrupt_ack,
-            template("result_interrupted"),
+            result(),
         ]);
         let script = work.script(steps, "auto", false);
         let mut core = work.open(&script, request("auto_review", false));
-        session(&core, "awaiting_attestation", "auto_review");
+        let ready = session(&core, "awaiting_attestation", "auto_review");
+        if !published {
+            assert_eq!(ready["data"]["native_session_id"], ID);
+        }
         prompt(&mut core, "hello", "turn");
         if published {
             assert_eq!(approval(&core)["kind"], "tool");
             work.touch("drift");
         }
-        finish(core, Some("unsupported_setting"), "approval_request");
+        let mut settled = false;
+        finish_with(core, Some("unsupported_setting"), |frame| {
+            assert_ne!(frame["kind"], "approval_request", "{frame}");
+            if frame["kind"] == "turn_finished" {
+                assert!(!settled);
+                assert_eq!(frame["data"]["outcome"], "failed", "{frame}");
+                assert_eq!(
+                    frame["data"]["error"]["code"], "unsupported_setting",
+                    "{frame}"
+                );
+                settled = true;
+            }
+        });
+        assert!(settled);
         let records = work.records();
         assert!(
             records.iter().any(|entry| entry["completed"] == true),
@@ -201,13 +291,15 @@ fn claude_reopens_opt_in_modes_with_the_same_claim_and_fresh_approvals() {
     let input = json!({"file_path":"notes.txt","content":"synthetic"});
     let mut first = initialize(Some("auto"));
     first.extend([
-        user("one", "default"), init("auto"), template("ask_user_question"),
-        response(TOOL, json!({"behavior":"allow","updatedInput":{
+        user("one", "default"), init("auto"),
+        send(json!({"$template":"claude.ask_user_question","request_id":"question"})),
+        response("question", json!({"behavior":"allow","updatedInput":{
             "questions":[{"header":"Color","question":"Which color?","multiSelect":false,
                 "options":[{"label":"Red","description":"Warm"},{"label":"Blue","description":"Cool"}]}],
             "answers":{"Which color?":"Blue"},
         }})),
-        result(),
+        json!({"wait_for_file":"offer-pending"}), tool(&input),
+        json!({"wait_for_file":"end-first-turn"}), result(), deny(TOOL),
     ]);
     let mut core = work.open(
         &work.script(first, "auto", false),
@@ -215,13 +307,22 @@ fn claude_reopens_opt_in_modes_with_the_same_claim_and_fresh_approvals() {
     );
     session(&core, "awaiting_attestation", "auto_review");
     prompt(&mut core, "one", "first");
-    let prior = approval(&core);
-    assert_eq!(prior["kind"], "question");
+    let question = approval(&core);
+    assert_eq!(question["kind"], "question");
     core.send(
-        &json!({"type":"approval_reply","command_id":"answer","request_id":prior["request_id"],
+        &json!({"type":"approval_reply","command_id":"answer","request_id":question["request_id"],
         "decision":"answer","answers":{"Which color?":"Blue"}}),
     );
     status(&core, "answer", true);
+    work.touch("offer-pending");
+    let prior = approval(&core);
+    assert_eq!(prior["kind"], "tool");
+    work.touch("end-first-turn");
+    let resolved = until(&core, |frame| {
+        frame["kind"] == "approval_resolved" && frame["data"]["request_id"] == prior["request_id"]
+    });
+    assert_eq!(resolved["data"]["reason"], "turn_ended");
+    assert_eq!(resolved["data"]["decision"], "deny");
     until(&core, |frame| frame["kind"] == "turn_finished");
     work.wait_for_output(false);
 
