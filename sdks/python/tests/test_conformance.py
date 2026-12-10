@@ -290,6 +290,19 @@ class _CaseMixin:
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
+    def assert_released(self, locks):
+        """Check, without a grace period, that no process holds the case's locks."""
+        for relative in locks:
+            path = self.root / relative
+            self.assertTrue(path.exists(), f"{relative} was never created")
+            try:
+                with path.open("r+b") as stream:
+                    lock_byte(stream)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                self.fail(f"A provider process still held {relative} at the terminal result.")
+
     def assert_json(self, actual, expected, context):
         self.assertTrue(json_equal(actual, expected), f"{context}: got {actual!r}, expected {expected!r}")
 
@@ -501,19 +514,6 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seen, spec[flag], f"{name} {flag}")
         if "recorded_file" in spec:
             self.assert_recorded_file(name, entries, spec["recorded_file"])
-
-    def assert_released(self, locks):
-        """Check, without a grace period, that no process holds the case's locks."""
-        for relative in locks:
-            path = self.root / relative
-            self.assertTrue(path.exists(), f"{relative} was never created")
-            try:
-                with path.open("r+b") as stream:
-                    lock_byte(stream)
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                self.fail(f"A provider process still held {relative} at the terminal result.")
 
     def prompt(self, spec):
         if "file" in spec:

@@ -16,6 +16,7 @@ from unittest.mock import patch
 REPOSITORY = Path(__file__).resolve().parents[1]
 EXAMPLES = Path("examples/python")
 FAKE_HELP = Path("protocol/conformance/help")
+PROVIDER_CONFIG = {".codex", ".claude", ".claude.json", ".mcp.json"}
 
 
 def load(examples: Path) -> unittest.TestSuite:
@@ -42,15 +43,42 @@ class ArgumentParser(argparse.ArgumentParser):
         return f"{__doc__}\nUsage:{super().format_help().removeprefix('usage:')}"
 
 
+def staging_directory() -> tempfile.TemporaryDirectory:
+    """Create a writable scratch directory with no checkout or config ancestor."""
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name != "nt":
+        candidates.append("/tmp")
+    elif system_root := os.environ.get("SystemRoot"):
+        candidates.append(str(Path(system_root) / "Temp"))
+    for candidate in dict.fromkeys(candidates):
+        if not candidate:
+            continue
+        try:
+            base = Path(candidate).resolve(strict=True)
+            ancestors = (base, *base.parents)
+            if any(directory.samefile(REPOSITORY) for directory in ancestors):
+                continue
+            # Inspect names without following or opening any provider config.
+            if any(name.casefold() in PROVIDER_CONFIG
+                   for directory in ancestors for name in os.listdir(directory)):
+                continue
+            return tempfile.TemporaryDirectory(dir=base)
+        except (OSError, RuntimeError):
+            continue
+    raise OSError("No writable temporary directory outside the checkout with configuration-free ancestors.")
+
+
 def main() -> int:
     """Run the example tests and return a CLI exit code."""
     parser = ArgumentParser(prog="check_examples.py")
     parser.add_argument("--verbose", action="store_true", help="name every test")
     args = parser.parse_args()
-    # TMPDIR or TEMP can point into the caller's checkout or home. Stage
-    # in the system temp area so neither becomes a workspace ancestor.
-    system_temp = Path(os.environ["SystemRoot"]) / "Temp" if os.name == "nt" else Path("/tmp")
-    with tempfile.TemporaryDirectory(dir=system_temp) as temporary:
+    try:
+        staging = staging_directory()
+    except OSError as error:
+        print(error, file=sys.stderr)
+        return 1
+    with staging as temporary:
         root = Path(temporary).resolve()
         examples = root / EXAMPLES
         shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
