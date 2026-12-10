@@ -299,7 +299,7 @@ fn claude_handoff_matches_across_workspaces_and_bounds_the_advisory_listing() {
         (json!({"result":[peer]}), true, false),
         (json!({"result":[]}), false, false),
         (json!({"result":[{}]}), false, true),
-        (json!({"result":[{"sessionId":ID,"pid":123}]}), false, true),
+        (json!({"result":[{"sessionId":ID,"pid":123}]}), true, false),
         (
             json!({"result":[{"kind":"background","cwd":"elsewhere","startedAt":1,"state":"blocked"}]}),
             false,

@@ -3,6 +3,7 @@ use crate::protocol::is_wire_id;
 use crate::providers::{Shape, parse_object};
 use crate::session::approval::{Key, Reply, Request, over_preview_cap};
 use serde_json::{Value, json};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 pub(super) fn invalid() -> Failure {
@@ -42,10 +43,52 @@ pub(super) fn control(id: &str, subtype: &str) -> Value {
     json!({"type":"control_request", "request_id":id, "request":{"subtype":subtype}})
 }
 
-pub(super) fn user(text: String, session: Option<&str>) -> Value {
+pub(super) fn user(text: String, session: Option<&str>, uuid: &str) -> Value {
     json!({
         "type":"user", "message":{"role":"user", "content":text},
-        "parent_tool_use_id":null, "session_id":session.unwrap_or("default"),
+        "parent_tool_use_id":null, "session_id":session.unwrap_or("default"), "uuid":uuid,
+    })
+}
+
+pub(super) struct PromptIds {
+    scope: u64,
+    next: u64,
+}
+
+impl Default for PromptIds {
+    fn default() -> Self {
+        Self {
+            scope: RandomState::new().hash_one(()),
+            next: 0,
+        }
+    }
+}
+
+impl PromptIds {
+    /// Give each input its own native UUID for the provider's optional echo.
+    pub(super) fn next(&mut self) -> String {
+        self.next += 1;
+        format!(
+            "{:08x}-{:04x}-4{:03x}-8000-{:012x}",
+            self.scope >> 32,
+            (self.scope >> 16) & 0xffff,
+            self.scope & 0xfff,
+            self.next
+        )
+    }
+}
+
+/// Explicit attribution must identify the sole input submitted to this turn.
+pub(super) fn prompt_match(frame: &Value, id: &str) -> Option<bool> {
+    let single = frame.get("user_message_uuid");
+    let all = frame.get("user_message_uuids");
+    (single.is_some() || all.is_some()).then(|| {
+        single.is_none_or(|value| value == id)
+            && all.is_none_or(|value| {
+                value
+                    .as_array()
+                    .is_some_and(|ids| matches!(ids.as_slice(), [value] if value == id))
+            })
     })
 }
 

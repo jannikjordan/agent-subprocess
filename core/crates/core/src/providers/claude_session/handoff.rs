@@ -114,15 +114,14 @@ fn parse_list(output: &[u8], id: &str) -> Option<bool> {
     let entries = entries.as_array()?;
     let mut valid = true;
     for entry in entries {
-        if !valid_entry(entry) {
-            valid = false;
-        } else if entry["pid"].is_u64()
+        if entry["pid"].as_u64().is_some_and(|pid| pid > 0)
             && entry["sessionId"]
                 .as_str()
                 .is_some_and(|listed| listed.eq_ignore_ascii_case(id))
         {
             return Some(true);
         }
+        valid &= valid_entry(entry);
     }
     valid.then_some(false)
 }

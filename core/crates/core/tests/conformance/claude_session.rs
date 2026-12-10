@@ -204,9 +204,9 @@ fn initialize(mode: Option<&str>) -> Vec<Value> {
 }
 
 fn user(text: &str, id: &str) -> Value {
-    expect(json!({
+    json!({"expect":{
         "type":"user","message":{"role":"user","content":text},"parent_tool_use_id":null,"session_id":id,
-    }))
+    }})
 }
 
 fn init(mode: &str) -> Value {

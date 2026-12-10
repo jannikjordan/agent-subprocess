@@ -48,7 +48,7 @@ fn claude_rename_requires_a_connected_builtin() {
 
 #[test]
 fn claude_reconciles_revoked_rename_capability_before_attestation() {
-    for before_initialize_reply in [true, false] {
+    for (before_initialize_reply, initial_builtin) in [(true, true), (false, true), (true, false)] {
         let work = Workspace::new();
         let mut steps = initialize_rename();
         let commands = |commands: Value| {
@@ -60,8 +60,13 @@ fn claude_reconciles_revoked_rename_capability_before_attestation() {
             commands(json!([{"name":"rename","builtin":true}])),
             commands(json!([{"name":"rename","description":"A custom replacement"}])),
         ];
+        if !initial_builtin {
+            steps[1]["send"]["response"]["response"]["commands"] =
+                json!([{"name":"rename","description":"An initialization replacement"}]);
+        }
         if before_initialize_reply {
-            steps.splice(1..1, refreshes);
+            let count = if initial_builtin { 2 } else { 1 };
+            steps.splice(1..1, refreshes.into_iter().take(count));
             first_turn(&mut steps);
         } else {
             steps.push(user("hello", "default"));
@@ -268,6 +273,12 @@ fn title_frame(subtype: &str, title: &str, id: &str) -> Value {
     send(frame)
 }
 
+fn captured_user(text: &str, session: &str, variable: &str) -> Value {
+    let mut step = user(text, session);
+    step["capture"] = json!({variable:"/uuid"});
+    step
+}
+
 fn confirmed_title(core: &Core, command: &str, title: &str) {
     let (mut first_title, mut first_receipt) = (false, false);
     until(core, |frame| {
@@ -354,20 +365,36 @@ fn claude_ignores_stale_rename_results_and_fences_its_prompt_stream() {
 fn claude_settles_a_local_rename_refusal_after_a_stale_receipt() {
     let work = Workspace::new();
     let mut steps = initialize_rename();
-    first_turn(&mut steps);
+    steps.extend([
+        captured_user("hello", "default", "first_prompt"),
+        init("default"),
+        result(),
+    ]);
     let stale = title_frame("result_renamed", "First title", "rename-receipt-a");
     steps.extend([
         user("/rename First title", ID),
         title_frame("session_title_changed", "First title", "rename-notice-a"),
         stale.clone(),
-        user("/rename Taken title", ID),
+        captured_user("/rename Taken title", ID, "rename_prompt"),
         stale,
-        json!({"touch":"stale-flushed"}),
+        send(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "uuid":"other-prompt-terminal","session_id":ID,"duration_api_ms":3,"num_turns":1,
+            "user_message_uuid":{"$var":"first_prompt"}}),
+        ),
+        send(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "uuid":"uncorrelated-terminal","session_id":ID,"duration_api_ms":0,"num_turns":0}),
+        ),
+        tool(&json!({"file_path":"notes.txt"})),
+        deny(TOOL),
+        json!({"touch":"stale-observed"}),
         json!({"wait_for_file":"refuse-current"}),
         send(
             json!({"type":"result","subtype":"error_during_execution","is_error":true,
             "uuid":"current-rename-refusal","session_id":ID,"duration_api_ms":0,"num_turns":0,
-            "errors":["The name is already in use"]}),
+            "errors":["The name is already in use"],
+            "user_message_uuids":[{"$var":"rename_prompt"}]}),
         ),
         user("after refusal", ID),
         result(),
@@ -377,7 +404,7 @@ fn claude_settles_a_local_rename_refusal_after_a_stale_receipt() {
     rename(&mut core, "rename-a", "First title");
     confirmed_title(&core, "rename-a", "First title");
     rename(&mut core, "rename-b", "Taken title");
-    work.wait("stale-flushed");
+    work.wait("stale-observed");
     prompt(&mut core, "after refusal", "next");
     rename(&mut core, "busy-rename", "Third title");
     until(&core, |frame| {
@@ -419,6 +446,38 @@ fn claude_settles_a_local_rename_refusal_after_a_stale_receipt() {
     finish_with(core, None, observe);
     assert_eq!(receipts, ["rename-b", "next"]);
     assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_ignores_an_idle_title_notice_replayed_during_rename() {
+    let work = Workspace::new();
+    let mut steps = initialize_rename();
+    first_turn(&mut steps);
+    let stale = title_frame("session_title_changed", "Idle title", "idle-title-notice");
+    steps.extend([
+        stale.clone(),
+        tool(&json!({"file_path":"notes.txt"})),
+        deny(TOOL),
+        json!({"touch":"idle-observed"}),
+        user("/rename Current title", ID),
+        title_frame(
+            "session_title_changed",
+            "Current title",
+            "current-title-notice",
+        ),
+        stale,
+        title_frame("result_renamed", "Current title", "current-title-receipt"),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    finish_first_turn(&mut core);
+    work.wait("idle-observed");
+    rename(&mut core, "rename", "Current title");
+    confirmed_title(&core, "rename", "Current title");
+    work.close_after_output(&mut core, false);
+    finish_with(core, None, |frame| {
+        assert_ne!(frame["kind"], "title");
+        assert_ne!(frame["data"]["command_id"], "rename");
+    });
 }
 
 #[test]
@@ -592,10 +651,11 @@ fn claude_starts_fresh_calls_after_a_forced_legacy_filter_collision() {
     }
     steps.extend([result(), user("next turn", ID)]);
     for id in ["fresh-read", "previous-0", "fresh-read"] {
-        steps.extend([
-            assistant(json!([call(id, "Read", json!({}))])),
-            tool_result(id, "second", false, json!({})),
-        ]);
+        let mut start = assistant(json!([call(id, "Read", json!({}))]));
+        start["send"]["uuid"] = json!(format!("second-start-{id}"));
+        let mut complete = tool_result(id, "second", false, json!({}));
+        complete["send"]["uuid"] = json!(format!("second-result-{id}"));
+        steps.extend([start, complete]);
     }
     steps.push(result());
     let mut core = work.open(&work.script(steps, "manual", false), json!({}));
@@ -621,6 +681,124 @@ fn claude_starts_fresh_calls_after_a_forced_legacy_filter_collision() {
             (json!("previous-0"), json!("completed")),
         ]
     );
+    work.close_after_output(&mut core, false);
+    finish(core, None, "tool_call");
+}
+
+#[test]
+fn claude_attributes_edit_results_to_their_own_prompt_and_frame() {
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    let edit = |path, uuid| {
+        let mut step = assistant(json!([call(
+            "reused-edit",
+            "Edit",
+            json!({"file_path":path})
+        )]));
+        step["send"]["uuid"] = json!(uuid);
+        step
+    };
+    let edited = |path, uuid| {
+        let mut step = tool_result(
+            "reused-edit",
+            path,
+            false,
+            json!({
+                "filePath":path, "structuredPatch":[
+                    {"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-old","+new"]}
+                ]
+            }),
+        );
+        step["send"]["uuid"] = json!(uuid);
+        step
+    };
+    let previous = edited("previous.txt", "previous-edit-result");
+    let mut wrong_prompt = edited("previous.txt", "another-frame-from-first-prompt");
+    wrong_prompt["send"]["user_message_uuid"] = json!({"$var":"first_prompt"});
+    steps.extend([
+        captured_user("hello", "default", "first_prompt"),
+        init("default"),
+        edit("previous.txt", "previous-edit-start"),
+        previous.clone(),
+        result(),
+        user("second edit", ID),
+        edit("current.txt", "current-edit-start"),
+        previous,
+        wrong_prompt,
+        edited("current.txt", "current-edit-result"),
+        result(),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    finish_first_turn(&mut core);
+    prompt(&mut core, "second edit", "second");
+    let mut finished = Vec::new();
+    until(&core, |frame| {
+        if frame["kind"] == "tool_call" && frame["data"]["status"] == "completed" {
+            finished.push(frame["data"]["input"]["changes"][0]["path"].clone());
+        }
+        frame["kind"] == "turn_finished"
+    });
+    assert_eq!(finished, [json!("current.txt")]);
+    work.close_after_output(&mut core, false);
+    finish(core, None, "tool_call");
+}
+
+#[test]
+fn claude_correlates_the_next_call_after_the_retired_history_fills() {
+    const RETIRED: usize = 4096;
+    const BATCH: usize = 64;
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    steps.extend([user("hello", "default"), init("default")]);
+    for index in 0..RETIRED {
+        let id = format!("retired-{index}");
+        steps.extend([
+            assistant(json!([call(&id, "Read", json!({}))])),
+            tool_result(&id, "retired output", false, json!({})),
+        ]);
+        if (index + 1) % BATCH == 0 {
+            steps.push(json!({"wait_for_file":format!("batch-{}", index + 1)}));
+        }
+    }
+    steps.extend([
+        assistant(json!([call("fresh", "Read", json!({}))])),
+        assistant(json!([call("retired-0", "Read", json!({}))])),
+        tool_result("retired-0", "retired output", false, json!({})),
+        tool_result("fresh", "fresh output", false, json!({})),
+        result(),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "hello", "send");
+    let mut count = 0;
+    let mut fresh_started = false;
+    let end = until(&core, |frame| {
+        if count >= RETIRED && frame["kind"] == "tool_call" {
+            assert_eq!(frame["data"]["call_id"], "fresh");
+            if frame["data"]["status"] == "started" {
+                assert!(!fresh_started);
+                assert_ne!(frame["data"]["truncated"], true);
+                fresh_started = true;
+            }
+        }
+        if frame["kind"] == "tool_call" && frame["data"]["status"] == "completed" {
+            if count < RETIRED {
+                assert_eq!(frame["data"]["call_id"], format!("retired-{count}"));
+                count += 1;
+                if count % BATCH == 0 {
+                    work.touch(&format!("batch-{count}"));
+                }
+            } else {
+                assert_eq!(frame["data"]["call_id"], "fresh");
+                assert_eq!(frame["data"]["output"], "fresh output");
+                count += 1;
+            }
+        }
+        frame["kind"] == "turn_finished"
+    });
+    assert_eq!(end["data"]["outcome"], "completed");
+    assert!(fresh_started);
+    assert_eq!(count, RETIRED + 1);
     work.close_after_output(&mut core, false);
     finish(core, None, "tool_call");
 }

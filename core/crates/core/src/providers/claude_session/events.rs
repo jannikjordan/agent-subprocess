@@ -1,20 +1,23 @@
 use super::codec;
+use super::replay::ReplayWindow;
 use crate::failure::Result;
 use crate::providers::session_events::{
     DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };
 use crate::session::ProviderEvents;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 const CALLS: usize = 128;
 const TURN_CALL_IDS: usize = 4096;
+const TOOL_FRAME_IDS: usize = 16_384;
 const TASKS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Events {
     calls: HashMap<String, Call>,
-    seen_calls: HashSet<String>,
+    seen_calls: ReplayWindow<String, TURN_CALL_IDS>,
+    tool_frames: ReplayWindow<(String, String), TOOL_FRAME_IDS>,
     tasks: BTreeMap<String, (String, &'static str)>,
     task_snapshot_complete: bool,
 }
@@ -57,8 +60,14 @@ impl Events {
         &mut self,
         events: &ProviderEvents,
         turn: u64,
+        prompt_id: &str,
         frame: &Value,
     ) -> Result<()> {
+        let matches_prompt = codec::prompt_match(frame, prompt_id);
+        if matches_prompt == Some(false) || frame["isReplay"] == true {
+            return Ok(());
+        }
+        let frame_id = codec::id(&frame["uuid"]).ok();
         let parent = &frame["parent_tool_use_id"];
         let parent = if parent.is_null() {
             None
@@ -97,7 +106,11 @@ impl Events {
                     .await?;
                 }
                 for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
-                    self.start_call(events, turn, parent, block).await?;
+                    if let Ok(id) = codec::id(&block["id"])
+                        && self.new_tool_frame(frame_id, id, matches_prompt)
+                    {
+                        self.start_call(events, turn, parent, id, block).await?;
+                    }
                 }
             }
             (Some("user"), Some(blocks)) => {
@@ -110,8 +123,12 @@ impl Events {
                     &Value::Null
                 };
                 for block in results {
-                    self.complete_call(events, turn, parent, block, structured)
-                        .await?;
+                    if let Ok(id) = codec::id(&block["tool_use_id"])
+                        && self.new_tool_frame(frame_id, id, matches_prompt)
+                    {
+                        self.complete_call(events, turn, parent, id, block, structured)
+                            .await?;
+                    }
                 }
             }
             _ => {}
@@ -119,19 +136,32 @@ impl Events {
         Ok(())
     }
 
+    fn new_tool_frame(
+        &mut self,
+        frame_id: Option<&str>,
+        call_id: &str,
+        matches_prompt: Option<bool>,
+    ) -> bool {
+        frame_id.map_or(matches_prompt == Some(true), |id| {
+            self.tool_frames.insert((id.to_owned(), call_id.to_owned()))
+        })
+    }
+
     async fn start_call(
         &mut self,
         events: &ProviderEvents,
         turn: u64,
         parent: Option<&str>,
+        id: &str,
         block: &Value,
     ) -> Result<()> {
-        let (Ok(id), Ok(name)) = (codec::id(&block["id"]), codec::id(&block["name"])) else {
+        let Ok(name) = codec::id(&block["name"]) else {
             return Ok(());
         };
-        if self.seen_calls.contains(id) {
-            // Different calls with the same ID cannot safely share one result.
-            self.calls.remove(id);
+        // A conflicting start must invalidate even an active ID aged out of history.
+        let was_active = self.calls.remove(id).is_some();
+        let fresh = self.seen_calls.insert(id.to_owned());
+        if was_active || !fresh {
             return Ok(());
         }
         let call = Call {
@@ -139,16 +169,10 @@ impl Events {
             parent: parent.map(str::to_owned),
         };
         let mut data = call.event(id, "started");
-        // Once the exact history is full, an untracked call cannot own a result.
-        if self.seen_calls.len() == TURN_CALL_IDS {
-            data["truncated"] = json!(true);
+        if self.calls.len() < CALLS {
+            self.calls.insert(id.to_owned(), call);
         } else {
-            self.seen_calls.insert(id.to_owned());
-            if self.calls.len() < CALLS {
-                self.calls.insert(id.to_owned(), call);
-            } else {
-                data["truncated"] = json!(true);
-            }
+            data["truncated"] = json!(true);
         }
         let input = &block["input"];
         let mut budget = DATA;
@@ -174,12 +198,10 @@ impl Events {
         events: &ProviderEvents,
         turn: u64,
         parent: Option<&str>,
+        id: &str,
         block: &Value,
         structured: &Value,
     ) -> Result<()> {
-        let Ok(id) = codec::id(&block["tool_use_id"]) else {
-            return Ok(());
-        };
         if !self
             .calls
             .get(id)

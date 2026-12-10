@@ -3,6 +3,7 @@
 mod codec;
 mod events;
 mod handoff;
+mod replay;
 
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::claims::Store;
@@ -14,7 +15,7 @@ use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Replacement, TitleControl, Transport, transport,
 };
-use codec::Approval;
+use codec::{Approval, PromptIds};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 const STORE_FAILURE: &str = "The Claude session store lookup failed.";
+const RENAME_NOTICE_IDS: usize = 4096;
 
 fn native_mode(mode: &str) -> &str {
     match mode {
@@ -385,6 +387,7 @@ async fn closed_before_spawn(command: Option<Control>, events: &ProviderEvents) 
 
 struct Turn {
     id: u64,
+    prompt_id: String,
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
@@ -392,8 +395,9 @@ struct Turn {
 
 struct Rename {
     title: String,
+    prompt_id: String,
     deadline: Instant,
-    notice_id: Option<String>,
+    notified: bool,
 }
 
 fn valid_title(title: &str) -> bool {
@@ -458,7 +462,8 @@ struct Connection<'a> {
     rename: Option<Rename>,
     rename_builtin: bool,
     pending_commands: Option<(Option<String>, bool)>,
-    // Each admitted command can retire one terminal result and one title notice.
+    prompt_ids: PromptIds,
+    // At most one terminal result per admitted command.
     result_ids: HashSet<String>,
     rename_notice_ids: HashSet<String>,
     effort: Option<String>,
@@ -511,6 +516,7 @@ impl<'a> Connection<'a> {
             rename: None,
             rename_builtin: false,
             pending_commands: None,
+            prompt_ids: PromptIds::default(),
             result_ids: HashSet::new(),
             rename_notice_ids: HashSet::new(),
             effort: settings.selection.effort.clone(),
@@ -752,12 +758,14 @@ impl<'a> Connection<'a> {
             Input::Turn(id, text) => (id, text),
             Input::Rename(title) => return self.start_rename(title, deadline).await,
         };
+        let prompt_id = self.prompt_ids.next();
         if self.events.send_if_active(Some(id), || {
-            self.send(codec::user(text, self.native_id.as_deref()))
+            self.send(codec::user(text, self.native_id.as_deref(), &prompt_id))
         })? {
             self.output.start_turn();
             self.turn = Some(Turn {
                 id,
+                prompt_id,
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
@@ -811,11 +819,35 @@ impl<'a> Connection<'a> {
         let builtin = codec::supports_rename(&frame["commands"]);
         if self.attested {
             if id.is_some() && id == self.native_id.as_deref() {
-                self.rename_builtin = builtin;
+                self.rename_builtin &= builtin;
             }
         } else {
-            // Keep the latest full list until we can bind it to this session.
-            self.pending_commands = Some((id.map(str::to_owned), builtin));
+            // Reconcile the latest list at attestation and retain any conflict.
+            let consistent = self
+                .pending_commands
+                .as_ref()
+                .is_none_or(|(previous, builtin)| previous.as_deref() == id && *builtin);
+            self.pending_commands = Some((id.map(str::to_owned), builtin && consistent));
+        }
+    }
+
+    fn observe_title(&mut self, frame: &Value) {
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return;
+        };
+        if self.rename_notice_ids.contains(id) {
+            return;
+        }
+        let can_record = self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if can_record {
+            self.rename_notice_ids.insert(id.to_owned());
+        }
+        // A full history cannot vouch for a later notice.
+        self.rename_builtin &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if let Some(rename) = &mut self.rename
+            && codec::prompt_match(frame, &rename.prompt_id) != Some(false)
+        {
+            rename.notified = can_record && frame["title"] == rename.title;
         }
     }
 
@@ -826,14 +858,10 @@ impl<'a> Connection<'a> {
             }
             Some("system")
                 if frame["subtype"] == "session_title_changed"
+                    && self.native_id.is_some()
                     && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
-                if let Some(rename) = &mut self.rename
-                    && let Ok(id) = codec::id(&frame["uuid"])
-                    && !self.rename_notice_ids.contains(id)
-                {
-                    rename.notice_id = (frame["title"] == rename.title).then(|| id.to_owned());
-                }
+                self.observe_title(&frame);
             }
             Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
@@ -873,10 +901,10 @@ impl<'a> Connection<'a> {
                     && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
-                if self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.outcome.is_none()) =>
+                if self.turn.as_ref().is_some_and(|turn| {
+                    turn.outcome.is_none()
+                        && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
+                }) =>
             {
                 self.refuse_held()?;
                 if self
@@ -921,7 +949,9 @@ impl<'a> Connection<'a> {
                 && self.native_id.is_some()
                 && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
-                self.output.receive(self.events, turn.id, &frame).await?;
+                self.output
+                    .receive(self.events, turn.id, &turn.prompt_id, &frame)
+                    .await?;
             }
             _ => {}
         }
@@ -958,16 +988,21 @@ impl<'a> Connection<'a> {
             self.events
                 .send(ProviderEvent::TitleResult(Err(rename_unavailable())))
                 .await?;
-        } else if self.events.send_if_active(None, || {
+            return Ok(());
+        }
+        let prompt_id = self.prompt_ids.next();
+        if self.events.send_if_active(None, || {
             self.send(codec::user(
                 format!("/rename {title}"),
                 self.native_id.as_deref(),
+                &prompt_id,
             ))
         })? {
             self.rename = Some(Rename {
                 title,
+                prompt_id,
                 deadline,
-                notice_id: None,
+                notified: false,
             });
         }
         Ok(())
@@ -984,28 +1019,28 @@ impl<'a> Connection<'a> {
         {
             return Ok(());
         }
-        // Rename owns the prompt stream until a new local terminal result settles it.
-        if frame["duration_api_ms"].as_u64() != Some(0) || frame["num_turns"].as_u64() != Some(0) {
-            return Err(codec::invalid().into());
-        }
-        let success = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
-            (Some("success"), Some(is_error)) => !is_error,
-            (Some(subtype), Some(true)) if subtype.starts_with("error_") => false,
-            _ => return Err(codec::invalid().into()),
-        };
-        let rename = self.rename.take().expect("pending rename");
-        self.result_ids.insert(id.to_owned());
-        let notified = rename.notice_id.is_some();
-        if let Some(notice) = rename.notice_id {
-            self.rename_notice_ids.insert(notice);
-        }
-        let outcome = if notified
-            && success
+        let rename = self.rename.as_ref().expect("pending rename");
+        let confirmed = rename.notified
+            && frame["subtype"] == "success"
+            && frame["is_error"] == false
             && frame["result"]
                 .as_str()
                 .and_then(|text| text.strip_prefix("Session renamed to: "))
-                == Some(&rename.title)
-        {
+                == Some(&rename.title);
+        let local =
+            frame["duration_api_ms"].as_u64() == Some(0) && frame["num_turns"].as_u64() == Some(0);
+        match codec::prompt_match(frame, &rename.prompt_id) {
+            Some(false) => return Ok(()),
+            Some(true) if !local => return Err(codec::invalid().into()),
+            Some(true) => {}
+            // Older versions can confirm a title with both native signals.
+            // A refusal without an input echo leaves the stream fenced.
+            None if !(confirmed && local && frame["origin"].is_null()) => return Ok(()),
+            None => {}
+        }
+        let rename = self.rename.take().expect("pending rename");
+        self.result_ids.insert(id.to_owned());
+        let outcome = if confirmed {
             let data = json!({"title":rename.title,"title_source":"set"});
             self.title = Some(rename.title);
             Ok(data)
@@ -1114,7 +1149,7 @@ impl<'a> Connection<'a> {
     async fn complete_attestation(&mut self) -> Result<()> {
         let first = !self.attested;
         if let Some((id, builtin)) = self.pending_commands.take() {
-            self.rename_builtin = id.is_some() && id == self.native_id && builtin;
+            self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
         }
         self.attested = true;
         if !self.ready {
