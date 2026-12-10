@@ -179,7 +179,8 @@ class SessionQueueTest(unittest.TestCase):
         with self.assertRaises(WireError) as error:
             queue.offer(_event("command_result", None, command_id="another"), 1)
         self.assertEqual(error.exception.code, "consumer_stalled")
-        queue.offer(_event("command_result", None, command_id="close1"), 1)
+        close = _event("command_result", None, command_id="close1")
+        queue.offer(close, 1)
         queue.offer(_event("turn_finished"), 1)
         queue.offer(_event("notice", None, reason="events_discarded", count=41), 1)
         queue.offer(_event("notice", None, reason="events_discarded", count=20), 1)

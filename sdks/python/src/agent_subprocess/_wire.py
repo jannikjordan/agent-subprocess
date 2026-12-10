@@ -35,6 +35,7 @@ from ._models import (
     RunResult,
     _ModelSelection,
 )
+from ._session_events import SessionResult
 
 PROTOCOL_VERSION = 1
 MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
@@ -694,18 +695,16 @@ def _matches(pattern: re.Pattern[str]) -> Check:
     return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
-def _whole(minimum: int) -> Check:
-    """A mathematical integer from `minimum` to `MAX_COUNT`, as JSON Schema
+def _whole(minimum: int, maximum: int = MAX_COUNT) -> Check:
+    """A mathematical integer between the given bounds, as JSON Schema
     counts them: 1.0 is one. The test is exact and runs before any conversion."""
 
     def check(value: object) -> bool:
         if type(value) is int:
-            whole = True
-        elif type(value) is Decimal:
-            whole = value == value.to_integral_value()
-        else:
-            return False
-        return whole and minimum <= value <= MAX_COUNT  # type: ignore[operator]
+            return minimum <= value <= maximum
+        if type(value) is Decimal:
+            return minimum <= value <= maximum and value == value.to_integral_value()
+        return False
 
     return check
 
@@ -889,7 +888,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...]
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult
     truncated: bool = False
 
 
@@ -959,6 +958,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],
         error=_run_error(raw["error"]),
+        features=tuple(raw.get("features", ())),
     )
 
 

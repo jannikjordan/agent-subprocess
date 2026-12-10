@@ -1475,6 +1475,14 @@ class CoreTransportTest(_CoreCase):
         run_id = uuid.uuid4().hex
         return run_id, self.install_scenario({"stdin": "on_demand", "steps": with_run_id(steps, run_id)})
 
+    @staticmethod
+    def arm_deadline(transport, remaining: float = 1.0) -> float:
+        """Set the short test deadline after the fixture reaches the stage under test."""
+        started = transport._loop.time()
+        transport._facts.deadline = started + remaining
+        transport._evaluate()
+        return started
+
     @unittest.skipIf(os.name == "nt", "a process group is a POSIX notion")
     async def test_the_core_leads_its_own_process_group(self):
         run_id, core = self.scenario(
@@ -1524,7 +1532,7 @@ class CoreTransportTest(_CoreCase):
         executable = json.loads(trace.writes()[0])["executable"]
         self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
-    async def crossing(self, steps, *, deadline, watchdog, past, first_line=False):
+    async def crossing(self, steps, *, watchdog, past, first_line=False):
         """Run `steps` while validation of one line blocks the loop `past` the deadline.
 
         The blocked line is the first one, or else `finished`; the deadline
@@ -1534,7 +1542,7 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         transport = self.start(
             core,
-            self.run_operation(run_id, deadline=deadline),
+            self.run_operation(run_id),
             releases=["release"],
             watchdog_seconds=watchdog,
             trace=trace,
@@ -1544,6 +1552,7 @@ class CoreTransportTest(_CoreCase):
         async def slow_validation(line):
             if not blocked and (first_line or is_finished(line)):
                 blocked.append(line)
+                self.arm_deadline(transport, EPSILON)
                 time.sleep(max(0.0, transport._facts.deadline + past - transport._loop.time()))
 
         trace.frame = slow_validation
@@ -1555,7 +1564,6 @@ class CoreTransportTest(_CoreCase):
         # Both timers are still queued when the frame is accepted.
         result, trace = await self.crossing(
             [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
-            deadline=1,
             watchdog=1,
             past=1.1,
         )
@@ -1567,7 +1575,6 @@ class CoreTransportTest(_CoreCase):
     async def test_finished_validated_past_the_deadline_alone_succeeds(self):
         result, trace = await self.crossing(
             [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
-            deadline=1,
             watchdog=30,
             past=0.2,
         )
@@ -1575,8 +1582,7 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("armed")[2]["by"], "deadline")
 
     async def assert_hello_times_out(self, hello: dict) -> None:
-        # The deadline leaves a slow start time to send hello before it.
-        result, trace = await self.crossing([hello], deadline=3, watchdog=30, past=0.2, first_line=True)
+        result, trace = await self.crossing([hello], watchdog=30, past=0.2, first_line=True)
         self.assertEqual(result.error.code, "timeout")
         self.assertEqual(trace.writes(), [], "the SDK wrote after the deadline")
 
@@ -1585,6 +1591,17 @@ class CoreTransportTest(_CoreCase):
 
     async def test_a_malformed_hello_validated_past_the_deadline_times_out(self):
         await self.assert_hello_times_out({"emit": {"type": "hello", "protocol": 2, "core_version": "0.4.0"}})
+
+    async def test_hello_deadline_fixture_reaches_validation_after_a_slow_start(self):
+        start = _core.CoreTransport.__init__
+
+        def after_startup_delay(transport, *args, **kwargs):
+            start(transport, *args, **kwargs)
+            # Model time spent getting a fake core to its first line.
+            transport._started -= 3.1
+
+        with patch.object(_core.CoreTransport, "__init__", after_startup_delay):
+            await self.assert_hello_times_out(HELLO)
 
     async def test_a_failing_sink_settles_once_and_closes(self):
         run_id, core = self.scenario(
@@ -1638,14 +1655,18 @@ class CoreTransportTest(_CoreCase):
         self.assertIsNone(transport._process._popen, "the Popen outlived the exit")
 
     async def test_a_request_still_crossing_the_pipe_at_the_deadline_is_aborted(self):
-        # The core says hello but reads nothing until the SDK aborted stdin,
-        # so the request, larger than any pipe buffer, is pending at the deadline.
-        run_id, core = self.scenario([HELLO, {"wait_for_file": "aborted", "timeout_ms": 20000}, {"read_stdin": {}}])
+        # The core takes one byte, then holds the rest of the write until abort.
+        run_id, core = self.scenario([
+            HELLO, {"read_stdin": {"bytes": 1}}, {"touch": "request-pending"},
+            {"wait_for_file": "aborted", "timeout_ms": 20000}, {"read_stdin": {}},
+        ])
         trace = RunnerTrace(self.root, {"touch_on_sdk_abort": "aborted"})
-        request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=1)
+        request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=RUN_DEADLINE)
         operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"))
-        started = time.monotonic()
         transport = self.start(core, operation, releases=["aborted"], trace=trace)
+        self.assertTrue(await wait_for_path(self.root / "request-pending", REAP_BOUND))
+        self.assertTrue(transport._request_pending)
+        started = self.arm_deadline(transport)
         finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual((finished.result.status, finished.result.error.code), ("timed_out", "timeout"))
         abort, deadline = trace.first("abort"), trace.first("deadline")
@@ -1702,14 +1723,14 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(transport._open_pipes, set())
         self.assertIsNotNone(transport._process.returncode)
 
-    async def refused_kill(self, steps, *, deadline=RUN_DEADLINE, cancel=False):
+    async def refused_kill(self, steps, *, expire=False, cancel=False):
         """Fail a handshake while the OS refuses every kill; return the result and trace."""
         run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
         with patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
             transport = self.start(
                 core,
-                self.run_operation(run_id, deadline=deadline),
+                self.run_operation(run_id),
                 releases=["release"],
                 watchdog_seconds=1,
                 trace=trace,
@@ -1717,6 +1738,10 @@ class CoreTransportTest(_CoreCase):
             if cancel:
                 self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
                 transport.cancel()
+            if expire:
+                running = await wait_until(lambda: transport._facts.process == "running", REAP_BOUND)
+                self.assertTrue(running, "the core never attached")
+                self.arm_deadline(transport)
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         (self.root / "release").touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
@@ -1734,7 +1759,7 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
     async def test_a_kill_the_os_refuses_after_the_deadline_expires_as_a_core_error(self):
-        result = await self.refused_kill([], deadline=1)
+        result = await self.refused_kill([], expire=True)
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
     async def test_an_exit_before_hello_with_stdout_held_arms_the_watchdog(self):
@@ -1856,14 +1881,15 @@ class CoreTransportTest(_CoreCase):
         async def stalled(transport):
             launches.append(asyncio.current_task())
             await launch(transport)
+            self.arm_deadline(transport)
             await asyncio.Event().wait()  # connected, but the launch never returns
 
         with patch.object(_core.CoreTransport, "_open", stalled):
             transport = self.start(
                 core,
-                self.run_operation(run_id, deadline=1),
+                self.run_operation(run_id),
                 releases=["release"],
-                watchdog_seconds=1,
+                watchdog_seconds=3,
                 trace=trace,
             )
             finished = await asyncio.wait_for(transport.result(), REAP_BOUND)

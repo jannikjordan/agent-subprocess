@@ -13,8 +13,10 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from . import _protocol_tables
 from ._core import CoreTransport, InventoryOperation, RunOperation, resolve_core
-from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult
+from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
+from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
@@ -110,7 +112,7 @@ class Client:
         for provider, executable in (executables or {}).items():
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
-                provider not in ("codex", "claude")
+                provider not in _protocol_tables.PROVIDERS
                 or not argv
                 or any(
                     not isinstance(arg, (str, Path)) or "\0" in str(arg) for arg in argv
@@ -158,3 +160,9 @@ class Client:
         """Run one request, fresh or resumed, and wait for its terminal result."""
         async with self.start(request) as session:
             return await session.wait()
+
+    async def open_session(self, request: SessionRequest) -> AssistantSession:
+        """Open interactive transport; readiness or refusal arrives on its event stream."""
+        session = AssistantSession(self._core, request, self._executables.get(request.provider))
+        await session._open()
+        return session

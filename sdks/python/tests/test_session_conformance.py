@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _binaries import debug_core, needs_debug_core
 from _process_fixture import RELEASE_BOUND, eventually, lock_held
@@ -14,7 +15,7 @@ from _repository import REPOSITORY
 from _scenarios import install_fake, wait_for_path
 from test_conformance import confined_environment
 
-from agent_subprocess._models import SessionRequest
+from agent_subprocess import Client, SessionRequest, _session_api
 from agent_subprocess._session_queue import SessionQueue
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError
@@ -94,8 +95,7 @@ class UnreadTurnsTest(unittest.TestCase):
 
 
 class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
-    @needs_debug_core
-    async def test_close_without_consumer_discards_exactly_once(self):
+    def fixture(self):
         path = REPOSITORY / "protocol/conformance/cases/session/close_without_consumer.json"
         case = json.loads(path.read_text("utf-8"))
         root = Path(tempfile.mkdtemp())
@@ -109,6 +109,60 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
         handoff.write_text(json.dumps({"adapter": adapter, "case_dir": str(root)}), "utf-8")
         environment = confined_environment(dict(os.environ), {}, root, "")
         environment["AGENT_SUBPROCESS_CORE_TEST_ADAPTER"] = str(handoff)
+        return case, root, workspace, executable, environment
+
+    @needs_debug_core
+    async def test_public_close_without_consumer_releases_the_provider(self):
+        case, root, workspace, executable, environment = self.fixture()
+        environment["AGENT_SUBPROCESS_CORE_PATH"] = str(debug_core())
+        saturated = asyncio.Event()
+
+        class PressureQueue(SessionQueue):
+            def __init__(self, session_ref, provider):
+                # The large snapshots cannot use the reserve during close.
+                super().__init__(session_ref, provider, frames=3, reserve_bytes=4096)
+
+            def can_read(self, *, awaiting_result=False):
+                ready = super().can_read(awaiting_result=awaiting_result)
+                if not ready:
+                    saturated.set()
+                return ready
+
+        session = None
+        try:
+            with patch.dict(os.environ, environment, clear=True), patch.object(
+                _session_api, "SessionQueue", PressureQueue,
+            ):
+                async with asyncio.timeout(_BUDGET):
+                    session = await Client(executables={_PROVIDER: executable}).open_session(
+                        SessionRequest(_PROVIDER, workspace, workspace_trusted=True),
+                    )
+                    self.assertEqual((await session.send(case["script"][1]["send"])).outcome, "accepted")
+                    for name in ("holding-lock", "filled"):
+                        self.assertTrue(await wait_for_path(root / name, _BUDGET), name)
+                    await saturated.wait()
+                    self.assertTrue(lock_held(root / "provider.lock"))
+                    self.assertEqual((await session.close()).outcome, "accepted")
+                    self.assertTrue((root / "interrupt-observed").is_file())
+                    self.assertFalse(lock_held(root / "provider.lock"))
+                    events = [event async for event in session.events()]
+        finally:
+            (root / "release-provider").touch()
+            if session is not None:
+                session._transport.cancel()
+                await asyncio.wait_for(session._transport.closed(), _BUDGET)
+        notices = [event for event in events if event.kind == "notice"]
+        notice, = notices
+        self.assertEqual((notice.reason, events[-1].result.status), ("events_discarded", "closed"))
+        self.assertEqual(sum(event.kind == "turn_finished" for event in events), 1)
+        self.assertEqual(
+            sum(event.kind == "answer_snapshot" for event in events) + notice.count,
+            case["adapter"]["turns"][0][0]["snapshots"]["count"],
+        )
+
+    @needs_debug_core
+    async def test_close_without_consumer_discards_exactly_once(self):
+        case, root, workspace, executable, environment = self.fixture()
         core = await asyncio.create_subprocess_exec(
             debug_core(), env=environment, cwd=root,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -172,6 +226,7 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lock_held(lock), "the provider never held the lock")
         queue.begin_close("close")
         await write(encode_command("close", "close"))
+        self.assertTrue(await wait_for_path(root / "interrupt-observed", _BUDGET))
         self.assertTrue(await wait_for_path(root / "cleanup-started", _BUDGET))
         reader.resume_reading()
 

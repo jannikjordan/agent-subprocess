@@ -14,9 +14,10 @@
     "start":[{"report":{}}],
     "turns":[[
       {"snapshots":{"count":600,"text_bytes":16384}},
+      {"touch":"filled"},
       {"await_interrupt_request":{}},
-      {"stop_reading":{}},
-      {"touch":"filled"}
+      {"touch":"interrupt-observed"},
+      {"stop_reading":{}}
     ]]
   },
   "script":[
@@ -25,6 +26,7 @@
     {"wait_for_file":{"path":"holding-lock"}},
     {"wait_for_file":{"path":"filled"}},
     {"close":{},"as":"close","wait":false},
+    {"wait_for_file":{"path":"interrupt-observed"}},
     {"wait_for_file":{"path":"cleanup-started"}},
     {"await_command":"close"}
   ],

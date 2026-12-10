@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 
 /// Lines of every ```jsonl block in a Markdown document.
 fn sample_frames(markdown: &str) -> Vec<String> {
@@ -498,15 +499,15 @@ fn number_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Number tokens of a valid JSON text, as written, with their dotted paths.
+/// Byte spans of number tokens in valid JSON, with their dotted paths.
 /// A repeated key replaces the earlier member, so the last one wins as in
 /// every decoder the SDKs use.
-fn number_tokens(text: &str) -> Vec<(String, String)> {
+fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
     fn value(
         bytes: &[u8],
         mut i: usize,
         path: &mut Vec<String>,
-        out: &mut Vec<(String, String)>,
+        out: &mut Vec<(String, Range<usize>)>,
     ) -> usize {
         let skip = |mut i: usize| {
             while bytes[i].is_ascii_whitespace() {
@@ -551,10 +552,7 @@ fn number_tokens(text: &str) -> Vec<(String, String)> {
             b'-' | b'0'..=b'9' => {
                 let start = i;
                 i = number_end(bytes, start);
-                out.push((
-                    path.join("."),
-                    String::from_utf8_lossy(&bytes[start..i]).into_owned(),
-                ));
+                out.push((path.join("."), start..i));
                 i
             }
             _ => {
@@ -585,34 +583,48 @@ fn integral(token: &str) -> Option<i128> {
     }
     let trimmed = digits.trim_end_matches('0');
     let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
-    let scale = exponent - i64::try_from(fraction.len()).ok()?
-        + i64::try_from(digits.len() - trimmed.len()).ok()?;
-    if scale < 0 || i64::try_from(trimmed.len()).ok()? + scale > 20 {
+    let scale = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
         return None;
     }
     let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
     Some(if negative { -value } else { value })
 }
 
-/// The integer-contract fields of a session_event of `kind` and their exact
-/// values: sequence, a notice's count, usage counts (0 to 2^64-1) and a tool
-/// call's exit_code (i64). Members other kinds do not define are left alone.
-fn session_integers(text: &str, kind: &str) -> Result<Vec<(String, i128)>, String> {
+type ExactIntegers = Vec<(String, i128)>;
+
+/// Normalize bounded integer fields before serde or the schema can round them.
+fn normalize_session_integers<'a>(
+    text: Cow<'a, str>,
+    kind: &str,
+) -> Result<(Cow<'a, str>, ExactIntegers), String> {
     let unsigned = 0..=i128::from(u64::MAX);
     let mut found = Vec::new();
-    for (path, token) in number_tokens(text) {
+    let mut normalized = String::new();
+    let mut offset = 0;
+    for (path, span) in number_tokens(&text) {
         let range = match (kind, path.as_str()) {
             (_, "sequence") | ("notice", "data.count") => unsigned.clone(),
             ("usage", usage) if usage.starts_with("data.usage.") => unsigned.clone(),
             ("tool_call", "data.exit_code") => i128::from(i64::MIN)..=i128::from(i64::MAX),
             _ => continue,
         };
-        match integral(&token) {
-            Some(value) if range.contains(&value) => found.push((path, value)),
-            _ => return Err(format!("{path}: {token} is no exact integer in range")),
-        }
+        let token = &text[span.clone()];
+        let value = integral(token)
+            .filter(|value| range.contains(value))
+            .ok_or_else(|| format!("{path}: {token} is no exact integer in range"))?;
+        normalized.push_str(&text[offset..span.start]);
+        normalized.push_str(&value.to_string());
+        offset = span.end;
+        found.push((path, value));
     }
-    Ok(found)
+    if offset == 0 {
+        return Ok((text, found));
+    }
+    normalized.push_str(&text[offset..]);
+    Ok((normalized.into(), found))
 }
 
 const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
@@ -759,11 +771,11 @@ struct ReferenceCodec<'a> {
     started: bool,
     sequence: i128,
     finished: bool,
-    integers: Vec<(String, i128)>,
+    integers: ExactIntegers,
 }
 
 impl ReferenceCodec<'_> {
-    fn decode<'a>(&self, bytes: &'a [u8], cap: usize) -> Result<(Value, Cow<'a, str>), String> {
+    fn decode(&self, bytes: &[u8], cap: usize) -> Result<(Value, ExactIntegers), String> {
         if bytes.len() + 1 > cap {
             return Err("over the frame cap".into());
         }
@@ -772,11 +784,15 @@ impl ReferenceCodec<'_> {
         }
         let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
         let mut projected = Cow::Borrowed(text);
+        let mut integers = Vec::new();
         if self.context["operation"] == "session" && cap == INBOUND_CAP {
             let raw: &RawValue = serde_json::from_str(text).map_err(|error| error.to_string())?;
             if raw_string(raw, "type").as_deref() == Some("session_event") {
                 let kind = raw_string(raw, "kind").unwrap_or_default();
-                projected = project_session_event(raw, &kind, self.tool_data)?;
+                (projected, integers) = normalize_session_integers(
+                    project_session_event(raw, &kind, self.tool_data)?,
+                    &kind,
+                )?;
             }
         }
         let frame: Value = serde_json::from_str(&projected).map_err(|error| error.to_string())?;
@@ -784,11 +800,11 @@ impl ReferenceCodec<'_> {
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
-        Ok((frame, projected))
+        Ok((frame, integers))
     }
 
     fn inbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
-        let (frame, text) = self.decode(bytes, INBOUND_CAP)?;
+        let (frame, integers) = self.decode(bytes, INBOUND_CAP)?;
         if self.finished {
             return Err("frame after finished".into());
         }
@@ -824,8 +840,7 @@ impl ReferenceCodec<'_> {
                 Ok(frame)
             }
             "session_event" if member == "session" && identity(&frame) => {
-                self.integers =
-                    session_integers(&text, frame["kind"].as_str().unwrap_or_default())?;
+                self.integers = integers;
                 let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
                 if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
                     return Err("sequence gap".into());
@@ -857,6 +872,9 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
     let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
+    let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
+    assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
+    assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
     let files = files(&repository().join("protocol/conformance/codec"), "json");
     assert!(!files.is_empty(), "no codec vectors");
     for path in &files {
@@ -970,23 +988,24 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
         ("1.5", None),
         ("1.0000000000000000001", None),
         ("1e999999999", None),
+        ("10e9223372036854775807", None),
         ("1e-1", None),
     ] {
         assert_eq!(integral(token), value, "{token}");
     }
+    let tokens = |text: &'static str| {
+        number_tokens(text)
+            .into_iter()
+            .map(|(path, span)| (path, &text[span]))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        number_tokens(r#"{"a":[1,{"b":-2.5e3}],"c":"x\"9","d":true}"#),
-        [
-            ("a.0".to_owned(), "1".to_owned()),
-            ("a.1.b".to_owned(), "-2.5e3".to_owned())
-        ]
+        tokens(r#"{"a":[1,{"b":-2.5e3}],"c":"x\"9","d":true}"#),
+        [("a.0".to_owned(), "1"), ("a.1.b".to_owned(), "-2.5e3")]
     );
     assert_eq!(
-        number_tokens(r#"{"a":{"b":1},"\u0061":{"c":2},"s":3,"s":4}"#),
-        [
-            ("a.c".to_owned(), "2".to_owned()),
-            ("s".to_owned(), "4".to_owned())
-        ]
+        tokens(r#"{"a":{"b":1},"\u0061":{"c":2},"s":3,"s":4}"#),
+        [("a.c".to_owned(), "2"), ("s".to_owned(), "4")]
     );
 }
 
@@ -1271,6 +1290,27 @@ fn fake_core_scenarios_are_validated() {
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
+}
+
+#[test]
+fn fake_core_shares_stdout_close_and_keeps_stdin_close_local() {
+    let schemas = registry();
+    let core_schema = fake_cli::schemas::schema("fake-core-scenario.schema.json").unwrap();
+    let cli = validator(&schemas, "fake-cli-scenario.schema.json");
+    let core = validator(&schemas, "fake-core-scenario.schema.json");
+    let shared = json!({"$ref": "fake-cli-scenario.schema.json#/$defs/step_close_stdout"});
+    assert!(
+        core_schema["$defs"]["step"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .contains(&shared)
+    );
+    let stdout = json!({"close_stdout": true});
+    let stdin = json!({"close_stdin": true});
+    assert!(core.is_valid(&json!({"steps": [stdout]})));
+    assert!(cli.is_valid(&json!({"session": {"script": [stdout]}})));
+    assert!(core.is_valid(&json!({"steps": [stdin]})));
+    assert!(!cli.is_valid(&json!({"session": {"script": [stdin]}})));
 }
 
 /// The `sdk` conformance cases as (path below the area without extension, case).

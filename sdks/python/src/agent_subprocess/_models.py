@@ -92,6 +92,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     idle_close_seconds: float | None = None
     env_passthrough: tuple[str, ...] | None = None
     trust_workspace: bool | None = None
+    acknowledge_unrestricted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +126,7 @@ class ProviderInfo:
     limits: tuple[RateLimitWindow, ...] = ()
     usage_status: UsageStatus = "not_requested"
     error: RunError | None = None
+    features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

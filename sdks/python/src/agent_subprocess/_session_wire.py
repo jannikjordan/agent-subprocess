@@ -3,7 +3,6 @@
 import re
 from collections.abc import Sequence
 from dataclasses import replace
-from decimal import Decimal
 from typing import Any
 
 from . import _protocol_tables as tables
@@ -46,12 +45,27 @@ _ID = _matches(_RUN_ID)
 _IDENTIFIER = _matches(re.compile(r"-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}"))
 _ENV_NAME = _matches(re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}"))
 _NATIVE_ID = _matches(re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
-_OMITTED = object()
+_REVIEW_ID_PREFIX = "review:"
+_REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
+_REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
+PERMISSION_MODES_FEATURE = "interactive_permission_modes"
+
+
+def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
+    """Refuse modes that require a feature missing from the core handshake."""
+    if mode in ("auto_review", "full_access") and PERMISSION_MODES_FEATURE not in features:
+        raise WireError("unsupported_setting", "The core does not support this approval mode.")
+
+
+def mode_acknowledgement(mode: str, acknowledged: bool) -> dict[str, bool]:
+    """Validate consent and omit the field when the selected mode does not use it."""
+    if not _is_bool(acknowledged):
+        raise _bad_request("The full-access acknowledgement must be true or false.")
+    return {"acknowledge_unrestricted": acknowledged} if mode == "full_access" else {}
 
 
 def encode_open_session(
-    session_ref: str, request: SessionRequest, executable: object = None, *,
-    acknowledge_unrestricted: object = _OMITTED,
+    session_ref: str, request: SessionRequest, executable: object = None,
 ) -> bytes:
     """Encode the session request, leaving provider settings to the core."""
     if not _ID(session_ref):
@@ -102,10 +116,7 @@ def encode_open_session(
         frame["env_passthrough"] = list(names)
     if request.trust_workspace is not None:
         frame["trust_workspace"] = request.trust_workspace
-    if acknowledge_unrestricted is not _OMITTED:
-        if not _is_bool(acknowledge_unrestricted):
-            raise _bad_request("The full-access acknowledgement must be true or false.")
-        frame["acknowledge_unrestricted"] = acknowledge_unrestricted
+    frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
     return _encode(frame)
 
 
@@ -121,7 +132,7 @@ def _send_text(value: object) -> bool:
 _COMMANDS = {
     "send": {"text": Field(_send_text)},
     "approval_reply": {
-        "request_id": Field(_ID),
+        "request_id": _REQUEST_ID,
         "review_id": _FORBIDDEN,
         "decision": Field(_IDENTIFIER),
         "message": Field(_is_str, required=False),
@@ -176,10 +187,6 @@ def _content_text(value: object) -> bool:
     return isinstance(value, str) and len(value) <= limit and len(value.encode("utf-8")) <= limit
 
 
-def _integer(value: object) -> bool:
-    return type(value) is int or (type(value) is Decimal and value == value.to_integral_value())
-
-
 _ERROR = Field(_is_optional_object, inner={
     "code": Field(_one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)),
     "message": Field(_is_nonempty_str),
@@ -197,10 +204,8 @@ _NULLABLE_CONTENT = Field(
     lambda value: value is None or _content_text(value), required=False,
 )
 _USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
+_I64 = _whole(-(1 << 63), (1 << 63) - 1)
 _DECISION = _one_of(*tables.DECISIONS)
-_REVIEW_ID_PREFIX = "review:"
-_REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
-_REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
 _REVIEW = {"review_id": Field(_REVIEW_ID), "call_id": _OPTIONAL_ID}
 
 _QUESTION = {
@@ -265,7 +270,7 @@ _DATA = {
         "command": _NULLABLE_CONTENT,
         "cwd": Field(_is_optional_str, required=False),
         "output": _NULLABLE_CONTENT,
-        "exit_code": Field(lambda value: value is None or _integer(value), required=False),
+        "exit_code": Field(lambda value: value is None or _I64(value), required=False),
         "diff": _NULLABLE_CONTENT,
         "parent_call_id": _OPTIONAL_ID,
         "truncated": _TRUNCATED,
@@ -416,13 +421,16 @@ def _validate_event(frame: dict[str, Any]) -> None:
             data["count"] = int(data["count"])
     elif kind == "usage" and data["usage"] is not None:
         data["usage"] = {key: int(count) for key, count in data["usage"].items()}
+    elif kind == "tool_call" and data.get("exit_code") is not None:
+        data["exit_code"] = int(data["exit_code"])
 
 
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider):
+    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask"):
         self._identity = session_ref, provider
+        self._approval_mode = approval_mode
         self._greeted = False
         self._finished = False
         self._sequence = 0
@@ -439,6 +447,7 @@ class SessionFrames:
             hello = _decode_hello(frame)
             if "interactive" not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support interactive sessions.")
+            check_permission_modes(self._approval_mode, hello.features)
             self._greeted = True
             return hello
         record = frame["session"] if kind == "finished" else frame

@@ -3,7 +3,7 @@
   "description": "Partial answer text before a deadline's missing finished keeps the timed_out status.",
   "scope": "public",
   "operation": "run",
-  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 10},
   "core": {
     "scenario": {
       "stdin": "on_demand",
@@ -12,7 +12,7 @@
         {"read_stdin": {"bytes": 1}},
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 2, "kind": "answer_snapshot", "text": "Partial answer"}},
-        {"sleep_ms": 2500}
+        {"sleep_ms": 11000}
       ]
     }
   },

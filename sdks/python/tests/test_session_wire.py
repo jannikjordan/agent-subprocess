@@ -1,5 +1,6 @@
 """Session codec edge cases and the shared request contract."""
 
+import ast
 import json
 import re
 import unittest
@@ -13,17 +14,44 @@ from agent_subprocess._session_wire import SessionFrames, encode_command, encode
 from agent_subprocess._wire import WireError, encode_run
 
 _HELLO = b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}'
+_MODULES = Path(_protocol_tables.__file__).parent
+
+
+def provider_literals(source: str) -> list[tuple[int, str]]:
+    """Find provider values in shared source without matching inventory prose."""
+    return [
+        (node.lineno, node.value)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.casefold() in _protocol_tables.PROVIDERS
+    ]
 
 
 class SessionWireTest(unittest.TestCase):
     def test_session_modules_have_no_provider_literals(self):
         names = "|".join(sorted(_protocol_tables.PROVIDERS))
-        directory = Path(_protocol_tables.__file__).parent
-        modules = sorted(directory.glob("_session*.py"))
+        modules = sorted(_MODULES.glob("_session*.py"))
         self.assertGreaterEqual(len(modules), 2)
         for module in modules:
             with self.subTest(module=module.name):
                 self.assertNotRegex(module.read_text("utf-8"), re.compile(rf"\b({names})\b", re.I))
+
+    def test_shared_client_and_transport_have_no_provider_literals(self):
+        for name in ("_client.py", "_core.py"):
+            with self.subTest(module=name):
+                self.assertEqual(provider_literals((_MODULES / name).read_text("utf-8")), [])
+
+    def test_shared_guard_detects_branches_in_each_session_path(self):
+        for name, anchor, provider in (
+            ("_client.py", "        await session._open()", "claude"),
+            ("_core.py", "        self._send_request(budget)", "codex"),
+        ):
+            with self.subTest(module=name):
+                source = (_MODULES / name).read_text("utf-8")
+                self.assertIn(anchor, source)
+                mutated = source.replace(anchor, f"        if provider == {provider!r}:\n            return\n{anchor}")
+                self.assertEqual([value for _, value in provider_literals(mutated)], [provider])
 
     def test_shared_provider_model_and_effort_fields_and_errors(self):
         run = RunRequest("claude", "/work", Prompt.text("test"))
@@ -54,6 +82,7 @@ class SessionWireTest(unittest.TestCase):
         request = SessionRequest("claude", Path("work"), workspace_trusted=True)
         invalid = (
             {"permissions": "prompt_only"}, {"workspace_trusted": 1}, {"trust_workspace": "true"},
+            {"acknowledge_unrestricted": 1},
             {"approval_mode": "ask now"}, {"resume_session_id": "ABCDEF00-0000-0000-0000-000000000000"},
             {"title": ""}, {"env_passthrough": "NAME"}, {"env_passthrough": ("*",)},
             {"env_passthrough": ("NAME", "NAME")}, {"env_passthrough": ("NAME=x",)},

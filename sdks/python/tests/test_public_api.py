@@ -16,8 +16,8 @@ from pathlib import Path
 import agent_subprocess
 
 SNAPSHOT = Path(__file__).with_name("public_api_snapshot.json")
-# A session is obtained from Client.start; its constructor is not an entry point.
-UNLISTED_CONSTRUCTORS = {"Session"}
+# Session handles are obtained from the client.
+UNLISTED_CONSTRUCTORS = {"AssistantSession", "Session"}
 
 
 def public_names(text: str) -> str:
@@ -66,14 +66,19 @@ def describe_field(field: dataclasses.Field) -> dict:
 
 
 def describe_class(name: str, cls: type) -> dict:
-    # Static lookup over the MRO: inherited methods count, no descriptor runs.
-    names = {member for base in cls.__mro__[:-1] for member in vars(base)}
+    # Inherited SDK members count. Built-in signatures can vary by Python version.
+    names = {member for base in cls.__mro__ if base.__module__ != "builtins" for member in vars(base)}
     members = {member: inspect.getattr_static(cls, member) for member in sorted(names)}
     methods = {
         member: describe_callable(value)
         for member, value in members.items()
         if not member.startswith("_") and callable(getattr(value, "__func__", value))
     }
+    methods.update({
+        member: {"kind": "property", "doc": inspect.getdoc(value), "signature": signature(value.fget)}
+        for member, value in members.items()
+        if not member.startswith("_") and isinstance(value, property)
+    })
     # A dataclass's generated constructor is already covered by its signature.
     if (
         "__init__" in members

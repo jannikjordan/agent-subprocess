@@ -563,6 +563,22 @@ fn stdout_closes_once_however_often_it_is_closed_and_later_output_goes_nowhere()
 }
 
 #[test]
+fn closing_stdin_after_a_read_breaks_the_pipe_while_the_core_is_alive() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "read_stdin": { "bytes": 1 } },
+        { "close_stdin": true },
+        { "wait_for_file": "release" },
+    ] }));
+    core.send(b"x");
+    core.wait_for_record("closed_stdin");
+    assert!(core.child.try_wait().unwrap().is_none());
+    let write = core.stdin.as_mut().unwrap().write_all(b"y");
+    assert_eq!(write.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    core.create("release");
+    assert_eq!(core.exit_code(), Some(0));
+}
+
+#[test]
 fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },

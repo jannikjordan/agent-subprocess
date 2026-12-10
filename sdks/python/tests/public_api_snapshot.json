@@ -16,7 +16,29 @@
     "RunStatus",
     "Session",
     "SessionMode",
-    "UsageStatus"
+    "UsageStatus",
+    "AnswerDelta",
+    "AnswerSnapshot",
+    "ApprovalRequest",
+    "ApprovalResolved",
+    "ApprovalReviewCompleted",
+    "ApprovalReviewStarted",
+    "AssistantSession",
+    "CommandResult",
+    "PlanUpdate",
+    "SessionError",
+    "SessionEvent",
+    "SessionFailure",
+    "SessionFinished",
+    "SessionNotice",
+    "SessionRequest",
+    "SessionResult",
+    "SessionState",
+    "TitleChanged",
+    "ToolCall",
+    "TurnFinished",
+    "TurnStarted",
+    "UsageUpdate"
   ],
   "members": {
     "AuthStatus": {
@@ -36,6 +58,11 @@
           "kind": "coroutine",
           "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
           "doc": "Read installation and account snapshots for Codex and Claude without inference."
+        },
+        "open_session": {
+          "kind": "coroutine",
+          "signature": "(self, request: agent_subprocess.SessionRequest) -> agent_subprocess.AssistantSession",
+          "doc": "Open interactive transport; readiness or refusal arrives on its event stream."
         },
         "run": {
           "kind": "coroutine",
@@ -115,7 +142,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None, features: tuple[str, ...] = ()) -> None",
         "fields": [
           {
             "name": "provider",
@@ -177,6 +204,13 @@
             "name": "error",
             "type": "agent_subprocess.RunError | None",
             "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "features",
+            "type": "tuple[str, ...]",
+            "default": "()",
             "default_factory": false,
             "repr": true
           }
@@ -504,6 +538,1463 @@
         "available",
         "unavailable"
       ]
+    },
+    "AnswerDelta": {
+      "kind": "class",
+      "doc": "An incremental update to the current answer.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, text: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['answer_delta']",
+            "default": "'answer_delta'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "text",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "AnswerSnapshot": {
+      "kind": "class",
+      "doc": "The accumulated answer at a completed message boundary.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, text: str, truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['answer_snapshot']",
+            "default": "'answer_snapshot'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "text",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ApprovalRequest": {
+      "kind": "class",
+      "doc": "A pending human decision and the structured action it would authorize.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['approval_request']",
+            "default": "'approval_request'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "request_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "approval_kind",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "decisions",
+            "type": "tuple[str, ...]",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "preview_complete",
+            "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "action",
+            "type": "dict[str, Any]",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ApprovalResolved": {
+      "kind": "class",
+      "doc": "A request that has left the set of pending human decisions.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, request_id: str, reason: str, decision: str | None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['approval_resolved']",
+            "default": "'approval_resolved'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "request_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "reason",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "decision",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ApprovalReviewCompleted": {
+      "kind": "class",
+      "doc": "The verdict of an automated approval review.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, review_id: str, call_id: str | None = None, status: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['approval_review_completed']",
+            "default": "'approval_review_completed'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "review_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ApprovalReviewStarted": {
+      "kind": "class",
+      "doc": "An automated approval review in progress.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, review_id: str, call_id: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['approval_review_started']",
+            "default": "'approval_review_started'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "review_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "AssistantSession": {
+      "kind": "class",
+      "doc": "An interactive session with one ordered event stream and many turns.",
+      "methods": {
+        "close": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.CommandResult",
+          "doc": "Close the session, await cleanup and return the core's command result."
+        },
+        "events": {
+          "kind": "async generator",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.SessionEvent]",
+          "doc": "Read the session stream through its one terminal event."
+        },
+        "interrupt": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.CommandResult",
+          "doc": "Request interruption and await the core's acknowledgement."
+        },
+        "reply": {
+          "kind": "coroutine",
+          "signature": "(self, request_id: str, decision: str, message: str | None = None, answers: collections.abc.Mapping[str, str] | None = None, next_mode: str | None = None) -> agent_subprocess.CommandResult",
+          "doc": "Reply to the core-issued ID of a pending human approval."
+        },
+        "send": {
+          "kind": "coroutine",
+          "signature": "(self, text: str) -> agent_subprocess.CommandResult",
+          "doc": "Submit a message for a new turn."
+        },
+        "set_approval_mode": {
+          "kind": "coroutine",
+          "signature": "(self, mode: str, *, acknowledge_unrestricted: bool = False) -> agent_subprocess.CommandResult",
+          "doc": "Request a mode switch between turns, with fresh consent for full access."
+        },
+        "set_title": {
+          "kind": "coroutine",
+          "signature": "(self, title: str) -> agent_subprocess.CommandResult",
+          "doc": "Request a change to the native session's title."
+        }
+      }
+    },
+    "CommandResult": {
+      "kind": "class",
+      "doc": "The core's acceptance or rejection of one SDK command.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, command_id: str, outcome: str, error: agent_subprocess.SessionFailure | None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['command_result']",
+            "default": "'command_result'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "command_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.SessionFailure | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "PlanUpdate": {
+      "kind": "class",
+      "doc": "The current plan entries and their statuses.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, entries: tuple[dict[str, str], ...], truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['plan']",
+            "default": "'plan'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "entries",
+            "type": "tuple[dict[str, str], ...]",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionError": {
+      "kind": "class",
+      "doc": "A session command that could not receive a core command result.",
+      "methods": {
+        "code": {
+          "kind": "property",
+          "doc": "Return the stable error code.",
+          "signature": "(self) -> str"
+        },
+        "reason": {
+          "kind": "property",
+          "doc": "Return the optional error reason.",
+          "signature": "(self) -> str | None"
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, failure: agent_subprocess.SessionFailure)",
+          "doc": "Expose the failure without putting its message in exception text."
+        }
+      }
+    },
+    "SessionEvent": {
+      "kind": "class",
+      "doc": "Common event metadata. Local notices and the terminal event have no sequence.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, kind: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionFailure": {
+      "kind": "class",
+      "doc": "An interactive failure with an optional protocol reason.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(code: str, message: str, reason: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "code",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionFinished": {
+      "kind": "class",
+      "doc": "The final event carrying the settled session outcome.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, result: agent_subprocess.SessionResult) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['finished']",
+            "default": "'finished'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "result",
+            "type": "agent_subprocess.SessionResult",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionNotice": {
+      "kind": "class",
+      "doc": "A stream, compatibility or cleanup notice, with counts when applicable.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['notice']",
+            "default": "'notice'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "count",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "method",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "core_count",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sdk_count",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionRequest": {
+      "kind": "class",
+      "doc": "Settings for opening or resuming an interactive session.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "cwd",
+            "type": "str | pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "effort",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "workspace_trusted",
+            "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "permissions",
+            "type": "Literal['user_cli']",
+            "default": "'user_cli'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_mode",
+            "type": "str",
+            "default": "'ask'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resume_session_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "title",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "startup_timeout_seconds",
+            "type": "float | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_deadline_seconds",
+            "type": "float | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_timeout_seconds",
+            "type": "float | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "idle_close_seconds",
+            "type": "float | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "env_passthrough",
+            "type": "tuple[str, ...] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "trust_workspace",
+            "type": "bool | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "acknowledge_unrestricted",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SessionResult": {
+      "kind": "class",
+      "doc": "The terminal status and any native session ID available for resume.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(session_ref: str, provider: Literal['codex', 'claude'], status: str, error: agent_subprocess.SessionFailure | None, native_session_id: str | None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.SessionFailure | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "native_session_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "SessionState": {
+      "kind": "class",
+      "doc": "The session's native identity and last reported settings.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, state: str, approval_mode: str, native_session_id: str | None, model: str | None, cwd: str, title: str | None, title_source: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['session']",
+            "default": "'session'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "state",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_mode",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "native_session_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "cwd",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "title",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "title_source",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "TitleChanged": {
+      "kind": "class",
+      "doc": "A session title and where it came from.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, title: str | None, title_source: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['title']",
+            "default": "'title'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "title",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "title_source",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ToolCall": {
+      "kind": "class",
+      "doc": "A tool call's progress and any available action or execution details.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['tool_call']",
+            "default": "'tool_call'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "call_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "tool",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "category",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "input",
+            "type": "Any",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "paths",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "command",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "cwd",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "output",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "exit_code",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "diff",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "parent_call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "TurnFinished": {
+      "kind": "class",
+      "doc": "The outcome of one turn, with the selected mode on plan acceptance.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['turn_finished']",
+            "default": "'turn_finished'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.SessionFailure | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "next_mode",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "TurnStarted": {
+      "kind": "class",
+      "doc": "A turn dispatched for the identified send command.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, command_id: str) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['turn_started']",
+            "default": "'turn_started'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "command_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "UsageUpdate": {
+      "kind": "class",
+      "doc": "The token counters the provider reported.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, usage: dict[str, int] | None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['usage']",
+            "default": "'usage'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "usage",
+            "type": "dict[str, int] | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
     }
   }
 }

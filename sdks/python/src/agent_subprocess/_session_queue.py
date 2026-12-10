@@ -44,6 +44,7 @@ class SessionQueue:
         self._reserve_bytes = 0
         self._truncated: set[str] = set()
         self._turn_notice: _Event | None = None
+        self._closing = False
         self._close_id: str | None = None
         self._close_ack = False
         self._core_discarded = 0
@@ -51,15 +52,20 @@ class SessionQueue:
         self._finished = False
 
     def begin_close(self, command_id: str) -> None:
-        """Switch to close draining when the transport writes close."""
+        """Switch to close draining when the caller initiates close."""
+        self._closing = True
         self._close_id = command_id
+
+    def begin_cancel(self) -> None:
+        """Drain on task cancellation without waiting for a close acknowledgement."""
+        self._closing = self._close_ack = True
 
     def can_read(self, *, awaiting_result: bool = False) -> bool:
         """Whether the transport may read one more frame from stdout."""
         if self._finished:
             return False
         return (
-            awaiting_result or self._close_id is not None
+            awaiting_result or self._closing
             or len(self._ready) < self._frames
             or any(map(_droppable, self._ready))
         )
@@ -72,7 +78,7 @@ class SessionQueue:
         if self._finished:
             return False
         kind, data, turn_id = event["kind"], event["data"], event["turn_id"]
-        closing = self._close_id is not None
+        closing = self._closing
         if closing:
             if kind == "command_result" and data["command_id"] == self._close_id:
                 self._close_ack = True

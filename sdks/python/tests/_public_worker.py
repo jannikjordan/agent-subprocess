@@ -33,6 +33,7 @@ harness's own regressions: "never_publish", "absorb_cancel" or
 import asyncio
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import threading
@@ -40,7 +41,7 @@ import time
 import traceback
 from pathlib import Path
 
-from _scenarios import install_sidecar, wait_for_path, with_run_id
+from _scenarios import wait_for_path, with_run_id, write_scenario
 from agent_subprocess import Client, Prompt, RunRequest, Session, _core
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
@@ -217,6 +218,9 @@ def _answer(answers: queue.Queue, pid: int, bound: float | None) -> str | None:
 
 
 async def _case(spec: dict):
+    binary = Path(spec["core"])
+    # Staging the executable is fixture setup, outside the operation budget.
+    shutil.copy2(spec["fake_core"], binary)
     os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request['provider']}")
@@ -231,7 +235,7 @@ async def _case(spec: dict):
         # The core starts once the loop runs the session's task, so the
         # scenario can still take the run ID the SDK just chose.
         scenario = with_run_id(spec["scenario"], session.run_id)
-        install_sidecar(Path(spec["fake_core"]), Path(spec["core"]), scenario, CORE_OBSERVATIONS)
+        write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
         events = await _consume(session, spec)
     return session.run_id, events, await session.wait()
 

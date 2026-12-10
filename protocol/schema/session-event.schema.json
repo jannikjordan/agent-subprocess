@@ -141,7 +141,7 @@
         "command": {"$ref": "common.schema.json#/$defs/optional_string"},
         "cwd": {"$ref": "common.schema.json#/$defs/optional_string"},
         "output": {"$ref": "common.schema.json#/$defs/optional_string"},
-        "exit_code": {"type": ["integer", "null"]},
+        "exit_code": {"type": ["integer", "null"], "minimum": -9223372036854775808, "maximum": 9223372036854775807},
         "diff": {"$ref": "common.schema.json#/$defs/optional_string"},
         "parent_call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
         "truncated": {"$ref": "#/$defs/truncated"}
