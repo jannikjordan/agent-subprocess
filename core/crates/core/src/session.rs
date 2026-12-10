@@ -9,7 +9,9 @@ use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
 use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
-use crate::providers::{Provider, codex_app_server, is_session_id, validate_model_effort};
+use crate::providers::{
+    Provider, claude_session, codex_app_server, is_session_id, validate_model_effort,
+};
 use crate::user_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -154,6 +156,7 @@ pub(crate) enum Control {
 pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value, Option<u64>),
+    Attested(Value),
     Event(u64, String, Value),
     Approval(approval::Request),
     Withdraw(approval::Key),
@@ -221,6 +224,7 @@ impl ProviderEvents {
             ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
                 state.grants_closed_through = state.grants_closed_through.max(*turn);
             }
+            ProviderEvent::Failed(_) => state.grants_closed_through = u64::MAX,
             _ => {}
         }
         permit.send(event);
@@ -229,7 +233,7 @@ impl ProviderEvents {
 
     // The closure applies the reply to this instance at the provider's input
     // boundary. A writer must never reinterpret the reply using a reused ID.
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         dispatch: approval::Dispatch,
         apply: impl FnOnce(&approval::Reply) -> Result<()>,
@@ -262,7 +266,6 @@ impl ProviderEvents {
                     };
                     if reason != dispatch.reason {
                         reply.decision = dispatch.refusal.to_owned();
-                        #[cfg(debug_assertions)]
                         reply.fields.clear();
                     }
                     apply(&reply)?;
@@ -277,6 +280,30 @@ impl ProviderEvents {
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
             Ok(())
         })
+    }
+
+    /// Withdraw the live instance and publish its resolution at the same boundary.
+    pub(crate) async fn withdraw(&self, generation: u64, request: &str) -> Result<()> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let mut state = self.gate.lock().unwrap();
+        if let Some(index) = state
+            .live
+            .iter()
+            .position(|key| key.generation == generation && key.request == request)
+        {
+            permit.send(ProviderEvent::Withdraw(state.live.swap_remove(index)));
+        }
+        Ok(())
+    }
+
+    /// Release pending requests when the provider has already lost its input.
+    pub(crate) async fn input_lost(&self) -> Result<()> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let mut state = self.gate.lock().unwrap();
+        state.live.clear();
+        state.input_closed = true;
+        permit.send(ProviderEvent::InputClosed);
+        Ok(())
     }
 
     // Keep input writable if a newly published instance still needs a refusal.
@@ -387,6 +414,11 @@ async fn adapter(
     {
         return Ok(Box::new(
             codex_app_server::prepare(request, stop, startup).await?,
+        ));
+    }
+    if provider == Provider::Claude {
+        return Ok(Box::new(
+            claude_session::prepare(request, stop, startup).await?,
         ));
     }
     Err(Failure::new(
@@ -1286,6 +1318,15 @@ impl<'a> Session<'a> {
                 self.startup = None;
                 self.startup_controls.clear();
                 self.reset_idle();
+            }
+            ProviderEvent::Attested(report) => {
+                self.store
+                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
+                self.native_id = report["native_session_id"].clone();
+                if !self.closing {
+                    self.mode_changes_after = Some(0);
+                    self.emit("session", None, report, SessionCapacity::Report);
+                }
             }
             ProviderEvent::Event(turn, kind, data) if self.is_active_turn(turn) => {
                 if self.closing && protocol::droppable_kind(&kind, &data) {

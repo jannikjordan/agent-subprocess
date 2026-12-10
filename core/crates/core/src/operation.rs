@@ -7,10 +7,10 @@ use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
-use crate::protocol::{InventoryFrame, RunFrame, Writer};
+use crate::protocol::{InventoryFrame, ModelSelection, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
-    claude_launch, codex_run_launch, config_path, run_launch,
+    claude_launch, claude_session, codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -365,6 +365,7 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
+    interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
     limits: Vec<Window>,
@@ -374,7 +375,7 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
@@ -384,7 +385,11 @@ impl ProviderInfo {
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
-        })
+        });
+        if self.interactive {
+            entry["features"] = json!(["interactive"]);
+        }
+        entry
     }
 }
 
@@ -432,6 +437,17 @@ async fn probe_provider(
         .first()
         .map(|path| platform::display_path(path));
     info.compatible = installation.compatible();
+    // S1 C1-C5 and C9 passed, and Q6(a) permits the late attestation fallback.
+    if info.provider == Provider::Claude {
+        let selection = ModelSelection {
+            model: None,
+            effort: None,
+        };
+        info.interactive = installation
+            .missing(&[&claude_session::requirements(&selection)])
+            .await?
+            .is_none();
+    }
     let outcome = account_info(
         info,
         &mut installation,
@@ -493,6 +509,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
+        interactive: false,
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),

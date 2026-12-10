@@ -32,7 +32,6 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     pub key: Key,
     pub decision: String,
-    #[cfg(debug_assertions)]
     pub fields: Map<String, Value>,
     pub credit: Option<OwnedSemaphorePermit>,
 }
@@ -227,22 +226,13 @@ impl Request {
     }
 
     pub fn denial(&self) -> Reply {
-        self.reply(
-            self.refusal(),
-            #[cfg(debug_assertions)]
-            None,
-        )
+        self.reply(self.refusal(), None)
     }
 
-    fn reply(
-        &self,
-        decision: &str,
-        #[cfg(debug_assertions)] field: Option<(&str, &Value)>,
-    ) -> Reply {
+    fn reply(&self, decision: &str, field: Option<(&str, &Value)>) -> Reply {
         Reply {
             key: self.key.clone(),
             decision: decision.to_owned(),
-            #[cfg(debug_assertions)]
             fields: field
                 .into_iter()
                 .map(|(key, value)| (key.to_owned(), value.clone()))
@@ -313,7 +303,6 @@ impl Pending {
         }
         Ok(self.request.reply(
             decision,
-            #[cfg(debug_assertions)]
             permitted.and_then(|key| frame.get(key).map(|value| (key, value))),
         ))
     }

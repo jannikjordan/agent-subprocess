@@ -332,12 +332,29 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    with_session_child_diagnostics(spec, stop, startup, exchange, |error, _| error).await
+}
+
+/// Run a session and classify a bounded stderr sample without forwarding it.
+pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+    classify: impl FnOnce(Error, &str) -> Error,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     let mut child = start_child(spec, stop, startup).await?;
     let input = child.stdin.take().expect("the spawner supplies stdin");
     let output = child.stdout.take().expect("the spawner supplies stdout");
-    let mut stderr = child.stderr.take().expect("the spawner supplies stderr");
-    let drain = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    let stderr = child.stderr.take();
+    let mut drain = tokio::spawn(async move {
+        let mut sample = Vec::new();
+        read_stderr(stderr, &mut sample, None).await;
+        sample
     });
     let outcome = tokio::select! {
         biased;
@@ -347,9 +364,15 @@ where
     // EOF gives a native session a chance to release its writer cleanly.
     child.tree.wait_settled(GRACE).await;
     cleanup(&mut child).await;
-    drain.abort();
-    let _ = drain.await;
-    outcome
+    let sample = match timeout(GRACE, &mut drain).await {
+        Ok(result) => result.unwrap_or_default(),
+        Err(_) => {
+            drain.abort();
+            let _ = drain.await;
+            Vec::new()
+        }
+    };
+    outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
 }
 
 async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
@@ -422,7 +445,7 @@ async fn interact(
                     invocation.blank_records,
                     deadline
                 ),
-                async { Ok(read_stderr(stderr, &mut sample, deadline).await) },
+                async { Ok(read_stderr(stderr, &mut sample, Some(deadline)).await) },
             )?;
             Ok(stdout_cut || stderr_cut)
         };
@@ -579,7 +602,11 @@ fn handle_record(
 
 /// Read stderr to its end and keep its start in `sample`. Returns true
 /// when the deadline ended the read first.
-async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline: Instant) -> bool {
+async fn read_stderr(
+    stderr: Option<ChildOutput>,
+    sample: &mut Vec<u8>,
+    deadline: Option<Instant>,
+) -> bool {
     let Some(mut stderr) = stderr else {
         return false;
     };
@@ -587,7 +614,7 @@ async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline
     loop {
         // A read error on a closed pipe is the end of the stream.
         let size = stderr.read(&mut chunk).await.unwrap_or(0);
-        if check_deadline(deadline).is_err() {
+        if deadline.is_some_and(|deadline| check_deadline(deadline).is_err()) {
             return true;
         }
         if size == 0 {
@@ -763,7 +790,7 @@ mod tests {
         async fn stderr_is_not_sampled() {
             for data in [&b"late"[..], b""] {
                 let mut sample = Vec::new();
-                assert!(read_stderr(Some(Box::new(data)), &mut sample, Instant::now()).await);
+                assert!(read_stderr(Some(Box::new(data)), &mut sample, Some(Instant::now())).await);
                 assert!(sample.is_empty());
             }
         }

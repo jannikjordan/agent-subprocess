@@ -404,6 +404,9 @@ fn run_session(
 ) -> Outcome {
     let spec = section(scenario, "session").ok_or("no session configured")?;
     check_argv(spec.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, spec)? {
+        return Ok(code);
+    }
     session::run(&context.base, observer, spec)
 }
 
@@ -564,6 +567,20 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
     } else if let Some(spawn) = step.get("spawn") {
         let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
         spawn_grandchild(&context.base, &steps)?;
+    } else if let Some(output) = step.get("record_env_names") {
+        let names = output["names"]
+            .as_array()
+            .ok_or("expected environment names")?;
+        let present: Vec<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect();
+        let path = output["file"]
+            .as_str()
+            .ok_or("expected environment output file")?;
+        fs::write(context.path(path)?, json!(present).to_string())
+            .map_err(|error| error.to_string())?;
     } else {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
