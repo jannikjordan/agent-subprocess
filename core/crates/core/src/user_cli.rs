@@ -12,6 +12,7 @@ pub(crate) const NONESSENTIAL_ENV: [(&str, &str); 3] = [
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1"),
 ];
+const CLAUDE_SKIP_CRITICAL_PATH_PROMPT: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
 const ENV_KEYS: [&str; 8] = [
     "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
 ];
@@ -49,6 +50,11 @@ const USER_CONFIG_KEYS: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
 ];
 
+fn reserved_name(key: &OsStr) -> bool {
+    // This launch-only Claude setting weakens a prompt without changing the mode.
+    key == CLAUDE_SKIP_CRITICAL_PATH_PROMPT || NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+}
+
 /// Build a `user_cli` child environment from the platform-normalized host environment.
 pub(crate) fn launch_environment(
     source: &Environment,
@@ -85,10 +91,8 @@ fn passthrough_names(input: &[String]) -> Result<HashSet<String>, Failure> {
         } else {
             name.clone()
         };
-        if NONESSENTIAL_ENV.iter().any(|(key, _)| *key == name) {
-            return Err(invalid(
-                "env_passthrough cannot include a core-managed name.",
-            ));
+        if reserved_name(OsStr::new(&name)) {
+            return Err(invalid("env_passthrough cannot include a reserved name."));
         }
         if !names.insert(name) {
             return Err(invalid("env_passthrough cannot include duplicate names."));
@@ -116,7 +120,7 @@ fn build_child_environment(
     let allowed = |key: &OsStr| {
         let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
         (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)) || additional(key))
-            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+            && !reserved_name(key)
             && key != "PATH"
     };
     let mut env: Vec<(OsString, OsString)> = source

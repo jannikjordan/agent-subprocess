@@ -32,12 +32,17 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 const STORE_FAILURE: &str = "The Claude session store lookup failed.";
 const RENAME_NOTICE_IDS: usize = 4096;
+const AUTO_REVIEW: &str = "auto_review";
+const FULL_ACCESS: &str = "full_access";
+const OPT_IN_MODES: &[&str] = &[AUTO_REVIEW, FULL_ACCESS];
 
 fn native_mode(mode: &str) -> &str {
     match mode {
         "ask" => "manual",
         "accept_edits" => "acceptEdits",
         "plan" => "plan",
+        AUTO_REVIEW => "auto",
+        FULL_ACCESS => "bypassPermissions",
         _ => unreachable!("session validates approval modes"),
     }
 }
@@ -167,6 +172,12 @@ struct Settings {
     generation: u64,
 }
 
+impl Settings {
+    fn requires_initialize_mode(&self) -> bool {
+        self.resume.is_some() || OPT_IN_MODES.contains(&self.mode.as_str())
+    }
+}
+
 enum Next {
     Close,
     Reopen {
@@ -179,6 +190,10 @@ enum Next {
 }
 
 impl Adapter for Claude {
+    fn permission_modes(&self) -> &'static [&'static str] {
+        OPT_IN_MODES
+    }
+
     fn store(&self, _provider: Provider, _cwd: &Path) -> Store {
         self.store.clone()
     }
@@ -598,8 +613,9 @@ impl<'a> Connection<'a> {
                         .as_object()
                         .filter(|_| response["subtype"] == "success")
                         .ok_or_else(codec::invalid)?;
-                    if let Some(mode) = body.get("current_permission_mode") {
-                        check_mode(&self.settings.mode, mode)?;
+                    let mode = body.get("current_permission_mode");
+                    if self.settings.requires_initialize_mode() || mode.is_some() {
+                        check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
@@ -610,6 +626,9 @@ impl<'a> Connection<'a> {
                 }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?
+                }
+                Some("system") if frame["subtype"] == "status" => {
+                    self.observe_status(&frame)?;
                 }
                 _ => {}
             }
@@ -881,6 +900,9 @@ impl<'a> Connection<'a> {
                     .unwrap_or_else(|| control_deadline("claude-attestation"));
                 self.observe_init(&frame, deadline)?;
             }
+            Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
+                self.observe_status(&frame)?;
+            }
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
                     && turn.interrupt.is_some()
@@ -1084,6 +1106,34 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn reported_session_id<'f>(&self, frame: &'f Value) -> Result<&'f str> {
+        let id = frame["session_id"]
+            .as_str()
+            .filter(|id| is_session_id(id))
+            .ok_or_else(codec::invalid)?;
+        if self
+            .native_id
+            .as_deref()
+            .is_some_and(|expected| id != expected)
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Claude reported a different session ID.",
+            )
+            .into());
+        }
+        Ok(id)
+    }
+
+    fn observe_status(&self, frame: &Value) -> Result<()> {
+        // The status stream also carries compaction updates without a mode.
+        if let Some(mode) = frame.get("permissionMode") {
+            check_mode(&self.settings.mode, mode)?;
+            self.reported_session_id(frame)?;
+        }
+        Ok(())
+    }
+
     fn observe_init(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
         check_mode(&self.settings.mode, &frame["permissionMode"])?;
         if frame["cwd"].as_str().is_none_or(|cwd| {
@@ -1095,12 +1145,7 @@ impl<'a> Connection<'a> {
             )
             .into());
         }
-        let id = frame["session_id"]
-            .as_str()
-            .filter(|id| {
-                is_session_id(id) && self.native_id.as_deref().is_none_or(|old| old == *id)
-            })
-            .ok_or_else(codec::invalid)?;
+        let id = self.reported_session_id(frame)?;
         let model = frame["model"]
             .as_str()
             .filter(|model| super::is_token(model));
@@ -1108,9 +1153,9 @@ impl<'a> Connection<'a> {
             return Err(selection_mismatch().into());
         }
         self.observe_effort(&frame["effort"])?;
-        // A pre-prompt report can reject a reopen early. The new turn still
-        // owes its own workspace attestation before any approvals are exposed.
-        if self.settings.generation > 1 && !self.attested && self.turn.is_none() {
+        // A pre-prompt report can reject early. Strict startup still needs the
+        // first turn's workspace attestation before exposing approvals.
+        if self.settings.requires_initialize_mode() && !self.attested && self.turn.is_none() {
             return Ok(());
         }
         if self.verification.is_none() {

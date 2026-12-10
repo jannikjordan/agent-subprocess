@@ -460,8 +460,10 @@ unchanged.
 The core validates `open_session` before it starts any provider and
 answers a refused setting with a failed `finished`: `workspace_trusted`
 not true, a `resume_session_id` that is no lowercase canonical UUID, a
-missing working directory or a name in `env_passthrough` the core sets
-itself are `invalid_request`. Unknown or unavailable approval modes, a
+missing working directory or a reserved name in `env_passthrough` are
+`invalid_request`. The core reserves its telemetry variables and
+`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`. It excludes the latter
+from the child environment. Unknown or unavailable approval modes, a
 provider without interactive support, and an untrusted workspace return
 `unsupported_setting`. Another library writer on the same native session
 returns `session_busy`.
@@ -504,21 +506,23 @@ opens its thread store at launch, and its configuration RPCs read the
 current settings.
 
 The first `session` event reports the native session ID once known, the
-mode, model, workspace and title. `state` is `attested` when the core has
-compared the provider's own report of mode and workspace with the request
-before the first prompt (Codex: the thread response), and
-`awaiting_attestation` for a provider that reports them only with its
-first turn (Claude: `system/init`): the core accepts the first `send`,
-answers no approval request before the report arrives, and on a mismatch
-denies every open request, interrupts and ends the session
-`unsupported_setting`. This late check is an accepted risk: by the time
-the report arrives the first prompt has reached the CLI, its
-SessionStart and UserPromptSubmit hooks and MCP servers have started, and
-a tool that needs no approval in the effective mode may already have run.
-The start order (flags before settings; project files cannot select a
-bypass mode) makes a mismatch unlikely, and only managed policy can
-change the mode. A later `session` event follows each attestation and
-each reopen.
+mode, model, workspace and title. `state` is `attested` once the core has
+checked the provider's mode and workspace. Codex reports these in the
+thread response. Claude sessions may start in `awaiting_attestation`
+until the first turn's `system/init`.
+
+The Claude adapter routes host prompts over stdio in both opt-in modes.
+`auto_review` requires `auto` and `full_access` requires `bypassPermissions`
+in `initialize.response.current_permission_mode` before the first user
+frame. Every explicit resume and mode-change reopen requires a matching
+initialize mode, including legacy modes. Claude may omit this field only
+on a fresh legacy session. The core checks mode, workspace and native ID
+in `system/init` before exposing approval requests. It also checks mode
+reports in later `system/status` messages. On drift the core stops grants
+and turns, denies pending and arriving approvals while writable, and
+interrupts and drains to `unsupported_setting`. A startup hook or native
+tool may already have run by the time the core sees a mismatch. A later
+`session` event reports attestation or reopen.
 
 Mixed versions: an SDK sends `open_session` only to a core that lists
 `interactive`. Against a core that does not, the SDK settles the session
