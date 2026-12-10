@@ -2,12 +2,12 @@ use super::{Sandbox, ThreadSettings, approvals, events, launch, rpc, trust};
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
-use crate::process::{self, ChildInput, ChildOutput, Spec, Stop, StopReason};
+use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Transport, approval,
+    Transport, approval, transport,
 };
 use approvals::{Kind, Pending};
 use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
@@ -107,8 +107,6 @@ impl Adapter for AppServer {
         events: ProviderEvents,
         startup: Instant,
     ) -> Transport {
-        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
-        let (shutdown, stop) = process::stop_channel();
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
@@ -118,44 +116,8 @@ impl Adapter for AppServer {
             resume: request.resume.clone(),
             title: request.title.clone(),
         };
-        let worker = tokio::spawn(async move {
-            let events = Arc::new(events);
-            if let Err(error) = self
-                .run(requested, startup, &mut controls, &events, &stop)
-                .await
-                && !stop.is_set()
-                && events
-                    .send(ProviderEvent::Failed(error.into_failure()))
-                    .await
-                    .is_ok()
-            {
-                // Keep the control channel alive until the driver consumes the
-                // failure and enters its normal drain.
-                loop {
-                    tokio::select! {
-                        () = stop.wait() => break,
-                        command = controls.recv() => {
-                            match command {
-                                Some(Control::Approval(dispatch)) => {
-                                    let _ = events.send(ProviderEvent::ApprovalDispatched(
-                                        dispatch.reply.key.instance,
-                                        approval::Outcome::Unwritable(dispatch.reason),
-                                    )).await;
-                                }
-                                Some(Control::Close) | None => {
-                                    let _ = events.close_input(|| {}).await;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Transport::managed(control, true, async move {
-            shutdown.request(StopReason::Cancel);
-            let _ = worker.await;
+        transport::worker(events, true, move |controls, events, stop| {
+            Box::pin(async move { self.run(requested, startup, controls, events, stop).await })
         })
     }
 }
@@ -828,7 +790,8 @@ impl<'a> Connection<'a> {
         turn: Option<&Turn>,
     ) -> Result<()> {
         let key = request_key(&id);
-        let old = self.withdraw(&key).await?;
+        let old = self.events.replace_request(self.generation, &key).await?;
+        self.pending.remove(&key);
         let turn = turn.filter(|turn| {
             params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
         });
@@ -849,7 +812,7 @@ impl<'a> Connection<'a> {
                 .map_err(write_failure)?;
             return self.unsupported(method, turn).await;
         }
-        if old {
+        if old != crate::session::Replacement::Vacant {
             // A duplicate RPC identity cannot safely refer to either action.
             return self
                 .writer
@@ -948,20 +911,13 @@ async fn bounded_fs<T: Send + 'static>(
     deadline: Instant,
     check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
 ) -> Result<T> {
-    let task = tokio::task::spawn_blocking(move || {
-        crate::hooks::exit_gate(stage);
-        check()
-    });
-    timeout_at(deadline, task)
-        .await
-        .map_err(|_| Failure::timeout())?
-        .map_err(|_| {
-            Failure::new(
-                "core_error",
-                "The Codex filesystem lookup could not finish.",
-            )
-        })?
-        .map_err(Into::into)
+    process::bounded_fs(
+        stage,
+        deadline,
+        "The Codex filesystem lookup could not finish.",
+        check,
+    )
+    .await
 }
 
 #[derive(Default)]

@@ -2,7 +2,7 @@
 
 use crate::auth::{Window, account_launch, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
-use crate::compat::Installation;
+use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
@@ -10,7 +10,7 @@ use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, comman
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
-    claude_launch, codex_run_launch, config_path, run_launch,
+    claude_launch, claude_session, codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -48,7 +48,28 @@ pub(crate) async fn find_installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline);
+    select_installation(
+        provider,
+        platform,
+        executable,
+        (launches, HelpCache::default()),
+        cwd,
+        stop,
+        deadline,
+    )
+    .await
+}
+
+async fn select_installation<'a>(
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+    (launches, help): (&[&Launch], HelpCache),
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<Installation<'a>> {
+    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline, help.clone());
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -234,7 +255,7 @@ async fn execute(
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = Store::new(provider, provider.store(&child_environment(), &cwd));
-        state.claim = Some(store.resume(id)?);
+        state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
@@ -365,6 +386,7 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
+    interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
     limits: Vec<Window>,
@@ -374,7 +396,7 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
@@ -384,7 +406,11 @@ impl ProviderInfo {
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
-        })
+        });
+        if self.interactive {
+            entry["features"] = json!(["interactive"]);
+        }
+        entry
     }
 }
 
@@ -417,32 +443,55 @@ async fn probe_provider(
         ),
     };
     let account = account_launch(info.provider, check.path())?;
-    let mut installation = find_installation(
-        info.provider,
-        platform,
-        executable,
-        &[&account, &run],
-        check.path(),
-        stop,
-        deadline,
-    )
-    .await?;
-    info.executable = installation
-        .argv
-        .first()
-        .map(|path| platform::display_path(path));
-    info.compatible = installation.compatible();
-    let outcome = account_info(
-        info,
-        &mut installation,
-        check.path(),
-        include_usage,
-        stop,
-        deadline,
-    )
-    .await;
-    // Read last, so that it cannot use up the time of the checks.
-    info.version = installation.read_version().await?;
+    let provider = info.provider;
+    let help = HelpCache::default();
+    let (outcome, interactive) = tokio::join!(
+        async {
+            let mut installation = select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&account, &run], help.clone()),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await?;
+            info.executable = installation
+                .argv
+                .first()
+                .map(|path| platform::display_path(path));
+            info.compatible = installation.compatible();
+            let outcome = account_info(
+                info,
+                &mut installation,
+                check.path(),
+                include_usage,
+                stop,
+                deadline,
+            )
+            .await;
+            info.version = installation.read_version().await?;
+            outcome
+        },
+        async {
+            if !claude_session::supported(provider) {
+                return false;
+            }
+            select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&claude_session::requirements()], help.clone()),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await
+            .is_ok_and(|candidate| candidate.compatible())
+        },
+    );
+    info.interactive = interactive;
     outcome
 }
 
@@ -493,6 +542,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
+        interactive: false,
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),

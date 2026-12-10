@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod claude_session;
 pub(crate) mod codex_app_server;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

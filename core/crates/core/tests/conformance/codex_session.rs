@@ -1046,7 +1046,7 @@ fn codex_inventory_and_open_keep_interactive_off_without_the_debug_hook() {
     let executable = fake_override(&work.root.path, "codex", &fake);
     let mut core = Core::start(work.launch(false));
     assert!(
-        !core.hello()["features"]
+        core.hello()["features"]
             .as_array()
             .unwrap()
             .contains(&json!("interactive"))

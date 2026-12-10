@@ -19,6 +19,7 @@ pub const PROTOCOL: u32 = 1;
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
     "session",
+    "interactive",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]

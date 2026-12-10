@@ -445,6 +445,7 @@ impl Core {
         message_validator();
         let mut command = Command::new(core_binary());
         command
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(launch.env)
             .envs(launch.native_env)
             .stdin(Stdio::piped())

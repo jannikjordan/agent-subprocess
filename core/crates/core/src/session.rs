@@ -3,13 +3,16 @@
 pub(crate) mod approval;
 #[cfg(debug_assertions)]
 mod scripted;
+pub(crate) mod transport;
 
 use crate::claims::{Claim, Store};
 use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
 use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
-use crate::providers::{Provider, codex_app_server, is_session_id, validate_model_effort};
+use crate::providers::{
+    Provider, claude_session, codex_app_server, is_session_id, validate_model_effort,
+};
 use crate::user_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -155,6 +158,7 @@ pub(crate) enum Control {
 pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value, Option<u64>),
+    Attested(Value, Option<u64>),
     Event(u64, String, Value),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
@@ -162,6 +166,7 @@ pub(crate) enum ProviderEvent {
     Withdraw(approval::Key),
     ApprovalDispatched(u64, approval::Outcome),
     Finished(u64, &'static str),
+    FinishedAfterInterrupt(u64, &'static str),
     Interrupted(u64),
     InputClosed,
     Failed(Failure),
@@ -173,11 +178,23 @@ pub(crate) enum ApprovalWrite<'a> {
     Abandon,
 }
 
+struct WritingApproval {
+    instance: u64,
+    replacement: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Replacement {
+    Vacant,
+    Retired,
+    Delivered,
+}
+
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Key>,
     approvals_changed: watch::Sender<()>,
-    writing: Option<u64>,
+    writing: Option<WritingApproval>,
     next_instance: u64,
     grants_closed_through: u64,
     connected: bool,
@@ -205,9 +222,77 @@ impl ProviderState {
         self.grants_closed_through = self.grants_closed_through.max(turn);
         self.approvals_changed.send_replace(());
     }
+
+    fn check_replacement(&self, matches: impl Fn(&approval::Key) -> bool) -> Result<()> {
+        if self.live.iter().any(|key| {
+            self.writing
+                .as_ref()
+                .is_some_and(|write| write.instance == key.instance)
+                && matches(key)
+        }) {
+            return Err(Failure::protocol(
+                "The provider reused an approval being written.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The driver owns the claim until the adapter and its process tree have stopped.
+struct WriterClaim {
+    store: Store,
+    held: Mutex<Option<Claim>>,
+}
+
+impl WriterClaim {
+    fn new(store: Store, held: Option<Claim>) -> Self {
+        Self {
+            store,
+            held: Mutex::new(held),
+        }
+    }
+
+    async fn confirm(
+        &self,
+        id: Option<&str>,
+        stop: &Stop,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if let Some(held) = self.held.lock().unwrap().as_ref() {
+            return held.verify_id(id);
+        }
+        if let Some(id) = id {
+            let budget = crate::hooks::session_control_timeout("session-writer-claim")
+                .unwrap_or(CONTROL_TIMEOUT);
+            let claim_by = Instant::now() + budget;
+            let claim = self
+                .store
+                .claim(
+                    id,
+                    false,
+                    stop,
+                    deadline.map_or(claim_by, |due| due.min(claim_by)),
+                )
+                .await
+                .map_err(crate::failure::Error::into_failure)?;
+            let mut held = self.held.lock().unwrap();
+            if let Some(current) = held.as_ref() {
+                current.verify_id(Some(id))?;
+            } else {
+                *held = Some(claim);
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<()> {
+        let claim = self.held.lock().unwrap().take();
+        Claim::release(claim)
+    }
 }
 
 pub(crate) struct ProviderEvents {
+    claim: Arc<WriterClaim>,
     events: mpsc::Sender<ProviderEvent>,
     gate: Arc<Mutex<ProviderState>>,
     approvals: Arc<Semaphore>,
@@ -221,6 +306,7 @@ impl ProviderEvents {
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
+            claim: Arc::new(WriterClaim::new(Store::new(Provider::Claude, None), None)),
             events,
             gate: Arc::new(Mutex::new(ProviderState::default())),
             approvals: Arc::new(Semaphore::new(4)),
@@ -230,7 +316,20 @@ impl ProviderEvents {
         (Arc::new(provider), rx)
     }
 
+    pub(crate) async fn confirm_writer_claim(&self, id: &str, deadline: Instant) -> Result<()> {
+        self.claim
+            .confirm(Some(id), &self.stop, Some(deadline))
+            .await
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+        // A report carrying a native ID is acknowledged only after the driver
+        // owns that ID. A provider may otherwise write before the report is consumed.
+        if let ProviderEvent::Ready(report, _) | ProviderEvent::Attested(report, _) = &event {
+            self.claim
+                .confirm(report["native_session_id"].as_str(), &self.stop, None)
+                .await?;
+        }
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let mut state = self.gate.lock().unwrap();
         match &mut event {
@@ -241,15 +340,7 @@ impl ProviderEvents {
                 if state.draining {
                     request.discard_action();
                 }
-                if state
-                    .live
-                    .iter()
-                    .any(|key| Some(key.instance) == state.writing && key.same_native(&request.key))
-                {
-                    return Err(Failure::protocol(
-                        "The provider reused an approval being written.",
-                    ));
-                }
+                state.check_replacement(|key| key.same_native(&request.key))?;
                 request.credit = Some(
                     Arc::clone(&self.approvals)
                         .try_acquire_owned()
@@ -266,9 +357,12 @@ impl ProviderEvents {
             ProviderEvent::ApprovalDispatched(instance, approval::Outcome::Unwritable(_)) => {
                 state.live.retain(|key| key.instance != *instance);
             }
-            ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
+            ProviderEvent::Finished(turn, _)
+            | ProviderEvent::FinishedAfterInterrupt(turn, _)
+            | ProviderEvent::Interrupted(turn) => {
                 state.stop_grants(*turn);
             }
+            ProviderEvent::Failed(_) => state.stop_grants(u64::MAX),
             _ => {}
         }
         if matches!(
@@ -362,7 +456,10 @@ impl ProviderEvents {
                                 state.approvals_changed.send_replace(());
                                 return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
                             }
-                            state.writing = Some(instance);
+                            state.writing = Some(WritingApproval {
+                                instance,
+                                replacement: None,
+                            });
                             if reply.decision == "cancel" {
                                 state.stop_grants(reply.key.turn);
                             }
@@ -386,14 +483,32 @@ impl ProviderEvents {
         if let Outcome::Applied(reason, _) = outcome {
             // The complete frame has reached the native write call. On Windows,
             // the pipe may still be completing that write in the kernel.
+            let reuse = async {
+                loop {
+                    if self
+                        .gate
+                        .lock()
+                        .unwrap()
+                        .writing
+                        .as_ref()
+                        .is_some_and(|write| {
+                            write.instance == instance && write.replacement.is_some()
+                        })
+                    {
+                        return;
+                    }
+                    let _ = changes.changed().await;
+                }
+            };
             let completed = tokio::select! {
                 biased;
                 result = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: false })) => Some(result),
+                () = reuse => None,
                 () = sleep_until(dispatch.deadline.unwrap_or_else(Instant::now)), if dispatch.deadline.is_some() => None,
             };
             result = match completed {
                 Some(result) => result,
-                // Cancellation can lose to completion. The native write result
+                // CancelIoEx can lose to completion. The native write result
                 // still decides which receipt the SDK sees.
                 None => {
                     std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: true }))
@@ -402,12 +517,21 @@ impl ProviderEvents {
             };
             if result.is_err() {
                 let _ = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
-                outcome = Outcome::Unwritable(reason);
             }
             let mut state = self.gate.lock().unwrap();
-            state.writing = None;
+            let replacement = state.writing.take().and_then(|write| write.replacement);
+            if result.is_err() {
+                outcome = if replacement.is_some() {
+                    Outcome::Replaced
+                } else {
+                    Outcome::Unwritable(reason)
+                };
+            }
             state.live.retain(|key| key.instance != instance);
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
+            if let Some(replacement) = replacement {
+                let _ = replacement.send(result.clone());
+            }
             state.approvals_changed.send_replace(());
         } else {
             let closed = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
@@ -423,21 +547,61 @@ impl ProviderEvents {
         generation: u64,
         matches: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
-        let withdrawn: Vec<_> = {
+        let (withdrawn, _) = self.withdraw_matching(generation, matches, false).await?;
+        Ok(withdrawn)
+    }
+
+    /// Retire an earlier native ID and wait for any submitted write's receipt.
+    pub(crate) async fn replace_request(&self, generation: u64, id: &str) -> Result<Replacement> {
+        let (withdrawn, delivered) = self
+            .withdraw_matching(generation, |request| request == id, true)
+            .await?;
+        Ok(if delivered {
+            Replacement::Delivered
+        } else if withdrawn.is_empty() {
+            Replacement::Vacant
+        } else {
+            Replacement::Retired
+        })
+    }
+
+    async fn withdraw_matching(
+        &self,
+        generation: u64,
+        matches: impl Fn(&str) -> bool,
+        replacing: bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let (withdrawn, replacement) = {
             let mut state = self.gate.lock().unwrap();
-            let writing = state.writing;
+            let writing = state.writing.as_ref().map(|write| write.instance);
+            let matched =
+                |key: &approval::Key| key.generation == generation && matches(&key.request);
+            let in_flight = replacing
+                && state
+                    .live
+                    .iter()
+                    .any(|key| Some(key.instance) == writing && matched(key));
+            let replacement = if in_flight {
+                let write = state.writing.as_mut().expect("matching submitted write");
+                if write.replacement.is_some() {
+                    return Err(Failure::protocol(
+                        "The provider repeated a pending replacement.",
+                    ));
+                }
+                let (done, wait) = tokio::sync::oneshot::channel();
+                write.replacement = Some(done);
+                Some(wait)
+            } else {
+                None
+            };
             let withdrawn: Vec<_> = state
                 .live
-                .extract_if(.., |key| {
-                    Some(key.instance) != writing
-                        && key.generation == generation
-                        && matches(&key.request)
-                })
+                .extract_if(.., |key| Some(key.instance) != writing && matched(key))
                 .collect();
-            if !withdrawn.is_empty() {
+            if !withdrawn.is_empty() || replacement.is_some() {
                 state.approvals_changed.send_replace(());
             }
-            withdrawn
+            (withdrawn, replacement)
         };
         let mut requests = Vec::with_capacity(withdrawn.len());
         for key in withdrawn {
@@ -447,7 +611,13 @@ impl ProviderEvents {
                 .await
                 .map_err(|_| provider_exit())?;
         }
-        Ok(requests)
+        let delivered = if let Some(done) = replacement {
+            done.await.map_err(|_| provider_exit())??;
+            true
+        } else {
+            false
+        };
+        Ok((requests, delivered))
     }
 
     pub(crate) fn retain_live<T>(&self, generation: u64, pending: &mut HashMap<String, T>) {
@@ -458,6 +628,28 @@ impl ProviderEvents {
                 .iter()
                 .any(|key| key.generation == generation && key.request == *request)
         });
+    }
+
+    /// Recheck the turn before sending a prompt that waited on attestation or a claim.
+    pub(crate) fn send_if_active<E>(
+        &self,
+        turn: u64,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        let state = self.gate.lock().unwrap();
+        let close = self.close.borrow();
+        self.stop.with_reason(|stop| {
+            if state.draining
+                || state.input_closed
+                || turn <= state.grants_closed_through
+                || stop.is_some()
+                || close.is_some()
+            {
+                return Ok(false);
+            }
+            send()?;
+            Ok(true)
+        })
     }
 
     /// Once the native turn is ending, queued replies can only refuse.
@@ -585,6 +777,11 @@ async fn adapter(
             codex_app_server::prepare(request, stop, startup).await?,
         ));
     }
+    if claude_session::supported(provider) {
+        return Ok(Box::new(
+            claude_session::prepare(request, stop, startup).await?,
+        ));
+    }
     Err(Failure::new(
         "unsupported_setting",
         "The provider does not support interactive sessions.",
@@ -603,9 +800,22 @@ pub(crate) async fn run(
     let prepared = async {
         let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        let adapter = {
+        let (adapter, claim) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
-            let prep = adapter(id.provider, &request, &prep_stop, startup);
+            let prep = async {
+                let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
+                let store = adapter.store(id.provider, Path::new(&request.cwd));
+                let held = match request.resume.as_deref() {
+                    Some(id) => Some(
+                        store
+                            .claim(id, true, &prep_stop, startup)
+                            .await
+                            .map_err(crate::failure::Error::into_failure)?,
+                    ),
+                    None => None,
+                };
+                Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held))))
+            };
             tokio::pin!(prep);
             let selected = tokio::select! {
                 biased;
@@ -628,22 +838,17 @@ pub(crate) async fn run(
                 return Ok(None);
             }
         };
-        let store = adapter.store(id.provider, Path::new(&request.cwd));
-        let claim = request
-            .resume
-            .as_deref()
-            .map(|id| store.resume(id))
-            .transpose()?;
-        Ok(Some((adapter, request, startup, store, claim)))
+        Ok(Some((adapter, request, startup, claim)))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok(Some((adapter, request, startup, store, claim))) => {
+        Ok(Some((adapter, request, startup, claim))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
+                    claim: Arc::clone(&claim),
                     events: events_tx,
                     gate: gate.clone(),
                     approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
@@ -659,15 +864,7 @@ pub(crate) async fn run(
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session::new(
-                &id,
-                writer,
-                &request,
-                &transport,
-                gate,
-                stop,
-                (startup, store, claim),
-            );
+            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup);
             let outcome = session
                 .drive(
                     &mut frames,
@@ -719,7 +916,7 @@ pub(crate) async fn run(
                 outcome
             };
             crate::process::settle_orphans().await;
-            let outcome = outcome.and(Claim::release(session.claim.take()));
+            let outcome = outcome.and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
             } else {
@@ -824,8 +1021,6 @@ struct Session<'a> {
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
-    store: Store,
-    claim: Option<Claim>,
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Command, String)>,
@@ -955,7 +1150,7 @@ impl<'a> Session<'a> {
         transport: &Transport,
         gate: Arc<Mutex<ProviderState>>,
         stop: &'a Stop,
-        (startup, store, claim): (Instant, Store, Option<Claim>),
+        startup: Instant,
     ) -> Self {
         Self {
             id,
@@ -973,8 +1168,6 @@ impl<'a> Session<'a> {
             #[cfg(test)]
             before_drain_wait: None,
             request,
-            store,
-            claim,
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
@@ -1507,8 +1700,6 @@ impl<'a> Session<'a> {
             ProviderEvent::Ready(report, mode_changes_after)
                 if self.startup.is_some() || self.closing =>
             {
-                self.store
-                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
                 if self.closing {
                     return Ok(());
                 }
@@ -1531,6 +1722,13 @@ impl<'a> Session<'a> {
                 self.startup = None;
                 self.startup_controls.clear();
                 self.reset_idle();
+            }
+            ProviderEvent::Attested(report, mode_changes_after) => {
+                self.native_id = report["native_session_id"].clone();
+                if !self.closing {
+                    self.mode_changes_after = mode_changes_after;
+                    self.emit("session", None, report, SessionCapacity::Report);
+                }
             }
             ProviderEvent::Event(turn, kind, data) if self.is_active_turn(turn) => {
                 if self.closing && protocol::droppable_kind(&kind, &data) {
@@ -1590,7 +1788,14 @@ impl<'a> Session<'a> {
                     self.resolve_approval(index, outcome);
                 }
             }
-            ProviderEvent::Finished(turn, outcome) if self.is_active_turn(turn) => {
+            ProviderEvent::Finished(turn, outcome)
+            | ProviderEvent::FinishedAfterInterrupt(turn, outcome)
+                if self.is_active_turn(turn) =>
+            {
+                if matches!(event, ProviderEvent::FinishedAfterInterrupt(..)) {
+                    self.interrupt_ack = true;
+                    self.resolve_interrupt(None);
+                }
                 self.deny("turn_ended", |_| true);
                 let (outcome, error) = if self.backlog {
                     ("failed", Some(event_backlog()))
@@ -1968,6 +2173,7 @@ mod tests {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let gate = Arc::new(Mutex::new(ProviderState::default()));
         let provider = ProviderEvents {
+            claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,
             gate: gate.clone(),
             approvals: Arc::new(Semaphore::new(4)),
@@ -1981,7 +2187,7 @@ mod tests {
             &transport,
             gate,
             &stop,
-            (Instant::now(), Store::new(id.provider, None), None),
+            Instant::now(),
         );
         session.startup = None;
         session.turn = Some(Turn {
