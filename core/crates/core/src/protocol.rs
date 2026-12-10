@@ -547,22 +547,7 @@ impl Queue {
         }
         if self.discard_at.is_some_and(|at| Instant::now() >= at) {
             self.discard_at = None;
-            let mut retained = VecDeque::new();
-            while let Some(pending) = self.frames.pop_front() {
-                match pending {
-                    Pending::Session(
-                        frame,
-                        SessionCapacity::Event
-                        | SessionCapacity::Report
-                        | SessionCapacity::DrainEvent,
-                    ) => {
-                        self.count(&frame, false);
-                    }
-                    pending => retained.push_back(pending),
-                }
-            }
-            self.frames = retained;
-            self.session_events = 0;
+            self.discard_after_grace();
         }
         let frame = self.frames.pop_front();
         if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
@@ -581,6 +566,33 @@ impl Queue {
                 json!({"reason": reason, "count": std::mem::take(&mut self.counts[index])});
             Some(Pending::Session(frame, SessionCapacity::Report))
         })
+    }
+
+    fn discard_after_grace(&mut self) {
+        // A newer provider title may be in an ordinary slot behind the reserved one.
+        // Keep its position relative to confirmed renames and other protected frames.
+        let latest_title = self.frames.iter().rposition(|pending| {
+            matches!(pending, Pending::Session(frame,
+                SessionCapacity::Event | SessionCapacity::DrainEvent | SessionCapacity::TitleUpdate)
+                if frame["kind"] == "title")
+        });
+        for (index, pending) in std::mem::take(&mut self.frames).into_iter().enumerate() {
+            match pending {
+                Pending::Session(frame, _) if Some(index) == latest_title => {
+                    self.frames
+                        .push_back(Pending::Session(frame, SessionCapacity::TitleUpdate));
+                }
+                Pending::Session(
+                    frame,
+                    SessionCapacity::Event
+                    | SessionCapacity::Report
+                    | SessionCapacity::DrainEvent
+                    | SessionCapacity::TitleUpdate,
+                ) => self.count(&frame, false),
+                pending => self.frames.push_back(pending),
+            }
+        }
+        self.session_events = 0;
     }
 
     fn count(&mut self, frame: &Value, updates: bool) {
@@ -1017,6 +1029,38 @@ mod tests {
         assert_eq!(
             notice["data"],
             json!({"reason":"events_discarded","count":1})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
+    fn close_cutoff_keeps_the_latest_provider_title_in_event_order() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        assert!(writer.session_event(title("older"), SessionCapacity::TitleUpdate));
+        assert_eq!(writer.take_session_event(), Some(Value::Null));
+
+        let credit = Arc::new(writer.command_slots_for_test());
+        let confirmed = title("confirmed");
+        let receipt = json!({"kind":"command_result","data":{"command_id":"rename","outcome":"accepted","error":null}});
+        assert!(writer.session_event(
+            confirmed.clone(),
+            SessionCapacity::ConfirmedTitle(Arc::clone(&credit))
+        ));
+        assert!(writer.session_event(title("latest"), SessionCapacity::TitleUpdate));
+        assert!(writer.session_event(receipt.clone(), SessionCapacity::Command(credit)));
+
+        writer.discard_session_events_after(Instant::now());
+        assert_eq!(writer.take_session_event(), Some(receipt));
+        assert_eq!(writer.take_session_event(), Some(confirmed));
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":WRITER_QUEUE})
         );
         assert!(writer.take_session_event().is_none());
     }
