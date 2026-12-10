@@ -127,6 +127,9 @@ impl TurnEvents {
             } else if lost {
                 data["truncated"] = json!(true);
             }
+        } else if self.lost_output_overflow && self.output.len() < OUTPUT_SLOTS {
+            // A start identifies a fresh output stream even after loss tracking is exhausted.
+            self.output.entry(id.to_owned()).or_default();
         }
         data
     }
@@ -169,39 +172,29 @@ fn patch_event(id: &Value, status: &str, changes: &Value) -> Option<(&'static st
     let mut data = tool(id, "apply_patch", "edit", status);
     let mut remaining = DATA - r#"{"changes":[]}"#.len();
     let mut retained = Vec::new();
+    let mut paths = Vec::new();
+    let mut combined = TextPrefix::default();
     for mut change in changes {
-        let diff = std::mem::replace(&mut change["diff"], json!(""));
+        let Value::String(diff) = std::mem::replace(&mut change["diff"], json!("")) else {
+            return None;
+        };
         let bytes = change.to_string().len() + usize::from(!retained.is_empty());
         if bytes > remaining {
             data["truncated"] = json!(true);
-            break;
+            continue;
         }
         remaining -= bytes;
-        retained.push((change, diff));
-    }
-
-    let mut paths = Vec::new();
-    let mut combined = TextPrefix::default();
-    let mut typed = Vec::with_capacity(retained.len());
-    // Account for every retained path before spending the rest of the budget on diffs.
-    for (mut change, diff) in retained {
         paths.push(change["path"].clone());
         if let Some(destination) = change.get("move_path") {
             paths.push(destination.clone());
         }
-        let diff = diff.as_str()?;
         if !combined.text.is_empty() && !combined.text.ends_with('\n') {
             combined.append("\n");
         }
-        combined.append(diff);
-        let (chunk, bytes) = json_prefix(diff, remaining);
-        remaining -= bytes;
-        change["diff"] = json!(chunk);
-        if chunk.len() < diff.len() {
-            data["truncated"] = json!(true);
-        }
-        typed.push(change);
+        combined.append(&diff);
+        retained.push((change, diff));
     }
+    let typed = allocate_patch_diffs(retained, &mut remaining, &mut data);
     data["input"] = json!({"changes":typed});
     data["paths"] = json!(paths);
     tool_text(&mut data, "diff", &combined.text, &mut remaining);
@@ -209,6 +202,43 @@ fn patch_event(id: &Value, status: &str, changes: &Value) -> Option<(&'static st
         data["truncated"] = json!(true);
     }
     Some(("tool_call", data))
+}
+
+fn allocate_patch_diffs(
+    mut changes: Vec<(Value, String)>,
+    remaining: &mut usize,
+    data: &mut Value,
+) -> Vec<Value> {
+    // Budget all identities first, then fit complete diffs from smallest to largest.
+    // The remaining bytes go to prefixes in provider order, which the wire preserves.
+    let mut complete = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, diff))| diff.len() <= TEXT)
+        .map(|(index, (_, diff))| (json_prefix(diff, usize::MAX).1, index))
+        .collect::<Vec<_>>();
+    complete.sort_unstable();
+    for (bytes, index) in complete {
+        if bytes > *remaining {
+            break;
+        }
+        *remaining -= bytes;
+        let (change, diff) = &mut changes[index];
+        change["diff"] = Value::String(std::mem::take(diff));
+    }
+
+    changes
+        .into_iter()
+        .map(|(mut change, diff)| {
+            if !diff.is_empty() {
+                let (chunk, bytes) = json_prefix(&diff, *remaining);
+                *remaining -= bytes;
+                change["diff"] = json!(chunk);
+                data["truncated"] = json!(true);
+            }
+            change
+        })
+        .collect()
 }
 
 fn plan(plan: &Value) -> Option<Value> {
@@ -318,7 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exhausted_loss_tracking_marks_uncached_output_as_incomplete() {
+    fn exhausted_loss_tracking_recovers_fresh_started_commands_and_rejects_stale_suffixes() {
         let mut turn = TurnEvents::default();
         for id in 0..OUTPUT_SLOTS + LOST_OUTPUT_IDS + 1 {
             turn.record_output(&id.to_string(), "prefix");
@@ -335,6 +365,13 @@ mod tests {
         let data = turn.command(&id, "completed", &Value::Null, true);
         assert_eq!(data["truncated"], true);
         assert!(data.get("output").is_none());
+
+        turn.command("fresh", "started", &Value::Null, false);
+        turn.record_output("fresh", "fresh ");
+        turn.record_output("fresh", "output");
+        let data = turn.command("fresh", "completed", &Value::Null, true);
+        assert_eq!(data["output"], "fresh output");
+        assert!(data.get("truncated").is_none());
     }
 
     #[test]

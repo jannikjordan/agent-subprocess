@@ -2,6 +2,19 @@ use super::*;
 
 const TOOL_DATA: usize = 1024 * 1024;
 const TOOL_TEXT: usize = 256 * 1024;
+const NATIVE_WRITES_DONE: &str = "native-writes-done";
+
+fn start_fidelity_turn(work: &Workspace, mut body: Vec<Value>) -> Core {
+    body.push(json!({"touch":NATIVE_WRITES_DONE}));
+    start_turn(work, body)
+}
+
+fn finish_fidelity_turn(work: &Workspace, core: Core) {
+    event(&core, "turn_finished");
+    work.wait(NATIVE_WRITES_DONE);
+    close(core);
+    work.records();
+}
 
 fn completed_command(id: &str, cwd: &str, command: &str, output: Option<&str>) -> Value {
     note(
@@ -45,7 +58,7 @@ fn terminal_command_keeps_the_longest_output_prefix_under_the_tool_data_cap() {
     assert_eq!(room % 6, 1);
     let prefix = "\u{2}".repeat(room / 6);
     let output = format!("{prefix}é end");
-    let core = start_turn(
+    let core = start_fidelity_turn(
         &work,
         vec![
             start_response(),
@@ -65,8 +78,7 @@ fn terminal_command_keeps_the_longest_output_prefix_under_the_tool_data_cap() {
     let used = json_bytes(&data["command"]) + json_bytes(&data["output"]);
     assert_eq!(used + 1, TOOL_DATA);
     assert!(used + 'é'.len_utf8() > TOOL_DATA);
-    event(&core, "turn_finished");
-    close(core);
+    finish_fidelity_turn(&work, core);
 }
 
 #[test]
@@ -98,7 +110,7 @@ fn terminal_command_marks_skipped_deltas_and_never_uses_a_later_suffix() {
         completed_command("silent", cwd, "example", None),
         completed(),
     ]);
-    let core = start_turn(&work, body);
+    let core = start_fidelity_turn(&work, body);
     let cached = terminal_tool(&core, "cached-0");
     assert!(cached["output"] == capped_prefix);
     assert_eq!(cached["truncated"], true);
@@ -114,8 +126,7 @@ fn terminal_command_marks_skipped_deltas_and_never_uses_a_later_suffix() {
     let silent = terminal_tool(&core, "silent");
     assert!(silent.get("output").is_none());
     assert!(silent.get("truncated").is_none());
-    event(&core, "turn_finished");
-    close(core);
+    finish_fidelity_turn(&work, core);
 }
 
 fn file_change(method: &str, id: &str, changes: &Value) -> Value {
@@ -142,7 +153,7 @@ fn completed_patch_recovers_each_typed_change_after_ignoring_all_updates() {
         {"path":"old.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":"edit during move"},
         {"path":"removed.txt","kind":{"type":"delete"},"diff":"removed content"}
     ]);
-    let core = start_turn(
+    let core = start_fidelity_turn(
         &work,
         vec![
             start_response(),
@@ -173,12 +184,49 @@ fn completed_patch_recovers_each_typed_change_after_ignoring_all_updates() {
         ])
     );
     assert!(data.get("truncated").is_none());
-    event(&core, "turn_finished");
-    close(core);
+    finish_fidelity_turn(&work, core);
 }
 
 #[test]
-fn oversized_patch_keeps_later_file_identities_and_caps_serialized_diffs() {
+fn completed_patch_keeps_a_small_identity_after_omitting_an_unfittable_move() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let overhead = json_bytes(&json!({"changes":[{"path":"","kind":"add","diff":""}]}));
+    let first_path = "p".repeat(TOOL_DATA - overhead - 243);
+    let changes = json!([
+        {"path":first_path,"kind":{"type":"add"},"diff":""},
+        {"path":"s".repeat(400),"kind":{"type":"update","move_path":"d".repeat(500)},"diff":""},
+        {"path":"removed.txt","kind":{"type":"delete"},"diff":"gone"}
+    ]);
+    let core = start_fidelity_turn(
+        &work,
+        vec![
+            start_response(),
+            file_change("item/completed", "patch", &changes),
+            completed(),
+        ],
+    );
+    let data = terminal_tool(&core, "patch");
+    let typed = data["input"]["changes"].as_array().unwrap();
+    assert_eq!(typed.len(), 2);
+    assert!(typed[0]["path"] == first_path);
+    assert_eq!(
+        typed[1],
+        json!({"path":"removed.txt","kind":"delete","diff":"gone"})
+    );
+    let paths = data["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0] == first_path);
+    assert_eq!(paths[1], "removed.txt");
+    assert_eq!(data["truncated"], true);
+    assert!(json_bytes(&data["input"]) + data.get("diff").map_or(0, json_bytes) <= TOOL_DATA);
+    finish_fidelity_turn(&work, core);
+}
+
+#[test]
+fn oversized_patch_keeps_the_complete_later_move_diff() {
     if hooks_ignored() {
         return;
     }
@@ -186,9 +234,9 @@ fn oversized_patch_keeps_later_file_identities_and_caps_serialized_diffs() {
     let diff = "\u{1}".repeat(TOOL_TEXT);
     let changes = json!([
         {"path":"big.txt","kind":{"type":"update"},"diff":diff},
-        {"path":"old.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":"small"}
+        {"path":"old.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":"move edit in full"}
     ]);
-    let core = start_turn(
+    let core = start_fidelity_turn(
         &work,
         vec![
             start_response(),
@@ -203,11 +251,11 @@ fn oversized_patch_keeps_later_file_identities_and_caps_serialized_diffs() {
     assert_eq!(typed[1]["path"], "old.txt");
     assert_eq!(typed[1]["move_path"], "moved.txt");
     assert_eq!(typed[1]["kind"], "move");
+    assert_eq!(typed[1]["diff"], "move edit in full");
     assert_eq!(data["truncated"], true);
     let used = json_bytes(&data["input"]) + data.get("diff").map_or(0, json_bytes);
     assert!((TOOL_DATA - 6..=TOOL_DATA).contains(&used));
-    event(&core, "turn_finished");
-    close(core);
+    finish_fidelity_turn(&work, core);
 }
 
 #[test]
@@ -246,43 +294,60 @@ fn saturated_event_lane_delivers_confirmed_and_provider_titles_with_one_result()
             "turn/completed",
             json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
         ),
-        json!({"touch":"interrupt-observed"}),
     ]);
-    let mut core = start_turn(&work, body);
+    let mut core = start_fidelity_turn(&work, body);
     work.wait("writer-paused");
     command(
         &mut core,
         json!({"type":"set_title","command_id":"rename","title":"Confirmed"}),
     );
-    work.wait("interrupt-observed");
+    work.wait(NATIVE_WRITES_DONE);
     work.touch("resume");
 
-    let mut titles = Vec::new();
-    let mut receipts = Vec::new();
-    let last = read_until(&core, |frame| {
-        match frame["kind"].as_str() {
-            Some("title") => {
-                assert!(frame["turn_id"].is_null());
-                titles.push(frame["data"].clone());
-            }
-            Some("command_result") if frame["data"]["command_id"] == "rename" => {
-                receipts.push(frame["data"].clone());
-            }
-            _ => {}
+    let mut ordered = Vec::new();
+    let mut discards = 0;
+    let mut observe = |frame: &Value| match frame["kind"].as_str() {
+        Some("title") => {
+            assert!(frame["turn_id"].is_null());
+            ordered.push(frame["data"].clone());
         }
+        Some("command_result")
+            if matches!(
+                frame["data"]["command_id"].as_str(),
+                Some("rename" | "close")
+            ) =>
+        {
+            ordered.push(frame["data"].clone());
+        }
+        Some("notice") if frame["data"]["reason"] == "events_discarded" => {
+            discards += frame["data"]["count"].as_u64().unwrap();
+        }
+        Some("turn_finished") => ordered.push(json!("turn_finished")),
+        _ => {}
+    };
+    let last = read_until(&core, |frame| {
+        observe(frame);
         frame["kind"] == "turn_finished"
     });
     assert_eq!(last["data"]["error"]["reason"], "event_backlog_full");
+    command(&mut core, json!({"type":"close","command_id":"close"}));
+    let closed = read_until(&core, |frame| {
+        observe(frame);
+        frame["type"] == "finished"
+    });
+    assert_eq!(closed["session"]["status"], "closed");
+    assert!(matches!(core.next_line(GIVE_UP), Some(Line::Eof)));
+    assert!(core.wait_exit(GIVE_UP).unwrap().success());
+    work.records();
     assert_eq!(
-        titles,
+        ordered,
         [
+            json!({"command_id":"rename","outcome":"accepted","error":null}),
             json!({"title":"Confirmed","title_source":"set"}),
             json!({"title":"Provider latest","title_source":"provider"}),
+            json!("turn_finished"),
+            json!({"command_id":"close","outcome":"accepted","error":null}),
         ]
     );
-    assert_eq!(
-        receipts,
-        [json!({"command_id":"rename","outcome":"accepted","error":null})]
-    );
-    close(core);
+    assert_eq!(discards, 2, "one snapshot and one reserved title");
 }

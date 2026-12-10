@@ -502,7 +502,7 @@ enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
-    // Provider titles are state. One slot carries the latest unwritten update.
+    // At saturation one reserved slot carries the latest provider title.
     TitleUpdate,
     DrainEvent,
     Command(Arc<OwnedSemaphorePermit>),
@@ -729,6 +729,12 @@ impl Writer {
     pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
         let mut delivered = true;
         self.with_queue(|queue| {
+            let capacity = match capacity {
+                SessionCapacity::TitleUpdate if queue.session_events < WRITER_QUEUE => {
+                    SessionCapacity::Event
+                }
+                capacity => capacity,
+            };
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
                     queue.count(&frame, droppable(&frame));
@@ -739,9 +745,16 @@ impl Writer {
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
                 }),
-                SessionCapacity::TitleUpdate => queue.frames.retain(|pending| {
-                    !matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))
-                }),
+                SessionCapacity::TitleUpdate => {
+                    let reserved = queue.frames.iter().position(|pending| {
+                        matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))
+                    });
+                    if let Some(index) = reserved
+                        && let Some(Pending::Session(previous, _)) = queue.frames.remove(index)
+                    {
+                        queue.count(&previous, false);
+                    }
+                }
                 SessionCapacity::Command(_) => {
                     queue.commands.push_back(Pending::Session(frame, capacity));
                     return;
@@ -979,6 +992,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn provider_titles_use_ordinary_slots_before_replacing_reserved_updates() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for name in ["first", "second"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        for _ in 2..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        for name in ["superseded", "latest"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("first")));
+        assert_eq!(writer.take_session_event(), Some(title("second")));
+        for _ in 2..WRITER_QUEUE {
+            assert_eq!(writer.take_session_event(), Some(Value::Null));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":1})
+        );
+        assert!(writer.take_session_event().is_none());
     }
 
     #[test]

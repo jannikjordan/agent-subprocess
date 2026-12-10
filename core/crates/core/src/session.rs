@@ -1310,9 +1310,7 @@ impl<'a> Session<'a> {
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
-        let mode = self.pending_mode.take().map(|(command, _)| command);
-        let title = self.pending_title.take().map(|(command, _)| command);
-        for command in mode.into_iter().chain(title) {
+        if let Some((command, _)) = self.pending_mode.take() {
             self.result(
                 command,
                 Some(outcome.as_ref().err().unwrap_or(&session_closing())),
@@ -1323,6 +1321,13 @@ impl<'a> Session<'a> {
         loop {
             let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
             let polled = self.pump(events, close, eof);
+            // The first drain pump settles acknowledgements already published under the gate.
+            if let Some((command, _)) = self.pending_title.take() {
+                self.result(
+                    command,
+                    Some(outcome.as_ref().err().unwrap_or(&session_closing())),
+                );
+            }
             outcome = outcome.and(polled);
             if events.is_closed() && events.is_empty() {
                 break;
@@ -2209,6 +2214,81 @@ mod tests {
                         json!({"kind":"permissions"})
                     );
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn close_settles_a_published_title_ack_before_rejecting_unresolved_renames() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                session.turn = None;
+                session.supports_title = true;
+                let (_frames, mut frames) = mpsc::channel(1);
+                let (close_tx, mut close) = watch::channel(None);
+                let (arm, _) = watch::channel(None);
+                let (_alarm_tx, mut alarms) = mpsc::channel(1);
+                let stop = session.stop;
+                session
+                    .command(
+                        "rename".into(),
+                        json!({"type":"set_title","title":"Confirmed"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        session.writer.command_slots_for_test(),
+                    )
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                assert!(matches!(controls.try_recv(), Ok(Control::SetTitle(_))));
+
+                let title = json!({"title":"Confirmed","title_source":"set"});
+                {
+                    use std::future::Future;
+                    let drive = session.drive(
+                        &mut frames,
+                        &mut close,
+                        &mut events,
+                        &arm,
+                        &mut alarms,
+                        stop,
+                    );
+                    tokio::pin!(drive);
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(drive.as_mut().poll(&mut cx).is_pending());
+                    // Both branches become ready before the driver is polled again.
+                    provider
+                        .send(ProviderEvent::TitleResult(Ok(title.clone())))
+                        .await
+                        .unwrap();
+                    close_tx.send_replace(Some("close".into()));
+                    drive.await.unwrap();
+                }
+                assert_eq!(events.len(), 1, "close should win the select");
+                session
+                    .drain(
+                        Ok(()),
+                        &mut frames,
+                        &close,
+                        &mut events,
+                        stop,
+                        Instant::now(),
+                    )
+                    .await
+                    .unwrap();
+
+                // The in-memory writer keeps stdout held until both controls settle.
+                let close = session.writer.take_session_event().unwrap();
+                assert_eq!(close["data"]["command_id"], "close");
+                let receipt = session.writer.take_session_event().unwrap();
+                assert_eq!(
+                    receipt["data"],
+                    json!({"command_id":"rename","outcome":"accepted","error":null})
+                );
+                let confirmed = session.writer.take_session_event().unwrap();
+                assert_eq!(confirmed["kind"], "title");
+                assert_eq!(confirmed["data"], title);
+                assert!(session.writer.take_session_event().is_none());
             });
         });
     }
