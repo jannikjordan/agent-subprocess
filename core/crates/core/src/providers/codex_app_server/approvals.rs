@@ -166,10 +166,10 @@ fn command_preview(params: &Value, scope_visible: bool) -> (Value, Value, bool) 
         let decisions = match offered {
             // Legacy defaults after removing both kinds of persistent amendment.
             // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/approvals.rs#L366-L397
-            None if action["network"].is_object() => {
+            None | Some(Value::Null) if action["network"].is_object() => {
                 Some(json!(["accept", "accept_for_session", "cancel"]))
             }
-            None => Some(json!(["accept", "cancel"])),
+            None | Some(Value::Null) => Some(json!(["accept", "cancel"])),
             Some(Value::Array(choices)) if choices.iter().all(valid_command_decision) => {
                 Some(json!(
                     choices
@@ -201,16 +201,52 @@ fn command_preview(params: &Value, scope_visible: bool) -> (Value, Value, bool) 
 }
 
 fn valid_command_decision(decision: &Value) -> bool {
-    decision.is_string()
-        || decision.as_object().is_some_and(|fields| {
-            fields.len() == 1
-                && fields.iter().all(|(key, value)| {
-                    matches!(
-                        key.as_str(),
-                        "acceptWithExecpolicyAmendment" | "applyNetworkPolicyAmendment"
-                    ) && value.is_object()
+    if let Some(decision) = decision.as_str() {
+        return DECISIONS.iter().any(|(native, _)| *native == decision);
+    }
+    // Validate the tagged variants before filtering unsupported choices.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L66-L87
+    decision.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && fields
+                .iter()
+                .all(|(variant, payload)| match variant.as_str() {
+                    "acceptWithExecpolicyAmendment" => {
+                        valid_array(&payload["execpolicy_amendment"], Value::is_string)
+                    }
+                    "applyNetworkPolicyAmendment" => {
+                        valid_network_amendment(&payload["network_policy_amendment"])
+                    }
+                    _ => false,
                 })
-        })
+    })
+}
+
+fn valid_array(value: &Value, entry: impl FnMut(&Value) -> bool) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(entry))
+}
+
+fn valid_network_amendment(value: &Value) -> bool {
+    value["host"].is_string() && matches!(value["action"].as_str(), Some("allow" | "deny"))
+}
+
+fn nullable_string(value: &Value) -> bool {
+    value.is_null() || value.is_string()
+}
+
+fn valid_parsed_command_action(value: &Value) -> bool {
+    if !value["command"].is_string() {
+        return false;
+    }
+    match value["type"].as_str() {
+        Some("read") => value["name"].is_string() && value["path"].is_string(),
+        Some("listFiles") => nullable_string(&value["path"]),
+        Some("search") => nullable_string(&value["path"]) && nullable_string(&value["query"]),
+        Some("unknown") => true,
+        _ => false,
+    }
 }
 
 fn command_action(params: &Value) -> Option<Value> {
@@ -225,18 +261,22 @@ fn command_action(params: &Value) -> Option<Value> {
             | "itemId"
             | "environmentId"
             | "availableDecisions"
-            | "startedAtMs"
-            | "proposedExecpolicyAmendment"
-            | "proposedNetworkPolicyAmendments"
             | "networkApprovalContext"
             | "command"
             | "cwd" => true,
+            "startedAtMs" => value.is_i64(),
             "approvalId" => {
                 value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
             }
             "additionalPermissions" => value.is_null(),
-            "reason" => value.is_null() || value.is_string(),
-            "commandActions" => value.is_null() || value.is_array(),
+            "reason" => nullable_string(value),
+            "commandActions" => value.is_null() || valid_array(value, valid_parsed_command_action),
+            "proposedExecpolicyAmendment" => {
+                value.is_null() || valid_array(value, Value::is_string)
+            }
+            "proposedNetworkPolicyAmendments" => {
+                value.is_null() || valid_array(value, valid_network_amendment)
+            }
             _ => false,
         });
     if !known_members {

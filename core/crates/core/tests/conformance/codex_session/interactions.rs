@@ -160,13 +160,13 @@ fn codex_command_approval_requires_confirmed_experimental_transport() {
     if hooks_ignored() {
         return;
     }
-    for case in ["rejected", "malformed", "late"] {
+    for case in ["rejected", "rejected-null-decisions", "malformed", "late"] {
         let work = Workspace::new();
         let mut steps = open_trusted(&work, attested(&work, false));
         let mut body = vec![start_response()];
         let proof = steps.pop().unwrap();
         match case {
-            "rejected" => steps.push(json!({"send":{"id":6,"error":{
+            "rejected" | "rejected-null-decisions" => steps.push(json!({"send":{"id":6,"error":{
                 "code":-32600,"message":"collaborationMode/list requires experimentalApi"
             }}})),
             "malformed" => steps.push(json!({"send":{"id":6,"result":{"data":null}}})),
@@ -174,23 +174,25 @@ fn codex_command_approval_requires_confirmed_experimental_transport() {
             _ => body.push(proof),
         }
         // Stable Codex strips additionalPermissions and leaves these decisions intact.
+        let offered = if case == "rejected-null-decisions" {
+            Value::Null
+        } else {
+            json!(["accept", "acceptForSession", "cancel"])
+        };
+        let refusals = if offered.is_null() {
+            json!(["decline"])
+        } else {
+            json!(["decline", "cancel"])
+        };
         body.extend([
-            command_request(
-                &work,
-                json!(1),
-                json!(["accept", "acceptForSession", "cancel"]),
-            ),
+            command_request(&work, json!(1), offered),
             response(json!(1), json!({"decision":"decline"})),
         ]);
         body.extend(flushed_turn());
         let mut core = start_turn_from(&work, steps, body);
         let approval = event(&core, "approval_request");
         assert_eq!(approval["data"]["preview_complete"], false, "{case}");
-        assert_eq!(
-            approval["data"]["decisions"],
-            json!(["decline", "cancel"]),
-            "{case}"
-        );
+        assert_eq!(approval["data"]["decisions"], refusals, "{case}");
         for decision in ["accept", "accept_for_session"] {
             reply(&mut core, &approval, decision, decision, None);
             result(&core, decision, Some("invalid_request"));
@@ -210,20 +212,20 @@ fn codex_network_approvals_show_the_destination_and_filter_amendments() {
     let mut body = vec![start_response()];
     let context = json!({"host":"example.invalid","protocol":"https"});
     let amendment = json!({"host":"example.invalid","action":"allow"});
-    for (id, native) in [
-        (1, "accept"),
-        (2, "acceptForSession"),
-        (3, "acceptForSession"),
-    ] {
-        let mut params = json!({
-            "kind":"command", "environmentId":"local", "networkApprovalContext":context,
-            "reason":"Connect to the configured registry",
-            "proposedNetworkPolicyAmendments":[amendment],
-        });
-        if id != 3 {
-            params["availableDecisions"] = json!(["accept", "acceptForSession", {
-                "applyNetworkPolicyAmendment":{"network_policy_amendment":amendment}
-            }, "cancel"]);
+    let offered = json!(["accept", "acceptForSession", {
+        "applyNetworkPolicyAmendment":{"network_policy_amendment":amendment}
+    }, "cancel"]);
+    let cases = [
+        ("accept", "accept", Some(offered.clone())),
+        ("accept_for_session", "acceptForSession", Some(offered)),
+        ("accept_for_session", "acceptForSession", None),
+        ("accept_for_session", "acceptForSession", Some(Value::Null)),
+    ];
+    for (id, (_, native, offered)) in cases.iter().enumerate() {
+        let mut params = network_approval_params();
+        params["proposedNetworkPolicyAmendments"] = json!([amendment]);
+        if let Some(offered) = offered {
+            params["availableDecisions"] = offered.clone();
         }
         body.extend([
             request(json!(id), COMMAND, params),
@@ -232,11 +234,7 @@ fn codex_network_approvals_show_the_destination_and_filter_amendments() {
     }
     body.extend(flushed_turn());
     let mut core = start_turn(&work, body);
-    for (id, decision) in [
-        (1, "accept"),
-        (2, "accept_for_session"),
-        (3, "accept_for_session"),
-    ] {
+    for (id, (decision, _, _)) in cases.iter().enumerate() {
         let approval = event(&core, "approval_request");
         assert_eq!(approval["data"]["preview_complete"], true);
         assert_eq!(
@@ -261,6 +259,80 @@ fn codex_network_approvals_show_the_destination_and_filter_amendments() {
         let approve = format!("approve-{id}");
         reply(&mut core, &approval, &approve, decision, None);
         result(&core, &approve, None);
+    }
+    close_after_flushed_turn(&work, core);
+}
+
+fn network_approval_params() -> Value {
+    json!({
+        "kind":"command", "environmentId":"local",
+        "networkApprovalContext":{"host":"example.invalid","protocol":"https"},
+        "reason":"Connect to the configured registry",
+    })
+}
+
+#[test]
+fn codex_command_approvals_validate_every_native_decision() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let cases = [
+        (json!({"applyNetworkPolicyAmendment":{}}), false),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"allow"}}}),
+            false,
+        ),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"maybe"}}}),
+            false,
+        ),
+        (
+            json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.invalid","action":"deny"}}}),
+            true,
+        ),
+        (json!({"acceptWithExecpolicyAmendment":{}}), false),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf",4]}}),
+            false,
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["printf"]}}),
+            true,
+        ),
+        (json!("futureDecision"), false),
+    ];
+    let mut body = vec![start_response()];
+    for (id, (extra, valid)) in cases.iter().enumerate() {
+        let mut step = if extra.get("acceptWithExecpolicyAmendment").is_some() {
+            command_request(&work, json!(id), json!(["accept", "cancel"]))
+        } else {
+            request(json!(id), COMMAND, network_approval_params())
+        };
+        // Keep malformed decision payloads outside fixture schema validation.
+        step["send"]["params"]["availableDecisions"] = json!(["accept", extra, "cancel"]);
+        let decision = if *valid { "accept" } else { "decline" };
+        body.extend([step, response(json!(id), json!({"decision":decision}))]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for (id, (extra, valid)) in cases.iter().enumerate() {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], *valid, "{extra}");
+        let expected = if *valid { "accept" } else { "decline" };
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!([expected, "cancel"]),
+            "{extra}"
+        );
+        if !valid {
+            let attempted = format!("unsafe-{id}");
+            reply(&mut core, &approval, &attempted, "accept", None);
+            result(&core, &attempted, Some("invalid_request"));
+        }
+        let answer = format!("answer-{id}");
+        reply(&mut core, &approval, &answer, expected, None);
+        result(&core, &answer, None);
     }
     close_after_flushed_turn(&work, core);
 }
@@ -315,7 +387,7 @@ fn codex_subcommand_callbacks_under_one_item_reach_their_own_rpcs() {
 }
 
 #[test]
-fn codex_legacy_command_uses_native_defaults_only_for_absent_fields() {
+fn codex_legacy_command_uses_native_defaults_for_omitted_and_null_decisions() {
     if hooks_ignored() {
         return;
     }
@@ -328,13 +400,24 @@ fn codex_legacy_command_uses_native_defaults_only_for_absent_fields() {
             json!({"command":"printf notes","cwd":work.cwd}),
         ),
         response(json!(1), json!({"decision":"accept"})),
+        request(
+            json!(2),
+            COMMAND,
+            json!({
+                "command":"printf notes", "cwd":work.cwd,
+                "availableDecisions":null, "additionalPermissions":null, "approvalId":null,
+                "commandActions":null, "reason":null, "networkApprovalContext":null,
+                "proposedExecpolicyAmendment":null, "proposedNetworkPolicyAmendments":null,
+            }),
+        ),
+        response(json!(2), json!({"decision":"accept"})),
     ];
     for (id, kind) in [
-        (2, Value::Null),
-        (3, json!("writeStdin")),
-        (4, json!("humanCommand")),
+        (3, Value::Null),
+        (4, json!("writeStdin")),
+        (5, json!("humanCommand")),
     ] {
-        // Explicit null is malformed, while both non-command kinds use their own callbacks.
+        // The kind field defaults on omission, but it is never nullable.
         let mut step = request(
             json!(id),
             COMMAND,
@@ -348,13 +431,17 @@ fn codex_legacy_command_uses_native_defaults_only_for_absent_fields() {
     }
     body.extend(flushed_turn());
     let mut core = start_turn(&work, body);
-    let approval = event(&core, "approval_request");
-    assert_eq!(approval["data"]["preview_complete"], true);
-    assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
-    reply(&mut core, &approval, "session", "accept_for_session", None);
-    result(&core, "session", Some("invalid_request"));
-    reply(&mut core, &approval, "once", "accept", None);
-    result(&core, "once", None);
+    for case in ["omitted", "null"] {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], true, "{case}");
+        assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+        let session = format!("{case}-session");
+        reply(&mut core, &approval, &session, "accept_for_session", None);
+        result(&core, &session, Some("invalid_request"));
+        let once = format!("{case}-once");
+        reply(&mut core, &approval, &once, "accept", None);
+        result(&core, &once, None);
+    }
     read_until(&core, |frame| {
         assert_ne!(frame["kind"], "approval_request", "{frame}");
         frame["kind"] == "turn_finished"
@@ -435,10 +522,15 @@ fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() 
     }
     let work = Workspace::new();
     let cases = [
-        ("availableDecisions", Value::Null),
         ("availableDecisions", json!("accept")),
         ("availableDecisions", json!(["accept", null])),
         ("approvalId", json!(7)),
+        ("startedAtMs", Value::Null),
+        (
+            "commandActions",
+            json!([{"type":"read","command":"printf notes","name":"notes","path":null}]),
+        ),
+        ("proposedExecpolicyAmendment", json!(["printf", 7])),
         ("additionalPermissions", json!({"network":{"enabled":true}})),
         (
             "additionalPermissions",
@@ -470,7 +562,7 @@ fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() 
         step["send"]["params"][field] = value.clone();
         body.extend([step, response(id, json!({"decision":"decline"}))]);
     }
-    body.push(completed());
+    body.extend(flushed_turn());
     let mut core = start_turn(&work, body);
     for (index, (field, _)) in cases.iter().enumerate() {
         let approval = event(&core, "approval_request");
@@ -496,8 +588,7 @@ fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() 
         reply(&mut core, &approval, &id, "decline", None);
         result(&core, &id, None);
     }
-    event(&core, "turn_finished");
-    close(core);
+    close_after_flushed_turn(&work, core);
 }
 
 #[test]
