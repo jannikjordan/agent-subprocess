@@ -485,6 +485,14 @@ never overrides a provider's own trust decision:
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.
 
+Codex session open requires the SQLite directory to resolve within the
+claimed `CODEX_HOME`. The core checks managed requirements, the effective
+`sqlite_home` setting and the child environment before opening or resuming
+a thread. An external or unverifiable directory returns `unsupported_setting`.
+Keep the SQLite configuration stable while the App Server starts. Codex
+opens its thread store at launch, and its configuration RPCs read the
+current settings.
+
 The first `session` event reports the native session ID once known, the
 mode, model, workspace and title. `state` is `attested` when the core has
 compared the provider's own report of mode and workspace with the request

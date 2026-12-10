@@ -263,7 +263,27 @@ impl Connection {
             title: Value::Null,
         };
         Self::verify_store(&connection.home, &server.store, "store-initialize", startup).await?;
-        connection.check_trust(request, server, startup).await?;
+        let requirements = connection
+            .call("configRequirements/read", Value::Null, startup, None)
+            .await?;
+        let sqlite_home = connection.check_trust(request, server, startup).await?;
+        let launch_home = server
+            .store
+            .bound_path()
+            .expect("verified Codex home")
+            .to_owned();
+        let cwd = request.cwd.clone();
+        let environment = server.environment.clone();
+        bounded_fs("sqlite-home", startup, move || {
+            super::store::verify_sqlite_home(
+                &requirements,
+                &sqlite_home,
+                &environment,
+                &cwd,
+                &launch_home,
+            )
+        })
+        .await?;
 
         let sandbox = if request.mode == "plan" {
             Sandbox::ReadOnly
@@ -336,9 +356,10 @@ impl Connection {
         request: &NativeSession,
         server: &AppServer,
         startup: Instant,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let (method, params) = trust::config_read(&request.cwd)?;
         let config = self.call(method, params, startup, None).await?;
+        let sqlite_home = config["config"]["sqlite_home"].clone();
         let cwd = request.cwd.clone();
         let environment = server.environment.clone();
         let decision = bounded_fs("trust", startup, move || {
@@ -364,8 +385,8 @@ impl Connection {
         decision.authorize(request.trust_workspace).map_err(|_| {
             Failure::new("unsupported_setting", "Codex workspace trust is required.")
                 .with_reason("workspace_untrusted")
-                .into()
-        })
+        })?;
+        Ok(sqlite_home)
     }
 
     fn report(&self, request: &NativeSession) -> Value {

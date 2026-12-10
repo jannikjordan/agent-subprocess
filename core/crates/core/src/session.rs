@@ -560,11 +560,19 @@ async fn settle_preparation_close(
     admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
     write_command_result(writer, id, &command, writer.close_slot(), None);
     for _ in 0..frames.len() {
-        let (Some(Inbound::Command(command, _)), slot) = receive(frames, writer).await? else {
-            return Err(invalid());
-        };
-        admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
-        write_command_result(writer, id, &command, slot, Some(&session_closing()));
+        match frames.try_recv() {
+            Ok(Inbound::Command(command, _)) => {
+                admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
+                let slot = writer
+                    .command_slot()
+                    .await
+                    .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
+                write_command_result(writer, id, &command, slot, Some(&session_closing()));
+            }
+            // The marker represents dropped commands, not a malformed frame.
+            Ok(Inbound::SessionOverflow) => break,
+            _ => return Err(invalid()),
+        }
     }
     Ok(())
 }

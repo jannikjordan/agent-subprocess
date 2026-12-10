@@ -135,7 +135,11 @@ fn preflight(work: &Workspace, projects: Value) -> Vec<Value> {
         json!({"send":{"$template":"codex.initialize_response","id":1,"result":{"codexHome":work.home}}}),
         json!({"expect":{"method":"initialized"},"exact":true}),
     ];
-    steps.extend(config_read(work, projects, 2));
+    steps.extend([
+        json!({"expect":{"id":2,"method":"configRequirements/read","params":null},"exact":true}),
+        json!({"send":{"id":2,"result":{"requirements":null}}}),
+    ]);
+    steps.extend(config_read(work, projects, 3));
     steps
 }
 
@@ -164,7 +168,7 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
         params["threadId"] = json!(ID);
         params["excludeTurns"] = json!(true);
     }
-    json!({"exact":true, "expect":{"id":3, "params":params,
+    json!({"exact":true, "expect":{"id":4, "params":params,
         "method":if resume {"thread/resume"} else {"thread/start"}}})
 }
 
@@ -175,7 +179,7 @@ fn attested(work: &Workspace, plan: bool) -> Value {
         json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
             "excludeTmpdirEnvVar":true,"excludeSlashTmp":false})
     };
-    json!({"id":3,"result":{"thread":{"id":ID,"cwd":work.cwd},
+    json!({"id":4,"result":{"thread":{"id":ID,"cwd":work.cwd},
         "cwd":work.cwd,"model":MODEL,"reasoningEffort":EFFORT,
         "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":sandbox}})
 }
@@ -235,7 +239,7 @@ fn codex_refuses_prompts_when_trust_disappears_during_start() {
         json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG}}),
         json!({"send":attested(&work, false)}),
     ]);
-    steps.extend(config_read(&work, json!({}), 4));
+    steps.extend(config_read(&work, json!({}), 5));
     let mut core = work.start(true, &script(steps), json!({}));
     work.wait("config-snapshot");
     fs::write(work.home.join("config.toml"), EMPTY_CONFIG).unwrap();
@@ -256,6 +260,7 @@ fn codex_refuses_prompts_when_trust_disappears_during_start() {
         [
             "initialize",
             "initialized",
+            "configRequirements/read",
             "config/read",
             "thread/start",
             "config/read"
@@ -305,7 +310,15 @@ fn codex_trust_refusals_end_at_config_read() {
             Some("unsupported_setting"),
             Some("workspace_untrusted"),
         );
-        assert_eq!(work.methods(), ["initialize", "initialized", "config/read"]);
+        assert_eq!(
+            work.methods(),
+            [
+                "initialize",
+                "initialized",
+                "configRequirements/read",
+                "config/read"
+            ]
+        );
         assert_eq!(
             fs::read_to_string(work.home.join("config.toml")).unwrap(),
             EMPTY_CONFIG
@@ -342,7 +355,7 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         }
         steps.push(json!({"send":attested(&work, false)}));
         if !undecided {
-            steps.extend(config_read(&work, projects, 4));
+            steps.extend(config_read(&work, projects, 5));
         }
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
@@ -416,7 +429,13 @@ fn codex_attestation_refuses_settings_and_captured_workspace_mismatches() {
         };
         assert_eq!(
             work.methods(),
-            ["initialize", "initialized", "config/read", method]
+            [
+                "initialize",
+                "initialized",
+                "configRequirements/read",
+                "config/read",
+                method
+            ]
         );
     }
 }
@@ -463,7 +482,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
             expect_thread(&work, true, false),
-            json!({"send":{"id":3,"error":{
+            json!({"send":{"id":4,"error":{
                 "code":rpc_code,"message":message
             }}}),
         ]);
@@ -471,7 +490,13 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
         finished(core, "failed", Some(code), None);
         assert_eq!(
             work.methods(),
-            ["initialize", "initialized", "config/read", "thread/resume"]
+            [
+                "initialize",
+                "initialized",
+                "configRequirements/read",
+                "config/read",
+                "thread/resume"
+            ]
         );
     }
 }
@@ -484,6 +509,8 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
     for stage in [
         "help",
         "help-duplicate",
+        "help-overflow",
+        "help-overflow-duplicate",
         "trust-close",
         "trust-cancel",
         "trust-timeout",
@@ -499,7 +526,11 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
                 format!("trust:{}", work.root.path.display()).into(),
             ));
         }
-        let mut core = work.start(true, &scenario, json!({"startup_timeout_seconds":2}));
+        let mut core = work.start(
+            true,
+            &scenario,
+            json!({"startup_timeout_seconds":if help {10} else {2}}),
+        );
         let mut help_pid = None;
         if help {
             assert!(super::common::eventually(GIVE_UP, || {
@@ -519,21 +550,32 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
             core.send(&json!({"type":"cancel"}));
             finished(core, "cancelled", Some("cancelled"), None);
         } else {
+            let overflowing = stage.contains("overflow");
+            let duplicate = stage.ends_with("duplicate");
             if help {
-                let id = if stage == "help-duplicate" {
-                    "close"
-                } else {
-                    "pending"
-                };
+                let id = if duplicate { "close" } else { "pending" };
                 send(&mut core, id, "Queued during help");
+                if overflowing {
+                    let capacity = super::common::runner_seconds("session_queue_frames") as usize;
+                    let queued = (1..=capacity).map(|id| {
+                        format!("{}\n", json!({"type":"send","command_id":format!("queued-{id}"),"text":"Queued"}))
+                    }).collect::<String>();
+                    core.send_raw(queued.as_bytes()).unwrap();
+                }
             }
             core.send(&json!({"type":"close","command_id":"close"}));
             result(&core, "close", None);
-            if stage == "help-duplicate" {
+            if duplicate {
                 finished(core, "failed", Some("invalid_request"), None);
             } else {
                 if help {
                     result(&core, "pending", Some("session_closing"));
+                }
+                if overflowing {
+                    let capacity = super::common::runner_seconds("session_queue_frames") as usize;
+                    for id in 1..capacity {
+                        result(&core, &format!("queued-{id}"), Some("session_closing"));
+                    }
                 }
                 finished(core, "closed", None, None);
             }
@@ -578,8 +620,110 @@ fn codex_refuses_a_child_reporting_another_home_before_thread_open() {
 fn open_trusted(work: &Workspace, reply: Value) -> Vec<Value> {
     let mut steps = preflight(work, work.trusted());
     steps.extend([expect_thread(work, false, false), json!({"send":reply})]);
-    steps.extend(config_read(work, work.trusted(), 4));
+    steps.extend(config_read(work, work.trusted(), 5));
     steps
+}
+
+#[test]
+fn codex_thread_open_keeps_sqlite_inside_the_claimed_home() {
+    if hooks_ignored() {
+        return;
+    }
+    for (source, resume) in [
+        ("config", false),
+        ("config", true),
+        ("env", true),
+        ("symlink", true),
+        ("managed", false),
+        ("managed-inside", false),
+        ("inside", false),
+        ("inside-env", false),
+        ("unforwarded", false),
+    ] {
+        let mut work = Workspace::new();
+        let outside = work.root.path.join("other-sqlite");
+        let inside = work.home.join("sqlite");
+        fs::create_dir(&outside).unwrap();
+        let mut steps = preflight(&work, work.trusted());
+        let mut extra = json!({});
+        if resume {
+            extra["resume_session_id"] = json!(ID);
+        }
+        let allowed = matches!(
+            source,
+            "inside" | "inside-env" | "managed-inside" | "unforwarded"
+        );
+        match source {
+            "env" | "unforwarded" => {
+                work.env
+                    .push(("CODEX_SQLITE_HOME".into(), outside.into_os_string()));
+                if source == "env" {
+                    extra["env_passthrough"] = json!(["CODEX_SQLITE_HOME"]);
+                }
+            }
+            "inside-env" => {
+                fs::create_dir(&inside).unwrap();
+                work.env.push((
+                    "CODEX_SQLITE_HOME".into(),
+                    "../../../codex-home/sqlite".into(),
+                ));
+                extra["env_passthrough"] = json!(["CODEX_SQLITE_HOME"]);
+            }
+            "managed" | "managed-inside" => {
+                fs::create_dir(&inside).unwrap();
+                let (managed, configured) = if allowed {
+                    (inside, outside)
+                } else {
+                    (outside, inside)
+                };
+                let uri_path = managed
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/")
+                    .replace(' ', "%20");
+                let slash = if cfg!(windows) { "/" } else { "" };
+                steps[4]["send"]["result"]["requirements"]["sqliteHome"] =
+                    json!(format!("file://{slash}{uri_path}"));
+                steps[6]["send"]["result"]["config"]["sqlite_home"] = json!(configured);
+            }
+            _ => {
+                let sqlite = match source {
+                    "inside" => {
+                        fs::create_dir(&inside).unwrap();
+                        inside
+                    }
+                    "symlink" => {
+                        fake_cli::executable::link_directory(&inside, &outside);
+                        inside
+                    }
+                    _ => outside,
+                };
+                steps[6]["send"]["result"]["config"]["sqlite_home"] = json!(sqlite);
+            }
+        }
+        if allowed {
+            steps.extend([
+                expect_thread(&work, false, false),
+                json!({"send":attested(&work, false)}),
+            ]);
+            steps.extend(config_read(&work, work.trusted(), 5));
+        }
+        let mut core = work.start(true, &script(steps), extra);
+        if allowed {
+            await_mode(&core, "ask");
+            core.send(&json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            send(&mut core, "early", "Synthetic prompt");
+            finished(core, "failed", Some("unsupported_setting"), None);
+            assert!(
+                !work
+                    .methods()
+                    .iter()
+                    .any(|name| name.starts_with("thread/") || name == "turn/start")
+            );
+        }
+    }
 }
 
 #[test]
@@ -657,11 +801,11 @@ fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
     let mut reply = attested(&work, false);
     reply["result"]["reasoningEffort"] = Value::Null;
     let mut steps = open_trusted(&work, reply);
-    steps[5]["expect"]["params"]["config"]
+    steps[7]["expect"]["params"]["config"]
         .as_object_mut()
         .unwrap()
         .remove("model_reasoning_effort");
-    for (id, text) in [(5, "First"), (6, "Still on the original child")] {
+    for (id, text) in [(6, "First"), (7, "Still on the original child")] {
         steps.extend([
             turn_start(id, text),
             json!({"send":{"$template":"codex.turn_response","id":id}}),
@@ -738,11 +882,11 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         }
         let mut steps = preflight(&work, work.trusted());
         steps.extend([open, json!({"send":attested(&work, false)})]);
-        steps.extend(config_read(&work, work.trusted(), 4));
+        steps.extend(config_read(&work, work.trusted(), 5));
         steps.extend([
-            turn_start(5, "First"),
+            turn_start(6, "First"),
             json!({"send":{"$template":"codex.turn_completed"}}),
-            json!({"send":{"$template":"codex.turn_response","id":5}}),
+            json!({"send":{"$template":"codex.turn_response","id":6}}),
         ]);
         let mut core = work.start(true, &script(steps), extra);
         await_mode(&core, "ask");
@@ -775,22 +919,22 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         if !identity_changed && !mismatch {
             let completion = json!({"send":{"$template":"codex.turn_completed"}});
             let reply = if case == "model" {
-                json!({"send":{"id":5,"result":{}}})
+                json!({"send":{"id":6,"result":{}}})
             } else {
-                json!({"send":{"id":5,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
+                json!({"send":{"id":6,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
             };
             let race = if case == "model" {
                 [reply, completion]
             } else {
                 [completion, reply]
             };
-            steps.extend([turn_start(4, "Next"),
-                json!({"send":{"$template":"codex.turn_response","id":4}}),
-                json!({"expect":{"id":5,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
+            steps.extend([turn_start(5, "Next"),
+                json!({"send":{"$template":"codex.turn_response","id":5}}),
+                json!({"expect":{"id":6,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
             steps.extend(race);
             steps.extend([
-                turn_start(6, "After interrupt"),
-                json!({"send":{"$template":"codex.turn_response","id":6}}),
+                turn_start(7, "After interrupt"),
+                json!({"send":{"$template":"codex.turn_response","id":7}}),
                 json!({"send":{"$template":"codex.turn_completed"}}),
             ]);
         }
@@ -836,6 +980,12 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                     frame["data"]["command_id"] == "mode" && frame["data"]["outcome"] == "accepted";
                 mode && accepted
             });
+            assert!(super::common::eventually(GIVE_UP, || work
+                .methods()
+                .iter()
+                .filter(|method| *method == "turn/start")
+                .count()
+                == 2));
             core.send(&json!({"type":"interrupt","command_id":"interrupt"}));
             result(&core, "interrupt", None);
             read_until(&core, |f| {
@@ -911,6 +1061,14 @@ fn codex_inventory_and_open_keep_interactive_off_without_the_debug_hook() {
             Some("unsupported_setting"),
             Some("workspace_untrusted"),
         );
-        assert_eq!(work.methods(), ["initialize", "initialized", "config/read"]);
+        assert_eq!(
+            work.methods(),
+            [
+                "initialize",
+                "initialized",
+                "configRequirements/read",
+                "config/read"
+            ]
+        );
     }
 }

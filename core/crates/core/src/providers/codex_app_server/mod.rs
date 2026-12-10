@@ -12,6 +12,7 @@ mod adapter;
     reason = "The transport retains wire fields and reply methods for approval handlers."
 )]
 pub(crate) mod rpc;
+mod store;
 pub(crate) mod trust;
 pub(crate) use adapter::prepare;
 
