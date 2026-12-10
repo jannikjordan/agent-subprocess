@@ -3,6 +3,9 @@ use super::{
     hooks_ignored, json, observations, write_scenario,
 };
 
+#[path = "claude_session/i2b.rs"]
+mod i2b;
+
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 const SECRET: &str = "synthetic-secret-value";
 const KEY: &str = "AS_I2A_SYNTHETIC";
@@ -110,6 +113,7 @@ impl Workspace {
             "--output-format",
             "stream-json",
             "--verbose",
+            "--include-partial-messages",
             "--permission-prompts",
             "host",
             "--permission-mode",

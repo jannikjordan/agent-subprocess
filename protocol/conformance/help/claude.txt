@@ -16,6 +16,7 @@ Options:
   --no-session-persistence
       --restricted is mentioned in a wrapped description
   -r, --resume [value]
+  -n, --name <name>
       --restricted is mentioned in a wrapped description
   --system-prompt-snapshot <on|off>
       --restricted is mentioned in a wrapped description

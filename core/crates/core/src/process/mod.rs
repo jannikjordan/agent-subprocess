@@ -310,10 +310,30 @@ pub async fn run_child(
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
+    run_child_in(
+        invocation,
+        on_record,
+        stop,
+        deadline,
+        on_started,
+        crate::providers::child_environment(),
+    )
+    .await
+}
+
+/// Run a probe in the same environment as a managed provider session.
+pub(crate) async fn run_child_in(
+    invocation: Invocation<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut (impl FnMut() + ?Sized)>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<Exit> {
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),
-        env: crate::providers::child_environment(),
+        env,
         label: invocation.label,
     };
     let mut child = start_child(spec, stop, deadline).await?;
@@ -443,7 +463,7 @@ enum Input {
 async fn interact(
     child: &mut Child,
     invocation: Invocation<'_>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Exit> {
@@ -561,7 +581,7 @@ fn is_blank(record: &[u8]) -> bool {
 
 async fn read_records(
     stdout: Option<ChildOutput>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<mpsc::UnboundedSender<Input>>,
     blank_records: bool,
     deadline: Instant,
@@ -607,7 +627,7 @@ async fn read_records(
 
 fn handle_record(
     record: &[u8],
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<&mpsc::UnboundedSender<Input>>,
 ) -> Result<()> {
     let reply = on_record(record)?;

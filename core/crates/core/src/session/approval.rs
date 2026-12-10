@@ -45,6 +45,7 @@ pub(crate) struct Dispatch {
 
 pub(crate) enum Outcome {
     Applied(&'static str, String),
+    PlanAccepted(&'static str),
     Gone,
     Replaced,
     Unwritable(&'static str),
@@ -202,7 +203,6 @@ impl Request {
         let mut decisions = Vec::new();
         for decision in offered.iter().filter_map(Value::as_str) {
             if allowed.contains(&decision)
-                && !(self.preview["kind"] == "plan_exit" && decision == "accept")
                 && (complete || decision == deny || decision == "cancel")
                 && (decision != "accept_for_session" || !action["grant_root"].is_string())
                 && (decision != "allow_for_session"
@@ -276,6 +276,7 @@ impl Pending {
         let permitted = match decision {
             "deny" | "decline" => Some("message"),
             "answer" => Some("answers"),
+            "accept" if preview["kind"] == "plan_exit" => Some("next_mode"),
             _ => None,
         };
         for field in ["message", "answers", "next_mode"] {
@@ -284,6 +285,17 @@ impl Pending {
             }
         }
         match permitted {
+            Some("next_mode")
+                if !preview["action"]["next_modes"]
+                    .as_array()
+                    .is_some_and(|modes| {
+                        frame
+                            .get("next_mode")
+                            .is_some_and(|mode| modes.contains(mode))
+                    }) =>
+            {
+                return Err(rejected("decision_not_offered"));
+            }
             Some("message")
                 if frame
                     .get("message")
@@ -314,6 +326,19 @@ impl Pending {
             permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
         };
         Ok(self.request.reply(decision, field))
+    }
+}
+
+impl Reply {
+    pub(crate) fn plan_exit_mode(&self) -> Option<&'static str> {
+        match (
+            self.decision.as_str(),
+            self.fields.get("next_mode")?.as_str()?,
+        ) {
+            ("accept", "ask") => Some("ask"),
+            ("accept", "accept_edits") => Some("accept_edits"),
+            _ => None,
+        }
     }
 }
 
@@ -354,7 +379,7 @@ fn action_shapes_and_staged_decisions() {
             "accept",
             json!({"plan":"Review notes","next_modes":["ask"]}),
             true,
-            "deny",
+            "accept",
         ),
     ] {
         let mut request = test_request(kind, approval, action);

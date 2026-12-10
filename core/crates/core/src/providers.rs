@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod claude_session;
 pub(crate) mod codex_app_server;
+mod session_events;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -841,13 +842,17 @@ fn count(text: &str) -> Value {
 /// Parse one JSON object, keeping only the members `shape` names. `None`
 /// when the text is not one JSON object.
 pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Value>> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = shape.deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    match value {
+    match parse_value(text, shape)? {
         Value::Object(members) => Some(members),
         _ => None,
     }
+}
+
+fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = shape.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
 }
 
 /// The kind of a decoded live event.

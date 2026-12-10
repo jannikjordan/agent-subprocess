@@ -1,6 +1,8 @@
 //! Claude Code's persistent stream-json adapter.
 
 mod codec;
+mod events;
+mod handoff;
 
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::claims::Store;
@@ -61,10 +63,15 @@ pub(crate) fn requirements() -> Launch {
         model: Some(String::new()),
         effort: Some(String::new()),
     };
-    launch("ask", &selection, Some(""))
+    launch("ask", &selection, Some(""), None)
 }
 
-fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launch {
+fn launch(
+    mode: &str,
+    selection: &ModelSelection,
+    resume: Option<&str>,
+    title: Option<&str>,
+) -> Launch {
     let mut args = [
         "--print",
         "--input-format",
@@ -72,6 +79,7 @@ fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launc
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--permission-prompts",
         "host",
         "--permission-mode",
@@ -83,6 +91,7 @@ fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launc
         ("--model", selection.model.as_deref()),
         ("--effort", selection.effort.as_deref()),
         ("--resume", resume),
+        ("--name", title),
     ] {
         if let Some(value) = value {
             args.extend([flag.to_owned(), value.to_owned()]);
@@ -105,11 +114,20 @@ pub(crate) async fn prepare(
     let executable = request.executable.as_deref();
     check_executable(executable)?;
     let cwd = Path::new(&request.cwd);
+    if let Some(title) = &request.title
+        && (!valid_title(title) || title.starts_with('-'))
+    {
+        return Err(invalid_title());
+    }
+    let mut requirements = requirements();
+    if request.title.is_some() {
+        requirements.args.push("--name".into());
+    }
     let installation = find_installation(
         Provider::Claude,
         platform,
         executable,
-        &[&requirements()],
+        &[&requirements],
         cwd,
         stop,
         startup,
@@ -143,6 +161,7 @@ struct Settings {
     environment: Vec<(OsString, OsString)>,
     mode: String,
     resume: Option<String>,
+    title: Option<String>,
     generation: u64,
 }
 
@@ -153,6 +172,7 @@ enum Next {
         deadline: Instant,
         id: String,
         selection: ModelSelection,
+        title: Option<String>,
     },
 }
 
@@ -173,9 +193,10 @@ impl Adapter for Claude {
             environment: request.environment.clone(),
             mode: request.mode.clone(),
             resume: request.resume.clone(),
+            title: request.title.clone(),
             generation: 1,
         };
-        transport::worker(events, false, move |controls, events, stop| {
+        transport::worker(events, true, move |controls, events, stop| {
             Box::pin(async move { self.run(settings, startup, controls, events, stop).await })
         })
     }
@@ -235,10 +256,55 @@ impl Claude {
             if let Some((index, path)) = explicit.zip(config) {
                 env[index].1 = path;
             }
+            if settings.generation == 1
+                && let Some(id) = &settings.resume
+            {
+                let probe = handoff::active(
+                    &self.executable,
+                    Path::new(&settings.cwd),
+                    &env,
+                    id,
+                    stop,
+                    startup,
+                );
+                let active = tokio::select! {
+                    biased;
+                    command = controls.recv() => {
+                        if !matches!(command, Some(Control::Close) | None) {
+                            return Err(codec::invalid().into());
+                        }
+                        events.close_input(|| {}).await?;
+                        return Ok(());
+                    }
+                    active = probe => active,
+                };
+                match active {
+                    Some(true) => {
+                        return Err(Failure::new(
+                            "session_busy",
+                            "Claude listed an active writer for the session.",
+                        )
+                        .into());
+                    }
+                    Some(false) => {}
+                    None => {
+                        events
+                            .send(ProviderEvent::SessionEvent(
+                                "notice",
+                                json!({"reason":"claim_check_unavailable"}),
+                            ))
+                            .await?
+                    }
+                }
+            }
             let launch = launch(
                 &settings.mode,
                 &settings.selection,
                 settings.resume.as_deref(),
+                settings
+                    .title
+                    .as_deref()
+                    .filter(|_| settings.generation == 1),
             );
             let mut argv = process::command(&self.executable, launch.argv());
             // S1 C2 established stdio routing for this hidden option.
@@ -286,10 +352,12 @@ impl Claude {
                     deadline,
                     id,
                     selection,
+                    title,
                 } => {
                     settings.mode = mode;
                     settings.resume = Some(id);
                     settings.selection = selection;
+                    settings.title = title;
                     settings.generation += 1;
                     startup = deadline;
                 }
@@ -303,6 +371,26 @@ struct Turn {
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
+}
+
+struct Rename {
+    title: String,
+    deadline: Instant,
+    notified: bool,
+}
+
+fn valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title == title.trim()
+        && title.len() <= super::session_events::TEXT
+        && !title.chars().any(char::is_control)
+}
+
+fn invalid_title() -> Failure {
+    Failure::new(
+        "invalid_request",
+        "Choose a nonempty single-line Claude session title.",
+    )
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -338,8 +426,11 @@ struct Connection<'a> {
     reader: transport::Reader<BufReader<ChildOutput>, Value>,
     native_id: Option<String>,
     model: Option<String>,
+    title: Option<String>,
+    rename: Option<Rename>,
     effort: Option<String>,
     turn: Option<Turn>,
+    output: events::Events,
     held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
@@ -383,8 +474,11 @@ impl<'a> Connection<'a> {
             reader: transport::Reader::new(BufReader::new(stdout)),
             native_id: settings.resume.clone(),
             model: None,
+            title: settings.title.clone(),
+            rename: None,
             effort: settings.selection.effort.clone(),
             turn: None,
+            output: events::Events::default(),
             held: HashMap::new(),
             pending: HashMap::new(),
             attest_by: None,
@@ -478,7 +572,8 @@ impl<'a> Connection<'a> {
     fn report(&self, state: &str) -> Value {
         json!({
             "native_session_id":self.native_id, "state":state, "approval_mode":self.settings.mode,
-            "model":self.model, "cwd":self.settings.cwd, "title":null, "title_source":"unknown",
+            "model":self.model, "cwd":self.settings.cwd, "title":self.title,
+            "title_source":if self.title.is_some() { "set" } else { "unknown" },
         })
     }
 
@@ -512,6 +607,7 @@ impl<'a> Connection<'a> {
             }
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
+            let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
             let prompt_ready = self.verification.is_none()
                 && self
                     .prompt
@@ -528,8 +624,9 @@ impl<'a> Connection<'a> {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
                         let selection = ModelSelection { model: self.model, effort: self.effort };
                         self.writer.finish().await?;
-                        return Ok(Next::Reopen { mode, deadline, id, selection });
+                        return Ok(Next::Reopen { mode, deadline, id, selection, title: self.title });
                     }
+                    Some(Control::SetTitle(title)) if !self.failed && !closing => self.rename(title).await?,
                     Some(Control::Interrupt(id)) => self.interrupt(id).await?,
                     Some(Control::Approval(dispatch)) => {
                         let input = self.pending.get(&dispatch.reply.key.request).cloned();
@@ -567,6 +664,9 @@ impl<'a> Connection<'a> {
                 }
                 () = sleep_until(prompt_by.unwrap_or_else(Instant::now)), if prompt_by.is_some() => {
                     self.fail(Failure::timeout().into()).await?;
+                }
+                () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
+                    self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
                 frame = self.reader.next() => {
                     let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
@@ -613,6 +713,7 @@ impl<'a> Connection<'a> {
         if self.events.send_if_active(id, || {
             self.send(codec::user(text, self.native_id.as_deref()))
         })? {
+            self.output.start_turn();
             self.turn = Some(Turn {
                 id,
                 interrupt: None,
@@ -628,6 +729,7 @@ impl<'a> Connection<'a> {
         self.failed = true;
         self.verification = None;
         self.prompt = None;
+        self.rename = None;
         self.refuse_held()?;
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
@@ -660,6 +762,13 @@ impl<'a> Connection<'a> {
 
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
         match frame["type"].as_str() {
+            Some("system") if frame["subtype"] == "session_title_changed" => {
+                if let Some(rename) = &mut self.rename
+                    && frame["session_id"].as_str() == self.native_id.as_deref()
+                {
+                    rename.notified = frame["title"] == rename.title;
+                }
+            }
             Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
@@ -693,6 +802,7 @@ impl<'a> Connection<'a> {
                     turn.interrupt_ack = true;
                 }
             }
+            Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result") if self.turn.is_some() => {
                 self.refuse_held()?;
                 if self
@@ -718,10 +828,83 @@ impl<'a> Connection<'a> {
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
+                if !closing && let Some(usage) = super::usage(frame.get("usage")) {
+                    super::session_events::emit(
+                        self.events,
+                        turn.id,
+                        "usage",
+                        json!({"usage":usage}),
+                    )
+                    .await?;
+                }
+            }
+            _ if !closing
+                && !self.failed
+                && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
+                && self.native_id.is_some()
+                && frame["session_id"].as_str() == self.native_id.as_deref() =>
+            {
+                self.output.receive(self.events, turn.id, &frame).await?;
             }
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    async fn rename(&mut self, title: String) -> Result<()> {
+        let failure = if self.turn.is_some() || self.prompt.is_some() {
+            Failure::new(
+                "turn_active",
+                "Wait for the Claude turn to finish before renaming.",
+            )
+        } else if !self.attested || self.verification.is_some() {
+            Failure::new(
+                "unsupported_operation",
+                "Claude has not attested the session.",
+            )
+        } else if !valid_title(&title) {
+            invalid_title()
+        } else {
+            self.send(codec::user(
+                format!("/rename {title}"),
+                self.native_id.as_deref(),
+            ))?;
+            self.rename = Some(Rename {
+                title,
+                notified: false,
+                deadline: control_deadline("claude-title"),
+            });
+            return Ok(());
+        };
+        self.events
+            .send(ProviderEvent::TitleResult(Err(failure)))
+            .await?;
+        Ok(())
+    }
+
+    async fn finish_rename(&mut self, frame: &Value) -> Result<()> {
+        let rename = self.rename.take().expect("pending rename");
+        if frame["session_id"].as_str() != self.native_id.as_deref()
+            || frame["duration_api_ms"].as_u64() != Some(0)
+            || frame["num_turns"].as_u64() != Some(0)
+        {
+            return Err(codec::invalid().into());
+        }
+        let outcome =
+            if rename.notified && frame["subtype"] == "success" && frame["is_error"] == false {
+                let data = json!({"title":rename.title,"title_source":"set"});
+                self.title = Some(rename.title);
+                Ok(data)
+            } else {
+                Err(Failure::new(
+                    "provider_error",
+                    "Claude did not confirm the title change.",
+                ))
+            };
+        self.events
+            .send(ProviderEvent::TitleResult(outcome))
+            .await?;
+        Ok(())
     }
 
     async fn finish_turn(&mut self) -> Result<()> {
@@ -776,6 +959,11 @@ impl<'a> Connection<'a> {
             return Err(selection_mismatch().into());
         }
         self.observe_effort(&frame["effort"])?;
+        // A pre-prompt report can reject a reopen early. The new turn still
+        // owes its own workspace attestation before any approvals are exposed.
+        if self.settings.generation > 1 && !self.attested && self.turn.is_none() {
+            return Ok(());
+        }
         if self.verification.is_none() {
             let store = self.store.clone();
             let events = Arc::clone(self.events);
@@ -829,7 +1017,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn publish(&mut self, id: String, approval: Approval) -> Result<()> {
+    async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
+        if approval.request.preview["kind"] == "plan_exit" && self.can_reopen().is_none() {
+            approval.request.preview["decisions"] = json!(["deny"]);
+        }
         if let Err(error) = self
             .events
             .send(ProviderEvent::Approval(approval.request))
@@ -855,9 +1046,9 @@ impl<'a> Connection<'a> {
             .as_str()
             .filter(|name| crate::protocol::is_wire_id(name))
             .unwrap_or("control_request");
-        let tool = data["tool_name"]
-            .as_str()
-            .filter(|tool| !tool.is_empty() && *tool != "ExitPlanMode");
+        let tool = data["tool_name"].as_str().filter(|tool| {
+            !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
+        });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
             self.send(codec::deny(&id, None, false))?;
             let notice = json!({"reason":"unsupported_request", "method":method});
@@ -875,6 +1066,7 @@ impl<'a> Connection<'a> {
                 && !closing
                 && turn.outcome.is_none()
                 && turn.interrupt.is_none()
+                && !self.events.grants_stopped(turn.id)
         }) else {
             return self.send(codec::deny(&id, None, false));
         };

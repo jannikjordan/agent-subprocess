@@ -70,6 +70,8 @@ impl Approval {
         let truncated = over_preview_cap(&input);
         let (kind, decisions) = if tool == "AskUserQuestion" {
             ("question", json!(["answer", "deny"]))
+        } else if tool == "ExitPlanMode" {
+            ("plan_exit", json!(["accept", "deny"]))
         } else {
             // The session-only addRules round trip is unverified (S1 C2b).
             ("tool", json!(["allow", "deny", "cancel"]))
@@ -94,7 +96,8 @@ impl Approval {
             credit: None,
         };
         request.normalize()?;
-        let input = (request.preview["preview_complete"] == true).then(|| Arc::new(input));
+        let input = (kind != "plan_exit" && request.preview["preview_complete"] == true)
+            .then(|| Arc::new(input));
         Ok(Self { request, input })
     }
 }
@@ -115,15 +118,29 @@ fn action(kind: &str, tool: &str, input: &Value) -> Value {
         });
         return json!({"questions":questions});
     }
-    let paths: Vec<_> = ["file_path", "notebook_path", "path"]
+    if kind == "plan_exit" {
+        return json!({"plan":input["plan"], "next_modes":["ask","accept_edits"]});
+    }
+    json!({"tool":tool, "input":input, "paths":paths(input).collect::<Vec<_>>()})
+}
+
+pub(super) fn paths(input: &Value) -> impl Iterator<Item = &str> {
+    ["file_path", "notebook_path", "path"]
         .into_iter()
         .filter_map(|field| input[field].as_str())
-        .collect();
-    json!({"tool":tool, "input":input, "paths":paths})
 }
 
 pub(super) fn reply(input: Option<&Value>, reply: &Reply) -> Value {
     let id = &reply.key.request;
+    if let Some(mode) = reply.plan_exit_mode() {
+        return deny(
+            id,
+            Some(&format!(
+                "The user approved the plan. This turn ends; work continues in a new turn in {mode}."
+            )),
+            true,
+        );
+    }
     match (reply.decision.as_str(), input) {
         ("allow", Some(input)) => response(id, json!({"behavior":"allow", "updatedInput":input})),
         ("answer", Some(input)) if reply.fields.get("answers").is_some_and(Value::is_object) => {
