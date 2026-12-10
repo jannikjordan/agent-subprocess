@@ -89,7 +89,7 @@ fn main() {
     };
     let outcome = record_invocation(&context, &scenario, cli_args).and_then(|()| match kind {
         "version" => version(&scenario),
-        "help" => help(&scenario, cli_args),
+        "help" => help(&context, &scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -213,8 +213,13 @@ fn version(scenario: &Value) -> Outcome {
 
 /// Print the probed subcommand's synthetic help, as the scenario's `help`
 /// section changes it. An unknown subcommand fails like a real CLI.
-fn help(scenario: &Value, args: &[String]) -> Outcome {
+fn help(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
     let spec = section(scenario, "help");
+    if let Some(spec) = spec
+        && let Some(code) = run_before(context, spec)?
+    {
+        return Ok(code);
+    }
     if let Some(milliseconds) = spec.map_or(Ok(None), |spec| count(spec, "sleep_ms"))? {
         thread::sleep(Duration::from_millis(milliseconds));
     }
@@ -404,6 +409,9 @@ fn run_session(
 ) -> Outcome {
     let spec = section(scenario, "session").ok_or("no session configured")?;
     check_argv(spec.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, spec)? {
+        return Ok(code);
+    }
     session::run(&context.base, observer, spec)
 }
 
@@ -564,6 +572,20 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
     } else if let Some(spawn) = step.get("spawn") {
         let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
         spawn_grandchild(&context.base, &steps)?;
+    } else if let Some(output) = step.get("record_env_names") {
+        let names = output["names"]
+            .as_array()
+            .ok_or("expected environment names")?;
+        let present: Vec<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect();
+        let path = output["file"]
+            .as_str()
+            .ok_or("expected environment output file")?;
+        fs::write(context.path(path)?, json!(present).to_string())
+            .map_err(|error| error.to_string())?;
     } else {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }

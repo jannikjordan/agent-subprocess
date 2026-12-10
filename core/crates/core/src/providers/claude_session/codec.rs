@@ -1,0 +1,155 @@
+use crate::failure::{Failure, Result};
+use crate::protocol::is_wire_id;
+use crate::providers::{Shape, parse_object};
+use crate::session::approval::{Key, Reply, Request, over_preview_cap};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(super) fn invalid() -> Failure {
+    Failure::protocol("Claude returned an invalid session frame.")
+}
+
+pub(super) fn id(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|id| is_wire_id(id))
+        .ok_or_else(|| invalid().into())
+}
+
+impl crate::session::transport::DecodeFrame for Value {
+    fn decode(line: &[u8]) -> Option<Self> {
+        parse_object(std::str::from_utf8(line).ok()?, &Shape::Unique).map(Value::Object)
+    }
+}
+
+pub(super) fn control(id: &str, subtype: &str) -> Value {
+    json!({"type":"control_request", "request_id":id, "request":{"subtype":subtype}})
+}
+
+pub(super) fn user(text: String, session: Option<&str>) -> Value {
+    json!({
+        "type":"user", "message":{"role":"user", "content":text},
+        "parent_tool_use_id":null, "session_id":session.unwrap_or("default"),
+    })
+}
+
+fn response(id: &str, payload: Value) -> Value {
+    json!({
+        "type":"control_response",
+        "response":{"subtype":"success", "request_id":id, "response":payload},
+    })
+}
+
+pub(super) fn deny(id: &str, message: Option<&str>, interrupt: bool) -> Value {
+    let mut payload = json!({
+        "behavior":"deny",
+        "message":message.unwrap_or("Tool use was denied by the host."),
+    });
+    if interrupt {
+        payload["interrupt"] = json!(true);
+    }
+    response(id, payload)
+}
+
+pub(super) struct Approval {
+    pub(super) input: Option<Arc<Value>>,
+    pub(super) request: Request,
+}
+
+impl Approval {
+    /// Normalize before retaining native input so a refusal-only request holds no action.
+    pub(super) fn new(
+        generation: u64,
+        turn: u64,
+        request: &str,
+        data: &mut Value,
+        tool: &str,
+    ) -> Result<Self> {
+        let item = id(&data["tool_use_id"])?.to_owned();
+        let input = data["input"].take();
+        let truncated = over_preview_cap(&input);
+        let (kind, decisions) = if tool == "AskUserQuestion" {
+            ("question", json!(["answer", "deny"]))
+        } else {
+            // The session-only addRules round trip is unverified (S1 C2b).
+            ("tool", json!(["allow", "deny", "cancel"]))
+        };
+        let action = if truncated {
+            json!({})
+        } else {
+            action(kind, tool, &input)
+        };
+        let mut request = Request {
+            key: Key {
+                generation,
+                turn,
+                request: request.to_owned(),
+                item: Some(item.clone()),
+                instance: 0,
+            },
+            preview: json!({
+                "kind":kind, "decisions":decisions, "action":action,
+                "call_id":item, "preview_complete":input.is_object(), "truncated":truncated,
+            }),
+            credit: None,
+        };
+        request.normalize()?;
+        let input = (request.preview["preview_complete"] == true).then(|| Arc::new(input));
+        Ok(Self { request, input })
+    }
+}
+
+fn action(kind: &str, tool: &str, input: &Value) -> Value {
+    if kind == "question" {
+        let questions = input["questions"].as_array().map(|questions| {
+            questions
+                .iter()
+                .map(|question| {
+                    json!({
+                        "id":question["question"], "question":question["question"],
+                        "header":question["header"], "multi_select":question["multiSelect"],
+                        "options":question["options"],
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        return json!({"questions":questions});
+    }
+    let paths: Vec<_> = ["file_path", "notebook_path", "path"]
+        .into_iter()
+        .filter_map(|field| input[field].as_str())
+        .collect();
+    json!({"tool":tool, "input":input, "paths":paths})
+}
+
+pub(super) fn reply(input: Option<&Value>, reply: &Reply) -> Value {
+    let id = &reply.key.request;
+    match (reply.decision.as_str(), input) {
+        ("allow", Some(input)) => response(id, json!({"behavior":"allow", "updatedInput":input})),
+        ("answer", Some(input)) if reply.fields.get("answers").is_some_and(Value::is_object) => {
+            let mut input = input.clone();
+            input["answers"] = reply.fields["answers"].clone();
+            response(id, json!({"behavior":"allow", "updatedInput":input}))
+        }
+        ("cancel", _) => deny(id, None, true),
+        _ => deny(
+            id,
+            reply.fields.get("message").and_then(Value::as_str),
+            false,
+        ),
+    }
+}
+
+#[test]
+fn refusal_only_requests_retain_no_oversized_input() {
+    for id in 0..crate::session::CONTROL_QUEUE {
+        let mut data = json!({
+            "tool_use_id":"tool", "input":{"content":"x".repeat(300 * 1024)},
+        });
+        let approval = Approval::new(1, 1, &id.to_string(), &mut data, "Write").unwrap();
+        assert!(approval.input.is_none());
+        assert_eq!(approval.request.preview["action"], json!({}));
+        assert_eq!(approval.request.preview["truncated"], true);
+        assert!(approval.request.preview.to_string().len() < 200);
+    }
+}

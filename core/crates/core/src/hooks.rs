@@ -61,6 +61,13 @@ pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
 /// A provider whose unshipped interactive adapter is enabled in a debug run.
 pub const INTERACTIVE_PROVIDERS: &str = "AGENT_SUBPROCESS_CORE_TEST_INTERACTIVE_PROVIDERS";
+/// `<label>:<milliseconds>`: shorten a native session control deadline in tests.
+pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CONTROL_TIMEOUT";
+
+pub(crate) fn session_control_timeout(label: &str) -> Option<std::time::Duration> {
+    labeled_duration(SESSION_CONTROL_TIMEOUT, label)
+}
+
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 

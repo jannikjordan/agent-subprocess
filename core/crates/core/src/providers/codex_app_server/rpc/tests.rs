@@ -253,7 +253,7 @@ async fn cancelled_read_preserves_partial_frame_for_the_next_poll() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_times_out_with_a_silent_peer() {
     let (mut silent_peer, input) = duplex(128);
     let (writer, mut peer) = outgoing(4096);
@@ -280,7 +280,7 @@ async fn initialize_times_out_with_a_silent_peer() {
     assert!(silent_peer.write_all(b"{}\n").await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
     let (mut silent_peer, input) = duplex(128);
     let (writer, mut peer) = outgoing(8);
@@ -306,7 +306,7 @@ async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
     assert!(silent_peer.write_all(b"{}\n").await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_times_out_if_the_final_notification_cannot_flush() {
     let (writer, mut peer) = outgoing(8);
     let (mut fake_stdout, stdout) = duplex(256);
@@ -593,13 +593,19 @@ impl Input for BlockedPipe<crate::process::ChildInput> {
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
-    use crate::session::ProviderEvent;
+    use crate::session::{ProviderEvent, Replacement};
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
     use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
 
-    for (submitted_brace, completed_brace) in [(true, false), (false, false), (true, true)] {
+    for (submitted_brace, completed_brace, reuse) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let (pipe, mut peer, quota) = crate::process::stdin_pipe_for_test().unwrap();
         // Check the peer immediately after the receipt, without letting a
         // blocking read drain the write or hide a missing disconnect.
@@ -637,8 +643,12 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
         };
         let id = RequestId::Text("p".repeat(padding));
         let until = Instant::now() + TEST_TIMEOUT * 10;
-        let (events, mut rx, instance) =
-            queue_file_approval(&writer, id, submitted_brace.then_some(until)).await;
+        let (events, mut rx, instance) = queue_file_approval(
+            &writer,
+            id.clone(),
+            (submitted_brace && !reuse).then_some(until),
+        )
+        .await;
         timeout(TEST_TIMEOUT, wait_for_blocked)
             .await
             .unwrap()
@@ -651,7 +661,16 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
             peer.read_exact(&mut committed).unwrap();
             assert_eq!(committed, empty[..empty.len() - 1]);
         }
-        if submitted_brace {
+        if reuse {
+            let replaced = timeout(TEST_TIMEOUT, events.replace_request(1, "native"))
+                .await
+                .expect("reuse did not settle the submitted write");
+            if completed_brace {
+                assert_eq!(replaced.unwrap(), Replacement::Delivered);
+            } else {
+                assert_eq!(replaced.unwrap_err().code, "provider_error");
+            }
+        } else if submitted_brace {
             tokio::time::pause();
             advance(until.saturating_duration_since(Instant::now())).await;
             tokio::time::resume();
@@ -662,23 +681,34 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
                 .unwrap();
             assert!(matches!(rx.recv().await, Some(ProviderEvent::Withdraw(_))));
         }
-        let Some(ProviderEvent::ApprovalDispatched(id, outcome)) =
+        let Some(ProviderEvent::ApprovalDispatched(dispatched, outcome)) =
             timeout(TEST_TIMEOUT, rx.recv()).await.unwrap()
         else {
             panic!("expected a receipt before any peer reads");
         };
-        assert_eq!(id, instance);
+        assert_eq!(dispatched, instance);
         if completed_brace {
             assert!(matches!(outcome,
                 approval::Outcome::Applied("answered", decision) if decision == "accept"
             ));
+            let replacement = json!({"id":id.to_json(),"result":{"decision":"decline"}});
+            if reuse {
+                writer.respond(&id, replacement["result"].clone()).unwrap();
+            }
             writer.finish().await.unwrap();
             let mut delimiter = [0];
             peer.read_exact(&mut delimiter).unwrap();
             assert_eq!(&delimiter, b"\n");
+            if reuse {
+                let mut line = vec![0; encode(replacement.clone()).unwrap().len()];
+                peer.read_exact(&mut line).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&line).unwrap(), replacement);
+            }
             continue;
         }
-        assert!(if submitted_brace {
+        assert!(if reuse {
+            matches!(outcome, approval::Outcome::Replaced)
+        } else if submitted_brace {
             matches!(outcome, approval::Outcome::Unwritable(_))
         } else {
             matches!(outcome, approval::Outcome::Gone)
