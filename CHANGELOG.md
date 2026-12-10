@@ -5,6 +5,9 @@
 ### Added
 
 - Protocol 1 defines opt-in approval modes `auto_review` and `full_access`, per-request full-access acknowledgement, and approval review events.
+- Claude session candidates map `auto_review` and `full_access`. Release
+  builds withhold both modes pending live verification. Every Claude
+  session resume now requires a matching mode report before the first prompt.
 - The debug core can drive the Codex App Server through the shared session
   loop. Fake server tests cover workspace trust, attestation before the
   first prompt and reopening a thread to change approval mode.

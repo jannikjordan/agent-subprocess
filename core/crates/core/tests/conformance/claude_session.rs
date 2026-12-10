@@ -10,6 +10,7 @@ const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 const SECRET: &str = "synthetic-secret-value";
 const KEY: &str = "AS_I2A_SYNTHETIC";
 const TOOL: &str = "native-approval";
+const RESERVED: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
 
 struct Workspace {
     root: TempDir,
@@ -155,7 +156,7 @@ impl Workspace {
         json!({
             "version":"2.1.340 (Claude Code)",
             "record_env":[KEY, "CLAUDE_CONFIG_DIR", "DO_NOT_TRACK", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-                "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"],
+                "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", RESERVED],
             "session":{
                 "expect_argv":{"equals":argv}, "script":steps,
                 "vars":{"cwd":self.cwd, "session_id":ID, "approval_id":TOOL},
@@ -350,10 +351,11 @@ fn session_frame_type_controls_which_repeated_members_are_rejected() {
 #[test]
 fn claude_launch_and_descendant_use_the_allowlist() {
     for passthrough in [false, true] {
-        let work = Workspace::new();
+        let mut work = Workspace::new();
+        work.test_env(RESERVED, "1");
         let mut script = work.script(initialize(Some("default")), "manual", false);
         script["session"]["before"] = json!([{"spawn":{"steps":[
-            {"record_env_names":{"file":"descendant.json","names":[KEY, "DO_NOT_TRACK"]}},
+            {"record_env_names":{"file":"descendant.json","names":[KEY, "DO_NOT_TRACK", RESERVED]}},
             {"touch":"descendant-ready"}
         ]}},{"wait_for_file":"descendant-ready"}]);
         let mut core = work.open(
@@ -370,6 +372,7 @@ fn claude_launch_and_descendant_use_the_allowlist() {
             .unwrap();
         assert_eq!(provider["cwd"], json!(work.cwd));
         assert_eq!(provider["env"]["CLAUDE_CONFIG_DIR"], json!(work.config));
+        assert!(provider["env"][RESERVED].is_null());
         for key in [
             "DO_NOT_TRACK",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -396,6 +399,29 @@ fn claude_launch_and_descendant_use_the_allowlist() {
                 json!(["DO_NOT_TRACK"])
             }
         );
+    }
+}
+
+#[test]
+fn claude_rejects_reserved_passthrough_before_discovery() {
+    let mut work = Workspace::new();
+    work.test_env(RESERVED, "1");
+    let script = work.script(initialize(Some("default")), "manual", false);
+    let mut names = vec![RESERVED.to_owned()];
+    if cfg!(windows) {
+        names.push(RESERVED.to_ascii_lowercase());
+    }
+    for name in names {
+        let error = finish(
+            work.open(&script, json!({"env_passthrough":[KEY, name]})),
+            Some("invalid_request"),
+            "session",
+        );
+        assert_eq!(
+            error["message"],
+            "env_passthrough cannot include a reserved name."
+        );
+        assert!(work.records().is_empty());
     }
 }
 
@@ -1011,34 +1037,12 @@ fn permission_mode_candidate_requires_fresh_acknowledgement_and_workspace_trust(
     }
 
     let error = finish(
-        open_full_access(json!({"acknowledge_unrestricted":true})),
-        Some("unsupported_setting"),
-        "session",
-    );
-    assert_eq!(
-        error["message"],
-        "The adapter does not implement the requested approval mode."
-    );
-    let after = work.records();
-    assert!(
-        after[before.len()..]
-            .iter()
-            .any(|entry| entry["argv"] == json!(["--help"])),
-        "candidate must reach the real adapter's discovery"
-    );
-    assert!(
-        after[before.len()..]
-            .iter()
-            .all(|entry| entry["kind"] != "session")
-    );
-
-    let error = finish(
         open_full_access(json!({"resume_session_id":ID})),
         Some("permission_denied"),
         "session",
     );
     assert_eq!(error["reason"], "unrestricted_ack_required");
-    assert_eq!(work.records(), after);
+    assert_eq!(work.records(), before);
 }
 
 #[test]
@@ -1074,7 +1078,6 @@ fn rejected_permission_switches_leave_the_original_provider_usable() {
     };
     let before = provider_frames();
     for (command, ack, code) in [
-        ("candidate", Some(json!(true)), "unsupported_setting"),
         ("stale", None, "permission_denied"),
         ("false", Some(json!(false)), "permission_denied"),
         ("malformed", Some(json!("true")), "invalid_request"),

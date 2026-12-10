@@ -364,6 +364,15 @@
         }
       }
     },
+    "step_close_stdout": {
+      "description": "Close stdout while the process keeps running.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["close_stdout"],
+      "properties": {
+        "close_stdout": {"const": true}
+      }
+    },
     "step_stderr": {
       "description": "Write raw text to stderr, repeated as one write.",
       "type": "object",
@@ -727,6 +736,9 @@
         },
         {
           "$ref": "#/$defs/step_stdout"
+        },
+        {
+          "$ref": "#/$defs/step_close_stdout"
         },
         {
           "$ref": "#/$defs/step_stderr"
