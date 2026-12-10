@@ -198,7 +198,10 @@ _NULLABLE_CONTENT = Field(
 )
 _USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
 _DECISION = _one_of(*tables.DECISIONS)
-_REVIEW = {"review_id": Field(_ID), "call_id": _OPTIONAL_ID}
+_REVIEW_ID_PREFIX = "review:"
+_REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
+_REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
+_REVIEW = {"review_id": Field(_REVIEW_ID), "call_id": _OPTIONAL_ID}
 
 _QUESTION = {
     "id": Field(_is_str),
@@ -266,7 +269,7 @@ _DATA = {
         "truncated": _TRUNCATED,
     },
     "approval_request": {
-        "request_id": Field(_ID),
+        "request_id": _REQUEST_ID,
         "kind": Field(_one_of(*tables.APPROVAL_KINDS)),
         "call_id": _OPTIONAL_ID,
         "decisions": _array(_DECISION, nonempty=True, unique=True),
@@ -275,7 +278,7 @@ _DATA = {
         "truncated": _TRUNCATED,
     },
     "approval_resolved": {
-        "request_id": Field(_ID),
+        "request_id": _REQUEST_ID,
         "reason": Field(_one_of(*tables.RESOLUTION_REASONS)),
         "decision": Field(lambda value: value is None or _DECISION(value)),
     },

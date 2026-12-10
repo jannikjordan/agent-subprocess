@@ -31,6 +31,7 @@ use tokio::time::{Instant, sleep_until};
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 1024 * 1024;
+const REVIEW_ID_PREFIX: &str = "review:";
 const COMMAND_LIMIT: usize = 16_384;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
 pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
@@ -73,7 +74,7 @@ fn identifier(value: &Value) -> Result<&str> {
 }
 
 fn mode_request(frame: &Map<String, Value>) -> Result<(&str, bool)> {
-    let mode = identifier(&frame["approval_mode"])?;
+    let mode = identifier(frame.get("approval_mode").ok_or_else(invalid)?)?;
     let acknowledged = match frame.get("acknowledge_unrestricted") {
         Some(value) => value.as_bool().ok_or_else(invalid)?,
         None => false,
@@ -111,6 +112,13 @@ fn require_mode_mapping(mode: &str, mapped: &[&str]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn is_review_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "approval_review_started" | "approval_review_completed"
+    )
 }
 
 fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
@@ -1429,8 +1437,9 @@ impl<'a> Session<'a> {
                 }
                 Ok(_) => unsupported(),
             },
-            "set_title" => match frame["title"]
-                .as_str()
+            "set_title" => match frame
+                .get("title")
+                .and_then(Value::as_str)
                 .filter(|title| !title.trim().is_empty())
             {
                 None => invalid(),
@@ -1781,7 +1790,22 @@ impl<'a> Session<'a> {
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
             }
-            ProviderEvent::Event(turn, kind, data) if self.is_active_turn(turn) => {
+            ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
+                if is_review_event(&kind) {
+                    // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
+                    let Some(key) = data
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .filter(|key| !key.is_empty())
+                    else {
+                        return Ok(());
+                    };
+                    let id = format!("{REVIEW_ID_PREFIX}{key}");
+                    if !protocol::is_wire_id(&id) {
+                        return Ok(());
+                    }
+                    data["review_id"] = json!(id);
+                }
                 if self.closing && protocol::droppable_kind(&kind, &data) {
                     return Ok(());
                 }
@@ -1802,6 +1826,7 @@ impl<'a> Session<'a> {
                     self.interrupt(None)?;
                 }
             }
+            ProviderEvent::SessionEvent(kind, _) if is_review_event(kind) => {}
             ProviderEvent::SessionEvent("title", data) => {
                 self.emit("title", None, data, SessionCapacity::TitleUpdate);
             }
@@ -2282,6 +2307,59 @@ mod tests {
                 SessionCapacity::Event
             ));
         }
+    }
+
+    #[test]
+    fn emitted_review_id_cannot_answer_a_pending_approval() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let approval = session.writer.take_session_event().unwrap();
+                let request_id = &approval["data"]["request_id"];
+                let review_id = json!(format!("review:{}", request_id.as_str().unwrap()));
+                for (kind, data) in [
+                    ("approval_review_started", json!({"review_id":request_id})),
+                    ("approval_review_completed", json!({"review_id":request_id,"status":"approved"})),
+                ] {
+                    provider.send(ProviderEvent::Event(1, kind.into(), data)).await.unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let review = session.writer.take_session_event().unwrap();
+                    assert_eq!(review["kind"], kind);
+                    assert_eq!(review["data"]["review_id"], review_id);
+                    session.command(
+                        kind.into(),
+                        json!({"type":"approval_reply","request_id":review["data"]["review_id"],"decision":"allow"})
+                            .as_object().unwrap().clone(),
+                        session.writer.command_slots_for_test(),
+                    ).unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let refusal = session.writer.take_session_event().unwrap();
+                    assert_eq!(refusal["data"]["outcome"], "rejected");
+                    assert_eq!(refusal["data"]["error"]["reason"], "request_not_pending");
+                    assert!(matches!(controls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                }
+                session.command(
+                    "grant".into(),
+                    json!({"type":"approval_reply","request_id":request_id,"decision":"allow"})
+                        .as_object().unwrap().clone(),
+                    session.writer.command_slots_for_test(),
+                ).unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                    panic!("approval did not reach the adapter");
+                };
+                provider.dispatch(dispatch, |reply| {
+                    assert_eq!(reply.key.request, "native");
+                    assert_eq!(reply.decision, "allow");
+                    Ok(())
+                }).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let result = session.writer.take_session_event().unwrap();
+                assert_eq!(result["data"]["outcome"], "accepted");
+            });
+        });
     }
 
     #[test]

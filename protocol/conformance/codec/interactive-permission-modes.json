@@ -58,23 +58,23 @@
       "direction": "inbound",
       "frames": [
         {
-          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_started\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r1\",\"call_id\":\"k1\"}}",
-          "expect": {"accept": true, "fields": {"data.review_id": "r1", "data.call_id": "k1"}}
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_started\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r1\",\"call_id\":\"k1\"}}",
+          "expect": {"accept": true, "fields": {"data.review_id": "review:r1", "data.call_id": "k1"}}
         },
         {
-          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":2,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r1\",\"status\":\"approved\",\"call_id\":\"k1\"}}",
-          "expect": {"accept": true, "fields": {"data.review_id": "r1", "data.status": "approved"}}
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":2,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r1\",\"status\":\"approved\",\"call_id\":\"k1\"}}",
+          "expect": {"accept": true, "fields": {"data.review_id": "review:r1", "data.status": "approved"}}
         },
         {
-          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":3,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r2\",\"status\":\"denied\"}}",
-          "expect": {"accept": true, "fields": {"data.review_id": "r2", "data.status": "denied"}}
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":3,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r2\",\"status\":\"denied\"}}",
+          "expect": {"accept": true, "fields": {"data.review_id": "review:r2", "data.status": "denied"}}
         },
         {
-          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":4,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r3\",\"status\":\"timed_out\"}}",
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":4,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r3\",\"status\":\"timed_out\"}}",
           "expect": {"accept": true, "fields": {"data.status": "timed_out"}}
         },
         {
-          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":5,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r4\",\"status\":\"aborted\"}}",
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":5,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r4\",\"status\":\"aborted\"}}",
           "expect": {"accept": true, "fields": {"data.status": "aborted"}}
         }
       ]
@@ -82,19 +82,31 @@
     {
       "name": "review start requires a turn",
       "direction": "inbound",
-      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_started\",\"turn_id\":null,\"data\":{\"review_id\":\"r1\"}}",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_started\",\"turn_id\":null,\"data\":{\"review_id\":\"review:r1\"}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
       "name": "review completion rejects an unknown verdict",
       "direction": "inbound",
-      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"r1\",\"status\":\"pending\"}}",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_completed\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"review:r1\",\"status\":\"pending\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "review IDs require the reserved namespace",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_review_started\",\"turn_id\":\"t1\",\"data\":{\"review_id\":\"a1\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval requests cannot use review IDs",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"review:r1\",\"kind\":\"tool\",\"decisions\":[\"deny\"],\"preview_complete\":false,\"action\":{}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {
       "name": "approval reply rejects review_id even with a request_id",
       "direction": "outbound",
-      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"review_id\":\"r1\",\"decision\":\"accept\"}",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"review_id\":\"review:r1\",\"decision\":\"accept\"}",
       "expect": {"accept": false, "code": "invalid_request"}
     }
   ]

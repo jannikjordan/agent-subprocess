@@ -7,6 +7,7 @@ use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
@@ -226,15 +227,37 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
 /// with deep nesting or an out-of-range number cannot fail the frame.
 struct Members(&'static [Field]);
 
-/// A known frame member. A `nested` member is an object whose own unknown
-/// members are skipped the same way.
 struct Field {
     name: &'static str,
-    nested: Option<&'static [Field]>,
+    projection: Projection,
+}
+
+enum Projection {
+    Value,
+    Object(&'static [Field]),
+    Payload { unique: bool },
+    Presence,
 }
 
 const fn plain(name: &'static str) -> Field {
-    Field { name, nested: None }
+    Field {
+        name,
+        projection: Projection::Value,
+    }
+}
+
+const fn payload(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload { unique: false },
+    }
+}
+
+const fn consent(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload { unique: true },
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Members {
@@ -255,31 +278,29 @@ impl<'de> Visitor<'de> for Members {
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut members = Map::new();
         while let Some(key) = access.next_key::<String>()? {
-            match self.0.iter().find(|field| field.name == key) {
-                Some(Field {
-                    nested: Some(inner),
-                    ..
-                }) => {
-                    let value = access.next_value_seed(Members(inner))?;
-                    members.insert(key, Value::Object(value));
+            let Some(field) = self.0.iter().find(|field| field.name == key) else {
+                access.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            let value = match field.projection {
+                Projection::Value => access.next_value()?,
+                Projection::Object(inner) => Value::Object(access.next_value_seed(Members(inner))?),
+                Projection::Payload { unique } => {
+                    // Keep the command attributable when a value cannot be decoded. Null
+                    // also prevents ambiguous permission or consent fields from being applied.
+                    let raw: &RawValue = access.next_value()?;
+                    if unique && members.contains_key(&key) {
+                        Value::Null
+                    } else {
+                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                    }
                 }
-                Some(_) => {
-                    let value = access.next_value()?;
-                    // Ambiguous permission requests must fail validation even if the last value is valid.
-                    let value =
-                        if matches!(key.as_str(), "approval_mode" | "acknowledge_unrestricted")
-                            && members.contains_key(&key)
-                        {
-                            Value::Null
-                        } else {
-                            value
-                        };
-                    members.insert(key, value);
-                }
-                None => {
+                Projection::Presence => {
                     access.next_value::<IgnoredAny>()?;
+                    Value::Null
                 }
-            }
+            };
+            members.insert(key, value);
         }
         Ok(members)
     }
@@ -299,9 +320,9 @@ const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
 const OPEN_SESSION: &[Field] = &[
     plain("cwd"),
     plain("permissions"),
-    plain("workspace_trusted"),
-    plain("approval_mode"),
-    plain("acknowledge_unrestricted"),
+    consent("workspace_trusted"),
+    consent("approval_mode"),
+    consent("acknowledge_unrestricted"),
     plain("model"),
     plain("effort"),
     plain("resume_session_id"),
@@ -312,25 +333,28 @@ const OPEN_SESSION: &[Field] = &[
     plain("approval_timeout_seconds"),
     plain("executable"),
     plain("env_passthrough"),
-    plain("trust_workspace"),
+    consent("trust_workspace"),
 ];
 const COMMAND_HEADER: &[Field] = &[plain("command_id")];
 const TYPE_HEADER: &[Field] = &[plain("type")];
-const SEND: &[Field] = &[plain("command_id"), plain("text")];
+const SEND: &[Field] = &[plain("command_id"), payload("text")];
 const SET_MODE: &[Field] = &[
     plain("command_id"),
-    plain("approval_mode"),
-    plain("acknowledge_unrestricted"),
+    consent("approval_mode"),
+    consent("acknowledge_unrestricted"),
 ];
-const SET_TITLE: &[Field] = &[plain("command_id"), plain("title")];
+const SET_TITLE: &[Field] = &[plain("command_id"), payload("title")];
 const APPROVAL_REPLY: &[Field] = &[
     plain("command_id"),
-    plain("request_id"),
-    plain("review_id"),
-    plain("decision"),
-    plain("message"),
-    plain("answers"),
-    plain("next_mode"),
+    payload("request_id"),
+    Field {
+        name: "review_id",
+        projection: Projection::Presence,
+    },
+    payload("decision"),
+    payload("message"),
+    payload("answers"),
+    payload("next_mode"),
 ];
 
 fn parse_command(text: &str, kind: &str) -> Inbound {
@@ -373,7 +397,7 @@ const INVENTORY: &[Field] = &[
     plain("deadline_seconds"),
     Field {
         name: "executables",
-        nested: Some(&[plain("codex"), plain("claude")]),
+        projection: Projection::Object(&[plain("codex"), plain("claude")]),
     },
 ];
 

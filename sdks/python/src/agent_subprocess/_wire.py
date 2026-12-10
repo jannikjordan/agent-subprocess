@@ -732,6 +732,7 @@ class _EveryMember(dict):
 
 _FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
 _SCALAR = Field(lambda value: True)  # an array item, checked by its array
+_FEATURE_LIST = Field(_is_feature_list, required=False, inner=(None,))
 
 _ERROR = {
     "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _OPT_IN_ERROR_CODES.keys()))),
@@ -769,11 +770,12 @@ _PROVIDER_INFO = {
     "limits": Field(_is_list, inner=(_WINDOW,)),
     "usage_status": Field(_one_of(*_USAGE_STATUSES)),
     "error": _OPTIONAL_ERROR,
+    "features": _FEATURE_LIST,
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
     "core_version": Field(_matches(_CORE_VERSION)),
-    "features": Field(_is_feature_list, required=False, inner=(None,)),
+    "features": _FEATURE_LIST,
 }
 _EVENT = {
     "run_id": Field(_matches(_RUN_ID)),

@@ -620,8 +620,9 @@ generates its table from it with `scripts/gen_protocol_tables.py`.
 
 Review events report provider verdicts in an `auto_review` session.
 A completion can arrive without a start or a correlated tool call.
-Several reviews can refer to the same call. The core rejects review IDs
-in `approval_reply`.
+Several reviews can refer to the same call. The core issues opaque review
+IDs in the reserved `review:` namespace. An approval request ID cannot
+use that prefix. An `approval_reply` carrying a review ID is rejected.
 
 ### Approvals
 
@@ -861,7 +862,9 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 In an interactive session an error may carry a `reason` that refines its
-code: `workspace_untrusted` (`unsupported_setting`), `event_backlog_full`
+code: `workspace_untrusted` (`unsupported_setting`),
+`unrestricted_ack_required` (`permission_denied`, an available `full_access`
+request omitted the acknowledgement or supplied `false`), `event_backlog_full`
 (`cancelled`, a turn the core ended because the SDK did not read its
 events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`

@@ -100,9 +100,15 @@ impl Workspace {
     }
 
     fn open(&self, script: &Value, extra: Value) -> Core {
-        let executable = fake_override(&self.root.path, "claude", script);
+        let request = self.open_request(script, extra);
         let mut core = self.core();
         core.hello();
+        core.send(&request);
+        core
+    }
+
+    fn open_request(&self, script: &Value, extra: Value) -> Value {
+        let executable = fake_override(&self.root.path, "claude", script);
         let mut request = json!({
             "type":"open_session", "session_ref":"s1", "provider":"claude", "cwd":self.cwd,
             "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
@@ -115,8 +121,7 @@ impl Workspace {
         if self.path.is_some() {
             request.as_object_mut().unwrap().remove("executable");
         }
-        core.send(&request);
-        core
+        request
     }
 
     fn script(&self, mut steps: Vec<Value>, mode: &str, resume: bool) -> Value {
@@ -489,6 +494,8 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         send(json!({"$template":"claude.control_cancel_request"})),
         json!({"wait_for_file":"finish-turn"}),
         result(),
+        user("after replies", ID),
+        result(),
     ]);
     let script = work.script(steps, "manual", false);
     let mut core = work.open(&script, json!({}));
@@ -504,15 +511,16 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         json!({"tool":"Write","input":input,"paths":["notes.txt"]})
     );
     assert_eq!(tool["decisions"], json!(["allow", "deny", "cancel"]));
-    core.send(
-        &json!({"type":"approval_reply","command_id":"mixed","request_id":tool["request_id"],
-        "review_id":"r1","decision":"allow"}),
+    let request_id = &tool["request_id"];
+    let mixed = format!(
+        r#"{{"type":"approval_reply","command_id":"mixed","request_id":{request_id},"review_id":{{"number":1e309}},"decision":"allow"}}"#
     );
+    core.send_raw(format!("{mixed}\n").as_bytes()).unwrap();
     assert_eq!(
         status(&core, "mixed", false)["error"]["reason"],
         "field_not_allowed"
     );
-    core.send(&json!({"type":"approval_reply","command_id":"review","request_id":"r1","decision":"allow"}));
+    core.send(&json!({"type":"approval_reply","command_id":"review","request_id":"review:r1","decision":"allow"}));
     assert_eq!(
         status(&core, "review", false)["error"]["reason"],
         "request_not_pending"
@@ -554,6 +562,9 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
     );
     work.touch("finish-turn");
     until(&core, |frame| frame["kind"] == "turn_finished");
+    prompt(&mut core, "after replies", "after");
+    let next = until(&core, |frame| frame["kind"] == "turn_finished");
+    assert_eq!(next["data"]["outcome"], "completed", "{next}");
     work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
     assert!(work.records().iter().any(|r| r["completed"] == true));
@@ -858,6 +869,47 @@ fn unverified_permission_modes_never_probe_a_provider() {
 }
 
 #[test]
+fn malformed_permission_opens_fail_before_discovery() {
+    let mut work = Workspace::new();
+    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
+    let script = work.script(initialize(Some("default")), "manual", false);
+    let mut request = work.open_request(
+        &script,
+        json!({"approval_mode":"full_access","acknowledge_unrestricted":true}),
+    );
+    request.as_object_mut().unwrap().remove("approval_mode");
+    let mut core = work.core();
+    core.hello();
+    core.send(&request);
+    finish(core, Some("invalid_request"), "session");
+    assert!(work.records().is_empty());
+
+    let mode = if hooks_ignored() {
+        "ask"
+    } else {
+        "full_access"
+    };
+    request["approval_mode"] = json!(mode);
+    for field in ["workspace_trusted", "trust_workspace"] {
+        request.as_object_mut().unwrap().remove(field);
+        let base = request.to_string();
+        for first in [false, true] {
+            let last = !first;
+            let raw = format!(
+                r#"{},"{field}":{first},"{field}":{last}}}"#,
+                base.strip_suffix('}').unwrap()
+            );
+            let mut core = work.core();
+            core.hello();
+            core.send_raw(format!("{raw}\n").as_bytes()).unwrap();
+            finish(core, Some("invalid_request"), "session");
+            assert!(work.records().is_empty(), "{field}={first},{last}");
+        }
+        request[field] = json!(true);
+    }
+}
+
+#[test]
 fn permission_mode_candidate_requires_fresh_acknowledgement_and_workspace_trust() {
     if hooks_ignored() {
         return;
@@ -996,12 +1048,30 @@ fn rejected_permission_switches_leave_the_original_provider_usable() {
         assert_eq!(error["reason"], json!(reason), "{error}");
         assert_eq!(provider_frames(), before);
     }
-    core.send_raw(b"{\"type\":\"set_mode\",\"command_id\":\"duplicate\",\"approval_mode\":\"full_access\",\"acknowledge_unrestricted\":false,\"acknowledge_unrestricted\":true}\n").unwrap();
-    assert_eq!(
-        status(&core, "duplicate", false)["error"]["code"],
-        "invalid_request"
-    );
-    assert_eq!(provider_frames(), before);
+    for (kind, command, fields) in [
+        ("set_mode", "missing-mode", ""),
+        ("set_mode", "mode-range", r#","approval_mode":1e309"#),
+        (
+            "set_mode",
+            "ack-range",
+            r#","approval_mode":"full_access","acknowledge_unrestricted":1e309"#,
+        ),
+        (
+            "set_mode",
+            "duplicate-ack",
+            r#","approval_mode":"full_access","acknowledge_unrestricted":false,"acknowledge_unrestricted":true"#,
+        ),
+        ("set_title", "missing-title", ""),
+        ("set_title", "title-range", r#","title":1e309"#),
+    ] {
+        let raw = format!(r#"{{"type":"{kind}","command_id":"{command}"{fields}}}"#);
+        core.send_raw(format!("{raw}\n").as_bytes()).unwrap();
+        assert_eq!(
+            status(&core, command, false)["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(provider_frames(), before);
+    }
 
     prompt(&mut core, "two", "second");
     assert_eq!(

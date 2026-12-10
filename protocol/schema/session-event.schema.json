@@ -152,7 +152,11 @@
       "type": "object",
       "required": ["review_id"],
       "properties": {
-        "review_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "review_id": {
+          "description": "Opaque, core-issued ID in the reserved review: namespace.",
+          "type": "string",
+          "pattern": "^review:[A-Za-z0-9._:-]{1,121}$"
+        },
         "call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]}
       }
     },
@@ -170,10 +174,14 @@
       "properties": {
         "request_id": {
           "description": "Opaque, core-assigned, bound to one provider request in one provider process.",
-          "$ref": "common.schema.json#/$defs/wire_id"
+          "$ref": "#/$defs/approval_request_id"
         }
       },
       "allOf": [{"$ref": "#/$defs/approval"}]
+    },
+    "approval_request_id": {
+      "$ref": "common.schema.json#/$defs/wire_id",
+      "not": {"pattern": "^review:"}
     },
     "approval": {
       "description": "An approval request without its request_id, with the per-kind rules; the seam adapter's approvals use it too.",
@@ -289,7 +297,7 @@
       "type": "object",
       "required": ["request_id", "reason", "decision"],
       "properties": {
-        "request_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "request_id": {"$ref": "#/$defs/approval_request_id"},
         "reason": {
           "description": "answered: the app's reply was forwarded. provider_withdrawn: the provider withdrew the request. timed_out: approval_timeout_seconds denied it. turn_ended: the turn ended (interrupt or plan exit) and the core denied it. draining: the session is closing and the core denied it. attestation_failed: the attestation failed and the core denied it.",
           "enum": ["answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed"]

@@ -160,6 +160,21 @@ fn protocol_doc_frames_match_the_schema() {
 }
 
 #[test]
+fn protocol_error_reference_lists_session_reasons() {
+    let markdown = fs::read_to_string(repository().join("docs/protocol.md")).unwrap();
+    let reference = markdown.split_once("## Error codes").unwrap().1;
+    let reference = reference.split_once("\n## ").unwrap().0;
+    let schema = read_json(&repository().join("protocol/schema/common.schema.json"));
+    for reason in schema["$defs"]["error_reason"]["enum"].as_array().unwrap() {
+        let reason = reason.as_str().unwrap();
+        assert!(
+            reference.contains(&format!("`{reason}`")),
+            "Undocumented reason: {reason}"
+        );
+    }
+}
+
+#[test]
 fn invalid_frames_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");
