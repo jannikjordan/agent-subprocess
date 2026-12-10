@@ -44,6 +44,7 @@ class SessionQueue:
         self._reserve_bytes = 0
         self._truncated: set[str] = set()
         self._turn_notice: _Event | None = None
+        self._closing = False
         self._close_id: str | None = None
         self._close_ack = False
         self._core_discarded = 0
@@ -51,15 +52,20 @@ class SessionQueue:
         self._finished = False
 
     def begin_close(self, command_id: str) -> None:
-        """Switch to close draining when the transport writes close."""
+        """Switch to close draining when the caller initiates close."""
+        self._closing = True
         self._close_id = command_id
+
+    def begin_cancel(self) -> None:
+        """Drain on task cancellation without waiting for a close acknowledgement."""
+        self._closing = self._close_ack = True
 
     def can_read(self, *, awaiting_result: bool = False) -> bool:
         """Whether the transport may read one more frame from stdout."""
         if self._finished:
             return False
         return (
-            awaiting_result or self._close_id is not None
+            awaiting_result or self._closing
             or len(self._ready) < self._frames
             or any(map(_droppable, self._ready))
         )
@@ -72,7 +78,7 @@ class SessionQueue:
         if self._finished:
             return False
         kind, data, turn_id = event["kind"], event["data"], event["turn_id"]
-        closing = self._close_id is not None
+        closing = self._closing
         if closing:
             if kind == "command_result" and data["command_id"] == self._close_id:
                 self._close_ack = True
@@ -89,6 +95,10 @@ class SessionQueue:
             self._append(event, wire_bytes)
             return True
         if (not control or not _droppable(event)) and self._offer_overflow(event, wire_bytes):
+            return True
+        if closing and (
+            kind == "turn_finished" or (kind == "command_result" and data["command_id"] == self._close_id)
+        ) and self._offer_close_control(event, wire_bytes):
             return True
         if self._close_ack or (closing and kind not in _PROTECTED):
             self._sdk_discarded += 1
@@ -110,6 +120,25 @@ class SessionQueue:
         else:
             self._reserve.append((event, wire_bytes))
             self._reserve_bytes += wire_bytes
+
+    def _offer_close_control(self, event: _Event, wire_bytes: int) -> bool:
+        # A burst of snapshots can fill the reserve before close reaches the
+        # core. Keep the final outcomes by discarding the newest queued data.
+        reserve = list(self._reserve)
+        used, count = self._reserve_bytes, 0
+        for index in reversed(range(len(reserve))):
+            queued, size = reserve[index]
+            if queued["kind"] in _PROTECTED or queued["kind"] == "turn_started":
+                continue
+            del reserve[index]
+            used -= size
+            count += 1
+            if used + wire_bytes <= self._reserve_limit:
+                self._reserve, self._reserve_bytes = deque(reserve), used
+                self._sdk_discarded += count
+                self._append(event, wire_bytes)
+                return True
+        return False
 
     def _refill(self, ready: deque[_Event], reserve: deque[tuple[_Event, int]]) -> int:
         moved_bytes = 0

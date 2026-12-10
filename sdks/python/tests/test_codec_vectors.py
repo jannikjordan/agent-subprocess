@@ -7,6 +7,7 @@ import unittest
 from _repository import REPOSITORY
 
 from agent_subprocess._models import SessionRequest
+from agent_subprocess._session_events import SessionEvent, public_event
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import InboundFrames, WireError
 
@@ -41,12 +42,9 @@ def _encode(raw):
     if kind == "open_session":
         session_ref = frame.pop("session_ref")
         executable = frame.pop("executable", None)
-        wire_options = {
-            key: frame.pop(key) for key in ("acknowledge_unrestricted",) if key in frame
-        }
         if "env_passthrough" in frame:
             frame["env_passthrough"] = tuple(frame["env_passthrough"])
-        return encode_open_session(session_ref, SessionRequest(**frame), executable, **wire_options)
+        return encode_open_session(session_ref, SessionRequest(**frame), executable)
     command_id = frame.pop("command_id", None)
     return encode_command(kind, command_id, **frame)
 
@@ -89,5 +87,9 @@ class CodecVectorsTest(unittest.TestCase):
         result = codec(raw)
         if outbound:
             self.assertTrue(result == raw + b"\n", "Encoded bytes differ from the vector.")
+        elif isinstance(result, dict) and result.get("type") == "session_event":
+            public = public_event(result)
+            self.assertIsInstance(public, SessionEvent)
+            self.assertEqual((public.kind, public.sequence), (result["kind"], result["sequence"]))
         for path, value in expected.get("fields", {}).items():
             self.assertEqual(_field_text(result, path), value, path)

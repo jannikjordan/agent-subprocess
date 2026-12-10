@@ -14,7 +14,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from ._core import CoreTransport, InventoryOperation, RunOperation, resolve_core
-from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult
+from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
+from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
@@ -158,3 +159,9 @@ class Client:
         """Run one request, fresh or resumed, and wait for its terminal result."""
         async with self.start(request) as session:
             return await session.wait()
+
+    async def open_session(self, request: SessionRequest) -> AssistantSession:
+        """Open interactive transport; readiness or refusal arrives on its event stream."""
+        session = AssistantSession(self._core, request, self._executables.get(request.provider))
+        await session._open()
+        return session

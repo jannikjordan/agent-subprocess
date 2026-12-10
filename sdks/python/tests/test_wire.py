@@ -681,6 +681,13 @@ class InventoryTest(unittest.TestCase):
         stream.accept(dump(HELLO))
         return stream.accept(dump(frame))
 
+    def test_inventory_exposes_features_and_defaults_to_empty_for_old_cores(self):
+        codex, claude = self.finish(inventory(
+            info("codex"), info("claude", features=["interactive", "interactive_full_access"]),
+        )).result
+        self.assertEqual(codex.features, ())
+        self.assertEqual(claude.features, ("interactive", "interactive_full_access"))
+
     def test_inventory_converts_to_the_0_3_provider_info(self):
         window = {
             "kind": "session",

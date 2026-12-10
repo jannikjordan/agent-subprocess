@@ -35,6 +35,7 @@ from ._models import (
     RunResult,
     _ModelSelection,
 )
+from ._session_events import SessionResult
 
 PROTOCOL_VERSION = 1
 MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
@@ -889,7 +890,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...]
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult
     truncated: bool = False
 
 
@@ -959,6 +960,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],
         error=_run_error(raw["error"]),
+        features=tuple(raw.get("features", ())),
     )
 
 

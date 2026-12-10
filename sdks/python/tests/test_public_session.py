@@ -1,0 +1,395 @@
+"""Public interactive calls through the SDK transport and a scripted core."""
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import FrozenInstanceError, fields
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from _binaries import fake_core
+from _scenarios import install_sidecar, read_observations, wait_for_path
+from agent_subprocess import (
+    ApprovalRequest,
+    ApprovalReviewCompleted,
+    ApprovalReviewStarted,
+    AssistantSession,
+    Client,
+    SessionError,
+    SessionFinished,
+    SessionNotice,
+    SessionRequest,
+)
+from agent_subprocess import _core, _protocol_tables, _session_api
+from agent_subprocess._session_events import _EVENT_TYPES
+from agent_subprocess._session_queue import SessionQueue
+from agent_subprocess._session_wire import _DATA
+
+_READ = {"read_stdin": {"lines": 1}}
+_EOF = {"read_stdin": {}}
+_REF = "session-synthetic"
+_NATIVE = "00000000-0000-4000-8000-000000000001"
+_PRIVATE = "synthetic-private-content"
+_RECORDS = "records.jsonl"
+_BUDGET = 15
+
+
+class Script:
+    """A fake core's ordered protocol writes and stdin barriers."""
+
+    def __init__(self, provider="claude", *, features=("interactive",)):
+        self.provider = provider
+        self.sequence = 0
+        self.steps = [{"emit": {
+            "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": features,
+        }}]
+
+    def event(self, event_kind, turn_id=None, **data):
+        self.sequence += 1
+        self.steps.append({"emit": {
+            "type": "session_event", "session_ref": _REF, "provider": self.provider,
+            "sequence": self.sequence, "kind": event_kind, "turn_id": turn_id, "data": data,
+        }})
+
+    def state(self):
+        self.event(
+            "session", state="attested", approval_mode="ask", model="selected-model",
+            cwd=_PRIVATE, title=_PRIVATE, title_source="set", native_session_id=_NATIVE,
+        )
+
+    def result(self, command_id, *, error=None):
+        self.event("command_result", command_id=command_id,
+                   outcome="accepted" if error is None else "rejected", error=error)
+
+    def finish(self, *, status="closed", error=None):
+        self.steps.extend([{"emit": {"type": "finished", "session": {
+            "session_ref": _REF, "provider": self.provider, "status": status,
+            "error": error, "native_session_id": _NATIVE,
+        }}}, _EOF])
+
+
+class PublicEventTest(unittest.TestCase):
+    def test_public_event_fields_match_the_validated_wire_and_hide_content(self):
+        self.assertEqual(set(_EVENT_TYPES), _protocol_tables.SESSION_EVENT_KINDS)
+        sensitive = {
+            "action", "call_id", "command", "command_id", "cwd", "diff", "entries", "input",
+            "method", "model", "native_session_id", "output", "parent_call_id", "paths",
+            "request_id", "review_id", "session_ref", "text", "title", "tool", "turn_id",
+        }
+        for kind, cls in _EVENT_TYPES.items():
+            with self.subTest(kind=kind):
+                model = {item.name: item for item in fields(cls)}
+                specified = set(_DATA[kind])
+                if kind == "approval_request":
+                    specified.remove("kind")
+                    specified.add("approval_kind")
+                if kind == "notice":
+                    specified.update(("core_count", "sdk_count"))
+                self.assertEqual(
+                    set(model) - {"session_ref", "provider", "sequence", "kind", "turn_id"},
+                    specified,
+                )
+                self.assertTrue(cls.__dataclass_params__.frozen)
+                self.assertTrue(all(not model[key].repr for key in sensitive & model.keys()))
+
+
+class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.binary = fake_core()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    async def open(self, script, *ids, **settings):
+        self.case = Path(tempfile.mkdtemp(dir=self.root))
+        executable = self.case / ("test-core.exe" if os.name == "nt" else "test-core")
+        install_sidecar(self.binary, executable, {"stdin": "on_demand", "steps": script.steps}, _RECORDS)
+        request = SessionRequest(script.provider, self.root, workspace_trusted=True, **settings)
+        ids = iter([_REF, *ids])
+        self.enterContext(patch.object(_session_api, "uuid4", side_effect=lambda: SimpleNamespace(hex=next(ids))))
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(executable)}):
+            session = await Client().open_session(request)
+        self.addAsyncCleanup(self.stop, session)
+        return session
+
+    async def stop(self, session):
+        session._transport.cancel()
+        await asyncio.wait_for(session._transport.closed(), _BUDGET)
+
+    async def events(self, session):
+        async with asyncio.timeout(_BUDGET):
+            return [event async for event in session.events()]
+
+    async def writes(self, session):
+        await asyncio.wait_for(session._transport.closed(), _BUDGET)
+        records = read_observations(self.case / _RECORDS)
+        self.assertFalse(any(entry["event"] == "assertion_failed" for entry in records))
+        received = b"".join(bytes.fromhex(entry["hex"]) for entry in records if entry["event"] == "read")
+        return [json.loads(line) for line in received.splitlines()]
+
+    async def test_old_core_refuses_open_without_writing(self):
+        for features, mode in (
+            ((), "ask"), (("interactive",), "auto_review"), (("interactive",), "full_access"),
+        ):
+            with self.subTest(features=features, mode=mode):
+                script = Script(features=features)
+                script.steps.append(_EOF)
+                with patch.object(_core.CoreTransport, "_write", autospec=True) as write:
+                    session = await self.open(script, approval_mode=mode)
+                    event, = await self.events(session)
+                    write.assert_not_called()
+                self.assertIsInstance(event, SessionFinished)
+                self.assertEqual((event.result.status, event.result.error.code), ("failed", "unsupported_setting"))
+
+    async def test_old_core_mode_failures_leave_the_session_usable_and_omit_consent(self):
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.result("legacy")
+        script.steps.append(_READ)
+        script.result("close")
+        script.finish()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "auto", "full", "legacy", "close", acknowledge_unrestricted=True)
+            async with session:
+                for mode in ("auto_review", "full_access"):
+                    with self.assertRaises(SessionError) as error:
+                        await session.set_approval_mode(mode, acknowledge_unrestricted=True)
+                    self.assertEqual(error.exception.code, "unsupported_setting")
+                self.assertEqual(
+                    (await session.set_approval_mode("plan", acknowledge_unrestricted=True)).outcome, "accepted",
+                )
+            events = await self.events(session)
+            self.assertEqual([event.kind for event in events], ["command_result", "command_result", "finished"])
+            sent = await self.writes(session)
+        self.assertEqual([frame["type"] for frame in sent], ["open_session", "set_mode", "close"])
+        self.assertTrue(all("acknowledge_unrestricted" not in frame for frame in sent))
+
+    async def test_shared_api_round_trip_preserves_ids_model_and_core_rejection(self):
+        for provider in _protocol_tables.PROVIDERS:
+            with self.subTest(provider=provider):
+                await self.round_trip(provider)
+
+    async def round_trip(self, provider):
+        script = Script(provider, features=("interactive", "interactive_permission_modes"))
+        script.steps.extend([_READ, _READ])  # Wait for send before reporting readiness.
+        script.state()
+        script.result("send")
+        script.event("turn_started", "t1", command_id="send")
+        script.event("approval_review_started", "t1", review_id="review:r1", call_id="call-private")
+        script.event("approval_review_completed", "t1", review_id="review:r1", status="denied")
+        script.event(
+            "approval_request", "t1", request_id="request-private", kind="tool",
+            decisions=["allow", "deny"], preview_complete=True,
+            action={"tool": "Write", "input": {"value": _PRIVATE}, "paths": [_PRIVATE]},
+        )
+        script.steps.append(_READ)
+        script.result("reply", error={
+            "code": "invalid_request", "reason": "request_not_pending", "message": _PRIVATE,
+        })
+        script.event("turn_finished", "t1", outcome="completed", error=None)
+        script.steps.append(_READ)
+        script.result("mode", error={
+            "code": "permission_denied", "reason": "unrestricted_ack_required", "message": _PRIVATE,
+        })
+        script.steps.append(_READ)
+        script.result("title")
+        script.steps.append(_READ)
+        script.result("close")
+        script.finish()
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(
+                script, "send", "review", "reply", "mode", "title", "close",
+                model="selected-model", effort="selected-effort",
+                approval_mode="full_access", acknowledge_unrestricted=True,
+            )
+            self.assertIsInstance(session, AssistantSession)
+            async with session:
+                stream = session.events()
+                self.assertEqual((await session.send(_PRIVATE)).command_id, "send")
+                seen = [await anext(stream) for _ in range(6)]
+                started, reviewed, approval = seen[3:]
+                self.assertIsInstance(started, ApprovalReviewStarted)
+                self.assertIsInstance(reviewed, ApprovalReviewCompleted)
+                self.assertEqual((started.review_id, reviewed.review_id, reviewed.status), ("review:r1", "review:r1", "denied"))
+                self.assertIsInstance(approval, ApprovalRequest)
+                self.assertEqual((approval.approval_kind, approval.action["input"]["value"]), ("tool", _PRIVATE))
+                with self.assertRaises(FrozenInstanceError):
+                    approval.request_id = "other"
+                with self.assertRaises(SessionError) as error:
+                    await session.reply(reviewed.review_id, "allow")
+                self.assertEqual(error.exception.code, "invalid_request")
+                reply = await session.reply(approval.request_id, "deny", message=_PRIVATE)
+                self.assertEqual((reply.outcome, reply.error.reason), ("rejected", "request_not_pending"))
+                mode = await session.set_approval_mode("full_access")
+                self.assertEqual(mode.error.reason, "unrestricted_ack_required")
+                self.assertEqual((await session.set_title(_PRIVATE)).outcome, "accepted")
+            with self.assertRaises(SessionError) as closing:
+                await session.send("too late")
+            self.assertEqual(closing.exception.code, "session_closing")
+            seen.extend([event async for event in stream])
+            self.assertEqual(seen[-1].result.native_session_id, _NATIVE)
+            self.assertEqual(sum(event.kind == "finished" for event in seen), 1)
+            for hidden in (_PRIVATE, _REF, _NATIVE, "request-private", "review:r1", "call-private"):
+                self.assertNotIn(hidden, repr(seen))
+            sent = await self.writes(session)
+
+        opened, send, reply, mode, title, close = sent
+        self.assertEqual((opened["provider"], opened["model"], opened["effort"]), (
+            provider, "selected-model", "selected-effort",
+        ))
+        self.assertIs(opened["acknowledge_unrestricted"], True)
+        self.assertEqual((send["text"], reply["request_id"], reply["message"]), (
+            _PRIVATE, approval.request_id, _PRIVATE,
+        ))
+        self.assertIs(mode["acknowledge_unrestricted"], False)
+        self.assertEqual((title["title"], close["type"]), (_PRIVATE, "close"))
+
+    async def test_interrupt_without_consumer_reads_ack_and_preserves_final_snapshot(self):
+        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.result("send")
+        script.event("turn_started", "t1", command_id="send")
+        script.event("answer_snapshot", "t1", text="retained")
+        script.steps.extend([{"touch": "filled"}, _READ])
+        script.result("interrupt")
+        script.event("turn_finished", "t1", outcome="interrupted", error=None)
+        script.finish()
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "send", "interrupt")
+            await session.send("begin")
+            self.assertTrue(await wait_for_path(self.case / "filled", _BUDGET))
+            self.assertEqual((await session.interrupt()).outcome, "accepted")
+            events = await self.events(session)
+
+        self.assertEqual([event.kind for event in events], [
+            "command_result", "turn_started", "answer_snapshot", "command_result", "turn_finished", "finished",
+        ])
+        self.assertEqual(events[2].text, "retained")
+        self.assertEqual(events[4].outcome, "interrupted")
+
+    async def test_close_without_consumer_drains_and_merges_discard_counts(self):
+        self.enterContext(patch.object(
+            _session_api, "SessionQueue", partial(SessionQueue, frames=3, reserve_bytes=4096),
+        ))
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.state()
+        script.result("send")
+        script.event("turn_started", "t1", command_id="send")
+        for i in range(5):
+            script.event("answer_snapshot", "t1", text=f"snapshot {i}")
+        script.steps.extend([{"touch": "filled"}, _READ])
+        script.event("turn_finished", "t1", outcome="interrupted", error=None)
+        script.result("close")
+        script.event("notice", reason="events_discarded", count=7)
+        script.finish()
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "send", "close")
+            await session.send("begin")
+            self.assertTrue(await wait_for_path(self.case / "filled", _BUDGET))
+            first, second = await asyncio.gather(session.close(), session.close())
+            self.assertIs(first, second)
+            self.assertEqual(first.outcome, "accepted")
+            events = await self.events(session)
+            await self.writes(session)
+        self.assertEqual([event.kind for event in events], [
+            "session", "command_result", "turn_started", "answer_snapshot", "turn_finished",
+            "command_result", "notice", "finished",
+        ])
+        self.assertEqual(events[3].text, "snapshot 0")
+        notice = events[-2]
+        self.assertIsInstance(notice, SessionNotice)
+        self.assertEqual((notice.reason, notice.count, notice.core_count, notice.sdk_count), (
+            "events_discarded", 11, 7, 4,
+        ))
+        self.assertEqual(events[-1].result.status, "closed")
+
+    async def test_reserve_breach_fails_interrupt_and_closes_core_stdin(self):
+        self.enterContext(patch.object(
+            _session_api, "SessionQueue", partial(SessionQueue, frames=1, reserve_bytes=1024),
+        ))
+        for hold in (False, True):
+            with self.subTest(held_past_watchdog=hold):
+                await self.reserve_breach(hold)
+
+    async def reserve_breach(self, hold):
+        script = Script()
+        script.steps.append(_READ)
+        script.state()
+        script.steps.extend([{"touch": "filled"}, _READ])
+        for _ in range(3):
+            script.event("answer_snapshot", "t1", text="x" * 2048)
+        script.steps.extend([_EOF, {"touch": "saw-eof"}])
+        if hold:
+            script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
+            self.enterContext(patch.object(
+                _session_api, "CoreTransport", partial(_core.CoreTransport, watchdog_seconds=1.0),
+            ))
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "interrupt")
+            try:
+                self.assertTrue(await wait_for_path(self.case / "filled", _BUDGET))
+                with self.assertRaises(SessionError) as error:
+                    await session.interrupt()
+                self.assertEqual(error.exception.code, "consumer_stalled")
+                self.assertTrue(await wait_for_path(self.case / "saw-eof", _BUDGET))
+                events = await self.events(session)
+                self.assertEqual(events[-1].result.error.code, "core_error" if hold else "consumer_stalled")
+            finally:
+                (self.case / "release").touch()
+
+    async def test_out_of_order_command_results_settle_only_the_matching_call(self):
+        script = Script()
+        script.steps.extend([_READ, _READ, {"touch": "send-read"}, _READ])
+        script.result("interrupt")
+        script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
+        script.result("send", error={"code": "cancelled", "message": "Interrupted before startup."})
+        script.steps.append(_READ)
+        script.result("close")
+        script.finish()
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "send", "interrupt", "close")
+            async with asyncio.TaskGroup() as tasks:
+                send = tasks.create_task(session.send("begin"))
+                try:
+                    self.assertTrue(await wait_for_path(self.case / "send-read", _BUDGET))
+                    self.assertEqual((await session.interrupt()).command_id, "interrupt")
+                    self.assertFalse(send.done())
+                finally:
+                    (self.case / "release").touch()
+            self.assertEqual((send.result().command_id, send.result().error.code), ("send", "cancelled"))
+            await session.close()
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
+                "open_session", "send", "interrupt", "close",
+            ])
+
+    async def test_context_task_cancellation_before_readiness_writes_cancel(self):
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.finish(status="cancelled", error={"code": "cancelled", "message": "Cancelled."})
+
+        entered = asyncio.Event()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script)
+
+            async def hold():
+                async with session:
+                    entered.set()
+                    await asyncio.Future()
+
+            task = asyncio.create_task(hold())
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            frames = await self.writes(session)
+            self.assertEqual((await self.events(session))[-1].result.status, "cancelled")
+        self.assertEqual([frame["type"] for frame in frames], ["open_session", "cancel"])

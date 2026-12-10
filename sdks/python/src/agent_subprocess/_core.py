@@ -34,11 +34,14 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
-from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult
+from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
+from ._session_events import SessionFailure, SessionResult
+from ._session_wire import SessionFrames, encode_open_session
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -58,6 +61,7 @@ if os.name == "nt":
 CORE_NAME = "agent-subprocess-core.exe" if os.name == "nt" else "agent-subprocess-core"
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 WATCHDOG_SECONDS = 30.0
+_SESSION_HANDSHAKE_SECONDS = 120.0
 # Windows kills the core at watchdog expiry; POSIX leaves it to exit on its own.
 _KILL_AT_EXPIRY = os.name == "nt"
 _READ_CHUNK = 256 * 1024
@@ -216,8 +220,40 @@ class InventoryOperation:
         )
 
 
-Operation = RunOperation | InventoryOperation
+@dataclass(frozen=True, slots=True)
+class SessionOperation:
+    """The session handshake and its distinct terminal result."""
+
+    session_ref: str
+    request: SessionRequest
+    executable: object = None
+
+    def frame(self) -> bytes:
+        return encode_open_session(self.session_ref, self.request, self.executable)
+
+    def inbound(self) -> SessionFrames:
+        return SessionFrames(self.session_ref, self.request.provider, approval_mode=self.request.approval_mode)
+
+    def failure(self, error: RunError) -> Finished:
+        status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
+        return Finished(SessionResult(
+            self.session_ref, self.request.provider, status,
+            SessionFailure(error.code, error.message), None,
+        ))
+
+    @staticmethod
+    def finished(frame: dict[str, Any]) -> Finished:
+        record = frame["session"]
+        error = record["error"]
+        return Finished(SessionResult(
+            record["session_ref"], record["provider"], record["status"],
+            None if error is None else SessionFailure(**error), record["native_session_id"],
+        ))
+
+
+Operation = RunOperation | InventoryOperation | SessionOperation
 Sink = Callable[[RunEvent | Finished], None]
+SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 
 class RequestFrame:
@@ -246,7 +282,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: Operation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -284,15 +320,19 @@ class Facts:
     cancelled_at: Instant | None = None
     hello_at: Instant | None = None
     # The first handshake failure (bad first frame, EOF before hello, launch).
-    handshake_error: tuple[Instant, str] | None = None
+    handshake_error: tuple[Instant, str | RunError] | None = None
     cancel_written_at: Instant | None = None
     stdin_closed_at: Instant | None = None
+    close_started_at: Instant | None = None
     exited_at: Instant | None = None
+    reader_paused: bool = False
+    reader_resumed_at: Instant | None = None
     # Stdout ended or the SDK closed its read handle.
     eof: bool = False
     finished: Finished | None = None
     # Why the core broke the protocol after the handshake.
     problem: str | None = None
+    session_failure: RunError | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,11 +399,17 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     greeted = facts.hello_at is not None and first is None
     started = facts.process != "never"
     if greeted:
+        exit_arm = facts.exited_at
+        if facts.reader_paused:
+            exit_arm = None
+        elif exit_arm is not None and facts.reader_resumed_at is not None:
+            exit_arm = max(exit_arm, facts.reader_resumed_at)
         triggers = (
             (deadline, "deadline"),
             (facts.cancel_written_at, "cancel"),
             (facts.stdin_closed_at, "stdin_close"),
-            (facts.exited_at, "core_exit"),
+            (facts.close_started_at, "close"),
+            (exit_arm, "core_exit"),
         )
     else:
         triggers = (
@@ -377,7 +423,7 @@ def decide(facts: Facts, now: float, watchdog: float) -> Decision:
     cleaned = not started or facts.exited_at is not None and facts.eof
     outcome, at = _outcome(facts, first, greeted, expired, deadline)
     wakes = [] if cleaned or expired or expiry is None else [expiry]
-    if outcome is None and not passed:
+    if outcome is None and not passed and math.isfinite(facts.deadline):
         wakes.append(facts.deadline)
     writable = greeted and outcome is None and not passed
     return Decision(
@@ -407,6 +453,8 @@ def _outcome(facts: Facts, first, greeted: bool, expired: bool, deadline) -> tup
     if facts.finished is not None:
         return facts.finished, "finished"
     if facts.eof and facts.exited_at is not None:
+        if facts.session_failure is not None:
+            return facts.session_failure, "session_failure"
         interruptions = [
             (at, code)
             for at, code in ((facts.cancelled_at, "cancelled"), (deadline, "timeout"))
@@ -426,7 +474,7 @@ def _handshake_failure(facts: Facts) -> list[tuple[Instant, RunError]]:
     if facts.handshake_error is None:
         return []
     at, message = facts.handshake_error
-    return [(at, RunError("core_error", message))]
+    return [(at, message if isinstance(message, RunError) else RunError("core_error", message))]
 
 
 class _CorePipe(asyncio.Protocol):
@@ -781,6 +829,8 @@ class CoreTransport:
         *,
         watchdog_seconds: float = WATCHDOG_SECONDS,
         on_settled: Callable[[Finished], None] | None = None,
+        session_sink: SessionSink | None = None,
+        session_can_read: Callable[[], bool] | None = None,
         trace=None,
     ):
         self._loop = asyncio.get_running_loop()
@@ -791,6 +841,10 @@ class CoreTransport:
         self._operation = operation
         self._sink = sink
         self._on_settled = on_settled
+        self._session_sink = session_sink
+        self._session_can_read = session_can_read
+        self._session_hello: Hello | None = None
+        self._flow = asyncio.Event()
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
         self._facts = Facts()
@@ -810,8 +864,8 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | None = None
-        self._request: RequestFrame | None = None
+        self._inbound: InboundFrames | SessionFrames | None = None
+        self._request: RequestFrame | bytes | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._greeted = False
@@ -840,12 +894,77 @@ class CoreTransport:
         """
         await asyncio.shield(self._cleaned)
 
+    async def session_opened(self) -> Hello | None:
+        """Wait for the open frame to be submitted or the handshake to fail."""
+        await self._wait_flow(lambda: self._session_hello is not None)
+        return self._session_hello
+
+    def flow_changed(self) -> None:
+        """Wake a reader or writer whose buffer or control state changed."""
+        self._flow.set()
+
+    async def _wait_flow(self, ready: Callable[[], bool], *, reading: bool = False) -> None:
+        try:
+            while not self._settled.done() and not ready():
+                if reading and not self._facts.reader_paused:
+                    # Bytes left by an exited core stay readable while the caller is paused.
+                    self._facts.reader_paused = True
+                    self._evaluate()
+                    if self._settled.done():
+                        return
+                self._flow.clear()
+                try:
+                    await self._flow.wait()
+                except asyncio.CancelledError:
+                    if not reading:
+                        raise
+                    self._cancelled_from_outside()
+        finally:
+            if reading and self._facts.reader_paused:
+                self._facts.reader_paused = False
+                self._facts.reader_resumed_at = self._now()
+                self._evaluate()
+
+    async def session_offer(self, offer: Callable[[], bool]) -> None:
+        """Retry the held frame without reading another until there is capacity."""
+        await self._wait_flow(offer, reading=True)
+
+    async def session_writable(self) -> bool:
+        """Wait for the preceding write to flush, without waiting for its result."""
+        await self._wait_flow(lambda: not self._request_pending or self._stdin_closed())
+        self._evaluate()
+        if self._settled.done():
+            return False
+        if self._stdin_closed():
+            self._give_up_stdin()
+            self._evaluate()
+            return False
+        return True
+
+    def write_frame(self, frame: bytes) -> None:
+        """Submit one whole frame from the loop and track its flush."""
+        self._request_pending = True
+        self._write(frame)
+        self._on_flushed()
+
+    def start_session_close(self) -> None:
+        """Bound close even when the core has stopped reading commands."""
+        self._facts.close_started_at = self._now()
+        self._evaluate()
+        self.flow_changed()
+
+    @property
+    def session_cancelled(self) -> bool:
+        """Whether loop or caller cancellation started draining the transport."""
+        return self._facts.cancelled_at is not None
+
     def cancel(self) -> None:
         """Ask the core to stop; the result says `cancelled` unless it settled first."""
         if self._settled.done():
             return
         if self._facts.cancelled_at is None:
             self._facts.cancelled_at = self._now()
+            self.flow_changed()
             if self._trace is not None:
                 self._trace.record("interrupt", code="cancelled")
         # Expiry, settlement or a failed handshake may already be due.
@@ -967,6 +1086,8 @@ class CoreTransport:
         self._open_pipes.discard(fd)
         if fd == 1:
             self._stdout.feed_eof()
+        if fd == 0 and isinstance(self._operation, SessionOperation):
+            self.flow_changed()
         self._finish_cleanup()
 
     def _finish_cleanup(self) -> None:
@@ -986,6 +1107,7 @@ class CoreTransport:
         """
         self._operation = self._request = None  # type: ignore[assignment]
         self._sink = lambda frame: None
+        self._session_sink = self._session_can_read = None
         self._on_settled = None
         self._inbound = None
         self._facts.finished = None
@@ -995,7 +1117,11 @@ class CoreTransport:
     async def _spawn(self) -> bool:
         """Validate and encode the request, then start the core with three pipes."""
         try:
-            budget, self._request = prepare(self._operation)
+            if isinstance(self._operation, SessionOperation):
+                # The core applies the provider startup timeout after it receives open.
+                budget, self._request = _SESSION_HANDSHAKE_SECONDS, self._operation.frame()
+            else:
+                budget, self._request = prepare(self._operation)
             self._inbound = self._operation.inbound()
         except WireError as error:
             self._facts.rejected = RunError(error.code, error.message)
@@ -1107,14 +1233,13 @@ class CoreTransport:
     def _send_request(self, remaining: float) -> None:
         """Stamp the budget the caller just authorized and write at once."""
         assert self._request is not None
-        self._request_pending = True
         request, self._request = self._request, None
-        self._write(request.stamp(remaining))
-        self._on_flushed()
+        self.write_frame(request if isinstance(request, bytes) else request.stamp(remaining))
 
     def _on_flushed(self) -> None:
         if self._stdin is not None and self._stdin.get_write_buffer_size() == 0:
             self._request_pending = False
+            self.flow_changed()
 
     def _stdin_closed(self) -> bool:
         return self._stdin is None or self._stdin.is_closing()
@@ -1133,6 +1258,7 @@ class CoreTransport:
         if not self._stdin.is_closing():
             self._stdin.abort()
         self._facts.stdin_closed_at = self._now()
+        self.flow_changed()
         if self._trace is not None:
             self._trace.record("stdin_closed")
 
@@ -1152,7 +1278,8 @@ class CoreTransport:
             return
         if self._trace is not None:
             self._trace.record("hello")
-        self._log_hello(hello)
+        if not isinstance(self._operation, SessionOperation):
+            self._log_hello(hello)
         self._evaluate()  # timer and trace bookkeeping, before the last clock sample
         # Authorized only before the deadline; nothing runs before the write.
         budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
@@ -1162,6 +1289,11 @@ class CoreTransport:
             self._evaluate()
             return
         self._send_request(budget)
+        if isinstance(self._operation, SessionOperation):
+            self._session_hello = hello
+            self._facts.deadline = math.inf
+            self.flow_changed()
+            self._evaluate()
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
 
@@ -1181,7 +1313,7 @@ class CoreTransport:
             },
         )
 
-    def _fail_handshake(self, message: str) -> None:
+    def _fail_handshake(self, message: str | RunError) -> None:
         if self._facts.handshake_error is None:
             self._facts.handshake_error = (self._now(), message)
             if self._trace is not None:
@@ -1245,11 +1377,20 @@ class CoreTransport:
         """The next stdout chunk; a cancellation meanwhile is a cancel, and reading goes on."""
         while True:
             try:
+                await self._wait_session_reader()
                 return await self._stdout.read(_READ_CHUNK)
             except asyncio.CancelledError:
                 self._cancelled_from_outside()
 
+    async def _wait_session_reader(self) -> None:
+        can_read = self._session_can_read
+        if can_read is not None:
+            await self._wait_flow(
+                lambda: self.session_cancelled or self._gave_up_stdin or can_read(), reading=True,
+            )
+
     async def _frame(self, line: bytearray) -> None:
+        await self._wait_session_reader()
         if self._trace is not None:
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done():
@@ -1260,6 +1401,15 @@ class CoreTransport:
         if isinstance(frame, Hello):
             self._on_hello(frame)
             return
+        if isinstance(frame, dict):
+            assert isinstance(self._operation, SessionOperation)
+            if frame["type"] != "finished":
+                assert self._session_sink is not None
+                self._evaluate()
+                if not self._settled.done():
+                    await self._session_sink(frame, len(line) + 1)
+                return
+            frame = self._operation.finished(frame)
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
             self._evaluate()
@@ -1276,8 +1426,15 @@ class CoreTransport:
 
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
-            self._fail_handshake(_HANDSHAKE_FAILED)
+            cause = (
+                RunError(error.code, error.message)
+                if isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting"
+                else _HANDSHAKE_FAILED
+            )
+            self._fail_handshake(cause)
             return
+        if error.code == "consumer_stalled":
+            self._facts.session_failure = RunError(error.code, error.message)
         if self._facts.problem is None:
             self._facts.problem = error.message
         self._give_up_stdin()
@@ -1342,5 +1499,6 @@ class CoreTransport:
         if self._trace is not None:
             self._trace.record("settle", at=at, alive=not self._reaped())
         self._settled.set_result(finished)
+        self.flow_changed()
         if self._on_settled is not None:
             self._on_settled(finished)

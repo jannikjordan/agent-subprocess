@@ -54,6 +54,7 @@ class SessionWireTest(unittest.TestCase):
         request = SessionRequest("claude", Path("work"), workspace_trusted=True)
         invalid = (
             {"permissions": "prompt_only"}, {"workspace_trusted": 1}, {"trust_workspace": "true"},
+            {"acknowledge_unrestricted": 1},
             {"approval_mode": "ask now"}, {"resume_session_id": "ABCDEF00-0000-0000-0000-000000000000"},
             {"title": ""}, {"env_passthrough": "NAME"}, {"env_passthrough": ("*",)},
             {"env_passthrough": ("NAME", "NAME")}, {"env_passthrough": ("NAME=x",)},

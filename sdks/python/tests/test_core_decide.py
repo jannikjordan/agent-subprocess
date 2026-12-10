@@ -192,6 +192,15 @@ class DecideTest(unittest.TestCase):
         )
         self.assertEqual(_core.decide(facts, 3, WATCHDOG).outcome.message, "Bad frame.")
 
+    def test_session_backpressure_delays_only_the_exit_watchdog(self):
+        facts = _core.Facts(**GREETED, exited_at=(3, 0), reader_paused=True)
+        self.assertIsNone(_core.decide(facts, 50, WATCHDOG).armed)
+        facts.close_started_at = (51, 0)
+        self.assertEqual(_core.decide(facts, 51, WATCHDOG).wake, 56)
+        facts.close_started_at = None
+        facts.reader_paused, facts.reader_resumed_at = False, (52, 0)
+        self.assertEqual(_core.decide(facts, 52, WATCHDOG).wake, 57)
+
     def test_it_is_pure(self):
         facts = _core.Facts(deadline=DEADLINE, **GREETED, exited_at=(3, 0))
         before = repr(facts)
