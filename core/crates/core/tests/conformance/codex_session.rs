@@ -158,6 +158,13 @@ fn config_read(work: &Workspace, projects: Value, id: u64) -> [Value; 2] {
     ]
 }
 
+fn transport_probe(id: u64) -> [Value; 2] {
+    [
+        json!({"expect":{"id":id,"method":"collaborationMode/list","params":{}},"exact":true}),
+        json!({"send":{"id":id,"result":{"data":[]}}}),
+    ]
+}
+
 fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
     let mut params = json!({
         "approvalPolicy":"on-request", "approvalsReviewer":"user",
@@ -361,6 +368,7 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         if !undecided {
             steps.extend(config_read(&work, projects, 5));
         }
+        steps.extend(transport_probe(if undecided { 5 } else { 6 }));
         steps.push(json!({"touch":"attestation-sent"}));
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
@@ -627,6 +635,7 @@ fn open_trusted(work: &Workspace, reply: Value) -> Vec<Value> {
     let mut steps = preflight(work, work.trusted());
     steps.extend([expect_thread(work, false, false), json!({"send":reply})]);
     steps.extend(config_read(work, work.trusted(), 5));
+    steps.extend(transport_probe(6));
     steps
 }
 
@@ -713,6 +722,7 @@ fn codex_thread_open_keeps_sqlite_inside_the_claimed_home() {
                 json!({"send":attested(&work, false)}),
             ]);
             steps.extend(config_read(&work, work.trusted(), 5));
+            steps.extend(transport_probe(6));
         }
         let mut core = work.start(true, &script(steps), extra);
         if allowed {
@@ -808,7 +818,7 @@ fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
         .as_object_mut()
         .unwrap()
         .remove("model_reasoning_effort");
-    for (id, text) in [(6, "First"), (7, "Still on the original child")] {
+    for (id, text) in [(7, "First"), (8, "Still on the original child")] {
         steps.extend([
             turn_start(id, text),
             json!({"send":{"$template":"codex.turn_response","id":id}}),
@@ -886,10 +896,11 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         let mut steps = preflight(&work, work.trusted());
         steps.extend([open, json!({"send":attested(&work, false)})]);
         steps.extend(config_read(&work, work.trusted(), 5));
+        steps.extend(transport_probe(6));
         steps.extend([
-            turn_start(6, "First"),
+            turn_start(7, "First"),
             json!({"send":{"$template":"codex.turn_completed"}}),
-            json!({"send":{"$template":"codex.turn_response","id":6}}),
+            json!({"send":{"$template":"codex.turn_response","id":7}}),
         ]);
         let mut core = work.start(true, &script(steps), extra);
         await_mode(&core, "ask");
@@ -926,22 +937,23 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         if !identity_changed && !mismatch {
             let completion = json!({"send":{"$template":"codex.turn_completed"}});
             let reply = if case == "model" {
-                json!({"send":{"id":6,"result":{}}})
+                json!({"send":{"id":7,"result":{}}})
             } else {
-                json!({"send":{"id":6,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
+                json!({"send":{"id":7,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
             };
             let race = if case == "model" {
                 [reply, completion]
             } else {
                 [completion, reply]
             };
-            steps.extend([turn_start(5, "Next"),
-                json!({"send":{"$template":"codex.turn_response","id":5}}),
-                json!({"expect":{"id":6,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
+            steps.extend(transport_probe(5));
+            steps.extend([turn_start(6, "Next"),
+                json!({"send":{"$template":"codex.turn_response","id":6}}),
+                json!({"expect":{"id":7,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
             steps.extend(race);
             steps.extend([
-                turn_start(7, "After interrupt"),
-                json!({"send":{"$template":"codex.turn_response","id":7}}),
+                turn_start(8, "After interrupt"),
+                json!({"send":{"$template":"codex.turn_response","id":8}}),
                 json!({"send":{"$template":"codex.turn_completed"}}),
             ]);
         }

@@ -16,7 +16,11 @@ fn start_turn(work: &Workspace, body: Vec<Value>) -> Core {
 fn start_turn_with(work: &Workspace, requirements: Value, body: Vec<Value>) -> Core {
     let mut steps = open_trusted(work, attested(work, false));
     steps[4]["send"]["result"]["requirements"] = requirements;
-    steps.push(turn_start(6, TEXT));
+    start_turn_from(work, steps, body)
+}
+
+fn start_turn_from(work: &Workspace, mut steps: Vec<Value>, body: Vec<Value>) -> Core {
+    steps.push(turn_start(7, TEXT));
     steps.extend(body);
     let mut core = work.start(true, &script(steps), json!({}));
     await_mode(&core, "ask");
@@ -34,7 +38,7 @@ fn approval_turn(work: &Workspace, request: Value, result: Value) -> Core {
 }
 
 fn start_response() -> Value {
-    json!({"send":{"$template":"codex.turn_response","id":6}})
+    json!({"send":{"$template":"codex.turn_response","id":7}})
 }
 
 fn completed() -> Value {
@@ -141,6 +145,224 @@ fn command_request(work: &Workspace, id: Value, decisions: Value) -> Value {
     )
 }
 
+fn flushed_turn() -> [Value; 2] {
+    [completed(), json!({"touch":"turn-flushed"})]
+}
+
+fn close_after_flushed_turn(work: &Workspace, core: Core) {
+    event(&core, "turn_finished");
+    work.wait("turn-flushed");
+    close(core);
+}
+
+#[test]
+fn codex_command_approval_requires_confirmed_experimental_transport() {
+    if hooks_ignored() {
+        return;
+    }
+    for case in ["rejected", "malformed", "late"] {
+        let work = Workspace::new();
+        let mut steps = open_trusted(&work, attested(&work, false));
+        let mut body = vec![start_response()];
+        let proof = steps.pop().unwrap();
+        match case {
+            "rejected" => steps.push(json!({"send":{"id":6,"error":{
+                "code":-32600,"message":"collaborationMode/list requires experimentalApi"
+            }}})),
+            "malformed" => steps.push(json!({"send":{"id":6,"result":{"data":null}}})),
+            // A native turn/start acts as a barrier after the startup probe deadline.
+            _ => body.push(proof),
+        }
+        // Stable Codex strips additionalPermissions and leaves these decisions intact.
+        body.extend([
+            command_request(
+                &work,
+                json!(1),
+                json!(["accept", "acceptForSession", "cancel"]),
+            ),
+            response(json!(1), json!({"decision":"decline"})),
+        ]);
+        body.extend(flushed_turn());
+        let mut core = start_turn_from(&work, steps, body);
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], false, "{case}");
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!(["decline", "cancel"]),
+            "{case}"
+        );
+        for decision in ["accept", "accept_for_session"] {
+            reply(&mut core, &approval, decision, decision, None);
+            result(&core, decision, Some("invalid_request"));
+        }
+        reply(&mut core, &approval, "decline", "decline", None);
+        result(&core, "decline", None);
+        close_after_flushed_turn(&work, core);
+    }
+}
+
+#[test]
+fn codex_network_approvals_show_the_destination_and_filter_amendments() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut body = vec![start_response()];
+    let context = json!({"host":"example.invalid","protocol":"https"});
+    let amendment = json!({"host":"example.invalid","action":"allow"});
+    for (id, native) in [
+        (1, "accept"),
+        (2, "acceptForSession"),
+        (3, "acceptForSession"),
+    ] {
+        let mut params = json!({
+            "kind":"command", "environmentId":"local", "networkApprovalContext":context,
+            "reason":"Connect to the configured registry",
+            "proposedNetworkPolicyAmendments":[amendment],
+        });
+        if id != 3 {
+            params["availableDecisions"] = json!(["accept", "acceptForSession", {
+                "applyNetworkPolicyAmendment":{"network_policy_amendment":amendment}
+            }, "cancel"]);
+        }
+        body.extend([
+            request(json!(id), COMMAND, params),
+            response(json!(id), json!({"decision":native})),
+        ]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    for (id, decision) in [
+        (1, "accept"),
+        (2, "accept_for_session"),
+        (3, "accept_for_session"),
+    ] {
+        let approval = event(&core, "approval_request");
+        assert_eq!(approval["data"]["preview_complete"], true);
+        assert_eq!(
+            approval["data"]["action"],
+            json!({
+                "network":context, "reason":"Connect to the configured registry"
+            })
+        );
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!(["accept", "accept_for_session", "cancel"])
+        );
+        let refuse_amendment = format!("amendment-{id}");
+        reply(
+            &mut core,
+            &approval,
+            &refuse_amendment,
+            "applyNetworkPolicyAmendment",
+            None,
+        );
+        result(&core, &refuse_amendment, Some("invalid_request"));
+        let approve = format!("approve-{id}");
+        reply(&mut core, &approval, &approve, decision, None);
+        result(&core, &approve, None);
+    }
+    close_after_flushed_turn(&work, core);
+}
+
+#[test]
+fn codex_subcommand_callbacks_under_one_item_reach_their_own_rpcs() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let callbacks = [
+        (
+            "first-rpc",
+            "10000000-0000-4000-8000-000000000001",
+            "printf first",
+        ),
+        (
+            "second-rpc",
+            "10000000-0000-4000-8000-000000000002",
+            "printf second",
+        ),
+    ];
+    let mut body = vec![start_response()];
+    for (rpc, callback, command) in callbacks {
+        body.push(request(
+            json!(rpc),
+            COMMAND,
+            json!({
+                "kind":"command", "itemId":"same-item", "approvalId":callback,
+                "command":command, "cwd":work.cwd, "availableDecisions":["accept", "decline"],
+            }),
+        ));
+    }
+    body.extend([
+        response(json!("second-rpc"), json!({"decision":"accept"})),
+        response(json!("first-rpc"), json!({"decision":"decline"})),
+    ]);
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    let first = event(&core, "approval_request");
+    let second = event(&core, "approval_request");
+    for (approval, (_, _, command)) in [(&first, callbacks[0]), (&second, callbacks[1])] {
+        assert_eq!(approval["data"]["preview_complete"], true);
+        assert_eq!(approval["data"]["action"]["command"], command);
+    }
+    assert_ne!(first["data"]["request_id"], second["data"]["request_id"]);
+    reply(&mut core, &second, "approve-second", "accept", None);
+    result(&core, "approve-second", None);
+    reply(&mut core, &first, "decline-first", "decline", None);
+    result(&core, "decline-first", None);
+    close_after_flushed_turn(&work, core);
+}
+
+#[test]
+fn codex_legacy_command_uses_native_defaults_only_for_absent_fields() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut body = vec![
+        start_response(),
+        request(
+            json!(1),
+            COMMAND,
+            json!({"command":"printf notes","cwd":work.cwd}),
+        ),
+        response(json!(1), json!({"decision":"accept"})),
+    ];
+    for (id, kind) in [
+        (2, Value::Null),
+        (3, json!("writeStdin")),
+        (4, json!("humanCommand")),
+    ] {
+        // Explicit null is malformed, while both non-command kinds use their own callbacks.
+        let mut step = request(
+            json!(id),
+            COMMAND,
+            json!({
+                "command":"printf notes", "cwd":work.cwd,
+                "approvalId":"10000000-0000-4000-8000-000000000001",
+            }),
+        );
+        step["send"]["params"]["kind"] = kind;
+        body.extend([step, response(json!(id), json!({"decision":"decline"}))]);
+    }
+    body.extend(flushed_turn());
+    let mut core = start_turn(&work, body);
+    let approval = event(&core, "approval_request");
+    assert_eq!(approval["data"]["preview_complete"], true);
+    assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+    reply(&mut core, &approval, "session", "accept_for_session", None);
+    result(&core, "session", Some("invalid_request"));
+    reply(&mut core, &approval, "once", "accept", None);
+    result(&core, "once", None);
+    read_until(&core, |frame| {
+        assert_ne!(frame["kind"], "approval_request", "{frame}");
+        frame["kind"] == "turn_finished"
+    });
+    work.wait("turn-flushed");
+    close(core);
+}
+
 #[test]
 fn codex_command_replies_match_the_preview_and_settle_after_the_write() {
     if hooks_ignored() {
@@ -215,6 +437,8 @@ fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() 
     let cases = [
         ("availableDecisions", Value::Null),
         ("availableDecisions", json!("accept")),
+        ("availableDecisions", json!(["accept", null])),
+        ("approvalId", json!(7)),
         ("additionalPermissions", json!({"network":{"enabled":true}})),
         (
             "additionalPermissions",
@@ -243,13 +467,7 @@ fn codex_command_scope_must_be_visible_even_when_requirements_allow_approvals() 
             id.clone(),
             json!(["accept", "acceptForSession", "decline", "cancel"]),
         );
-        let params = step["send"]["params"].as_object_mut().unwrap();
-        if *field == "availableDecisions" && value.is_null() {
-            // This models the transport stripping both experimental fields.
-            params.remove(*field);
-        } else {
-            params.insert((*field).to_owned(), value.clone());
-        }
+        step["send"]["params"][field] = value.clone();
         body.extend([step, response(id, json!({"decision":"decline"}))]);
     }
     body.push(completed());
@@ -387,8 +605,11 @@ fn codex_session_command_approval_ends_on_mode_reopen() {
     steps.extend([
         expect_thread(&work, true, true),
         json!({"send":attested(&work, true)}),
-        turn_start(5, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":5}}),
+    ]);
+    steps.extend(transport_probe(5));
+    steps.extend([
+        turn_start(6, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":6}}),
         command_request(&work, approval_id.clone(), offered),
         response(approval_id, json!({"decision":"decline"})),
         completed(),
@@ -781,9 +1002,9 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
             response(json!(0), json!({"decision":"cancel"})),
             response(json!(1), json!({"decision":"decline"})),
             expect(
-                json!({"id":7,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}}),
+                json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
-            json!({"send":{"id":7,"result":{}}}),
+            json!({"send":{"id":8,"result":{}}}),
             note(
                 "turn/completed",
                 json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
@@ -814,9 +1035,10 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
         json!({"wait_for_file":"attested"}),
         json!({"send":attested(&work, true)}),
     ]);
+    steps.extend(transport_probe(5));
     steps.extend([
-        turn_start(5, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":5}}),
+        turn_start(6, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":6}}),
         json!({"send":{"$template":"codex.file_change_started"}}),
         request(json!(1), FILE, json!({})),
         response(json!(1), json!({"decision":"accept"})),
@@ -864,9 +1086,9 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
             response(json!(2), json!({"permissions":{},"scope":"turn"})),
             response(json!(0), json!({"permissions":{},"scope":"turn"})),
             expect(
-                json!({"method":"turn/interrupt","id":7,"params":{"threadId":ID,"turnId":TURN_ID}}),
+                json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
-            json!({"send":{"id":7,"result":{}}}),
+            json!({"send":{"id":8,"result":{}}}),
             note(
                 "turn/completed",
                 json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
@@ -909,7 +1131,7 @@ fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
             ),
             // Acknowledge the queued interrupt while the input writer is held.
             json!({"wait_for_file":"interrupt-enqueued"}),
-            json!({"send":{"id":7,"result":{}}}),
+            json!({"send":{"id":8,"result":{}}}),
             note(
                 "turn/completed",
                 json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
@@ -917,7 +1139,7 @@ fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
             json!({"wait_for_file":"cutoff-pending"}),
             response(json!(0), json!({"permissions":{},"scope":"turn"})),
             expect(
-                json!({"method":"turn/interrupt","id":7,"params":{"threadId":ID,"turnId":TURN_ID}}),
+                json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
             json!({"expect_eof":true,"timeout_ms":2000}),
         ],
@@ -1035,20 +1257,20 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
     let work = Workspace::new();
     let mut steps = open_trusted(&work, attested(&work, false));
     steps.extend([
-        expect_rename(6, "Initial"),
-        json!({"send":{"id":6,"result":{}}}),
+        expect_rename(7, "Initial"),
+        json!({"send":{"id":7,"result":{}}}),
         name_update(ID, json!("Initial")),
     ]);
     steps.extend([
-        turn_start(7, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":7}}),
-        expect_rename(8, "Renamed"),
-        json!({"send":{"id":8,"result":{}}}),
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
+        expect_rename(9, "Renamed"),
+        json!({"send":{"id":9,"result":{}}}),
         name_update(ID, json!("Renamed")),
         name_update(OTHER_ID, json!("Wrong thread")),
         name_update(ID, json!("From provider")),
-        expect_rename(9, "Rejected"),
-        json!({"send":{"id":9,"error":{"code":-32602,"message":"invalid"}}}),
+        expect_rename(10, "Rejected"),
+        json!({"send":{"id":10,"error":{"code":-32602,"message":"invalid"}}}),
         name_update(ID, Value::Null),
         completed(),
     ]);

@@ -30,6 +30,7 @@ DECISIONS = frozenset({"accept", "accept_for_session", "allow", "allow_for_sessi
     "cancel", "decline", "deny", "grant"})
 RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "provider_withdrawn",
     "timed_out", "turn_ended"})
+NETWORK_APPROVAL_PROTOCOLS = frozenset({"http", "https", "socks5Tcp", "socks5Udp"})
 FILE_CHANGE_KINDS = frozenset({"add", "delete", "move", "update"})
 PLAN_STATUSES = frozenset({"completed", "in_progress", "pending"})
 NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "unsupported_request",
@@ -46,7 +47,7 @@ APPROVAL_DECISIONS = {
     "tool": frozenset({"allow", "allow_for_session", "cancel", "deny"}),
 }
 APPROVAL_REQUIRED_ACTION = {
-    "command": frozenset({"command", "cwd"}),
+    "command": frozenset({}),
     "file_change": frozenset({"changes", "grant_root"}),
     "permissions": frozenset({"permissions"}),
     "plan_exit": frozenset({"next_modes", "plan"}),

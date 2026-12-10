@@ -77,7 +77,7 @@ fn policy(
         Some("command") => (
             "decline",
             &["accept", "accept_for_session", "decline", "cancel"],
-            &["command", "cwd"],
+            &[],
         ),
         Some("file_change") => (
             "decline",
@@ -91,6 +91,27 @@ fn policy(
 
 fn strings(value: &Value, fields: &[&str]) -> bool {
     fields.iter().all(|field| value[field].is_string())
+}
+
+/// Validate the destination displayed for a Codex network approval.
+pub(crate) fn valid_network_action(network: &Value) -> bool {
+    network["host"].as_str().is_some_and(|host| {
+        !host.is_empty() && !host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    }) && matches!(
+        network["protocol"].as_str(),
+        Some("http" | "https" | "socks5Tcp" | "socks5Udp")
+    )
+}
+
+fn complete_command_action(action: &Value) -> bool {
+    if action["network"].is_null() {
+        strings(action, &["command", "cwd"])
+    } else {
+        valid_network_action(&action["network"])
+            && ["command", "cwd", "command_actions"]
+                .iter()
+                .all(|field| action.get(field).is_none())
+    }
 }
 
 fn array(value: &Value, check: impl FnMut(&Value) -> bool) -> bool {
@@ -142,7 +163,7 @@ fn complete_action(action: &Value, required: &[&str]) -> bool {
                 }
                 "reason" | "grant_root" => value.is_null() || value.is_string(),
                 "command_actions" => value.is_array(),
-                "network" => value.is_null() || strings(value, &["host", "protocol"]),
+                "network" => value.is_null() || valid_network_action(value),
                 "changes" => {
                     value.as_array().is_some_and(|items| !items.is_empty())
                         && array(value, |change| {
@@ -198,6 +219,7 @@ impl Request {
         let truncated = self.preview["truncated"] == true || over_preview_cap(action);
         let complete = !truncated
             && self.preview["preview_complete"] == true
+            && (self.preview["kind"] != "command" || complete_command_action(action))
             && complete_action(action, required);
         let mut decisions = Vec::new();
         for decision in offered.iter().filter_map(Value::as_str) {
@@ -346,6 +368,27 @@ fn action_shapes_and_staged_decisions() {
             "command",
             "accept",
             json!({"command":"read notes","cwd":"/work","network":{"host":"example.invalid"}}),
+            false,
+            "decline",
+        ),
+        (
+            "command",
+            "accept_for_session",
+            json!({"network":{"host":"example.invalid","protocol":"https"}}),
+            true,
+            "accept_for_session",
+        ),
+        (
+            "command",
+            "accept",
+            json!({"command":"read notes","cwd":"/work","network":{"host":"example.invalid","protocol":"https"}}),
+            false,
+            "decline",
+        ),
+        (
+            "command",
+            "accept",
+            json!({"network":{"host":"example.invalid","protocol":"unexpected"}}),
             false,
             "decline",
         ),

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Duration, Instant, timeout_at};
 
 pub(super) struct AppServer {
     argv: Vec<OsString>,
@@ -253,7 +253,8 @@ struct Connection<'a> {
     generation: u64,
     pending: HashMap<String, Pending>,
     rename: Option<Rename>,
-    command_requirements_allow: bool,
+    command_scope_visible: bool,
+    expired_probe: Option<RequestId>,
 }
 
 struct Rename {
@@ -302,7 +303,8 @@ impl<'a> Connection<'a> {
             generation: request.generation,
             pending: HashMap::new(),
             rename: None,
-            command_requirements_allow: false,
+            command_scope_visible: false,
+            expired_probe: None,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -311,7 +313,7 @@ impl<'a> Connection<'a> {
         let requirements = connection
             .call("configRequirements/read", Value::Null, startup, None)
             .await?;
-        connection.command_requirements_allow = command_requirements_allow(&requirements);
+        let command_requirements_allow = command_requirements_allow(&requirements);
         let sqlite_home = connection.check_trust(request, server, startup).await?;
         let launch_home = server
             .store
@@ -383,6 +385,8 @@ impl<'a> Connection<'a> {
         connection.model = json!(effective.model);
         request.selection = effective;
         connection.title = string_value(&opened["thread"]["name"]);
+        let experimental = connection.probe_experimental_transport(startup).await?;
+        connection.command_scope_visible = command_requirements_allow && experimental;
         if let Some(title) = request.title.take() {
             let result = connection
                 .call(
@@ -480,32 +484,53 @@ impl<'a> Connection<'a> {
         process::check_deadline(startup)?;
         let deadline = startup.min(Instant::now() + CONTROL_TIMEOUT);
         let pending = self.request(method, params)?;
-        timeout_at(deadline, async {
-            loop {
-                match self.receive().await? {
-                    Message::Response { id, result } if id == pending => {
-                        return Ok(result);
-                    }
-                    Message::Error { id, error } if id == pending => {
-                        return Err(remote_failure(&error, resume).into());
-                    }
-                    Message::Request { id, method, params } => {
-                        self.server_request(id, &method, params.unwrap_or(Value::Null), None)
-                            .await?;
-                    }
-                    Message::Notification { .. } => {}
-                    _ => return Err(unexpected_response().into()),
+        timeout_at(deadline, self.wait_for_response(&pending))
+            .await
+            .map_err(|_| {
+                if deadline == startup {
+                    exchange_failure(ExchangeError::Timeout)
+                } else {
+                    control_timeout()
                 }
+            })??
+            .map_err(|error| remote_failure(&error, resume).into())
+    }
+
+    async fn wait_for_response(
+        &mut self,
+        pending: &RequestId,
+    ) -> Result<std::result::Result<Value, RemoteError>> {
+        loop {
+            match self.receive().await? {
+                Message::Response { id, result } if &id == pending => return Ok(Ok(result)),
+                Message::Error { id, error } if &id == pending => return Ok(Err(error)),
+                Message::Request { id, method, params } => {
+                    self.server_request(id, &method, params.unwrap_or(Value::Null), None)
+                        .await?;
+                }
+                Message::Notification { .. } => {}
+                _ => return Err(unexpected_response().into()),
             }
-        })
-        .await
-        .map_err(|_| {
-            if deadline == startup {
-                exchange_failure(ExchangeError::Timeout)
-            } else {
-                control_timeout()
+        }
+    }
+
+    async fn probe_experimental_transport(&mut self, startup: Instant) -> Result<bool> {
+        // This read-only catalog RPC checks the initialized connection bit.
+        // App Server copies that same bit into the outbound permission filter.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/common.rs#L1284-L1289
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/message_processor.rs#L1017-L1024
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/lib.rs#L1234-L1253
+        let id = self.request("collaborationMode/list", json!({}))?;
+        let until = startup.min(Instant::now() + Duration::from_secs(1));
+        match timeout_at(until, self.wait_for_response(&id)).await {
+            Ok(result) => Ok(result?.is_ok_and(|value| value["data"].is_array())),
+            Err(_) => {
+                // Older servers can leave an unknown RPC unanswered.
+                self.expired_probe = Some(id);
+                process::check_deadline(startup)?;
+                Ok(false)
             }
-        })?
+        }
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<RequestId> {
@@ -515,12 +540,20 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self) -> Result<Message> {
-        let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
-            .await
-            .and_then(|frame| frame.ok_or(ExchangeError::Eof))
-            .map_err(exchange_failure)?;
-        approvals::cap_permission_request(&mut message);
-        Ok(message)
+        loop {
+            let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
+                .await
+                .and_then(|frame| frame.ok_or(ExchangeError::Eof))
+                .map_err(exchange_failure)?;
+            if matches!(&message, Message::Response { id, .. } | Message::Error { id, .. }
+                if self.expired_probe.as_ref() == Some(id))
+            {
+                self.expired_probe = None;
+                continue;
+            }
+            approvals::cap_permission_request(&mut message);
+            return Ok(message);
+        }
     }
 
     async fn drive(
@@ -810,7 +843,7 @@ impl<'a> Connection<'a> {
             .map_err(write_failure)?;
             return self.unsupported(method, turn).await;
         };
-        if kind == Kind::Command && !params["kind"].is_null() && params["kind"] != "command" {
+        if kind == Kind::Command && params.get("kind").is_some_and(|kind| kind != "command") {
             self.writer
                 .respond(&id, kind.refusal())
                 .map_err(write_failure)?;
@@ -833,11 +866,7 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         };
-        let preview = kind.preview(
-            &params,
-            turn.patches.get(item),
-            self.command_requirements_allow,
-        );
+        let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_visible);
         let item = item.to_owned();
         let mut request = approval::Request {
             key: approval::Key {
