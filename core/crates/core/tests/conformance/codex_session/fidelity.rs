@@ -359,7 +359,6 @@ fn codex_starts_a_turn_while_the_native_rename_reply_is_pending() {
     }
     let work = Workspace::new();
     let mut steps = open_trusted(&work, attested(&work, false));
-    steps.extend(feature_query(6, Some(false)));
     let mut started = start_response();
     started["send"]["id"] = json!(8);
     steps.extend([
