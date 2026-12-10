@@ -803,6 +803,8 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut sequence = 0u64;
+    #[cfg(debug_assertions)]
+    let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
         let (frame, last) = {
             let mut queue = lock
@@ -879,6 +881,13 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             return;
         }
         drop(reservation);
+        #[cfg(debug_assertions)]
+        if value["kind"] == "turn_started"
+            && let Some(directory) = frame_gate.take()
+            && crate::hooks::writer_gate(&directory).is_err()
+        {
+            return;
+        }
         if value.get("type").and_then(Value::as_str) == Some("finished") {
             return;
         }

@@ -401,6 +401,10 @@
           "description": "The runner stops reading core output after hello, so the core's writes block and its event lane fills, until a release_reading step or the last step.",
           "const": true
         },
+        "hold_writer_after_turn_started": {
+          "description": "The debug writer creates writer-paused after flushing the first turn_started frame, then waits for resume before selecting another frame.",
+          "const": true
+        },
         "frames": {
           "description": "Raw frames in order, the first one the operation frame, with runner steps between them: an entry without type is a step. The runner replaces {run_id}, {session_ref} and {cwd} in string values. Step paths stay inside the case directory.",
           "type": "array",
@@ -499,7 +503,7 @@
         "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
         "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
         "held_control_result": {
-          "description": "With hold_reading, check the wire through this result for ordinary frames beyond the sampled pipe prefix and one in-flight ordinary frame.",
+          "description": "With a held reader and a writer parked after turn_started, reject ordinary frames after the sampled pipe prefix through this command result.",
           "$ref": "#/$defs/alias"
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},

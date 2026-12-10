@@ -867,10 +867,27 @@ impl Case<'_> {
         let hold = OpenOnDrop(Gate::closed());
         let held = self.case["request"]["hold_reading"] == true
             || self.case["script"][0]["consume"] == "stop";
+        let held_result = self.expect()["held_control_result"].as_str();
+        let park_writer = self.case["request"]["hold_writer_after_turn_started"] == true;
+        ensure!(
+            held_result.is_none() || park_writer,
+            "held control result requires a complete-frame writer barrier"
+        );
+        let mut launch = self.adapter_launch(held.then(|| hold.0.clone()))?;
+        if park_writer {
+            ensure!(
+                held && !hooks_ignored(),
+                "the writer barrier needs a held reader and debug core"
+            );
+            launch.native_env.push((
+                hooks::WRITER_GATE.into(),
+                self.root.path.clone().into_os_string(),
+            ));
+        }
         // The reader stops at the frame and byte caps itself, so a flood
         // while the runner waits at a barrier cannot grow memory without bound.
         let mut core = self.started(Core::start_capped(
-            self.adapter_launch(held.then(|| hold.0.clone()))?,
+            launch,
             Cap {
                 frames: MAX_RAW_FRAMES,
                 bytes: MAX_RAW_BYTES,
@@ -1003,7 +1020,6 @@ impl Case<'_> {
         }
         hold.0.open();
         while read(&core, &mut written, &sent)? {}
-        let held_result = self.expect()["held_control_result"].as_str();
         let terminal_bytes = self.expect()["held_terminal_max_bytes"].as_u64();
         if held_result.is_some() || terminal_bytes.is_some() {
             let buffered = hold
@@ -2089,6 +2105,16 @@ fn check_held_wire(
     through_result: Option<&str>,
     terminal_bytes: Option<u64>,
 ) -> Outcome {
+    if through_result.is_some() {
+        let through_turn_start = written
+            .iter()
+            .position(|frame| frame["kind"] == "turn_started")
+            .map(|index| sizes[..=index].iter().sum());
+        ensure!(
+            through_turn_start == Some(buffered),
+            "held pipe contains {buffered} bytes, expected the complete prefix through turn_started ({through_turn_start:?})"
+        );
+    }
     let mut offset = 0;
     let mut prefix = buffered;
     for (frame, size) in written.iter().zip(sizes) {
@@ -2112,10 +2138,15 @@ fn check_held_wire(
             frame["kind"].as_str(),
             Some("command_result" | "turn_started" | "turn_finished" | "notice"),
         ) {
-            // The writer can have selected one frame whose write has not
-            // started or completed. Further ordinary frames were queued.
+            // The control case parks between frames. The cutoff case can
+            // have one ordinary write in flight when the reader resumes.
+            let within_prefix = if through_result.is_some() {
+                offset <= buffered
+            } else {
+                start <= buffered
+            };
             ensure!(
-                start <= buffered,
+                within_prefix,
                 "ordinary {} at wire byte {start} overtook control after the held boundary ({buffered} bytes)",
                 frame["kind"]
             );

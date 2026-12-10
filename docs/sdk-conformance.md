@@ -241,11 +241,13 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   paths confined to the case directory. With `hold_reading` the runner
   reads nothing after `hello` until `release_reading` or the last step,
   so the core's writes block and its event lane fills. A case with
-  `held_control_result` samples the unread pipe at release and checks the
-  original JSON-lines bytes through the named result. Only one ordinary
-  write may extend beyond the sampled pipe prefix. The interrupt case
-  also requires a queued delta after the close result to prove the writer
-  resumed before the discard cutoff. The runner keeps
+  `held_control_result` parks the writer after it flushes `turn_started`,
+  then queues the control results. The reader samples the unread pipe
+  and reads through `turn_started` before releasing the writer. Every
+  ordinary frame ahead of the named result must fit in the sampled
+  prefix. The interrupt case also requires a queued delta after the
+  close result to prove the writer resumed before the discard cutoff.
+  The runner keeps
   stdin open until the core's stdout ends, within one budget that also bounds every
   write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
   frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays

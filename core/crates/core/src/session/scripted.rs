@@ -5,6 +5,7 @@ use super::{
     approval,
 };
 use crate::failure::Failure;
+use crate::hooks;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -219,7 +220,9 @@ impl Adapter for Script {
             async move {
                 // Release the wire reader after drain, before waiting for the
                 // process tree. A post-cleanup marker could hide early settlement.
-                let marked = marker.map_or(Ok(()), |path| touch(&path?));
+                let marked = marker.map_or(Ok(()), |path| {
+                    hooks::touch(&path?).map_err(|_| bad_script())
+                });
                 if let Some(cleanup) = process_cleanup {
                     cleanup.await;
                 }
@@ -483,7 +486,7 @@ impl Script {
                 }
                 "touch" => {
                     let path = self.path(data.as_str().ok_or_else(bad_script)?)?;
-                    touch(&path)?;
+                    hooks::touch(&path).map_err(|_| bad_script())?;
                     continue;
                 }
                 "wait_for_file" => {
@@ -570,15 +573,6 @@ impl Script {
         }
         Ok(())
     }
-}
-
-fn touch(path: &Path) -> Result<()> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map(|_| ())
-        .map_err(|_| bad_script())
 }
 
 async fn publish(events: &ProviderEvents, event: ProviderEvent) -> Result<()> {
