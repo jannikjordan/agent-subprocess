@@ -161,7 +161,7 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
     SessionEvent(&'static str, Value),
-    TitleResult(Option<Failure>),
+    TitleResult(std::result::Result<Value, Failure>),
     Approval(approval::Request),
     Withdraw(approval::Key),
     ApprovalDispatched(u64, approval::Outcome),
@@ -952,7 +952,7 @@ fn write_command_result(
     writer: &Writer,
     id: &RunIdentity,
     command: &str,
-    slot: OwnedSemaphorePermit,
+    slot: Arc<OwnedSemaphorePermit>,
     error: Option<&Failure>,
 ) {
     writer.session_event(json!({
@@ -971,7 +971,7 @@ async fn settle_preparation_close(
 ) -> Result<()> {
     let mut admitted = HashSet::new();
     admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
-    write_command_result(writer, id, &command, writer.close_slot(), None);
+    write_command_result(writer, id, &command, writer.close_slot().into(), None);
     for _ in 0..frames.len() {
         match frames.try_recv() {
             Ok(Inbound::Command(command, _)) => {
@@ -980,7 +980,7 @@ async fn settle_preparation_close(
                     .command_slot()
                     .await
                     .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
-                write_command_result(writer, id, &command, slot, Some(&session_closing()));
+                write_command_result(writer, id, &command, slot.into(), Some(&session_closing()));
             }
             // The marker represents dropped commands, not a malformed frame.
             Ok(Inbound::SessionOverflow) => break,
@@ -1299,7 +1299,20 @@ impl<'a> Session<'a> {
     }
 
     fn result(&self, command: Command, error: Option<&Failure>) {
-        write_command_result(self.writer, self.id, &command.id, command.result, error);
+        self.result_with_title(command, error, None);
+    }
+
+    fn result_with_title(&self, command: Command, error: Option<&Failure>, title: Option<Value>) {
+        let credit = Arc::new(command.result);
+        if let Some(title) = title {
+            self.emit(
+                "title",
+                None,
+                title,
+                SessionCapacity::ConfirmedTitle(Arc::clone(&credit)),
+            );
+        }
+        write_command_result(self.writer, self.id, &command.id, credit, error);
         #[cfg(debug_assertions)]
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::ResultQueued)
@@ -1490,9 +1503,7 @@ impl<'a> Session<'a> {
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
-        let mode = self.pending_mode.take().map(|(command, _)| command);
-        let title = self.pending_title.take().map(|(command, _)| command);
-        for command in mode.into_iter().chain(title) {
+        if let Some((command, _)) = self.pending_mode.take() {
             self.result(
                 command,
                 Some(outcome.as_ref().err().unwrap_or(&session_closing())),
@@ -1503,6 +1514,13 @@ impl<'a> Session<'a> {
         loop {
             let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
             let polled = self.pump(events, close, eof);
+            // The first drain pump settles acknowledgements already published under the gate.
+            if let Some((command, _)) = self.pending_title.take() {
+                self.result(
+                    command,
+                    Some(outcome.as_ref().err().unwrap_or(&session_closing())),
+                );
+            }
             outcome = outcome.and(polled);
             if events.is_closed() && events.is_empty() {
                 break;
@@ -1733,15 +1751,21 @@ impl<'a> Session<'a> {
                     self.interrupt(None)?;
                 }
             }
+            ProviderEvent::SessionEvent("title", data) => {
+                self.emit("title", None, data, SessionCapacity::TitleUpdate);
+            }
             ProviderEvent::SessionEvent(kind, data) => {
                 if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
                     self.backlog = true;
                     self.interrupt(None)?;
                 }
             }
-            ProviderEvent::TitleResult(error) => {
+            ProviderEvent::TitleResult(outcome) => {
                 if let Some((command, _)) = self.pending_title.take() {
-                    self.result(command, error.as_ref());
+                    match outcome {
+                        Ok(title) => self.result_with_title(command, None, Some(title)),
+                        Err(error) => self.result(command, Some(&error)),
+                    }
                     self.reset_idle();
                 }
             }
@@ -2396,6 +2420,81 @@ mod tests {
                         json!({"kind":"permissions"})
                     );
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn close_settles_a_published_title_ack_before_rejecting_unresolved_renames() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                session.turn = None;
+                session.supports_title = true;
+                let (_frames, mut frames) = mpsc::channel(1);
+                let (close_tx, mut close) = watch::channel(None);
+                let (arm, _) = watch::channel(None);
+                let (_alarm_tx, mut alarms) = mpsc::channel(1);
+                let stop = session.stop;
+                session
+                    .command(
+                        "rename".into(),
+                        json!({"type":"set_title","title":"Confirmed"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        session.writer.command_slots_for_test(),
+                    )
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                assert!(matches!(controls.try_recv(), Ok(Control::SetTitle(_))));
+
+                let title = json!({"title":"Confirmed","title_source":"set"});
+                {
+                    use std::future::Future;
+                    let drive = session.drive(
+                        &mut frames,
+                        &mut close,
+                        &mut events,
+                        &arm,
+                        &mut alarms,
+                        stop,
+                    );
+                    tokio::pin!(drive);
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(drive.as_mut().poll(&mut cx).is_pending());
+                    // Both branches become ready before the driver is polled again.
+                    provider
+                        .send(ProviderEvent::TitleResult(Ok(title.clone())))
+                        .await
+                        .unwrap();
+                    close_tx.send_replace(Some("close".into()));
+                    drive.await.unwrap();
+                }
+                assert_eq!(events.len(), 1, "close should win the select");
+                session
+                    .drain(
+                        Ok(()),
+                        &mut frames,
+                        &close,
+                        &mut events,
+                        stop,
+                        Instant::now(),
+                    )
+                    .await
+                    .unwrap();
+
+                // The in-memory writer keeps stdout held until both controls settle.
+                let close = session.writer.take_session_event().unwrap();
+                assert_eq!(close["data"]["command_id"], "close");
+                let receipt = session.writer.take_session_event().unwrap();
+                assert_eq!(
+                    receipt["data"],
+                    json!({"command_id":"rename","outcome":"accepted","error":null})
+                );
+                let confirmed = session.writer.take_session_event().unwrap();
+                assert_eq!(confirmed["kind"], "title");
+                assert_eq!(confirmed["data"], title);
+                assert!(session.writer.take_session_event().is_none());
             });
         });
     }

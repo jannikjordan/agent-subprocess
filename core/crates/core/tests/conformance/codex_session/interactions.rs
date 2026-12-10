@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "fidelity.rs"]
+mod fidelity;
+
 const TEXT: &str = "Inspect notes";
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILE: &str = "item/fileChange/requestApproval";
@@ -79,6 +82,14 @@ fn request(id: Value, method: &str, extra: Value) -> Value {
 
 fn expect(frame: Value) -> Value {
     json!({"expect":frame,"exact":true})
+}
+
+fn expect_rename(id: u64, name: &str) -> Value {
+    expect(json!({"id":id,"method":"thread/name/set","params":{"threadId":ID,"name":name}}))
+}
+
+fn name_update(thread: &str, name: Value) -> Value {
+    json!({"send":{"method":"thread/name/updated","params":{"threadId":thread,"threadName":name}}})
 }
 
 fn response(id: Value, reply: Value) -> Value {
@@ -817,14 +828,9 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
         return;
     }
     let work = Workspace::new();
-    let rename = |id, name| {
-        expect(json!({"id":id,"method":"thread/name/set",
-        "params":{"threadId":ID,"name":name}}))
-    };
-    let name_update = |thread, name: Value| json!({"send":{"method":"thread/name/updated","params":{"threadId":thread,"threadName":name}}});
     let mut steps = open_trusted(&work, attested(&work, false));
     steps.extend([
-        rename(6, "Initial"),
+        expect_rename(6, "Initial"),
         json!({"send":{"id":6,"result":{}}}),
         name_update(ID, json!("Initial")),
     ]);
@@ -832,12 +838,12 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
     steps.extend([
         turn_start(8, TEXT),
         json!({"send":{"$template":"codex.turn_response","id":8}}),
-        rename(9, "Renamed"),
+        expect_rename(9, "Renamed"),
         json!({"send":{"id":9,"result":{}}}),
         name_update(ID, json!("Renamed")),
         name_update(OTHER_ID, json!("Wrong thread")),
         name_update(ID, json!("From provider")),
-        rename(10, "Rejected"),
+        expect_rename(10, "Rejected"),
         json!({"send":{"id":10,"error":{"code":-32602,"message":"invalid"}}}),
         name_update(ID, Value::Null),
         completed(),
