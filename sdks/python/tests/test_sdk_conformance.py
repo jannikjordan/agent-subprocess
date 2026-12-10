@@ -45,8 +45,9 @@ from _binaries import FixtureMissing, fake_core
 from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
-from agent_subprocess import Prompt, RunEvent, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, SessionRequest, _core, _session_api
 from agent_subprocess._wire import CANCEL_FRAME, Finished
+from _session_cases import subset
 from test_conformance import PROVIDERS, _CaseMixin
 
 RUN_DEADLINE = RUNNER["run_deadline_seconds"]
@@ -132,22 +133,20 @@ SUPPORTED = {
         ),
     ),
 }  # fmt: skip
-# What a feature this SDK does not support yet adds to the obligations of
-# one scope and operation: a case that requires it is skipped by feature,
-# and admitted only when the rest of the case is something the runner
-# exercises. Keyed by operation too, so requiring the feature never widens
-# what a run case may ask for.
-GATED = {
-    "interactive": {
-        ("public", "session"): keys(
-            operation=one_of("session"),
-            request=keys("approval_mode"),
-            fake=keys("codex", "claude"),
-            control=keys("touch_after_result"),
-            expect=keys("sdk_first_write", "provider_launched", core=keys("stdin", "reaped_by_sdk")),
-        ),
-    },
-}  # fmt: skip
+# Session handshake cases have no run controls or run-specific assertions.
+PUBLIC_SESSION = keys(
+    *CASE,
+    operation=one_of("session"),
+    request=keys("provider", "approval_mode"),
+    core=keys("scenario"),
+    fake=keys("codex", "claude"),
+    control=keys("touch_after_result"),
+    expect=keys(
+        "sdk_first_write", "provider_launched",
+        result=keys("status", error=keys("code", "reason")),
+        core=keys("stdin", "reaped_by_sdk"),
+    ),
+)
 # The trace record each watchdog trigger is checked against.
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 # A `terminate` arm stands for the handshake cause the transport names.
@@ -224,20 +223,9 @@ def unknown_obligations(case: dict) -> list[str]:
     """
     if case.get("scope") not in SUPPORTED:
         return [f"scope={case.get('scope')!r}"]
-    spec = SUPPORTED[case["scope"]]
-    for feature in _case_outcomes.missing_features(case):
-        spec = _merged(spec, GATED.get(feature, {}).get((case["scope"], case.get("operation")), {}))
-    return _unsupported(case, spec, "")
-
-
-def _merged(spec, extra):
-    """`spec` widened by `extra`: value sets united, objects merged member by member."""
-    if isinstance(spec, frozenset) and isinstance(extra, frozenset):
-        return spec | extra
-    if isinstance(spec, dict) and isinstance(extra, dict):
-        return {key: _merged(spec[key], extra[key]) if key in spec and key in extra else spec.get(key, extra.get(key))
-                for key in spec.keys() | extra.keys()}
-    return spec if spec is not None else extra
+    if case["scope"] == "public" and case.get("operation") == "session":
+        return _unsupported(case, PUBLIC_SESSION, "")
+    return _unsupported(case, SUPPORTED[case["scope"]], "")
 
 
 def _unsupported(value, spec, path: str) -> list[str]:
@@ -375,6 +363,47 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     def fake_core(self) -> Path:
         """Located per test, so a missing fixture is recorded by case ID."""
         return fake_core()
+
+    def assert_core(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
+        events = [entry["event"] for entry in observed]
+        reads = b"".join(bytes.fromhex(entry["hex"]) for entry in observed if entry["event"] == "read")
+        writes = trace.writes()
+        if expect.get("stdin") == "untouched":
+            self.assertEqual((writes, reads), ([], b""), "the SDK wrote to the core")
+        if expect.get("stdin") == "request_prefix":
+            self.assertEqual(len(writes), 1, "one request attempt and nothing after it")
+            self.assertIn("eof", events, "the core read to EOF")
+            self.assertTrue(0 < len(reads) < len(writes[0]), "a nonempty strict prefix")
+            self.assertTrue(writes[0].startswith(reads), "the core read the request's prefix")
+            abort, seen = trace.first("abort"), trace.first("cancel_file_seen")
+            self.assertIsNotNone(abort, "the SDK never aborted stdin")
+            # The fake resumes reading only once the runner saw the abort.
+            self.assertLess(seen[0], abort[0], "the abort came before the cancel was ready")
+        if "stdin_closed" in expect:
+            self.assertEqual("eof" in events, expect["stdin_closed"])
+        if "flood" in expect:
+            self.assertIn("flood_done", events)
+        if "reaped_by_sdk" in expect:
+            kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
+            reaped = (
+                kill is not None
+                and exit is not None
+                and kill[0] < exit[0] < settle[0]
+                and exit[2]["code"] == KILLED
+                and "exit" not in events  # the fake records its own end; a killed one never does
+            )
+            self.assertEqual(reaped, expect["reaped_by_sdk"], (kill, exit, settle))
+
+    def assert_first_write(self, expected: str | None, trace: RunnerTrace) -> None:
+        if expected is None:
+            return
+        write, hello = trace.first("write"), trace.first("hello")
+        if expected == "none":
+            self.assertEqual(trace.writes(), [], "the SDK attempted a write")
+        else:
+            self.assertIsNotNone(hello)
+            self.assertIsNotNone(write)
+            self.assertGreater(write[0], hello[0], "the SDK wrote before the complete hello")
 
     def install_scenario(self, scenario: dict) -> Path:
         binary = self.expect_scenario(scenario)
@@ -597,47 +626,6 @@ class TransportConformanceTest(_CoreCase):
             self.assert_providers(case["expect"]["providers"], result, None)
         else:
             self.assert_result(case["expect"]["result"], result)
-
-    def assert_core(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
-        events = [entry["event"] for entry in observed]
-        reads = b"".join(bytes.fromhex(entry["hex"]) for entry in observed if entry["event"] == "read")
-        writes = trace.writes()
-        if expect.get("stdin") == "untouched":
-            self.assertEqual((writes, reads), ([], b""), "the SDK wrote to the core")
-        if expect.get("stdin") == "request_prefix":
-            self.assertEqual(len(writes), 1, "one request attempt and nothing after it")
-            self.assertIn("eof", events, "the core read to EOF")
-            self.assertTrue(0 < len(reads) < len(writes[0]), "a nonempty strict prefix")
-            self.assertTrue(writes[0].startswith(reads), "the core read the request's prefix")
-            abort, seen = trace.first("abort"), trace.first("cancel_file_seen")
-            self.assertIsNotNone(abort, "the SDK never aborted stdin")
-            # The fake resumes reading only once the runner saw the abort.
-            self.assertLess(seen[0], abort[0], "the abort came before the cancel was ready")
-        if "stdin_closed" in expect:
-            self.assertEqual("eof" in events, expect["stdin_closed"])
-        if "flood" in expect:
-            self.assertIn("flood_done", events)
-        if "reaped_by_sdk" in expect:
-            kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
-            reaped = (
-                kill is not None
-                and exit is not None
-                and kill[0] < exit[0] < settle[0]
-                and exit[2]["code"] == KILLED
-                and "exit" not in events  # the fake records its own end; a killed one never does
-            )
-            self.assertEqual(reaped, expect["reaped_by_sdk"], (kill, exit, settle))
-
-    def assert_first_write(self, expected: str | None, trace: RunnerTrace) -> None:
-        if expected is None:
-            return
-        write, hello = trace.first("write"), trace.first("hello")
-        if expected == "none":
-            self.assertEqual(trace.writes(), [], "the SDK attempted a write")
-        else:
-            self.assertIsNotNone(hello)
-            self.assertIsNotNone(write)
-            self.assertGreater(write[0], hello[0], "the SDK wrote before the complete hello")
 
     def assert_settle(self, expect, trace, observed, watchdog, started, operation) -> None:
         if not expect:
@@ -955,6 +943,36 @@ class PublicWorker:
 class _PublicCase(_CoreCase):
     """Runs one public operation through `Client`, with fake-core as the deployment's core."""
 
+    async def check_session_handshake(self, case: dict) -> None:
+        """The public SDK refuses a missing feature before writing the open frame."""
+        control, expect = case.get("control", {}), case["expect"]
+        binary = self.install_scenario(case["core"]["scenario"])
+        fake = case.get("fake", {})
+        executables = {provider: install_fake(self.root, provider, spec) for provider, spec in fake.items()}
+        executables.update({provider: self.root / "absent.exe" for provider in PROVIDERS if provider not in executables})
+        trace = RunnerTrace(self.root, control)
+
+        def start(core, operation, sink, **options):
+            return self.start(core, operation, sink, trace=trace, **options)
+
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+            _session_api, "CoreTransport", start,
+        ):
+            async with asyncio.timeout(REAP_BOUND):
+                session = await Client(executables=executables).open_session(
+                    SessionRequest(cwd=self.root, workspace_trusted=True, **case["request"]),
+                )
+                terminal, = [event async for event in session.events()]
+        if release := control.get("touch_after_result"):
+            (self.root / release).touch()
+        self.assertIsInstance(terminal, SessionFinished)
+        self.assertTrue(subset(dataclasses.asdict(terminal.result), expect["result"], {}), terminal.result)
+        self.assert_core(expect.get("core", {}), trace, self.observed())
+        self.assert_first_write(expect.get("sdk_first_write"), trace)
+        if expect.get("provider_launched") is False:
+            for provider in fake:
+                self.assertEqual(launches(self.root, provider), [], provider)
+
     async def run_public(
         self,
         request: RunRequest,
@@ -1012,6 +1030,9 @@ class PublicConformanceTest(_PublicCase):
 
     async def check(self, case: dict) -> None:
         control, expect, spec = case.get("control", {}), case["expect"], case["request"]
+        if case["operation"] == "session":
+            await self.check_session_handshake(case)
+            return
         request = RunRequest(
             spec["provider"],
             self.root,
@@ -1061,6 +1082,14 @@ class PublicFixtureTest(_PublicCase):
         self.assertLess(elapsed, bound + SLACK, "the bound did not cover the context exit")
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(self.worker.core_alive(), "the core ended before the teardown")
+
+    async def test_session_handshake_without_a_provider_fixture(self):
+        _, _, original = next(entry for entry in CASES["public"] if entry[2]["operation"] == "session")
+        case = {key: value for key, value in original.items() if key != "fake"}
+        case["expect"] = {key: value for key, value in original["expect"].items() if key != "provider_launched"}
+        [problems] = schema_problems([case])
+        self.assertEqual(admission_problems(case, problems), [])
+        await self.check_session_handshake(case)
 
     async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
         # The regression: the transport settles, the session never publishes.
@@ -2347,7 +2376,7 @@ class CaseCoverageTest(unittest.TestCase):
         self.assertEqual(schema, [], "the variant must be valid for this check")
         self.assertEqual(admission_problems(case, schema), ["request.prompt.repeat"])
 
-    def test_a_missing_feature_defers_only_the_obligations_it_gates(self):
+    def test_session_handshake_obligations_do_not_extend_run_cases(self):
         session = {
             "scope": "public", "requires": ["interactive"], "operation": "session",
             "request": {"provider": "claude", "approval_mode": "ask"},
@@ -2359,8 +2388,6 @@ class CaseCoverageTest(unittest.TestCase):
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without):
             self.assertEqual(unknown_obligations(session), [])
             self.assertEqual(exclusion(session), _case_outcomes.FEATURE_SKIPPED)
-            # An unrelated requirement never hides a run obligation, even one
-            # the feature gates for sessions.
             self.assertEqual(unknown_obligations(run), ["request.prompt.repeat"])
             first_write = {**run, "request": {"provider": "codex"}, "expect": {"sdk_first_write": {}}}
             self.assertEqual(unknown_obligations(first_write), ["expect.sdk_first_write"])

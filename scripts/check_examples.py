@@ -5,11 +5,18 @@ renamed test file would pass unnoticed.
 """
 
 import argparse
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples/python"
+REPOSITORY = Path(__file__).resolve().parents[1]
+EXAMPLES = Path("examples/python")
+FAKE_HELP = Path("protocol/conformance/help")
+PROVIDER_CONFIG = {".codex", ".claude", ".claude.json", ".mcp.json"}
 
 
 def load(examples: Path) -> unittest.TestSuite:
@@ -36,17 +43,64 @@ class ArgumentParser(argparse.ArgumentParser):
         return f"{__doc__}\nUsage:{super().format_help().removeprefix('usage:')}"
 
 
+def _has_provider_config(directory: Path) -> bool:
+    # Traversal can be permitted even when listing the directory is denied.
+    for name in PROVIDER_CONFIG:
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def staging_directory() -> tempfile.TemporaryDirectory:
+    """Create a writable scratch directory with no checkout or config ancestor."""
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name != "nt":
+        candidates.append("/tmp")
+    elif system_root := os.environ.get("SystemRoot"):
+        candidates.append(str(Path(system_root) / "Temp"))
+    for candidate in dict.fromkeys(candidates):
+        if not candidate:
+            continue
+        try:
+            base = Path(candidate).resolve(strict=True)
+            ancestors = (base, *base.parents)
+            if any(directory.samefile(REPOSITORY) for directory in ancestors):
+                continue
+            if any(_has_provider_config(directory) for directory in ancestors):
+                continue
+            return tempfile.TemporaryDirectory(dir=base)
+        except (OSError, RuntimeError):
+            continue
+    raise OSError("No writable temporary directory outside the checkout with configuration-free ancestors.")
+
+
 def main() -> int:
     """Run the example tests and return a CLI exit code."""
     parser = ArgumentParser(prog="check_examples.py")
     parser.add_argument("--verbose", action="store_true", help="name every test")
     args = parser.parse_args()
     try:
-        suite = load(EXAMPLES)
-    except ValueError as error:
+        staging = staging_directory()
+    except OSError as error:
         print(error, file=sys.stderr)
         return 1
-    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
+    with staging as temporary:
+        root = Path(temporary).resolve()
+        examples = root / EXAMPLES
+        shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPOSITORY / FAKE_HELP, root / FAKE_HELP)
+        environment = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP"), str(root))
+        environment.update(CODEX_HOME=str(root / ".codex"), CLAUDE_CONFIG_DIR=str(root / ".claude"))
+        with patch.dict(os.environ, environment):
+            try:
+                suite = load(examples)
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                return 1
+            result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

@@ -4,6 +4,11 @@
 
 ### Added
 
+- Python can open interactive Claude sessions with `Client.open_session`.
+  The session exposes typed events and commands for turns, approvals,
+  interruption, titles, approval modes, close and resume. See the
+  [Python session contract](docs/session-contract.md#interactive-sessions).
+
 - Protocol 1 defines opt-in approval modes `auto_review` and `full_access`, per-request full-access acknowledgement, and approval review events.
 - Claude session candidates map `auto_review` and `full_access`. Release
   builds withhold both modes pending live verification. Every Claude
@@ -19,8 +24,8 @@
   outstanding requests during shutdown. Command results take priority
   over queued events, and the core holds one unwritten turn completion
   at a time. Conformance cases cover these rules under backpressure.
-- Protocol 1 defines the opt-in `interactive` feature on the wire (no core
-  or SDK implements it yet): the `open_session` frame, the session commands
+- Protocol 1 defines the opt-in `interactive` feature on the wire: the
+  `open_session` frame, the session commands
   with one `command_result` each, `session_event` kinds with per-kind
   approval rules, a session `finished`, session error codes with a typed
   `reason`, and the backpressure and draining rules in `docs/protocol.md`.
@@ -41,7 +46,7 @@
   (`session-case.schema.json`): `session` cases driven through the public
   session API against a scripted adapter, raw `frames` cases for the wire
   rules, and the first cases for turns, approvals, close and
-  backpressure, all skipped until a core lists their features.
+  backpressure. Python runs the shared session cases in the debug suite.
   `docs/sdk-conformance.md` starts the SDK runner contract,
   `protocol/conformance/runner.json` holds the shared runner constants the
   runners read, and `protocol/conformance/core-features.json` lists the

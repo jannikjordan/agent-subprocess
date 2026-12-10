@@ -32,8 +32,10 @@ sys.path.insert(0, str(SCRIPT.parents[1] / "sdks" / "python" / "tests"))
 import _binaries  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
+DECLARED_FEATURES = package.supported_features("python")
 # What `launch` returns for a wheel whose core advertises Python's features.
-LAUNCHED = (Path("core"), {"features": ["session"]})
+LAUNCHED = (Path("core"), {"features": sorted(DECLARED_FEATURES)})
+NEWER_FEATURES = DECLARED_FEATURES | {"test_extra_feature"}
 
 
 def pe(machine: int, extra: bytes = b"") -> bytes:
@@ -387,7 +389,9 @@ class PackageTest(unittest.TestCase):
         self.assertNotIn("argv/codex_resume_prompt_only", skipped)
 
     def test_python_declares_wire_features_only(self):
-        self.assertTrue(package.supported_features("python") <= {"output_schema", "session", "reports"})
+        features = json.loads(package.CORE_FEATURES.read_text("utf-8"))
+        production = set(features["release"]) - set(features["debug_only"])
+        self.assertLessEqual(DECLARED_FEATURES, production)
 
     def test_smoke_runs_only_the_wire_cases_through_the_wheel(self):
         runs = self.smoke_reporting(self.harness(record=True), "a")
@@ -396,18 +400,18 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(len(commands), 2, "the conformance cases, then the Rust harness")
 
     def test_declared_features_must_equal_the_core_features(self):
-        package.check_features("python", {"session"}, pre_feature=False)
-        for advertised in (set(), {"session", "reports"}):
+        package.check_features("python", DECLARED_FEATURES, pre_feature=False)
+        for advertised in (set(), NEWER_FEATURES):
             with self.subTest(advertised=advertised), self.assertRaisesRegex(ValueError, "the core advertises"):
                 package.check_features("python", advertised, pre_feature=False)
-        package.check_features("python", {"session", "reports"}, pre_feature=True)
+        package.check_features("python", NEWER_FEATURES, pre_feature=True)
         with self.assertRaisesRegex(ValueError, "the core advertises"):
             package.check_features("python", set(), pre_feature=True)
 
     def test_smoke_refuses_a_core_with_other_features(self):
         harness = self.harness(record=True)
         with (
-            patch.object(package, "launch", return_value=(Path("core"), {"features": ["session", "reports"]})),
+            patch.object(package, "launch", return_value=(Path("core"), {"features": sorted(NEWER_FEATURES)})),
             patch.object(package.subprocess, "run") as run,
             self.assertRaisesRegex(ValueError, "the core advertises"),
         ):

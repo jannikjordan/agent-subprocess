@@ -26,10 +26,13 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
+// The user's cutoff expires before the automatic refusal can be written.
+// Give the refusal a short budget for I/O without extending a grant.
+const APPROVAL_REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const TEXT_LIMIT: usize = 1024 * 1024;
 const REVIEW_ID_PREFIX: &str = "review:";
 const COMMAND_LIMIT: usize = 16_384;
@@ -449,6 +452,7 @@ impl ProviderEvents {
         let mut close_signal = self.close.clone();
         let mut stop_seen = false;
         let mut deadline = dispatch.deadline;
+        let mut refusal_timer = None;
         let (mut outcome, mut result) = {
             let writing = std::future::poll_fn(|cx| {
                 let mut state = self.gate.lock().unwrap();
@@ -487,9 +491,23 @@ impl ProviderEvents {
                                 };
                                 &refusal
                             };
-                            let written = match write(cx, ApprovalWrite::Reply(reply)) {
-                                // An expired request cannot keep the whole stream blocked.
-                                Poll::Pending if expired => Err(Failure::timeout()),
+                            let timeout_refusal = reason == "timed_out";
+                            let refusal_expired = timeout_refusal && {
+                                let timer = refusal_timer.get_or_insert_with(|| {
+                                    Box::pin(sleep(APPROVAL_REFUSAL_WRITE_TIMEOUT))
+                                });
+                                Instant::now() >= timer.deadline()
+                                    || timer.as_mut().poll(cx).is_ready()
+                            };
+                            let attempt = if refusal_expired {
+                                Poll::Ready(Err(Failure::timeout()))
+                            } else {
+                                write(cx, ApprovalWrite::Reply(reply))
+                            };
+                            let written = match attempt {
+                                Poll::Pending if expired && !timeout_refusal => {
+                                    Err(Failure::timeout())
+                                }
                                 Poll::Pending => return Poll::Pending,
                                 Poll::Ready(result) => result,
                             };
@@ -535,6 +553,11 @@ impl ProviderEvents {
             _ => None,
         };
         if let Some(reason) = applied {
+            let completion_deadline = refusal_timer
+                .as_ref()
+                .filter(|_| reason == "timed_out")
+                .map(|timer| timer.deadline())
+                .or(dispatch.deadline);
             // The complete frame has reached the native write call. On Windows,
             // the pipe may still be completing that write in the kernel.
             let reuse = async {
@@ -558,7 +581,7 @@ impl ProviderEvents {
                 biased;
                 result = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: false })) => Some(result),
                 () = reuse => None,
-                () = sleep_until(dispatch.deadline.unwrap_or_else(Instant::now)), if dispatch.deadline.is_some() => None,
+                () = sleep_until(completion_deadline.unwrap_or_else(Instant::now)), if completion_deadline.is_some() => None,
             };
             result = match completed {
                 Some(result) => result,
@@ -2504,6 +2527,110 @@ mod tests {
                 assert_eq!(result["data"]["outcome"], "accepted");
             });
         });
+    }
+
+    fn check_timed_out_refusal(queued_grant: bool, pending_completion: bool, writable: bool) {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                tokio::time::pause();
+                let (_, close) = watch::channel(None);
+                provider
+                    .send(ProviderEvent::Approval(request("native")))
+                    .await
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let issued = session.writer.take_session_event().unwrap();
+                let cutoff = Duration::from_secs(1);
+                session.approvals[0].deadline = Some(Instant::now() + cutoff);
+                if queued_grant {
+                    let reply =
+                        json!({"request_id":issued["data"]["request_id"], "decision":"allow"});
+                    session
+                        .approval_reply(
+                            Command {
+                                id: "grant".into(),
+                                result: session.writer.command_slots_for_test(),
+                            },
+                            reply.as_object().unwrap(),
+                        )
+                        .unwrap();
+                } else {
+                    tokio::time::advance(cutoff).await;
+                }
+                session.pump(&mut events, &close, false).unwrap();
+                let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                    panic!("approval did not reach the adapter");
+                };
+                if queued_grant {
+                    assert_eq!(dispatch.reply.decision, "allow");
+                    tokio::time::advance(cutoff).await;
+                } else {
+                    assert_eq!(dispatch.reason, "timed_out");
+                }
+                let start = Instant::now();
+                let mut pending = true;
+                let attempt = provider.dispatch_when_written(dispatch, |cx, step| {
+                    let wait = match step {
+                        ApprovalWrite::Reply(reply) => {
+                            assert_eq!(reply.decision, "deny");
+                            !pending_completion
+                        }
+                        ApprovalWrite::Complete { cancel: false } => pending_completion,
+                        ApprovalWrite::Complete { cancel: true } => {
+                            return Poll::Ready(Err(Failure::timeout()));
+                        }
+                        ApprovalWrite::Abandon => false,
+                    };
+                    if wait && (!writable || std::mem::take(&mut pending)) {
+                        if writable {
+                            cx.waker().wake_by_ref();
+                        }
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(()))
+                });
+                let result = tokio::time::timeout(APPROVAL_REFUSAL_WRITE_TIMEOUT * 2, attempt)
+                    .await
+                    .expect("a pending refusal must settle within its write budget");
+                assert_eq!(result.is_ok(), writable, "{result:?}");
+                if !writable {
+                    assert!(start.elapsed() >= APPROVAL_REFUSAL_WRITE_TIMEOUT);
+                }
+                session.pump(&mut events, &close, false).unwrap();
+                if queued_grant {
+                    let receipt = session.writer.take_session_event().unwrap();
+                    assert_eq!(receipt["kind"], "command_result");
+                    assert_eq!(receipt["data"]["outcome"], "rejected");
+                    assert_eq!(receipt["data"]["error"]["reason"], "request_not_pending");
+                }
+                let resolution = session.writer.take_session_event().unwrap();
+                assert_eq!(resolution["kind"], "approval_resolved");
+                assert_eq!(
+                    resolution["data"],
+                    json!({"request_id":issued["data"]["request_id"], "reason":"timed_out",
+                           "decision":writable.then_some("deny")})
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn timeout_refusal_bounds_a_pending_native_write() {
+        for writable in [true, false] {
+            check_timed_out_refusal(false, false, writable);
+        }
+    }
+
+    #[test]
+    fn timeout_refusal_bounds_pending_native_completion() {
+        for writable in [true, false] {
+            check_timed_out_refusal(false, true, writable);
+        }
+    }
+
+    #[test]
+    fn queued_grant_past_cutoff_can_only_write_a_refusal() {
+        check_timed_out_refusal(true, false, true);
     }
 
     #[test]
