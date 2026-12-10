@@ -190,6 +190,36 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
                     await session.interrupt()
                 self.assertEqual(error.exception.code, "timeout")
 
+    async def test_closed_stdin_before_hello_waits_for_failed_startup(self):
+        script = Script()
+        script.steps.insert(0, {"close_stdin": True})
+        script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
+        greeted = asyncio.Event()
+        original = _core.CoreTransport._on_hello
+
+        def observe_hello(transport, hello):
+            # Some loops observe a closed peer only on write. Present the
+            # observed pipe loss first to exercise the same race on all hosts.
+            transport._stdin.close()
+            original(transport, hello)
+            transport._loop.call_soon(greeted.set)
+
+        async with asyncio.timeout(_BUDGET):
+            with patch.object(_core.CoreTransport, "_on_hello", observe_hello), patch.object(
+                _core.CoreTransport, "_write", autospec=True,
+            ) as write:
+                opening = asyncio.create_task(self.open(script))
+                try:
+                    await greeted.wait()
+                    self.assertFalse(opening.done(), "startup returned while the fake core was held")
+                finally:
+                    (self.case / "release").touch()
+                    session = await opening
+                write.assert_not_called()
+            event, = await self.events(session)
+            self.assertEqual((event.result.status, event.result.error.code), ("failed", "core_error"))
+            self.assertEqual(event.result.error.message, "The core closed stdin before session startup.")
+
     async def test_old_core_mode_failures_leave_the_session_usable_and_omit_consent(self):
         script = Script()
         script.steps.extend([_READ, _READ])

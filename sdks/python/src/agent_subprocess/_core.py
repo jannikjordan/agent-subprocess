@@ -1089,8 +1089,7 @@ class CoreTransport:
             self._stdout.feed_eof()
         if fd == 0 and isinstance(self._operation, SessionOperation):
             if self._opening_hello is not None:
-                self._give_up_stdin()
-                self._evaluate()
+                self._failed_session_open()
             self.flow_changed()
         self._finish_cleanup()
 
@@ -1241,6 +1240,9 @@ class CoreTransport:
         self.write_frame(request if isinstance(request, bytes) else request.stamp(remaining))
 
     def _on_flushed(self) -> None:
+        if self._opening_hello is not None and self._stdin_closed():
+            self._failed_session_open()
+            return
         if self._stdin is not None and self._stdin.get_write_buffer_size() == 0:
             if self._opening_hello is not None:
                 if self._loop.time() < self._facts.deadline:
@@ -1281,6 +1283,12 @@ class CoreTransport:
 
     # Handshake -------------------------------------------------------------
 
+    def _failed_session_open(self) -> None:
+        """Drain a core that lost its input before the session request flushed."""
+        self._facts.session_failure = RunError("core_error", "The core closed stdin before session startup.")
+        self._give_up_stdin()
+        self._evaluate()
+
     def _on_hello(self, hello: Hello) -> None:
         assert self._process is not None
         self._facts.hello_at = self._now()
@@ -1299,6 +1307,9 @@ class CoreTransport:
             self._evaluate()
             return
         if isinstance(self._operation, SessionOperation):
+            if self._stdin_closed():
+                self._failed_session_open()
+                return
             self._opening_hello = hello
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
@@ -1400,7 +1411,7 @@ class CoreTransport:
         await self._wait_session_reader()
         if self._trace is not None:
             await self._trace.frame(line)
-        if self._expired or self._terminating or self._settled.done():
+        if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:
             return
         # Frames arrive only from a launched core, which needs a valid request.
         assert self._inbound is not None

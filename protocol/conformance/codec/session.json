@@ -240,6 +240,18 @@
       "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
     },
     {
+      "name": "tool exit code at signed 64-bit maximum as a decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775807.0}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
+    },
+    {
+      "name": "tool exit code at signed 64-bit maximum with an exponent",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9.223372036854775807e18}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
+    },
+    {
       "name": "tool exit code below signed 64-bit minimum",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":-9223372036854775809}}",
@@ -255,6 +267,18 @@
       "name": "compact tool exit code outside the integer range",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":1e100000}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool exit code one above signed 64-bit maximum as a decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775808.0}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool exit code one above signed 64-bit maximum with an exponent",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9.223372036854775808e18}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {

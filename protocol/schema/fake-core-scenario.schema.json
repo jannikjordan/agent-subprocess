@@ -131,13 +131,17 @@
           }
         },
         {
-          "description": "Close stdout while the process keeps running.",
+          "description": "Close a pipe while the process keeps running.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "close_stdout"
+          "oneOf": [
+            {"required": ["close_stdin"]},
+            {"required": ["close_stdout"]}
           ],
           "properties": {
+            "close_stdin": {
+              "const": true
+            },
             "close_stdout": {
               "const": true
             }
