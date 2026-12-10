@@ -281,6 +281,24 @@ pub fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
     Ok(())
 }
 
+/// Run filesystem work off the session runtime, within the caller's budget.
+pub(crate) async fn bounded_fs<T: Send + 'static>(
+    stage: &'static str,
+    deadline: Instant,
+    failure_message: &'static str,
+    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> Result<T> {
+    let task = tokio::task::spawn_blocking(move || {
+        crate::hooks::exit_gate(stage);
+        check()
+    });
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| Failure::timeout())?
+        .map_err(|_| Failure::new("core_error", failure_message))?
+        .map_err(Into::into)
+}
+
 /// Run a managed process and return how it ended.
 ///
 /// Interactive handlers return bytes to send, or [`Reply::Close`] for EOF.

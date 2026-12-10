@@ -210,9 +210,65 @@ impl ProviderState {
         self.grants_closed_through = self.grants_closed_through.max(turn);
         self.approvals_changed.send_replace(());
     }
+
+    fn check_replacement(&self, matches: impl Fn(&approval::Key) -> bool) -> Result<()> {
+        if self
+            .live
+            .iter()
+            .any(|key| Some(key.instance) == self.writing && matches(key))
+        {
+            return Err(Failure::protocol(
+                "The provider reused an approval being written.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The driver owns the claim until the adapter and its process tree have stopped.
+struct WriterClaim {
+    store: Store,
+    held: Mutex<Option<Claim>>,
+}
+
+impl WriterClaim {
+    fn new(store: Store, held: Option<Claim>) -> Self {
+        Self {
+            store,
+            held: Mutex::new(held),
+        }
+    }
+
+    async fn confirm(&self, id: Option<&str>) -> Result<()> {
+        if let Some(held) = self.held.lock().unwrap().as_ref() {
+            return held.verify_id(id);
+        }
+        if let Some(id) = id {
+            let budget = crate::hooks::session_control_timeout("session-writer-claim")
+                .unwrap_or(CONTROL_TIMEOUT);
+            let claim = self
+                .store
+                .claim(id, false, Instant::now() + budget)
+                .await
+                .map_err(crate::failure::Error::into_failure)?;
+            let mut held = self.held.lock().unwrap();
+            if let Some(current) = held.as_ref() {
+                current.verify_id(Some(id))?;
+            } else {
+                *held = Some(claim);
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<()> {
+        let claim = self.held.lock().unwrap().take();
+        Claim::release(claim)
+    }
 }
 
 pub(crate) struct ProviderEvents {
+    claim: Arc<WriterClaim>,
     events: mpsc::Sender<ProviderEvent>,
     gate: Arc<Mutex<ProviderState>>,
     approvals: Arc<Semaphore>,
@@ -226,6 +282,7 @@ impl ProviderEvents {
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
+            claim: Arc::new(WriterClaim::new(Store::new(Provider::Claude, None), None)),
             events,
             gate: Arc::new(Mutex::new(ProviderState::default())),
             approvals: Arc::new(Semaphore::new(4)),
@@ -236,6 +293,13 @@ impl ProviderEvents {
     }
 
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+        // A report carrying a native ID is acknowledged only after the driver
+        // owns that ID. A provider may otherwise write before the report is consumed.
+        if let ProviderEvent::Ready(report, _) | ProviderEvent::Attested(report, _) = &event {
+            self.claim
+                .confirm(report["native_session_id"].as_str())
+                .await?;
+        }
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let mut state = self.gate.lock().unwrap();
         match &mut event {
@@ -246,15 +310,7 @@ impl ProviderEvents {
                 if state.draining {
                     request.discard_action();
                 }
-                if state
-                    .live
-                    .iter()
-                    .any(|key| Some(key.instance) == state.writing && key.same_native(&request.key))
-                {
-                    return Err(Failure::protocol(
-                        "The provider reused an approval being written.",
-                    ));
-                }
+                state.check_replacement(|key| key.same_native(&request.key))?;
                 request.credit = Some(
                     Arc::clone(&self.approvals)
                         .try_acquire_owned()
@@ -431,16 +487,33 @@ impl ProviderEvents {
         generation: u64,
         matches: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
+        self.withdraw_matching(generation, matches, false).await
+    }
+
+    /// Retire an earlier native ID before the provider's replacement is interpreted.
+    pub(crate) async fn replace_request(&self, generation: u64, id: &str) -> Result<()> {
+        self.withdraw_matching(generation, |request| request == id, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn withdraw_matching(
+        &self,
+        generation: u64,
+        matches: impl Fn(&str) -> bool,
+        replacing: bool,
+    ) -> Result<Vec<String>> {
         let withdrawn: Vec<_> = {
             let mut state = self.gate.lock().unwrap();
             let writing = state.writing;
+            let matched =
+                |key: &approval::Key| key.generation == generation && matches(&key.request);
+            if replacing {
+                state.check_replacement(matched)?;
+            }
             let withdrawn: Vec<_> = state
                 .live
-                .extract_if(.., |key| {
-                    Some(key.instance) != writing
-                        && key.generation == generation
-                        && matches(&key.request)
-                })
+                .extract_if(.., |key| Some(key.instance) != writing && matched(key))
                 .collect();
             if !withdrawn.is_empty() {
                 state.approvals_changed.send_replace(());
@@ -466,6 +539,28 @@ impl ProviderEvents {
                 .iter()
                 .any(|key| key.generation == generation && key.request == *request)
         });
+    }
+
+    /// Recheck the turn before sending a prompt that waited on attestation or a claim.
+    pub(crate) fn send_if_active<E>(
+        &self,
+        turn: u64,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        let state = self.gate.lock().unwrap();
+        let close = self.close.borrow();
+        self.stop.with_reason(|stop| {
+            if state.draining
+                || state.input_closed
+                || turn <= state.grants_closed_through
+                || stop.is_some()
+                || close.is_some()
+            {
+                return Ok(false);
+            }
+            send()?;
+            Ok(true)
+        })
     }
 
     /// Once the native turn is ending, queued replies can only refuse.
@@ -616,9 +711,25 @@ pub(crate) async fn run(
     let prepared = async {
         let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        let adapter = {
+        let (adapter, claim) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
-            let prep = adapter(id.provider, &request, &prep_stop, startup);
+            let prep = async {
+                let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
+                let store = adapter.store(id.provider, Path::new(&request.cwd));
+                let held = match request.resume.as_deref() {
+                    Some(id) => Some(
+                        crate::process::before_stop(
+                            store.claim(id, true, startup),
+                            &prep_stop,
+                            startup,
+                        )
+                        .await?
+                        .map_err(crate::failure::Error::into_failure)?,
+                    ),
+                    None => None,
+                };
+                Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held))))
+            };
             tokio::pin!(prep);
             let selected = tokio::select! {
                 biased;
@@ -641,22 +752,17 @@ pub(crate) async fn run(
                 return Ok(None);
             }
         };
-        let store = adapter.store(id.provider, Path::new(&request.cwd));
-        let claim = request
-            .resume
-            .as_deref()
-            .map(|id| store.resume(id))
-            .transpose()?;
-        Ok(Some((adapter, request, startup, store, claim)))
+        Ok(Some((adapter, request, startup, claim)))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok(Some((adapter, request, startup, store, claim))) => {
+        Ok(Some((adapter, request, startup, claim))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
+                    claim: Arc::clone(&claim),
                     events: events_tx,
                     gate: gate.clone(),
                     approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
@@ -672,15 +778,7 @@ pub(crate) async fn run(
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session::new(
-                &id,
-                writer,
-                &request,
-                &transport,
-                gate,
-                stop,
-                (startup, store, claim),
-            );
+            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup);
             let outcome = session
                 .drive(
                     &mut frames,
@@ -732,7 +830,7 @@ pub(crate) async fn run(
                 outcome
             };
             crate::process::settle_orphans().await;
-            let outcome = outcome.and(Claim::release(session.claim.take()));
+            let outcome = outcome.and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
             } else {
@@ -837,8 +935,6 @@ struct Session<'a> {
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
-    store: Store,
-    claim: Option<Claim>,
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Command, String)>,
@@ -968,7 +1064,7 @@ impl<'a> Session<'a> {
         transport: &Transport,
         gate: Arc<Mutex<ProviderState>>,
         stop: &'a Stop,
-        (startup, store, claim): (Instant, Store, Option<Claim>),
+        startup: Instant,
     ) -> Self {
         Self {
             id,
@@ -986,8 +1082,6 @@ impl<'a> Session<'a> {
             #[cfg(test)]
             before_drain_wait: None,
             request,
-            store,
-            claim,
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
@@ -1502,8 +1596,6 @@ impl<'a> Session<'a> {
             ProviderEvent::Ready(report, mode_changes_after)
                 if self.startup.is_some() || self.closing =>
             {
-                self.store
-                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
                 if self.closing {
                     return Ok(());
                 }
@@ -1528,8 +1620,6 @@ impl<'a> Session<'a> {
                 self.reset_idle();
             }
             ProviderEvent::Attested(report, mode_changes_after) => {
-                self.store
-                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
                 self.native_id = report["native_session_id"].clone();
                 if !self.closing {
                     self.mode_changes_after = mode_changes_after;
@@ -1973,6 +2063,7 @@ mod tests {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let gate = Arc::new(Mutex::new(ProviderState::default()));
         let provider = ProviderEvents {
+            claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,
             gate: gate.clone(),
             approvals: Arc::new(Semaphore::new(4)),
@@ -1986,7 +2077,7 @@ mod tests {
             &transport,
             gate,
             &stop,
-            (Instant::now(), Store::new(id.provider, None), None),
+            Instant::now(),
         );
         session.startup = None;
         session.turn = Some(Turn {

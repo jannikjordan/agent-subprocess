@@ -14,7 +14,6 @@ use std::task::{Poll, ready};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout_at};
 
 // Thread results and escaped tool data can be larger than one capped SDK field.
 pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -374,24 +373,6 @@ pub(crate) fn worker(
         shutdown.request(process::StopReason::Cancel);
         let _ = worker.await;
     })
-}
-
-/// Run filesystem work off the session runtime, within the caller's budget.
-pub(crate) async fn bounded_fs<T: Send + 'static>(
-    stage: &'static str,
-    deadline: Instant,
-    failure_message: &'static str,
-    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
-) -> Result<T> {
-    let task = tokio::task::spawn_blocking(move || {
-        crate::hooks::exit_gate(stage);
-        check()
-    });
-    timeout_at(deadline, task)
-        .await
-        .map_err(|_| Failure::timeout())?
-        .map_err(|_| Failure::new("core_error", failure_message))?
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

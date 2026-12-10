@@ -897,7 +897,7 @@ async fn bounded_fs<T: Send + 'static>(
     deadline: Instant,
     check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
 ) -> Result<T> {
-    transport::bounded_fs(
+    process::bounded_fs(
         stage,
         deadline,
         "The Codex filesystem lookup could not finish.",

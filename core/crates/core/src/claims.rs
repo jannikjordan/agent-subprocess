@@ -35,6 +35,16 @@ impl Claim {
         Ok(())
     }
 
+    pub(crate) fn verify_id(&self, id: Option<&str>) -> Result<(), Failure> {
+        if id == Some(self.id.as_str()) {
+            Ok(())
+        } else {
+            Err(Failure::protocol(
+                "The provider reported a different session ID.",
+            ))
+        }
+    }
+
     fn unlock(&self) -> Result<(), Failure> {
         // Windows can defer releasing a lock when its handle closes.
         self.file.unlock().map_err(|_| claim_error())
@@ -94,6 +104,23 @@ impl Store {
         Ok(())
     }
 
+    /// Recheck the path the child will resolve, including any directory alias.
+    pub(crate) fn verify_launch_path(&self) -> Result<(), Failure> {
+        self.verify()?;
+        if let Some(binding) = self.binding.get()
+            && self
+                .resolve(false)
+                .ok()
+                .is_none_or(|current| current.identity != binding.identity)
+        {
+            return Err(Failure::new(
+                "core_error",
+                "The provider's session store changed.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Compare the child's resolved home to the same identity used by the claim.
     pub(crate) fn verify_reported(&self, reported: &Path) -> Result<(), Failure> {
         self.bind(false, false)?;
@@ -117,8 +144,36 @@ impl Store {
         resolve_path(path).map_err(|error| resolve_error(error, resume))
     }
 
-    pub(crate) fn resume(&self, id: &str) -> Result<Claim, Failure> {
-        self.acquire(id, true)
+    /// Acquire a writer claim off the runtime, within the caller's budget.
+    pub(crate) async fn claim(
+        &self,
+        id: &str,
+        resume: bool,
+        deadline: tokio::time::Instant,
+    ) -> crate::failure::Result<Claim> {
+        let store = self.clone();
+        let id = id.to_owned();
+        let (worker, waiting) = tokio::sync::oneshot::channel::<()>();
+        let stage = if resume {
+            "session-resume-claim"
+        } else {
+            "session-writer-claim"
+        };
+        let result = crate::process::bounded_fs(
+            stage,
+            deadline,
+            "The session writer claim lookup could not finish.",
+            move || {
+                if worker.is_closed() {
+                    return Err(Failure::cancelled());
+                }
+                crate::process::check_deadline(deadline)?;
+                store.acquire(&id, resume)
+            },
+        )
+        .await;
+        drop(waiting);
+        result
     }
 
     fn acquire(&self, id: &str, resume: bool) -> Result<Claim, Failure> {
@@ -129,7 +184,12 @@ impl Store {
         }
         let resolved;
         let binding = match self.binding.get() {
-            Some(binding) => binding,
+            Some(binding) => {
+                if self.provider == Provider::Claude {
+                    self.verify_launch_path()?;
+                }
+                binding
+            }
             None => {
                 resolved = self.resolve(resume)?;
                 &resolved
@@ -148,21 +208,6 @@ impl Store {
             )),
             Err(TryLockError::Error(_)) => Err(claim_error()),
         }
-    }
-
-    /// Claim a fresh ID before readiness or the first send. A resume is already
-    /// claimed, so its reported ID must match the one requested.
-    pub(crate) fn ready(&self, claim: &mut Option<Claim>, id: Option<&str>) -> Result<(), Failure> {
-        if let Some(held) = claim {
-            if id != Some(held.id.as_str()) {
-                return Err(Failure::protocol(
-                    "The provider reported a different session ID.",
-                ));
-            }
-        } else if let Some(id) = id {
-            *claim = Some(self.acquire(id, false)?);
-        }
-        Ok(())
     }
 }
 

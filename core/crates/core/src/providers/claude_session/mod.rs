@@ -122,7 +122,7 @@ pub(crate) async fn prepare(
         Provider::Claude.store(&request.environment, cwd),
     );
     let resume = request.resume.is_some();
-    let bind = transport::bounded_fs("claude-store-bind", startup, STORE_FAILURE, move || {
+    let bind = process::bounded_fs("claude-store-bind", startup, STORE_FAILURE, move || {
         store.bind(resume, !resume)?;
         Ok(store)
     });
@@ -205,7 +205,7 @@ impl Claude {
                     return Ok(());
                 }
                 () = stop.wait() => return Ok(()),
-                checked = transport::bounded_fs(stage, startup, STORE_FAILURE, move || store.verify()) => checked?,
+                checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || store.verify_launch_path()) => checked?,
             }
             let launch = launch(
                 &settings.mode,
@@ -503,7 +503,11 @@ impl<'a> Connection<'a> {
             };
             self.receive(frame, false).await?;
         }
-        self.send(codec::user(text, self.native_id.as_deref()))?;
+        if !self.events.send_if_active(id, || {
+            self.send(codec::user(text, self.native_id.as_deref()))
+        })? {
+            return Ok(());
+        }
         self.turn = Some(Turn {
             id,
             interrupt: None,
@@ -668,9 +672,9 @@ impl<'a> Connection<'a> {
         self.observe_effort(&frame["effort"])?;
         if !self.attested {
             let store = self.store.clone();
-            transport::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
+            process::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
                 store.bind(false, false)?;
-                store.verify()
+                store.verify_launch_path()
             })
             .await?;
             self.native_id = Some(id.to_owned());
@@ -695,6 +699,11 @@ impl<'a> Connection<'a> {
 
     async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
+        self.events
+            .replace_request(self.settings.generation, &id)
+            .await?;
+        self.held.remove(&id);
+        self.pending.remove(&id);
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -718,7 +727,7 @@ impl<'a> Connection<'a> {
         }) else {
             return self.send(codec::deny(&id, None, false));
         };
-        if self.held.contains_key(&id) || self.held.len() >= CONTROL_QUEUE {
+        if self.held.len() >= CONTROL_QUEUE {
             return Err(codec::invalid().into());
         }
         let approval = Approval::new(self.settings.generation, turn.id, &id, data, &tool).or_else(

@@ -58,26 +58,24 @@ pub(crate) async fn find_installation<'a>(
         deadline,
     )
     .await
-    .map(|(installation, _)| installation)
 }
 
-// Prefer a candidate that supports the feature the session adapter will use,
-// while retaining the restricted-run inventory result when none does.
+// Inventory can reuse help it already read. The candidate order and capability
+// checks stay identical to an open with the same requirements.
 async fn select_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
-    (required, preferred): (&[&Launch], Option<&Launch>),
+    (launches, mut cached): (&[&Launch], Option<Installation<'a>>),
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-) -> Result<(Installation<'a>, bool)> {
-    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline);
-    let inspect = async |installation: &mut Installation<'_>| -> Result<bool> {
-        installation.check(required).await?;
-        match preferred {
-            Some(launch) => Ok(installation.missing(&[launch]).await?.is_none()),
-            None => Ok(false),
+) -> Result<Installation<'a>> {
+    let mut candidate = |argv| {
+        if cached.as_ref().is_some_and(|known| known.argv == argv) {
+            cached.take().unwrap()
+        } else {
+            Installation::new(provider, argv, cwd, stop, deadline)
         }
     };
     if let Some(executable) = executable {
@@ -95,18 +93,16 @@ async fn select_installation<'a>(
         }
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
-        let preferred = inspect(&mut installation).await?;
-        return Ok((installation, preferred));
+        installation.check(launches).await?;
+        return Ok(installation);
     }
-    let mut first_compatible = None;
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
     for binary in discovery::host_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
-        match inspect(&mut installation).await {
-            Ok(true) => return Ok((installation, true)),
-            Ok(false) => {}
+        match installation.check(launches).await {
+            Ok(()) => {}
             // A later candidate may still work; a vanished one explains nothing.
             Err(Error::Os(error)) => {
                 match error.kind() {
@@ -123,19 +119,11 @@ async fn select_installation<'a>(
             Err(error) => return Err(error),
         }
         if installation.compatible() {
-            if preferred.is_none() {
-                return Ok((installation, false));
-            }
-            first_compatible.get_or_insert(installation);
-        } else {
-            first_incompatible.get_or_insert(installation);
+            return Ok(installation);
         }
+        first_incompatible.get_or_insert(installation);
     }
-    without_compatible(
-        first_compatible.or(first_incompatible),
-        denial.or(launch_error),
-    )
-    .map(|installation| (installation, false))
+    without_compatible(first_incompatible, denial.or(launch_error))
 }
 
 /// What discovery reports when no candidate is compatible.
@@ -275,7 +263,9 @@ async fn execute(
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = Store::new(provider, provider.store(&child_environment(), &cwd));
-        state.claim = Some(store.resume(id)?);
+        state.claim = Some(
+            crate::process::before_stop(store.claim(id, true, deadline), stop, deadline).await??,
+        );
     }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
@@ -463,34 +453,54 @@ async fn probe_provider(
         ),
     };
     let account = account_launch(info.provider, check.path())?;
-    let preferred = claude_session::supported(info.provider).then(claude_session::requirements);
-    let (mut installation, interactive) = select_installation(
-        info.provider,
+    let provider = info.provider;
+    let mut installation = find_installation(
+        provider,
         platform,
         executable,
-        (&[&account, &run], preferred.as_ref()),
+        &[&account, &run],
         check.path(),
         stop,
         deadline,
     )
     .await?;
-    info.interactive = interactive;
     info.executable = installation
         .argv
         .first()
         .map(|path| platform::display_path(path));
     info.compatible = installation.compatible();
-    let outcome = account_info(
-        info,
-        &mut installation,
-        check.path(),
-        include_usage,
-        stop,
-        deadline,
-    )
-    .await;
-    // Read last, so that it cannot use up the time of the checks.
-    info.version = installation.read_version().await?;
+    let cached = claude_session::supported(provider).then(|| installation.clone());
+    let (outcome, interactive) = tokio::join!(
+        async {
+            let outcome = account_info(
+                info,
+                &mut installation,
+                check.path(),
+                include_usage,
+                stop,
+                deadline,
+            )
+            .await;
+            // Keep the version tied to the restricted-run installation.
+            info.version = installation.read_version().await?;
+            outcome
+        },
+        async {
+            let Some(cached) = cached else { return false };
+            select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&claude_session::requirements()], Some(cached)),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await
+            .is_ok_and(|candidate| candidate.compatible())
+        },
+    );
+    info.interactive = interactive;
     outcome
 }
 

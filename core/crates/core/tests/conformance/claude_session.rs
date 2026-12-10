@@ -854,7 +854,11 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
         directory
     };
     let first = install("first", "2.1.340 (Claude Code)", Some("--resume"));
-    let second = install("second", "2.7.900 (Claude Code)", None);
+    let second = install(
+        "second",
+        "2.7.900 (Claude Code)",
+        Some("--strict-mcp-config"),
+    );
     work.path = Some(
         std::env::join_paths([&first, &second])
             .unwrap()
@@ -863,24 +867,21 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
     );
     let entry = inventory(&work, Value::Null);
     assert_eq!(entry["features"], json!(["interactive"]));
-    assert_eq!(entry["version"], "2.7.900 (Claude Code)");
+    assert_eq!(entry["compatible"], true);
+    assert_eq!(entry["version"], "2.1.340 (Claude Code)");
+    assert_eq!(entry["auth_status"], "signed_in");
+    assert_eq!(entry["plan"], "max");
     let mut core = work.open(&json!({}), json!({"executable":null}));
     session(&core, "awaiting_attestation", "ask");
     work.wait(&format!("second/{}", output_marker(false)));
     close(&mut core);
     finish(core, None, "approval_request");
-    assert!(
-        !observations(&first.join("records.jsonl"))
-            .unwrap()
-            .iter()
-            .any(|r| r["kind"] == "session")
-    );
-    assert!(
-        observations(&second.join("records.jsonl"))
-            .unwrap()
-            .iter()
-            .any(|r| r["completed"] == true)
-    );
+    let restricted = observations(&first.join("records.jsonl")).unwrap();
+    let interactive = observations(&second.join("records.jsonl")).unwrap();
+    assert!(restricted.iter().any(|r| r["kind"] == "account"));
+    assert!(!restricted.iter().any(|r| r["kind"] == "session"));
+    assert!(interactive.iter().any(|r| r["completed"] == true));
+    assert!(!interactive.iter().any(|r| r["kind"] == "account"));
 }
 
 #[test]
@@ -1166,32 +1167,45 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
     for deadline in [false, true] {
         for stage in [
             "claude-store-bind",
+            "session-resume-claim",
             "claude-store-spawn",
             "claude-store-attest",
+            "session-writer-claim",
             "claude-store-reopen",
         ] {
             let mut work = Workspace::new();
             work.gate(stage);
+            let live = matches!(stage, "claude-store-attest" | "session-writer-claim");
+            let resume = stage == "session-resume-claim";
             let mut steps = initialize(Some("default"));
             steps.extend([user("hello", "default"), init("default")]);
-            if stage == "claude-store-attest" {
+            if live && deadline {
                 steps.extend(interrupt(1));
                 steps.push(send(
                     json!({"type":"result","subtype":"error_during_execution","is_error":true,
                     "terminal_reason":"aborted_tools","session_id":ID}),
                 ));
-            } else {
+            } else if !live {
                 steps.push(result());
             }
             let timeout = if deadline { 1 } else { 10 };
-            if deadline && stage == "claude-store-attest" {
-                work.test_env(hooks::SESSION_CONTROL_TIMEOUT, "claude-attestation:500");
+            if deadline && live {
+                let control = if stage == "claude-store-attest" {
+                    "claude-attestation"
+                } else {
+                    stage
+                };
+                work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{control}:500"));
             }
-            let mut core = work.open(
-                &work.script(steps, "manual", false),
-                json!({"startup_timeout_seconds":timeout}),
-            );
-            if matches!(stage, "claude-store-attest" | "claude-store-reopen") {
+            let mut script = work.script(steps, "manual", resume);
+            script["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
+            let mut request = json!({"startup_timeout_seconds":timeout});
+            if resume {
+                request["resume_session_id"] = json!(ID);
+                request["model"] = json!("claude-haiku-5-5");
+            }
+            let mut core = work.open(&script, request);
+            if live || stage == "claude-store-reopen" {
                 session(&core, "awaiting_attestation", "ask");
                 prompt(&mut core, "hello", "send");
                 if stage == "claude-store-reopen" {
@@ -1203,20 +1217,25 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 }
             }
             work.wait("exited");
+            let lock = work.root.path.join("provider-live");
+            assert_eq!(super::common::lock_held(&lock), live, "{stage}");
             if deadline {
                 let frame = until(&core, |frame| frame["type"] == "finished");
                 assert_eq!(
                     frame["session"]["error"]["code"], "timeout",
                     "{stage}: {frame}"
                 );
-                work.touch("resume");
                 assert!(core.wait_exit(GIVE_UP).unwrap().success());
             } else {
                 close(&mut core);
                 status(&core, "close", true);
-                work.touch("resume");
                 finish(core, None, "approval_request");
             }
+            assert!(
+                !super::common::lock_held(&lock),
+                "{stage}: provider survived shutdown"
+            );
+            work.touch("resume");
         }
     }
 }
@@ -1339,4 +1358,174 @@ fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
             .count(),
         1
     );
+}
+
+#[test]
+fn claude_unsupported_request_retires_a_stalled_approval_with_the_same_id() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.gate("claude-approval-write");
+    let mut steps = initialize(Some("default"));
+    steps.extend([
+        user("hello", "default"),
+        init("default"),
+        tool(&json!({"file_path":"old.txt"})),
+        json!({"wait_for_file":"send-unsupported-replacement"}),
+        send(
+            json!({"type":"control_request","request_id":TOOL,"request":{"subtype":"future_tool"}}),
+        ),
+        deny(TOOL),
+        result(),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "hello", "send");
+    let old = approval(&core);
+    core.send(&json!({"type":"approval_reply","command_id":"stalled","request_id":old["request_id"],"decision":"allow"}));
+    work.wait("exited");
+    work.touch("send-unsupported-replacement");
+    let (mut denied, mut withdrawn, mut notice) = (false, false, false);
+    until(&core, |frame| {
+        if frame["data"]["command_id"] == "stalled" {
+            assert_eq!(frame["data"]["outcome"], "rejected", "{frame}");
+            assert_eq!(
+                frame["data"]["error"]["reason"], "request_not_pending",
+                "{frame}"
+            );
+            denied = true;
+        }
+        if frame["kind"] == "approval_resolved" {
+            assert_eq!(frame["data"]["request_id"], old["request_id"]);
+            assert_eq!(frame["data"]["reason"], "provider_withdrawn");
+            withdrawn = true;
+        }
+        if frame["kind"] == "notice" {
+            assert_eq!(
+                frame["data"],
+                json!({"reason":"unsupported_request","method":"future_tool"})
+            );
+            notice = true;
+        }
+        denied && withdrawn && notice
+    });
+    work.touch("resume");
+    until(&core, |frame| frame["kind"] == "turn_finished");
+    work.close_after_output(&mut core, false);
+    finish(core, None, "approval_request");
+    assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_early_init_waits_for_the_claim_and_respects_close() {
+    if hooks_ignored() {
+        return;
+    }
+    for occupied in [true, false] {
+        let mut work = Workspace::new();
+        let holder = occupied.then(|| {
+            let script = work.script(initialize(Some("default")), "manual", true);
+            let core = work.open(
+                &script,
+                json!({"resume_session_id":ID,"model":"claude-haiku-5-5"}),
+            );
+            session(&core, "awaiting_attestation", "ask");
+            work.wait_for_output(true);
+            core
+        });
+
+        work.gate("session-writer-claim");
+        let mut steps = initialize(Some("default"));
+        steps.extend([
+            json!({"wait_for_file":"start-early-init"}),
+            json!({"stdout":"{\"type\":\"system\",\"subtype\":\"init\","}),
+            json!({"touch":"early-init-prefix"}),
+            json!({"wait_for_file":"finish-early-init"}),
+            json!({"stdout":format!(
+                "\"permissionMode\":\"default\",\"cwd\":{},\"session_id\":\"{ID}\",\"model\":\"claude-haiku-5-5\"}}\n",
+                json!(work.cwd)
+            )}),
+        ]);
+        let mut contender = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&contender, "awaiting_attestation", "ask");
+        work.touch("start-early-init");
+        work.wait("early-init-prefix");
+        prompt(&mut contender, "must never reach Claude", "queued");
+        status(&contender, "queued", true);
+        work.touch("finish-early-init");
+        work.wait_for_output(false);
+        work.wait("exited");
+        if !occupied {
+            close(&mut contender);
+            status(&contender, "close", true);
+        }
+        work.touch("resume");
+        finish(
+            contender,
+            occupied.then_some("session_busy"),
+            "approval_request",
+        );
+        if let Some(mut holder) = holder {
+            work.close_after_output(&mut holder, true);
+            finish(holder, None, "approval_request");
+        }
+        assert!(
+            !work
+                .records()
+                .iter()
+                .any(|r| r["received"]["type"] == "user")
+        );
+    }
+}
+
+#[test]
+fn claude_reopen_refuses_a_retargeted_config_path() {
+    if hooks_ignored() {
+        return;
+    }
+    for implicit in [false, true] {
+        let mut work = Workspace::new();
+        let original = work.root.path.join("original-config");
+        let replacement = work.root.path.join("replacement-config");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let alias = if implicit {
+            work.implicit_config(false);
+            work.root.path.join("home/.claude")
+        } else {
+            let alias = work.root.path.join("config-alias");
+            work.config = Some(alias.clone());
+            alias
+        };
+        super::executable::link_directory(&alias, &original);
+        work.gate("claude-store-reopen");
+        let mut steps = initialize(Some("default"));
+        steps.extend([user("one", "default"), init("default"), result()]);
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        prompt(&mut core, "one", "first");
+        until(&core, |frame| frame["kind"] == "turn_finished");
+        work.wait_for_output(false);
+
+        write_scenario(
+            &work.root.path.join("claude.scenario.json"),
+            &work.script(initialize(Some("plan")), "plan", true),
+            "claude.observations.jsonl",
+        );
+        core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+        work.wait("exited");
+        fs::rename(&alias, work.root.path.join("old-config-alias")).unwrap();
+        super::executable::link_directory(&alias, &replacement);
+        work.touch("resume");
+        finish(core, Some("core_error"), "session");
+
+        let records = work.records();
+        let launches: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
+            .collect();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0]["env"]["CLAUDE_CONFIG_DIR"], json!(work.config));
+    }
 }

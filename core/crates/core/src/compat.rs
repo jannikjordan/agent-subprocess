@@ -62,6 +62,7 @@ pub fn declared_options(provider: Provider, text: &str) -> BTreeSet<String> {
 }
 
 /// What a help text declares.
+#[derive(Clone)]
 struct Help {
     options: BTreeSet<String>,
     /// The words of the first `Usage:` line after the program name.
@@ -136,6 +137,7 @@ fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
 }
 
 /// A candidate CLI. Each help text is read at most once per instance.
+#[derive(Clone)]
 pub struct Installation<'a> {
     pub argv: Vec<OsString>,
     /// Why the candidate is unsupported, None when it is compatible.
