@@ -375,8 +375,12 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
             steps.extend(config_read(&work, projects, 5));
         }
         steps.extend(feature_query(if undecided { 5 } else { 6 }, Some(false)));
+        steps.push(json!({"touch":"feature-response-sent"}));
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
+        // Attestation can reach the SDK while the fake is still sending the
+        // optional feature response. Closing first can break its stdout.
+        work.wait("feature-response-sent");
         command(&mut core, json!({"type":"close","command_id":"close"}));
         finished(core, "closed", None, None);
         assert_eq!(

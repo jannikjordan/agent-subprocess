@@ -600,8 +600,7 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
     use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
 
     for (submitted_brace, completed_brace) in [(true, false), (false, false), (true, true)] {
-        let (pipe, mut peer) = crate::process::stdin_pipe_for_test().unwrap();
-        let quota = pipe.info().unwrap().out_buffer_size as usize;
+        let (pipe, mut peer, quota) = crate::process::stdin_pipe_for_test().unwrap();
         // Check the peer immediately after the receipt, without letting a
         // blocking read drain the write or hide a missing disconnect.
         // SAFETY: the synchronous peer is open and PIPE_NOWAIT lives for the call.
