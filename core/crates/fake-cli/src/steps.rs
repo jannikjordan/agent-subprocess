@@ -85,6 +85,20 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         None
     } else if let Some(name) = step.get("touch").and_then(Value::as_str) {
         touch(base, name)?
+    } else if let Some(edit) = step.get("check_file") {
+        let name = edit["path"].as_str().ok_or("check_file requires a path")?;
+        let before = edit["contents"]
+            .as_str()
+            .ok_or("check_file requires contents")?;
+        let path = resolve(base, name)?;
+        let contents = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        if contents != before {
+            return Err(format!("unexpected contents in {name}"));
+        }
+        if let Some(replacement) = edit["replace"].as_str() {
+            std::fs::write(path, replacement).map_err(|error| error.to_string())?;
+        }
+        None
     } else if let Some(name) = step.get("wait_for_file").and_then(Value::as_str) {
         let limit = count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
         wait_for_file(base, name, Duration::from_millis(limit))?

@@ -215,6 +215,9 @@ fn version(scenario: &Value) -> Outcome {
 /// section changes it. An unknown subcommand fails like a real CLI.
 fn help(scenario: &Value, args: &[String]) -> Outcome {
     let spec = section(scenario, "help");
+    if let Some(milliseconds) = spec.map_or(Ok(None), |spec| count(spec, "sleep_ms"))? {
+        thread::sleep(Duration::from_millis(milliseconds));
+    }
     let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
     if field("parent_for_nested") == Some(&Value::Bool(true)) && scope.len() > 1 {

@@ -538,6 +538,8 @@ to a run or an inventory.
   applies, and its expiry is a provider failure that drains the session. `set_mode` is accepted only between turns
   (`turn_active` otherwise) and reopens the provider on the same native
   session in the new mode; the new mode is reported once attested.
+  A fresh Codex thread returns `unsupported_operation` for `set_mode` before
+  its first turn. [Codex 0.175.0 creates the rollout on the first turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
   `set_title` uses the provider's official path, else `unsupported_operation`.
 - Precedence when commands meet: `close` over `interrupt` over `send`.
   After `close` or `cancel` the session is draining and rejects every
@@ -803,7 +805,7 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
-| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the writer claim for the native session. |
+| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |

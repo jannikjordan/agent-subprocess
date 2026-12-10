@@ -1,9 +1,10 @@
 use super::{Sandbox, ThreadSettings, launch, rpc, trust};
+use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildInput, ChildOutput, Spec, Stop, StopReason};
 use crate::protocol::ModelSelection;
-use crate::providers::{Provider, is_session_id};
+use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Transport,
@@ -19,6 +20,7 @@ use tokio::time::{Instant, timeout_at};
 pub(super) struct AppServer {
     argv: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
+    store: Store,
 }
 
 pub(crate) async fn prepare(
@@ -44,15 +46,38 @@ pub(crate) async fn prepare(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
     }
+    let mut environment = request.environment.clone();
+    let store = Store::new(
+        Provider::Codex,
+        Provider::Codex.store(&environment, Path::new(&request.cwd)),
+    );
+    let resume = request.resume.is_some();
+    let binding = tokio::task::spawn_blocking(move || {
+        let mut store = store;
+        let home = OsString::from(super::config_path(store.bind(resume)?)?);
+        Ok::<_, Failure>((store, home))
+    });
+    let (store, home) = process::before_stop(binding, stop, startup)
+        .await?
+        .map_err(|_| {
+            Failure::new(
+                "core_error",
+                "The Codex session store lookup could not finish.",
+            )
+        })??;
+    environment.retain(|(key, _)| key != "CODEX_HOME");
+    environment.push(("CODEX_HOME".into(), home));
     Ok(AppServer {
         argv: process::command(&installation.argv, launch.argv()),
-        environment: request.environment.clone(),
+        environment,
+        store,
     })
 }
 
 struct NativeSession {
     cwd: PathBuf,
     selection: ModelSelection,
+    reopened: bool,
     trust_workspace: bool,
     mode: String,
     resume: Option<String>,
@@ -68,12 +93,13 @@ enum Next {
 }
 
 impl Adapter for AppServer {
-    fn environment(&self) -> &[(OsString, OsString)] {
-        &self.environment
+    fn store(&self, _provider: Provider, _cwd: &Path) -> Store {
+        self.store.clone()
     }
 
-    fn supports_mode_changes(&self) -> bool {
-        true
+    fn mode_changes_after(&self, request: &OpenSession) -> Option<u64> {
+        // Codex 0.175.0 can leave a fresh thread without a resumable rollout.
+        Some(u64::from(request.resume.is_none()))
     }
 
     fn start(
@@ -87,6 +113,7 @@ impl Adapter for AppServer {
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
+            reopened: false,
             trust_workspace: request.trust_workspace,
             mode: request.mode.clone(),
             resume: request.resume.clone(),
@@ -133,16 +160,17 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
+            self.store.verify()?;
             let spec = Spec {
                 argv: self.argv.clone(),
                 env: self.environment.clone(),
                 cwd: request.cwd.clone(),
                 label: "session",
             };
-            let context = &request;
+            let context = &mut request;
             let controls = &mut *controls;
             match process::with_session_child(spec, stop, startup, |stdin, stdout| async move {
-                let opened = Connection::open(stdin, stdout, context, &self.environment, startup);
+                let opened = Connection::open(stdin, stdout, context, self, startup);
                 let connection = tokio::select! {
                     biased;
                     control = controls.recv() => return match control {
@@ -154,7 +182,7 @@ impl AppServer {
                 events
                     .send(ProviderEvent::Ready(connection.report(context)))
                     .await?;
-                connection.drive(controls, events).await
+                connection.drive(controls, events, &self.store).await
             })
             .await?
             {
@@ -169,6 +197,7 @@ impl AppServer {
                 } => {
                     request.mode = mode;
                     request.resume = Some(thread);
+                    request.reopened = true;
                     startup = deadline;
                 }
             }
@@ -188,8 +217,8 @@ impl Connection {
     async fn open(
         stdin: ChildInput,
         stdout: ChildOutput,
-        request: &NativeSession,
-        environment: &[(OsString, OsString)],
+        request: &mut NativeSession,
+        server: &AppServer,
         startup: Instant,
     ) -> Result<Self> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
@@ -212,8 +241,20 @@ impl Connection {
         };
         let (method, params) = trust::config_read(&request.cwd)?;
         let config = connection.call(method, params, startup, None).await?;
-        let decision =
-            trust::resolve(&config, &request.cwd, environment).map_err(|error| match error {
+        let cwd = request.cwd.clone();
+        let environment = server.environment.clone();
+        let store = server.store.clone();
+        let lookup = tokio::task::spawn_blocking(move || {
+            crate::hooks::exit_gate("trust");
+            let trust = trust::resolve(&config, &cwd, &environment);
+            store.verify()?;
+            Ok::<_, Failure>(trust)
+        });
+        let decision = timeout_at(startup, lookup)
+            .await
+            .map_err(|_| Failure::timeout())?
+            .map_err(|_| Failure::new("core_error", "The trust lookup could not finish."))??
+            .map_err(|error| match error {
                 trust::TrustReadError::InvalidConfig => {
                     Failure::protocol("Codex returned invalid workspace trust settings.")
                 }
@@ -259,7 +300,22 @@ impl Connection {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         connection.thread = thread.to_owned();
-        connection.model = string_value(&opened["model"]);
+        let effective = ModelSelection {
+            model: opened["model"].as_str().map(str::to_owned),
+            effort: opened["reasoningEffort"].as_str().map(str::to_owned),
+        };
+        if effective.model.as_deref().is_none_or(str::is_empty) {
+            return Err(Failure::protocol("Codex returned an invalid effective model.").into());
+        }
+        if request.reopened && request.selection != effective {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex changed the model or effort during reopen.",
+            )
+            .into());
+        }
+        connection.model = json!(effective.model);
+        request.selection = effective;
         connection.title = string_value(&opened["thread"]["name"]);
         Ok(connection)
     }
@@ -326,6 +382,7 @@ impl Connection {
         mut self,
         controls: &mut mpsc::Receiver<Control>,
         events: &ProviderEvents,
+        store: &Store,
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
         loop {
@@ -339,6 +396,7 @@ impl Connection {
                         return Ok(Next::Reopen { mode, deadline, thread: self.thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
+                        store.verify()?;
                         let start = self.request("turn/start", json!({
                             "threadId": self.thread,
                             "input": [{"type":"text", "text":text}],
@@ -410,6 +468,13 @@ impl Turn {
             Message::Response { id, .. } if self.interrupt_request.as_ref() == Some(&id) => {
                 self.interrupt_ack = true;
             }
+            Message::Error { id, error }
+                if self.interrupt_request.as_ref() == Some(&id)
+                    && error.code == -32600
+                    && error.message == "no active turn to interrupt" =>
+            {
+                self.interrupt_ack = true;
+            }
             Message::Notification {
                 method,
                 params: Some(params),
@@ -443,10 +508,8 @@ impl Turn {
     }
 
     fn finished(&self) -> Option<ProviderEvent> {
-        if self.interrupt {
-            return self
-                .interrupt_ack
-                .then_some(ProviderEvent::Interrupted(self.id));
+        if self.interrupt && !self.interrupt_ack {
+            return None;
         }
         let (id, outcome) = self.observed_end.as_ref()?;
         (self.native.as_deref() == Some(id)).then_some(ProviderEvent::Finished(self.id, outcome))
@@ -505,6 +568,9 @@ fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
             "Another Codex process is writing to this session.",
         );
     }
-    super::super::recognized_error(&error.message)
+    resume
+        .filter(|_| error.code == -32600)
+        .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
+        .or_else(|| super::super::recognized_error(&error.message))
         .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
 }

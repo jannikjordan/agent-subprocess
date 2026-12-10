@@ -16,7 +16,8 @@ use crate::platform::{self, Identity};
 use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
@@ -41,14 +42,61 @@ impl Claim {
 }
 
 /// The store used by an adapter, before the native session ID is known.
+#[derive(Clone)]
 pub(crate) struct Store {
     provider: Provider,
     path: Option<PathBuf>,
+    binding: Option<Arc<Binding>>,
+}
+
+struct Binding {
+    path: PathBuf,
+    identity: Identity,
 }
 
 impl Store {
     pub(crate) fn new(provider: Provider, path: Option<PathBuf>) -> Self {
-        Self { provider, path }
+        Self {
+            provider,
+            path,
+            binding: None,
+        }
+    }
+
+    /// Pin the launch path and the identity used to take every claim.
+    pub(crate) fn bind(&mut self, resume: bool) -> Result<&Path, Failure> {
+        let binding = self.resolve(resume)?;
+        Ok(&self.binding.insert(Arc::new(binding)).path)
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), Failure> {
+        if let Some(binding) = &self.binding
+            && Identity::of(&binding.path).ok().as_ref() != Some(&binding.identity)
+        {
+            return Err(Failure::new(
+                "core_error",
+                "The provider's session store changed.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, resume: bool) -> Result<Binding, Failure> {
+        let path = self.path.as_deref().ok_or_else(store_error)?;
+        let resolved = platform::resolve(path).and_then(|path| {
+            let identity = Identity::of(&path)?;
+            Ok(Binding { path, identity })
+        });
+        resolved.map_err(|error| {
+            if resume && error.kind() == io::ErrorKind::NotFound {
+                Failure::new(
+                    "session_not_found",
+                    "The provider's session store does not exist.",
+                )
+            } else {
+                store_error()
+            }
+        })
     }
 
     pub(crate) fn resume(&self, id: &str) -> Result<Claim, Failure> {
@@ -61,20 +109,16 @@ impl Store {
                 "The provider reported an invalid session ID.",
             ));
         }
-        let path = self.path.as_deref().ok_or_else(store_error)?;
-        let identity = platform::resolve(path)
-            .and_then(|path| Identity::of(&path))
-            .map_err(|error| {
-                if resume && error.kind() == io::ErrorKind::NotFound {
-                    Failure::new(
-                        "session_not_found",
-                        "The provider's session store does not exist.",
-                    )
-                } else {
-                    store_error()
-                }
-            })?;
-        let key = claim_key(self.provider, &identity, id);
+        self.verify()?;
+        let resolved;
+        let binding = match &self.binding {
+            Some(binding) => binding,
+            None => {
+                resolved = self.resolve(resume)?;
+                &resolved
+            }
+        };
+        let key = claim_key(self.provider, &binding.identity, id);
         let file = open_claim(&key).map_err(|_| claim_error())?;
         match file.try_lock() {
             Ok(()) => Ok(Claim {

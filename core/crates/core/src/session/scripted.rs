@@ -150,8 +150,8 @@ pub(super) fn load(path: &Path) -> Result<Script> {
 }
 
 impl Adapter for Script {
-    fn environment(&self) -> &[(OsString, OsString)] {
-        &self.environment
+    fn store(&self, provider: crate::providers::Provider, cwd: &Path) -> super::Store {
+        super::Store::new(provider, provider.store(&self.environment, cwd))
     }
 
     fn start(

@@ -312,11 +312,11 @@ impl Drop for ProviderEvents {
 }
 
 pub(crate) trait Adapter {
-    /// The environment this adapter will pass to its provider.
-    fn environment(&self) -> &[(OsString, OsString)];
+    /// The store used by this adapter's provider process.
+    fn store(&self, provider: Provider, cwd: &Path) -> Store;
 
-    fn supports_mode_changes(&self) -> bool {
-        false
+    fn mode_changes_after(&self, _request: &OpenSession) -> Option<u64> {
+        None
     }
 
     fn start(
@@ -402,28 +402,45 @@ pub(crate) async fn run(
     let prepared = async {
         let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        let adapter = adapter(id.provider, &request, stop, startup).await;
-        if stop.is_set() {
-            return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
-        }
-        let adapter = adapter?;
-        let path = id
-            .provider
-            .store(adapter.environment(), Path::new(&request.cwd));
-        let store = Store::new(id.provider, path);
+        let adapter = {
+            let (cancel, prep_stop) = crate::process::stop_channel();
+            let prep = adapter(id.provider, &request, &prep_stop, startup);
+            tokio::pin!(prep);
+            let selected = tokio::select! {
+                biased;
+                () = stop.wait() => None,
+                Ok(()) = close.changed() => None,
+                adapter = &mut prep => Some(adapter),
+            };
+            if let Some(adapter) = selected {
+                adapter?
+            } else {
+                // Discovery owns its process until the probe has been reaped.
+                cancel.request(StopReason::Cancel);
+                let _ = prep.await;
+                crate::process::settle_orphans().await;
+                if stop.is_set() {
+                    return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
+                }
+                let command = close.borrow_and_update().clone().expect("priority close");
+                write_command_result(writer, &id, &command, writer.close_slot(), None);
+                return Ok(None);
+            }
+        };
+        let store = adapter.store(id.provider, Path::new(&request.cwd));
         let claim = request
             .resume
             .as_deref()
             .map(|id| store.resume(id))
             .transpose()?;
-        Ok((adapter, request, startup, store, claim))
+        Ok(Some((adapter, request, startup, store, claim)))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok((adapter, request, startup, store, claim)) => {
+        Ok(Some((adapter, request, startup, store, claim))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
-            let mode_changes = adapter.supports_mode_changes();
+            let mode_changes_after = adapter.mode_changes_after(&request);
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
@@ -447,7 +464,7 @@ pub(crate) async fn run(
                 stop,
                 (startup, store, claim),
             );
-            session.mode_changes = mode_changes;
+            session.mode_changes_after = mode_changes_after;
             let outcome = session
                 .drive(
                     &mut frames,
@@ -504,6 +521,7 @@ pub(crate) async fn run(
             }));
             (outcome, session.native_id)
         }
+        Ok(None) => (Ok(()), Value::Null),
         Err(error) => (Err(error), Value::Null),
     };
     let status = match outcome.as_ref().err().map(|error| error.code) {
@@ -521,6 +539,21 @@ pub(crate) async fn run(
 struct Command {
     id: String,
     result: OwnedSemaphorePermit,
+}
+
+fn write_command_result(
+    writer: &Writer,
+    id: &RunIdentity,
+    command: &str,
+    slot: OwnedSemaphorePermit,
+    error: Option<&Failure>,
+) {
+    writer.session_event(json!({
+        "type":"session_event", "session_ref":id.run_id, "provider":id.provider.name(),
+        "kind":"command_result", "turn_id":null,
+        "data":{"command_id":command, "outcome":if error.is_some() {"rejected"} else {"accepted"},
+            "error":error.map(Failure::to_json)}
+    }), SessionCapacity::Command(slot));
 }
 
 struct Turn {
@@ -559,7 +592,7 @@ struct Session<'a> {
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Command, String)>,
-    mode_changes: bool,
+    mode_changes_after: Option<u64>,
     turn: Option<Turn>,
     turn_count: u64,
     interrupt: Option<Interrupt>,
@@ -708,7 +741,7 @@ impl<'a> Session<'a> {
             commands: HashSet::new(),
             pending_send: None,
             pending_mode: None,
-            mode_changes: false,
+            mode_changes_after: None,
             turn: None,
             turn_count: 0,
             interrupt: None,
@@ -832,10 +865,7 @@ impl<'a> Session<'a> {
     }
 
     fn result(&self, command: Command, error: Option<&Failure>) {
-        self.emit("command_result", None, json!({
-            "command_id": command.id, "outcome": if error.is_some() { "rejected" } else { "accepted" },
-            "error": error.map(Failure::to_json),
-        }), SessionCapacity::Command(command.result));
+        write_command_result(self.writer, self.id, &command.id, command.result, error);
         #[cfg(debug_assertions)]
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::ResultQueued)
@@ -888,7 +918,9 @@ impl<'a> Session<'a> {
             "set_mode" => match mode(&frame["approval_mode"]) {
                 Err(error) => error,
                 Ok(mode)
-                    if self.mode_changes
+                    if self
+                        .mode_changes_after
+                        .is_some_and(|minimum| self.turn_count >= minimum)
                         && self.startup.is_none()
                         && self.pending_mode.is_none() =>
                 {

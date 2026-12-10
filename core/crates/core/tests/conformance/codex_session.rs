@@ -9,12 +9,14 @@ const OTHER_ID: &str = "00000000-0000-7000-8000-00000000c0df";
 const TURN_ID: &str = "00000000-0000-7000-8000-0000000000a1";
 const MODEL: &str = "gpt-6-luna";
 const EFFORT: &str = "low";
+const EMPTY_CONFIG: &str = "# Synthetic config\n";
 
 struct Workspace {
     root: TempDir,
     repo: PathBuf,
     cwd: PathBuf,
     home: PathBuf,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl Workspace {
@@ -27,12 +29,13 @@ impl Workspace {
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/test").unwrap();
         fs::create_dir(&home).unwrap();
-        fs::write(home.join("config.toml"), "# Synthetic config\n").unwrap();
+        fs::write(home.join("config.toml"), EMPTY_CONFIG).unwrap();
         Self {
             root,
             repo,
             cwd,
             home,
+            env: Vec::new(),
         }
     }
 
@@ -52,7 +55,7 @@ impl Workspace {
                     ("DO_NOT_TRACK".into(), "0".into()),
                 ],
             ),
-            native_env: Vec::new(),
+            native_env: self.env.clone(),
             gate: None,
             inherit: None,
         }
@@ -97,6 +100,17 @@ impl Workspace {
 
     fn trusted(&self) -> Value {
         json!({ (self.cwd.to_str().unwrap()): {"trust_level":"trusted"} })
+    }
+
+    fn wait(&self, file: &str) {
+        assert!(
+            super::common::eventually(GIVE_UP, || self.root.path.join(file).exists()),
+            "{file}"
+        );
+    }
+
+    fn touch(&self, file: &str) {
+        fs::write(self.root.path.join(file), "").unwrap();
     }
 }
 
@@ -154,7 +168,8 @@ fn attested(work: &Workspace, plan: bool) -> Value {
             "excludeTmpdirEnvVar":true,"excludeSlashTmp":false})
     };
     json!({"id":3,"result":{"thread":{"id":ID,"cwd":work.cwd},
-        "cwd":work.cwd,"model":MODEL,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":sandbox}})
+        "cwd":work.cwd,"model":MODEL,"reasoningEffort":EFFORT,
+        "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":sandbox}})
 }
 
 fn read_until(core: &Core, mut predicate: impl FnMut(&Value) -> bool) -> Value {
@@ -199,28 +214,23 @@ fn codex_leaves_a_trust_change_after_preflight_to_the_native_server() {
     let work = Workspace::new();
     let mut steps = preflight(&work, work.trusted());
     let snapshot = steps.pop().unwrap();
+    let updated = format!(
+        "[projects.{}]\ntrust_level = \"untrusted\"\n",
+        json!(work.cwd)
+    );
     steps.extend([
         json!({"touch":"config-snapshot"}),
         json!({"wait_for_file":"trust-edited"}),
         snapshot,
         expect_thread(&work, false, false),
-        json!({"send":attested(&work, false)}),
+        json!({"check_file":{"path":"codex-home/config.toml","contents":updated}}),
+        json!({"send":attested(&work, true)}),
     ]);
-    let mut core = work.start(true, &script(steps), json!({}));
-    assert!(super::common::eventually(GIVE_UP, || work
-        .root
-        .path
-        .join("config-snapshot")
-        .exists()));
-    let updated = format!(
-        "[projects.{}]\ntrust_level = \"untrusted\"\n",
-        json!(work.cwd)
-    );
+    let core = work.start(true, &script(steps), json!({}));
+    work.wait("config-snapshot");
     fs::write(work.home.join("config.toml"), &updated).unwrap();
-    fs::write(work.root.path.join("trust-edited"), "").unwrap();
-    await_mode(&core, "ask");
-    command(&mut core, json!({"type":"close","command_id":"close"}));
-    finished(core, "closed", None, None);
+    work.touch("trust-edited");
+    finished(core, "failed", Some("unsupported_setting"), None);
     assert_eq!(
         fs::read_to_string(work.home.join("config.toml")).unwrap(),
         updated
@@ -276,7 +286,7 @@ fn codex_trust_refusals_end_at_config_read() {
         assert_eq!(work.methods(), ["initialize", "initialized", "config/read"]);
         assert_eq!(
             fs::read_to_string(work.home.join("config.toml")).unwrap(),
-            "# Synthetic config\n"
+            EMPTY_CONFIG
         );
         fs::remove_file(work.root.path.join("codex.observations.jsonl")).unwrap();
     }
@@ -297,16 +307,22 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         };
         let mut steps = preflight(&work, projects);
         steps.push(expect_thread(&work, false, false));
+        let trusted = format!(
+            "{EMPTY_CONFIG}[projects.{}]\ntrust_level = \"trusted\"\n",
+            json!(work.repo)
+        );
         if undecided {
-            // Only the fake server records its native trust side effect.
-            steps.push(json!({"touch":"codex-home/native-trust-write"}));
+            steps.push(json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG,"replace":trusted}}));
         }
         steps.push(json!({"send":attested(&work, false)}));
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
         command(&mut core, json!({"type":"close","command_id":"close"}));
         finished(core, "closed", None, None);
-        assert_eq!(work.home.join("native-trust-write").exists(), undecided);
+        assert_eq!(
+            fs::read_to_string(work.home.join("config.toml")).unwrap(),
+            if undecided { &trusted } else { EMPTY_CONFIG }
+        );
         let records = work.records();
         let env = &records
             .iter()
@@ -381,17 +397,45 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
     if hooks_ignored() {
         return;
     }
-    for (id, rpc_code, code) in [
-        (ID, -32600, "session_busy"),
-        (OTHER_ID, -32600, "provider_error"),
-        (ID, -32603, "provider_error"),
+    let doc = include_str!("../../../../../docs/protocol.md");
+    assert!(
+        doc.lines().any(
+            |line| line.starts_with("| `session_busy`") && line.contains("native Codex client")
+        )
+    );
+    for (message, rpc_code, code) in [
+        (
+            format!("thread {ID} already has an active writer"),
+            -32600,
+            "session_busy",
+        ),
+        (
+            format!("thread {OTHER_ID} already has an active writer"),
+            -32600,
+            "provider_error",
+        ),
+        (
+            format!("thread {ID} already has an active writer"),
+            -32603,
+            "provider_error",
+        ),
+        (
+            format!("no rollout found for thread id {ID}"),
+            -32600,
+            "session_not_found",
+        ),
+        (
+            format!("no rollout found for thread id {OTHER_ID}"),
+            -32600,
+            "provider_error",
+        ),
     ] {
         let work = Workspace::new();
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
             expect_thread(&work, true, false),
             json!({"send":{"id":3,"error":{
-                "code":rpc_code,"message":format!("thread {id} already has an active writer")
+                "code":rpc_code,"message":message
             }}}),
         ]);
         let core = work.start(true, &script(steps), json!({"resume_session_id":ID}));
@@ -404,65 +448,176 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
 }
 
 #[test]
+fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
+    if hooks_ignored() {
+        return;
+    }
+    for stage in ["help", "trust-close", "trust-cancel", "trust-timeout"] {
+        let mut work = Workspace::new();
+        let mut scenario = script(preflight(&work, work.trusted()));
+        if stage == "help" {
+            scenario["help"] = json!({"sleep_ms":60000});
+        } else {
+            work.env.push((
+                hooks::EXIT_GATE.into(),
+                format!("trust:{}", work.root.path.display()).into(),
+            ));
+        }
+        let mut core = work.start(true, &scenario, json!({"startup_timeout_seconds":2}));
+        let mut help_pid = None;
+        if stage == "help" {
+            assert!(super::common::eventually(GIVE_UP, || {
+                help_pid = work
+                    .records()
+                    .iter()
+                    .find(|row| row["kind"] == "help")
+                    .and_then(|row| row["pid"].as_i64());
+                help_pid.is_some()
+            }));
+        } else {
+            work.wait("exited");
+        }
+        if stage == "trust-timeout" {
+            finished(core, "timed_out", Some("timeout"), None);
+        } else if stage == "trust-cancel" {
+            core.send(&json!({"type":"cancel"}));
+            finished(core, "cancelled", Some("cancelled"), None);
+        } else {
+            core.send(&json!({"type":"close","command_id":"close"}));
+            result(&core, "close", None);
+            finished(core, "closed", None, None);
+        }
+        assert!(
+            !work
+                .methods()
+                .iter()
+                .any(|name| name.starts_with("thread/") || name == "turn/start")
+        );
+        #[cfg(unix)]
+        if let Some(pid) = help_pid {
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        }
+    }
+}
+
+fn turn_start(id: u64, text: &str) -> Value {
+    json!({"expect":{"id":id,"method":"turn/start","params":{"threadId":ID,
+        "input":[{"type":"text","text":text}]}},"exact":true})
+}
+
+fn send(core: &mut Core, id: &str, text: &str) {
+    core.send(&json!({"type":"send","command_id":id,"text":text}));
+}
+
+fn result(core: &Core, id: &str, error: Option<&str>) {
+    let frame = read_until(core, |frame| {
+        frame["kind"] == "command_result" && frame["data"]["command_id"] == id
+    });
+    assert_eq!(frame["data"]["error"]["code"], json!(error), "{frame}");
+}
+
+#[test]
 fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
     if hooks_ignored() {
         return;
     }
-    for mismatch in [false, true] {
-        let work = Workspace::new();
+    for case in ["model", "effort", "attestation", "identity"] {
+        let mut work = Workspace::new();
+        let alias = work.root.path.join("home-alias");
+        let other = work.root.path.join("other-home");
+        fs::create_dir(&other).unwrap();
+        fake_cli::executable::link_directory(&alias, &work.home);
+        work.env
+            .push(("CODEX_HOME".into(), alias.clone().into_os_string()));
+        let mut open = expect_thread(&work, false, false);
+        let mut extra = json!({});
+        for (field, pointer) in [
+            ("model", "/expect/params"),
+            ("effort", "/expect/params/config"),
+        ] {
+            if field == case {
+                extra[field] = Value::Null;
+                open.pointer_mut(pointer)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(if field == "model" {
+                        "model"
+                    } else {
+                        "model_reasoning_effort"
+                    });
+            }
+        }
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
-            expect_thread(&work, false, false),
+            open,
             json!({"send":attested(&work, false)}),
-            json!({"expect":{"id":4,"method":"turn/start","params":{"threadId":ID,
-                "input":[{"type":"text","text":"First"}]}},"exact":true}),
+            turn_start(4, "First"),
             json!({"send":{"$template":"codex.turn_completed"}}),
             json!({"send":{"$template":"codex.turn_response","id":4}}),
         ]);
-        let mut core = work.start(true, &script(steps), json!({}));
+        let mut core = work.start(true, &script(steps), extra);
         await_mode(&core, "ask");
-        command(
-            &mut core,
-            json!({"type":"send","command_id":"first","text":"First"}),
-        );
-        read_until(&core, |frame| {
-            frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed"
-        });
+        core.send(&json!({"type":"set_mode","command_id":"early","approval_mode":"plan"}));
+        result(&core, "early", Some("unsupported_operation"));
+        send(&mut core, "first", "First");
+        read_until(&core, |frame| frame["kind"] == "turn_finished");
+
+        fs::rename(&alias, work.root.path.join("retired-alias")).unwrap();
+        fake_cli::executable::link_directory(&alias, &other);
         let mut steps = preflight(&work, work.trusted());
-        steps.extend([
-            expect_thread(&work, true, true),
+        let mut config = steps.pop().unwrap();
+        config["send"]["result"]["config"]["model"] = json!("synthetic-new-default");
+        config["send"]["result"]["config"]["model_reasoning_effort"] = json!("high");
+        let identity_changed = case == "identity";
+        let mismatch = case == "attestation";
+        if identity_changed {
+            steps.extend([
+                json!({"touch":"reopen-attesting"}),
+                json!({"wait_for_file":"finish-attestation"}),
+                config,
+            ]);
+        } else {
+            steps.extend([config, expect_thread(&work, true, true),
                 json!({"send":{"$template":"codex.command_approval"}}),
                 json!({"expect":{"id":0,"error":{"code":-32601,"message":"Method not found"}},"exact":true}),
-                json!({"touch":"reopen-attesting"}),
-            json!({"wait_for_file":"finish-attestation"}),
-            json!({"send":attested(&work, !mismatch)}),
-        ]);
-        if !mismatch {
-            steps.extend([
-                json!({"expect":{"id":4,"method":"turn/start","params":{"threadId":ID,
-                    "input":[{"type":"text","text":"Next"}]}},"exact":true}),
+                json!({"touch":"reopen-attesting"}), json!({"wait_for_file":"finish-attestation"}),
+                json!({"send":attested(&work, !mismatch)})]);
+        }
+        if !identity_changed && !mismatch {
+            let completion = json!({"send":{"$template":"codex.turn_completed"}});
+            let reply = if case == "model" {
+                json!({"send":{"id":5,"result":{}}})
+            } else {
+                json!({"send":{"id":5,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
+            };
+            let race = if case == "model" {
+                [reply, completion]
+            } else {
+                [completion, reply]
+            };
+            steps.extend([turn_start(4, "Next"),
                 json!({"send":{"$template":"codex.turn_response","id":4}}),
-                json!({"expect":{"id":5,"method":"turn/interrupt","params":{"threadId":ID,
-                    "turnId":TURN_ID}},"exact":true}),
-                json!({"send":{"method":"turn/completed","params":{"threadId":ID,
-                    "turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}}}),
-                json!({"send":{"id":5,"result":{}}}),
+                json!({"expect":{"id":5,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
+            steps.extend(race);
+            steps.extend([
+                turn_start(6, "After interrupt"),
+                json!({"send":{"$template":"codex.turn_response","id":6}}),
+                json!({"send":{"$template":"codex.turn_completed"}}),
             ]);
         }
         work.replace(&script(steps));
-        command(
-            &mut core,
-            json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}),
-        );
-        assert!(super::common::eventually(GIVE_UP, || work
-            .root
-            .path
-            .join("reopen-attesting")
-            .exists()));
-        command(
-            &mut core,
-            json!({"type":"send","command_id":"next","text":"Next"}),
-        );
+        core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+        work.wait("reopen-attesting");
+        if identity_changed {
+            fs::rename(&work.home, work.root.path.join("retired-home")).unwrap();
+            fs::create_dir(&work.home).unwrap();
+        } else {
+            work.env.clear();
+            let rival = work.start(true, &script(vec![]), json!({"resume_session_id":ID}));
+            finished(rival, "failed", Some("session_busy"), None);
+        }
+        send(&mut core, "next", "Next");
         assert!(core.next_line(Duration::from_millis(100)).is_none());
         assert_eq!(
             work.methods()
@@ -471,14 +626,15 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                 .count(),
             1
         );
-        fs::write(work.root.path.join("finish-attestation"), "").unwrap();
-        if mismatch {
-            read_until(&core, |frame| {
-                assert_ne!(frame["kind"], "session", "{frame}");
-                frame["data"]["command_id"] == "mode"
-                    && frame["data"]["error"]["code"] == "unsupported_setting"
-            });
-            finished(core, "failed", Some("unsupported_setting"), None);
+        work.touch("finish-attestation");
+        if identity_changed || mismatch {
+            let code = if identity_changed {
+                "core_error"
+            } else {
+                "unsupported_setting"
+            };
+            result(&core, "mode", Some(code));
+            finished(core, "failed", Some(code), None);
         } else {
             let mut mode = false;
             let mut accepted = false;
@@ -492,27 +648,33 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                     frame["data"]["command_id"] == "mode" && frame["data"]["outcome"] == "accepted";
                 mode && accepted
             });
-            command(
-                &mut core,
-                json!({"type":"interrupt","command_id":"interrupt"}),
-            );
-            read_until(&core, |frame| {
-                frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "interrupted"
+            core.send(&json!({"type":"interrupt","command_id":"interrupt"}));
+            result(&core, "interrupt", None);
+            read_until(&core, |f| {
+                f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
             });
-            command(&mut core, json!({"type":"close","command_id":"close"}));
+            send(&mut core, "after", "After interrupt");
+            read_until(&core, |f| {
+                f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
+            });
+            core.send(&json!({"type":"close","command_id":"close"}));
             finished(core, "closed", None, None);
         }
         let records = work.records();
-        let pids: Vec<_> = records
+        let mut sessions = records
             .iter()
-            .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
-            .map(|r| &r["pid"])
-            .collect();
-        assert_eq!(pids.len(), 2);
-        assert_ne!(pids[0], pids[1]);
+            .filter(|r| r["kind"] == "session" && r.get("argv").is_some());
+        let (first, next) = (sessions.next().unwrap(), sessions.next().unwrap());
+        assert_ne!(first["pid"], next["pid"]);
+        assert!(sessions.next().is_none());
+        assert_eq!(next["env"]["CODEX_HOME"], json!(work.home));
+        assert_eq!(
+            work.methods().iter().any(|m| m == "thread/resume"),
+            !identity_changed
+        );
         assert_eq!(
             work.methods().iter().filter(|m| *m == "turn/start").count(),
-            if mismatch { 1 } else { 2 }
+            if mismatch || identity_changed { 1 } else { 3 }
         );
     }
 }

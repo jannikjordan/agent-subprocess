@@ -572,6 +572,19 @@ fn missing_session(provider: Provider, diagnostic: &str, id: &str) -> bool {
     })
 }
 
+pub(crate) fn missing_session_failure(
+    provider: Provider,
+    diagnostic: &str,
+    id: &str,
+) -> Option<Failure> {
+    missing_session(provider, diagnostic, id).then(|| {
+        Failure::new(
+            "session_not_found",
+            "The CLI found no session with this ID.",
+        )
+    })
+}
+
 /// Classify a provider diagnostic into a public failure, if recognized.
 pub fn recognized_error(diagnostic: &str) -> Option<Failure> {
     let message = diagnostic.to_lowercase();
@@ -911,17 +924,11 @@ impl Decoder {
     /// provider's own report, before the session started, that it found no
     /// session with the requested ID ends `session_not_found`.
     pub fn recognize(&self, diagnostic: &str) -> Option<Failure> {
-        let missing = self
-            .resume
+        self.resume
             .as_deref()
-            .is_some_and(|id| !self.started && missing_session(self.provider, diagnostic, id));
-        if missing {
-            return Some(Failure::new(
-                "session_not_found",
-                "The CLI found no session with this ID.",
-            ));
-        }
-        recognized_error(diagnostic)
+            .filter(|_| !self.started)
+            .and_then(|id| missing_session_failure(self.provider, diagnostic, id))
+            .or_else(|| recognized_error(diagnostic))
     }
 
     /// Record that the session started. A not-found hint from before the
