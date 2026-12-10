@@ -9,6 +9,6 @@
   "expect": {
     "result":{"status":"failed","error":{"code":"provider_error"}},
     "events":{"kinds":["finished"]},
-    "timing":{"seconds":30}
+    "timing":{"seconds":35}
   }
 }

@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An interrupt acknowledgement followed by disconnect does not confirm orderly provider stdin shutdown.",
+  "operation":"session",
+  "requires":["x_test_interactive","x_test_interactive_control"],
+  "request":{"provider":"codex","approval_mode":"ask"},
+  "adapter":{"start":[{"report":{}}],"turns":[[
+    {"await_interrupt":{}},{"exit":{}}
+  ]]},
+  "script":[{"send":"Synthetic task."},{"close":{},"as":"close"}],
+  "expect":{
+    "result":{"status":"failed","error":{"code":"provider_error"}},
+    "commands":{"close":{"outcome":"accepted"}},
+    "adapter":{"interrupted":true},
+    "events":{"in_order":[{"kind":"turn_finished","data":{"outcome":"interrupted"}},{"kind":"finished"}]}
+  }
+}

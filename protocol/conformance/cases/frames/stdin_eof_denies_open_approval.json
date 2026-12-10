@@ -1,0 +1,28 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Loss of the SDK host's stdin denies both an open approval and an approval sent while interrupt is pending.",
+  "operation": "frames",
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
+  "request":{"frames":[
+    {"type":"open_session","session_ref":"{session_ref}","provider":"codex","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"c1","text":"Synthetic task."},
+    {"await_frame":{"kind":"approval_request"}},
+    {"close_stdin":true}
+  ]},
+  "adapter":{"start":[{"report":{}}],"turns":[[
+    {"approval":{"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}},"as":"open"},
+    {"await_interrupt_request":{}},
+    {"approval":{"kind":"permissions","preview_complete":true,"decisions":["grant","deny"],"action":{"permissions":{}}},"as":"late"},
+    {"await_reply":"late"},
+    {"ack_interrupt":{}}
+  ]]},
+  "expect":{
+    "adapter":{"turns":1,"interrupted":true,"replies":[{"approval":"open","decision":"deny","fields":{}},{"approval":"late","decision":"deny","fields":{}}]},
+    "counts":{"approval_request":1,"approval_resolved":1,"turn_finished":1},
+    "frames":[
+      {"kind":"approval_resolved","data":{"reason":"draining","decision":"deny"}},
+      {"kind":"turn_finished","data":{"outcome":"interrupted"}}
+    ],
+    "finished":{"type":"finished","session":{"status":"cancelled","error":{"code":"cancelled"}}}
+  }
+}

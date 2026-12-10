@@ -17,6 +17,7 @@ is killed through its handle. Every handle is ended and closed even when
 one of them fails, and the failures are reported together afterwards.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -143,6 +144,55 @@ class HostDeathTest(unittest.TestCase):
         )
         self.assertTrue(released, "the core or a provider lock outlived the host by 10 s")
         self.assertTrue(all(handle.exited() for handle in self.handles.values()), "a provider outlived the host")
+
+    @needs_debug_core
+    def test_a_killed_session_host_denies_the_open_approval(self):
+        launcher = install_fake(self.root, "codex", codex_scenario(
+            {"write_pid": "leader.pid"}, {"hold_lock": "leader.lock"},
+            {"touch": "provider-ready"}, {"sleep_ms": 60_000},
+        ))
+        script = {
+            "contain_fake_process": {},
+            "start": [{"wait_for_file": {"path": "provider-ready"}}, {"report": {}}],
+            "turns": [[
+                {"approval": {"kind": "tool", "preview_complete": True,
+                              "decisions": ["allow", "deny"],
+                              "action": {"tool": "Write", "input": {}, "paths": []}}, "as": "write"},
+                {"await_reply": "write"}, {"await_interrupt": {}},
+            ]],
+        }
+        adapter = self.root / "adapter.json"
+        adapter.write_text(json.dumps({"adapter": script, "case_dir": str(self.root)}), encoding="utf-8")
+        request = {"type": "open_session", "session_ref": "s1", "provider": "codex",
+                   "cwd": str(self.root / "workspace"), "executable": launcher, "permissions": "user_cli",
+                   "workspace_trusted": True, "approval_mode": "ask"}
+        host = subprocess.Popen([sys.executable, "-c", r"""
+import json, subprocess, sys
+from pathlib import Path
+core = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+Path("core.pid").write_text(str(core.pid))
+assert json.loads(core.stdout.readline())["type"] == "hello"
+core.stdin.write(sys.argv[2] + "\n")
+core.stdin.write(json.dumps({"type":"send","command_id":"work","text":"Synthetic task."}) + "\n")
+core.stdin.flush()
+for line in core.stdout:
+    if json.loads(line).get("kind") == "approval_request":
+        Path("ready").touch()
+        core.wait()
+        break
+""", str(real_core()), json.dumps(request)], cwd=self.root, env={
+            **os.environ, "AGENT_SUBPROCESS_CORE_TEST_ADAPTER": str(adapter),
+        })
+        self.addCleanup(self.release, host)
+        self.assertTrue(self.hold_until_ready(host) and host.poll() is None)
+        self.assertEqual(sorted(self.handles), ["core", "leader"])
+        self.assertTrue(lock_held(self.root / "leader.lock"))
+        host.kill()
+        host.wait(timeout=RELEASE_BOUND)
+        self.assertTrue(eventually(lambda: all(handle.exited() for handle in self.handles.values()), RELEASE_BOUND))
+        self.assertFalse(lock_held(self.root / "leader.lock"))
+        observed = json.loads((self.root / "adapter-observed.json").read_text(encoding="utf-8"))
+        self.assertEqual(observed["replies"], [{"approval": "write", "decision": "deny", "fields": {}}])
 
     def test_a_fixture_that_fails_before_readiness_still_holds_and_ends_the_core(self):
         # The provider tree never signals readiness; the core was published at

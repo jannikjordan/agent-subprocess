@@ -17,7 +17,11 @@
           },
           "as": "write"
         },
-        {"await_interrupt": {}}
+        {"await_interrupt": {}},
+        {"await_close_request": {}},
+        {"approval":{"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Read","input":{},"paths":[]}},"as":"late"},
+        {"await_reply":"late"},
+        {"confirm_close":{}}
       ]
     ]
   },
@@ -32,6 +36,6 @@
         {"kind": "finished"}
       ]
     },
-    "adapter": {"replies": [{"approval": "write", "decision": "deny"}], "interrupted": true}
+    "adapter": {"replies": [{"approval": "write", "decision": "deny","fields":{}},{"approval":"late","decision":"deny","fields":{}}], "interrupted": true}
   }
 }

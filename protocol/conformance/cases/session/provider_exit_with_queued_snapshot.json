@@ -1,0 +1,25 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Provider exit during denial still delivers the queued snapshot, resolves the approval and finishes the turn before the session terminal.",
+  "operation":"session",
+  "requires":["x_test_interactive","x_test_interactive_control"],
+  "request":{"provider":"codex","approval_mode":"ask"},
+  "adapter":{"start":[{"report":{}}],"turns":[[
+    {"event":{"kind":"answer_snapshot","data":{"text":"Final synthetic answer."}}},
+    {"approval":{"kind":"command","preview_complete":true,"decisions":["accept","decline"],"action":{"command":"read notes.txt","cwd":"{cwd}"}},"as":"pending"},
+    {"await_reply":"pending"},
+    {"exit":{}}
+  ]]},
+  "script":[{"send":"Synthetic task."},{"await_event":{"kind":"approval_request"}},{"close":{},"as":"close"}],
+  "expect":{
+    "result":{"status":"failed","error":{"code":"provider_error"}},
+    "commands":{"close":{"outcome":"accepted"}},
+    "adapter":{"replies":[{"approval":"pending","decision":"decline","fields":{}}]},
+    "events":{"in_order":[
+      {"kind":"answer_snapshot","data":{"text":"Final synthetic answer."}},
+      {"kind":"approval_resolved","data":{"reason":"draining","decision":"decline"}},
+      {"kind":"turn_finished","data":{"outcome":"failed"}},
+      {"kind":"finished"}
+    ]}
+  }
+}

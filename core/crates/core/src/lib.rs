@@ -64,7 +64,8 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     // The stdin reader reserves one slot for an ordered overflow marker.
     let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
     let (stop_handle, stop) = stop_channel();
-    if protocol::spawn_reader(sender, stop_handle.clone()).is_err() {
+    let (close_tx, close) = tokio::sync::watch::channel(None);
+    if protocol::spawn_reader(sender, close_tx, stop_handle.clone()).is_err() {
         return STARTUP_EXIT;
     }
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
@@ -74,7 +75,7 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     let start = Instant::now();
     let first = match first {
         Inbound::OpenSession(id, request) => {
-            session::run(id, request, writer, frames, &stop, start).await;
+            session::run(id, request, writer, frames, close, &stop, start).await;
             return 0;
         }
         other => other,

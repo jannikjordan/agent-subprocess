@@ -10,6 +10,6 @@
     "result":{"status":"timed_out","error":{"code":"timeout"}},
     "commands":{"work":{"outcome":"rejected","code":"timeout"}},
     "events":{"kinds":["command_result","finished"]},
-    "timing":{"seconds":0.2}
+    "timing":{"seconds":5.2}
   }
 }
