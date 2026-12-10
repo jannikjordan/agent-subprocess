@@ -114,7 +114,8 @@ fn complete_command_action(action: &Value) -> bool {
     }
 }
 
-fn array(value: &Value, check: impl FnMut(&Value) -> bool) -> bool {
+/// Check that the value is an array and every entry meets the predicate.
+pub(crate) fn array(value: &Value, check: impl FnMut(&Value) -> bool) -> bool {
     value
         .as_array()
         .is_some_and(|items| items.iter().all(check))

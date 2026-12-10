@@ -212,7 +212,7 @@ fn valid_command_decision(decision: &Value) -> bool {
                 .iter()
                 .all(|(variant, payload)| match variant.as_str() {
                     "acceptWithExecpolicyAmendment" => {
-                        valid_array(&payload["execpolicy_amendment"], Value::is_string)
+                        approval::array(&payload["execpolicy_amendment"], Value::is_string)
                     }
                     "applyNetworkPolicyAmendment" => {
                         valid_network_amendment(&payload["network_policy_amendment"])
@@ -220,12 +220,6 @@ fn valid_command_decision(decision: &Value) -> bool {
                     _ => false,
                 })
     })
-}
-
-fn valid_array(value: &Value, entry: impl FnMut(&Value) -> bool) -> bool {
-    value
-        .as_array()
-        .is_some_and(|items| items.iter().all(entry))
 }
 
 fn valid_network_amendment(value: &Value) -> bool {
@@ -270,12 +264,14 @@ fn command_action(params: &Value) -> Option<Value> {
             }
             "additionalPermissions" => value.is_null(),
             "reason" => nullable_string(value),
-            "commandActions" => value.is_null() || valid_array(value, valid_parsed_command_action),
+            "commandActions" => {
+                value.is_null() || approval::array(value, valid_parsed_command_action)
+            }
             "proposedExecpolicyAmendment" => {
-                value.is_null() || valid_array(value, Value::is_string)
+                value.is_null() || approval::array(value, Value::is_string)
             }
             "proposedNetworkPolicyAmendments" => {
-                value.is_null() || valid_array(value, valid_network_amendment)
+                value.is_null() || approval::array(value, valid_network_amendment)
             }
             _ => false,
         });
