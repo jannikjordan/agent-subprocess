@@ -4,7 +4,7 @@
   "operation": "session",
   "requires": ["x_test_interactive"],
   "request": {"provider":"claude","approval_mode":"ask"},
-  "adapter": {"start":[{"wait_for_file":{"path":"ready"}},{"report":{}}]},
+  "adapter": {"start":[{"wait_for_file":{"path":"ready"}},{"assert_core_pending":{"command_result":"work"}},{"report":{}}]},
   "script": [
     {"send":"Synthetic task.","as":"work","wait":false},
     {"set_mode":"plan","as":"mode"},
@@ -16,7 +16,7 @@
   "expect": {
     "result":{"status":"closed","error":null},
     "commands":{"work":{"outcome":"accepted"},"mode":{"outcome":"rejected","code":"turn_active"}},
-    "events":{"in_order":[{"kind":"command_result","data":{"command_id":"mode"}},{"kind":"session"},{"kind":"command_result","data":{"command_id":"work"}},{"kind":"turn_started"},{"kind":"turn_finished"}]},
+    "events":{"in_order":[{"kind":"command_result","data":{"command_id":"mode"}},{"kind":"session"},{"kind":"turn_started"},{"kind":"turn_finished"}]},
     "adapter":{"turns":1}
   }
 }

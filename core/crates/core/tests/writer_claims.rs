@@ -156,6 +156,11 @@ fn finish(core: &Core) -> Value {
     next_frame(core, |frame| frame["type"] == "finished")
 }
 
+fn exit_after_ready(fixture: &Fixture, label: &str, core: &Core) {
+    next_frame(core, |frame| frame["kind"] == "session");
+    fs::write(fixture.dir(label).join("exit"), []).unwrap();
+}
+
 fn override_store(store: &Path) -> (&'static str, String) {
     ("CLAUDE_CONFIG_DIR", store.to_string_lossy().into_owned())
 }
@@ -258,10 +263,10 @@ fn fresh_interactive_claim_matches_restricted_default_store_through_alias() {
         "independent",
         "different-home",
         true,
-        json!([{"report": {}}, {"exit": {}}]),
+        json!([{"report": {}}, {"wait_for_file": {"path": "exit"}}, {"exit": {}}]),
         &[override_store(&fixture.dir("other-store"))],
     );
-    next_frame(&separate, |frame| frame["kind"] == "session");
+    exit_after_ready(&fixture, "independent", &separate);
     assert_eq!(
         finish(&separate)["session"]["error"]["code"],
         "provider_error"
@@ -284,10 +289,10 @@ fn provider_error_keeps_claim_through_cleanup() {
         "error",
         "default-home",
         true,
-        json!([{"report": {}}, {"exit": {}}]),
+        json!([{"report": {}}, {"wait_for_file": {"path": "exit"}}, {"exit": {}}]),
         &[(hooks::SETTLE_HOLD, format!("3000:{}", marker.display()))],
     );
-    next_frame(&interactive, |frame| frame["kind"] == "session");
+    exit_after_ready(&fixture, "error", &interactive);
     assert!(eventually(PATIENCE, || marker.exists()));
     let claim = fixture.claim_file();
     assert!(lock_held(&claim));

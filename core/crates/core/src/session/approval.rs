@@ -1,0 +1,451 @@
+//! Approval identities and reply validation shared by all session adapters.
+
+use super::{Command, Result, identifier, invalid};
+use crate::failure::Failure;
+use crate::protocol::is_wire_id;
+use serde_json::{Map, Value};
+use tokio::sync::OwnedSemaphorePermit;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Key {
+    pub instance: u64,
+    pub generation: u64,
+    pub turn: u64,
+    pub request: String,
+    pub item: Option<String>,
+}
+
+impl Key {
+    pub fn same_native(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.request == other.request
+    }
+}
+
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub(super) struct Request {
+    pub key: Key,
+    // The adapter provides structured action data and marks missing evidence.
+    pub preview: Value,
+    pub credit: Option<OwnedSemaphorePermit>,
+}
+
+pub(super) struct Reply {
+    pub key: Key,
+    pub decision: String,
+    #[cfg(debug_assertions)]
+    pub fields: Map<String, Value>,
+    pub credit: Option<OwnedSemaphorePermit>,
+}
+
+pub(super) struct Dispatch {
+    pub reply: Reply,
+    pub reason: &'static str,
+    pub refusal: &'static str,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+pub(super) enum Outcome {
+    Applied(&'static str, String),
+    Gone,
+    Replaced,
+    Unwritable(&'static str),
+}
+
+pub(super) struct Pending {
+    pub visible: Option<(String, OwnedSemaphorePermit)>,
+    pub request: Request,
+    pub deadline: Option<tokio::time::Instant>,
+    pub terminal: Option<&'static str>,
+    pub answer: Option<(Command, Option<Reply>)>,
+    pub in_flight: bool,
+}
+
+fn policy(
+    kind: &Value,
+) -> (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+) {
+    match kind.as_str() {
+        Some("tool") => (
+            "deny",
+            &["allow", "allow_for_session", "deny", "cancel"],
+            &["tool", "input", "paths"],
+        ),
+        Some("question") => ("deny", &["answer", "deny"], &["questions"]),
+        Some("plan_exit") => ("deny", &["accept", "deny"], &["plan", "next_modes"]),
+        Some("command") => (
+            "decline",
+            &["accept", "accept_for_session", "decline", "cancel"],
+            &["command", "cwd"],
+        ),
+        Some("file_change") => (
+            "decline",
+            &["accept", "accept_for_session", "decline", "cancel"],
+            &["changes", "grant_root"],
+        ),
+        Some("permissions") => ("deny", &["grant", "deny"], &["permissions"]),
+        _ => ("deny", &[], &[]),
+    }
+}
+
+fn strings(value: &Value, fields: &[&str]) -> bool {
+    fields.iter().all(|field| value[field].is_string())
+}
+
+fn array(value: &Value, check: impl FnMut(&Value) -> bool) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(check))
+}
+
+fn optional(value: &Value, field: &str, check: impl FnOnce(&Value) -> bool) -> bool {
+    value.get(field).is_none_or(check)
+}
+
+fn question_ids(questions: &Value) -> Option<std::collections::HashSet<&str>> {
+    let source = questions.as_array().filter(|items| !items.is_empty())?;
+    let ids: std::collections::HashSet<_> = source
+        .iter()
+        .map(|question| question["id"].as_str())
+        .collect::<Option<_>>()?;
+    (ids.len() == source.len()).then_some(ids)
+}
+
+// Every action member that the wire schema describes has the same type here,
+// even when it is optional for this particular kind.
+fn complete_action(action: &Value, required: &[&str]) -> bool {
+    required.iter().all(|field| action.get(field).is_some())
+        && action.as_object().is_some_and(|fields| {
+            fields.iter().all(|(name, value)| match name.as_str() {
+                "input" => true,
+                "paths" => array(value, Value::is_string),
+                "rule" => value["scope"] == "session" && value["text"].is_string(),
+                "questions" => {
+                    question_ids(value).is_some()
+                        && array(value, |q| {
+                            strings(q, &["question", "id"])
+                                && q["multi_select"].is_boolean()
+                                && optional(q, "header", Value::is_string)
+                                && array(&q["options"], |o| {
+                                    o["label"].is_string()
+                                        && optional(o, "description", Value::is_string)
+                                })
+                        })
+                }
+                "next_modes" => {
+                    array(value, |mode| {
+                        matches!(mode.as_str(), Some("ask" | "accept_edits"))
+                    }) && value.as_array().is_some_and(|modes| {
+                        matches!(modes.as_slice(), [_] | [_, _]) && modes.first() != modes.get(1)
+                    })
+                }
+                "reason" | "grant_root" => value.is_null() || value.is_string(),
+                "command_actions" => value.is_array(),
+                "network" => value.is_null() || strings(value, &["host", "protocol"]),
+                "changes" => {
+                    value.as_array().is_some_and(|items| !items.is_empty())
+                        && array(value, |change| {
+                            strings(change, &["path", "diff"])
+                                && match change["kind"].as_str() {
+                                    Some("move") => change["move_path"]
+                                        .as_str()
+                                        .is_some_and(|path| !path.is_empty()),
+                                    Some("update") => {
+                                        change["diff"].as_str().is_some_and(|diff| !diff.is_empty())
+                                    }
+                                    Some("add" | "delete") => true,
+                                    _ => false,
+                                }
+                                && optional(change, "move_path", Value::is_string)
+                        })
+                }
+                "permissions" => value.is_object(),
+                "tool" | "plan" | "command" | "cwd" => value.is_string(),
+                _ => true,
+            })
+        })
+}
+
+fn capped(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.len() > 256 * 1024,
+        Value::Array(values) => values.iter().any(capped),
+        Value::Object(values) => values
+            .iter()
+            .any(|(key, value)| key.len() > 256 * 1024 || capped(value)),
+        _ => false,
+    }
+}
+
+impl Request {
+    pub fn normalize(&mut self) -> Result<()> {
+        let (deny, allowed, required) = policy(&self.preview["kind"]);
+        let action = &self.preview["action"];
+        let malformed = || Failure::protocol("The provider sent an invalid approval.");
+        let offered = self.preview["decisions"].as_array().ok_or_else(malformed)?;
+        if allowed.is_empty() || !action.is_object() {
+            return Err(malformed());
+        }
+        let truncated = self.preview["truncated"] == true
+            || capped(action)
+            || action.to_string().len() > 1024 * 1024;
+        let complete = !truncated
+            && self.preview["preview_complete"] == true
+            && complete_action(action, required);
+        let mut decisions = Vec::new();
+        for decision in offered.iter().filter_map(Value::as_str) {
+            if allowed.contains(&decision)
+                && !(self.preview["kind"] == "plan_exit" && decision == "accept")
+                && (complete || decision == deny || decision == "cancel")
+                && (decision != "accept_for_session" || !action["grant_root"].is_string())
+                && (decision != "allow_for_session"
+                    || (action["rule"]["scope"] == "session" && action["rule"]["text"].is_string()))
+                && !decisions.contains(&decision)
+            {
+                decisions.push(decision);
+            }
+        }
+        if decisions.is_empty() {
+            decisions.push(deny);
+        }
+        let decisions = serde_json::json!(decisions);
+        if truncated {
+            self.preview["truncated"] = Value::Bool(true);
+        }
+        if !complete {
+            self.preview["action"] = serde_json::json!({});
+        }
+        self.preview["decisions"] = decisions;
+        self.preview["preview_complete"] = Value::Bool(complete);
+        Ok(())
+    }
+
+    pub fn refusal(&self) -> &'static str {
+        policy(&self.preview["kind"]).0
+    }
+
+    pub fn denial(&self) -> Reply {
+        self.reply(
+            self.refusal(),
+            #[cfg(debug_assertions)]
+            None,
+        )
+    }
+
+    fn reply(
+        &self,
+        decision: &str,
+        #[cfg(debug_assertions)] field: Option<(&str, &Value)>,
+    ) -> Reply {
+        Reply {
+            key: self.key.clone(),
+            decision: decision.to_owned(),
+            #[cfg(debug_assertions)]
+            fields: field
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.clone()))
+                .collect(),
+            credit: None,
+        }
+    }
+}
+
+pub(super) fn reply_id(frame: &Map<String, Value>) -> Result<&str> {
+    frame
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_wire_id(id))
+        .ok_or_else(invalid)
+}
+
+pub(super) fn rejected(reason: &'static str) -> Failure {
+    Failure::new("invalid_request", "The approval reply cannot be applied.").with_reason(reason)
+}
+
+impl Pending {
+    pub fn validate_reply(&self, frame: &Map<String, Value>) -> Result<Reply> {
+        let preview = &self.request.preview;
+        let decision = identifier(frame.get("decision").ok_or_else(invalid)?)?;
+        if !policy(&preview["kind"]).1.contains(&decision) {
+            return Err(rejected("wrong_kind"));
+        }
+        if !preview["decisions"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| value == decision))
+        {
+            return Err(rejected("decision_not_offered"));
+        }
+        let permitted = match decision {
+            "deny" | "decline" => Some("message"),
+            "answer" => Some("answers"),
+            _ => None,
+        };
+        for field in ["message", "answers", "next_mode"] {
+            if permitted != Some(field) && frame.contains_key(field) {
+                return Err(rejected("field_not_allowed"));
+            }
+        }
+        match permitted {
+            Some("message")
+                if frame
+                    .get("message")
+                    .is_some_and(|message| !message.is_string()) =>
+            {
+                return Err(invalid());
+            }
+            Some("answers") => {
+                let answers = frame
+                    .get("answers")
+                    .and_then(Value::as_object)
+                    .ok_or_else(invalid)?;
+                let ids = question_ids(&preview["action"]["questions"]).ok_or_else(invalid)?;
+                if answers.len() != ids.len()
+                    || answers
+                        .iter()
+                        .any(|(id, answer)| !ids.contains(id.as_str()) || !answer.is_string())
+                {
+                    return Err(rejected("field_not_allowed"));
+                }
+            }
+            _ => {}
+        }
+        Ok(self.request.reply(
+            decision,
+            #[cfg(debug_assertions)]
+            permitted.and_then(|key| frame.get(key).map(|value| (key, value))),
+        ))
+    }
+}
+
+#[test]
+fn action_shapes_and_staged_decisions() {
+    use serde_json::json;
+    for (kind, approval, action, complete, expected) in [
+        (
+            "file_change",
+            "accept",
+            json!({"changes":[{"diff":"patch"}],"grant_root":null}),
+            false,
+            "decline",
+        ),
+        (
+            "file_change",
+            "accept",
+            json!({"changes":[{"path":"old","kind":"move","diff":"","move_path":"new"}],"grant_root":null}),
+            true,
+            "accept",
+        ),
+        (
+            "question",
+            "answer",
+            json!({"questions":[{"id":"q","question":"Pick","multi_select":false,"options":[{}]}]}),
+            false,
+            "deny",
+        ),
+        (
+            "command",
+            "accept",
+            json!({"command":"read notes","cwd":"/work","network":{"host":"example.invalid"}}),
+            false,
+            "decline",
+        ),
+        (
+            "plan_exit",
+            "accept",
+            json!({"plan":"Review notes","next_modes":["ask"]}),
+            true,
+            "deny",
+        ),
+    ] {
+        let mut request = test_request(kind, approval, action);
+        request.normalize().unwrap();
+        assert_eq!(request.preview["preview_complete"], complete, "{kind}");
+        assert_eq!(request.preview["decisions"], json!([expected]));
+    }
+}
+
+#[cfg(test)]
+fn test_request(kind: &str, decision: &str, action: Value) -> Request {
+    Request {
+        key: Key {
+            instance: 0,
+            generation: 1,
+            turn: 1,
+            request: "native".into(),
+            item: None,
+        },
+        credit: None,
+        preview: serde_json::json!({"kind":kind,"preview_complete":true,"decisions":[decision],"action":action}),
+    }
+}
+
+#[test]
+fn answers_cover_exactly_the_displayed_questions() {
+    use serde_json::json;
+    let question =
+        |id| json!({"id":id,"question":"Pick","multi_select":false,"options":[{"label":"A"}]});
+    let mut request = test_request(
+        "question",
+        "answer",
+        json!({"questions":[question("one"),question("two")]}),
+    );
+    request.normalize().unwrap();
+    let pending = Pending {
+        visible: None,
+        request,
+        deadline: None,
+        terminal: None,
+        answer: None,
+        in_flight: false,
+    };
+    for (answers, valid) in [
+        (json!({}), false),
+        (json!({"one":"A"}), false),
+        (json!({"one":"A","unknown":"A"}), false),
+        (json!({"one":"A","two":"A"}), true),
+    ] {
+        let frame = json!({"decision":"answer","answers":answers});
+        assert_eq!(
+            pending.validate_reply(frame.as_object().unwrap()).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn incomplete_previews_strip_approval_decisions() {
+    use serde_json::json;
+    for (action, truncated) in [
+        (
+            json!({"changes":[{"path":"notes.txt","kind":"update"}],"grant_root":null}),
+            false,
+        ),
+        (
+            json!({"changes":[{"path":"notes.txt","kind":"move","diff":"A patch"}],"grant_root":null}),
+            false,
+        ),
+        (
+            json!({"changes":[{"path":"notes.txt","kind":"update","diff":"x".repeat(256 * 1024 + 1)}],"grant_root":null}),
+            true,
+        ),
+    ] {
+        let mut request = Request {
+            key: Key {
+                instance: 0,
+                generation: 1,
+                turn: 1,
+                request: "native".into(),
+                item: Some("item".into()),
+            },
+            credit: None,
+            preview: json!({"kind":"file_change","preview_complete":true,
+                "decisions":["accept","accept_for_session","decline","cancel"],"action":action}),
+        };
+        request.normalize().unwrap();
+        assert_eq!(request.preview["preview_complete"], false);
+        assert_eq!(request.preview["decisions"], json!(["decline", "cancel"]));
+        assert_eq!(request.preview["truncated"] == true, truncated);
+    }
+}

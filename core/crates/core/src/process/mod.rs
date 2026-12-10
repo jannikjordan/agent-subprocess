@@ -47,7 +47,9 @@ const POLL: Duration = Duration::from_millis(10);
 /// Why an operation was asked to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// A `cancel` frame or stdin EOF.
+    /// The SDK closed stdin without a command.
+    Eof,
+    /// A `cancel` frame.
     Cancel,
     /// An invalid SDK frame after the operation frame. It overrides an
     /// earlier cancellation: invalid input decides the result until the
@@ -74,7 +76,7 @@ impl StopHandle {
         self.0.send_if_modified(|current| {
             let replace = match *current {
                 None => true,
-                Some(StopReason::Cancel) => reason == StopReason::Invalid,
+                Some(StopReason::Cancel | StopReason::Eof) => reason == StopReason::Invalid,
                 Some(StopReason::Invalid) => false,
             };
             if replace {
@@ -92,6 +94,11 @@ impl Stop {
 
     pub fn reason(&self) -> Option<StopReason> {
         *self.0.borrow()
+    }
+
+    pub(crate) fn with_reason<T>(&self, read: impl FnOnce(Option<StopReason>) -> T) -> T {
+        let reason = self.0.borrow();
+        read(*reason)
     }
 
     /// Resolve once a stop is requested. Never resolves if none can arrive.
@@ -290,20 +297,7 @@ pub async fn run_child(
         env: crate::providers::child_environment(),
         label: invocation.label,
     };
-    let mut spawn = request_spawn(spec)?;
-    let mut child = match before_stop(&mut spawn, stop, deadline).await {
-        Ok(Ok(Ok(child))) => child,
-        Ok(Ok(Err(error))) => return Err(error),
-        Ok(Err(_)) => return Err(Error::Os(io::Error::other("the spawner stopped"))),
-        Err(failure) => {
-            // The OS may still be creating the process. Keep the handle so
-            // the tree is reaped before the failure is reported.
-            if let Ok(Ok(mut child)) = spawn.await {
-                cleanup(&mut child).await;
-            }
-            return Err(failure.into());
-        }
-    };
+    let mut child = spawn_contained(spec, stop, deadline).await?;
     let outcome = async {
         // Start-up can hang in the child, so it yields to a stop request
         // and the deadline like the rest of the invocation.
@@ -319,6 +313,36 @@ pub async fn run_child(
     .await;
     cleanup(&mut child).await;
     outcome
+}
+
+async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
+    let mut spawn = request_spawn(spec)?;
+    match before_stop(&mut spawn, stop, deadline).await {
+        Ok(Ok(Ok(child))) => Ok(child),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(_)) => Err(Error::Os(io::Error::other("the spawner stopped"))),
+        Err(failure) => {
+            // The OS may still be creating the process. Keep the handle so
+            // the tree is reaped before the failure is reported.
+            if let Ok(Ok(mut child)) = spawn.await {
+                cleanup(&mut child).await;
+            }
+            Err(failure.into())
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
+    if let Ok(mut child) = spawn_contained(spec, stop, deadline).await {
+        if before_stop(child.tree.start(), stop, deadline)
+            .await
+            .is_ok_and(|start| start.is_ok())
+        {
+            stop.wait().await;
+        }
+        cleanup(&mut child).await;
+    }
 }
 
 enum Input {

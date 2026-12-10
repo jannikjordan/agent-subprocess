@@ -127,6 +127,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "contain_fake_process": {
+          "description": "A fake CLI to hold OS resources until the session fallback settles its process tree.",
+          "$ref": "fake-cli-scenario.schema.json"
+        },
         "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
         "turns": {
           "description": "Actions per accepted send, in order; a turn without an entry completes at once.",
@@ -162,7 +166,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["count"],
-          "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}}
+          "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 100000}, "kind": {"enum": ["answer_delta", "tool_call"]}, "text_bytes": {"type": "integer", "minimum": 1, "maximum": 262144}}
         },
         "snapshots": {
           "description": "Emits count answer_snapshot events of the current turn, each text text_bytes ASCII bytes long, as fast as the core takes them: non-droppable frames for backpressure cases.",
@@ -175,7 +179,7 @@
           }
         },
         "await_core": {
-          "description": "Seam barrier: waits until the core admits a command or queues a command_result or the current turn's turn_finished.",
+          "description": "Seam barrier: waits for command admission, approval dispatch enqueue, a queued command result, or the current turn's completion.",
           "$ref": "#/$defs/core_observation"
         },
         "assert_core_pending": {
@@ -199,6 +203,10 @@
         "finish": {"description": "Ends the current turn.", "enum": ["completed", "interrupted", "failed"]},
         "await_interrupt": {"description": "Waits until the core interrupts the turn, then ends it interrupted (await_interrupt_request then ack_interrupt); later actions of the entry still run.", "const": {}},
         "stop_reading": {"description": "Stops reading the core's control input.", "const": {}},
+        "dispatch_approval": {"description": "Dispatches one queued approval reply, even for an instance that is no longer live.", "const": {}},
+        "await_close_request": {"description": "Receives the core's close request without closing provider stdin.", "const": {}},
+        "confirm_close": {"description": "Closes provider stdin after any remaining refusals.", "const": {}},
+        "await_close": {"description": "Waits until the core asks the adapter to close provider stdin.", "const": {}},
         "close_control": {"description": "Closes the control input while provider output stays open.", "const": {}},
         "exit": {"description": "The provider process exits.", "const": {}},
         "sleep_ms": {"type": "integer", "minimum": 0},
@@ -224,6 +232,10 @@
         {"required": ["finish"]},
         {"required": ["await_interrupt"]},
         {"required": ["stop_reading"]},
+        {"required": ["await_close"]},
+        {"required": ["await_close_request"]},
+        {"required": ["confirm_close"]},
+        {"required": ["dispatch_approval"]},
         {"required": ["close_control"]},
         {"required": ["exit"]},
         {"required": ["sleep_ms"]},
@@ -236,7 +248,8 @@
       "oneOf": [
         {"type": "object", "additionalProperties": false, "required": ["turn_finished"], "properties": {"turn_finished": {"const": true}}},
         {"type": "object", "additionalProperties": false, "required": ["command_result"], "properties": {"command_result": {"$ref": "common.schema.json#/$defs/wire_id"}}},
-        {"type": "object", "additionalProperties": false, "required": ["command_admitted"], "properties": {"command_admitted": {"$ref": "common.schema.json#/$defs/wire_id"}}}
+        {"type": "object", "additionalProperties": false, "required": ["command_admitted"], "properties": {"command_admitted": {"$ref": "common.schema.json#/$defs/wire_id"}}},
+        {"type": "object", "additionalProperties": false, "required": ["approval_dispatch"], "properties": {"approval_dispatch": {"$ref": "common.schema.json#/$defs/wire_id"}}}
       ]
     },
     "settlement_timing": {
@@ -354,7 +367,7 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["approval", "decision"],
-                "properties": {"approval": {"$ref": "#/$defs/alias"}, "decision": {"type": "string"}}
+                "properties": {"approval": {"$ref": "#/$defs/alias"}, "decision": {"type": "string"}, "fields": {"type": "object"}}
               }
             },
             "interrupted": {"type": "boolean"},
@@ -417,6 +430,13 @@
                 "properties": {"touch": {"type": "string"}}
               },
               {
+                "description": "Simulates loss of the SDK host's stdin writer.",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["close_stdin"],
+                "properties": {"close_stdin": {"const": true}}
+              },
+              {
                 "description": "Resumes reading core output held by hold_reading.",
                 "type": "object",
                 "additionalProperties": false,
@@ -462,6 +482,13 @@
           "description": "Frames before finished that match these, in this order, each by the members it lists (recursively); other frames may occur between them.",
           "type": "array",
           "items": {"type": "object"}
+        },
+        "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
+        "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
+        "result_prefix_max_bytes": {
+          "description": "Maximum re-encoded JSON-lines bytes after hello and before each named command result.",
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 1}
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
         "timing": {"$ref": "#/$defs/settlement_timing"},

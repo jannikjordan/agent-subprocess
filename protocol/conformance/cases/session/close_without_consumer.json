@@ -1,0 +1,39 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A stalled consumer cannot delay close cleanup or leave a non-reading provider alive. The wire reader resumes only to await the close result after the provider's lock is gone.",
+  "operation": "session",
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
+  "request": {"provider":"codex","approval_mode":"ask"},
+  "adapter": {
+    "contain_fake_process":{"run":{"steps":[
+      {"hold_lock":"provider.lock"},
+      {"touch":"holding-lock"},
+      {"sleep_ms":60000}
+    ]}},
+    "start":[{"report":{}}],
+    "turns":[[
+      {"snapshots":{"count":200,"text_bytes":16384}},
+      {"stop_reading":{}},
+      {"touch":"filled"}
+    ]]
+  },
+  "script":[
+    {"consume":"stop"},
+    {"send":"Synthetic task.","as":"work","wait":false},
+    {"wait_for_file":{"path":"holding-lock"}},
+    {"wait_for_file":{"path":"filled"}},
+    {"close":{},"as":"close","wait":false},
+    {"wait_for_file":{"path":"admitted-commands.json"}},
+    {"await_command":"close"}
+  ],
+  "expect":{
+    "result":{"status":"closed","error":null},
+    "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+    "timing":{"from_command":"close","seconds":5},
+    "released_locks":["provider.lock"],
+    "events":{
+      "counts":{"notice":1,"turn_started":1,"turn_finished":1},
+      "in_order":[{"kind":"turn_finished"},{"kind":"notice","data":{"reason":"events_discarded"}},{"kind":"finished"}]
+    }
+  }
+}

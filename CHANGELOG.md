@@ -6,8 +6,12 @@
 
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
-  A competing library operation receives `session_busy`. Cleanup releases the claim
-  before `finished`.
+  A competing library operation receives `session_busy`. Cleanup releases
+  the claim before `finished`.
+- The debug interactive core validates approval replies and denies
+  outstanding requests during shutdown. Command results take priority
+  over queued events, and the core holds one unwritten turn completion
+  at a time. Conformance cases cover these rules under backpressure.
 - Protocol 1 defines the opt-in `interactive` feature on the wire (no core
   or SDK implements it yet): the `open_session` frame, the session commands
   with one `command_result` each, `session_event` kinds with per-kind

@@ -618,8 +618,13 @@ complete), the action may be partial, and only refusing
 decisions (`deny`, `decline`, `cancel`) are offered: an app never
 authorizes something it could not show.
 
-An `approval_reply` names one offered decision. The core rejects, and
-never forwards, a reply to a request that is not pending (never issued,
+An `approval_reply` names one offered decision. The adapter checks the
+specific native request instance, its deadline, and the session state
+when dispatching the reply. The command result reflects that dispatch.
+Applying an approval `cancel` closes the turn to further grants at the
+adapter. Withdrawal or replacement settles the invalidated instance as
+soon as the core receives the event.
+The core rejects a reply to a request that is not pending (never issued,
 already answered or withdrawn: reason `request_not_pending`), a decision
 or field that does not belong to the request's kind (`wrong_kind`,
 `field_not_allowed`) and a decision not offered (`decision_not_offered`),
@@ -653,10 +658,10 @@ keeps two outbound lanes for the SDK and one writer that drains them:
   priority: each is written ahead of queued events, after the frame being
   written. The core reserves a result slot before admitting each command
   and returns it after writing the result. It admits at most
-  `session_queue_frames` commands ahead of their written results.
-  The bounded stdin queue reserves one slot for an overflow marker. On
-  overflow the reader scans for `cancel`, EOF, and frame errors without
-  admitting further commands. These triggers bypass command admission.
+  `session_queue_frames` ordinary commands ahead of their written results.
+  The first `close` has its own admission and result slots. The bounded
+  stdin queue reserves a slot for an overflow marker. After overflow the
+  reader still recognizes the first `close`, `cancel`, EOF, and frame errors.
   If the driver reaches the overflow marker first, it ends the session
   with `core_error`. An earlier frame error takes precedence over a stop.
   Turn boundaries use independent capacity reserved before accepting a
@@ -664,11 +669,10 @@ keeps two outbound lanes for the SDK and one writer that drains them:
 - The event lane holds every other `session_event` in the order the core
   produced it, so each turn's events stay in order and its `turn_finished`
   is never written ahead of them. It has `session_queue_frames` slots
-  (`runner.json`) for ordinary events and a reserved capacity that only
-  terminal and accounting frames may use: one `turn_finished`, one
-  `session` event and one discard `notice`. Reserved frames take their
-  place at the tail like any other, so the reserve changes capacity, not
-  order.
+  (`runner.json`) for ordinary events. It also reserves one
+  `turn_finished`, one `session` event, a discard `notice`, and one
+  `approval_resolved` for each published approval. The writer emits
+  these frames in event order.
 
 When the event lane is full the core keeps reading and parsing provider
 output:
@@ -701,20 +705,29 @@ output:
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
 droppable kinds. While the provider can still be written to it denies
-every known and newly arriving approval request, then interrupts the
-provider, closes its stdin, waits `close_grace_seconds` and stops it as a
-run is stopped.
+every known and newly arriving approval request. The core asks the
+provider to interrupt an active turn. It requests stdin closure after
+the interrupt acknowledgement or halfway through `close_grace_seconds`.
+An idle session requests it immediately. The adapter sends any pending
+refusals before closing stdin and confirms the cutoff. At the end of the
+grace period the core uses the same process-tree cleanup as a run. If a
+provider disconnects during explicit close before confirming the stdin
+cutoff, the session reports `provider_error`.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),
-  the `turn_finished` of a running turn, and `finished`.
-- On an ordinary end (provider exit, end of turn, stdin EOF) every queued
-  non-droppable event is written before `finished`.
+  the `turn_finished` of a running turn, each published approval's
+  `approval_resolved`, and `finished`.
+- On an ordinary end (provider exit, end of turn, stdin EOF) buffered
+  non-droppable provider events and turn completion are written before
+  `finished`.
 - On `close` or `cancel` the core may discard queued events other than
   protected frames that it cannot deliver within `close_grace_seconds`;
   it counts them and reports the count in one `notice` with reason
   `events_discarded` in the reserved notice slot, written before
   `finished`.
+- The core processes dispatch receipts already published at the drain
+  deadline before reporting any unresolved write as lost.
 - `finished` is the last frame, written after cleanup.
 
 SDK side, the same rules in every SDK:
