@@ -84,6 +84,24 @@ impl Workspace {
         })
     }
 
+    fn install_candidate(&self, place: &str, script: &Value) -> PathBuf {
+        let directory = self.root.path.join(place);
+        fs::create_dir(&directory).unwrap();
+        let name = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        super::executable::copy(super::common::fake_cli(), &directory.join(name)).unwrap();
+        // The fake appends the sidecar suffix to the full executable name.
+        write_scenario(
+            &directory.join(format!("{name}.scenario.json")),
+            script,
+            "records.jsonl",
+        );
+        directory
+    }
+
     fn open(&self, script: &Value, extra: Value) -> Core {
         let executable = fake_override(&self.root.path, "claude", script);
         let mut core = self.core();
@@ -834,28 +852,14 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
         return;
     }
     let mut work = Workspace::new();
-    let name = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
     let install = |place: &str, version: &str, omit: Option<&str>| {
-        let directory = work.root.path.join(place);
-        fs::create_dir(&directory).unwrap();
-        let binary = directory.join(name);
-        super::executable::copy(super::common::fake_cli(), &binary).unwrap();
         let mut script = work.script(initialize(Some("default")), "manual", false);
         script["version"] = json!(version);
         if let Some(omit) = omit {
             script["help"]["omit"] = json!([omit]);
         }
         signed_in(&mut script);
-        write_scenario(
-            &directory.join("claude.scenario.json"),
-            &script,
-            "records.jsonl",
-        );
-        directory
+        work.install_candidate(place, &script)
     };
     let first = install("first", "2.1.340 (Claude Code)", Some("--resume"));
     let second = install(
@@ -1634,30 +1638,14 @@ fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
         return;
     }
     let mut work = Workspace::new();
-    let name = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    let interactive = work.root.path.join("interactive");
-    let held = work.root.path.join("held");
-    for directory in [&interactive, &held] {
-        fs::create_dir(directory).unwrap();
-        super::executable::copy(super::common::fake_cli(), &directory.join(name)).unwrap();
-    }
     let mut script = work.script(initialize(Some("default")), "manual", false);
     script["help"]["omit"] = json!(["--strict-mcp-config"]);
-    write_scenario(
-        &interactive.join("claude.scenario.json"),
-        &script,
-        "records.jsonl",
-    );
-    write_scenario(
-        &held.join("claude.scenario.json"),
+    let interactive = work.install_candidate("interactive", &script);
+    let held = work.install_candidate(
+        "held",
         &json!({
             "help":{"before":[{"touch":"waiting"},{"wait_for_file":"release"}]}
         }),
-        "records.jsonl",
     );
     work.path = Some(
         std::env::join_paths([&interactive, &held])
