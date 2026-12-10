@@ -220,6 +220,39 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((event.result.status, event.result.error.code), ("failed", "core_error"))
             self.assertEqual(event.result.error.message, "The core closed stdin before session startup.")
 
+    async def test_failed_open_write_waits_for_terminal_result(self):
+        script = Script()
+        script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
+        observed = asyncio.Event()
+
+        def fail_write(transport, frame):
+            loop = asyncio.get_running_loop()
+            completion = loop.create_future()
+            completion.set_exception(BrokenPipeError())
+            transport._stdin._write_fut = completion
+            # Mirror the already-failed completion before the pipe reports
+            # connection_lost or reports any bytes in its write buffer.
+
+            def finish_io(future):
+                future.exception()
+                loop.call_soon(observed.set)
+
+            completion.add_done_callback(finish_io)
+
+        async with asyncio.timeout(_BUDGET):
+            with patch.object(_core.CoreTransport, "_write", fail_write):
+                opening = asyncio.create_task(self.open(script))
+                try:
+                    await observed.wait()
+                    self.assertFalse(opening.done(), "failed write returned an unfinished session")
+                finally:
+                    (self.case / "release").touch()
+                    session = await opening
+            event, = await self.events(session)
+            self.assertEqual((event.kind, event.result.status, event.result.error.code), (
+                "finished", "failed", "core_error",
+            ))
+
     async def test_old_core_mode_failures_leave_the_session_usable_and_omit_consent(self):
         script = Script()
         script.steps.extend([_READ, _READ])

@@ -946,7 +946,13 @@ class CoreTransport:
         """Submit one whole frame from the loop and track its flush."""
         self._request_pending = True
         self._write(frame)
-        self._on_flushed()
+        # A Proactor write can have an already-failed completion and no
+        # queued bytes while the transport still reports an open pipe.
+        completion = getattr(self._stdin, "_write_fut", None)
+        if self._opening_hello is not None and completion is not None:
+            completion.add_done_callback(self._on_open_write_done)
+        else:
+            self._on_flushed()
 
     def start_session_close(self) -> None:
         """Bound close even when the core has stopped reading commands."""
@@ -1238,6 +1244,14 @@ class CoreTransport:
         assert self._request is not None
         request, self._request = self._request, None
         self.write_frame(request if isinstance(request, bytes) else request.stamp(remaining))
+
+    def _on_open_write_done(self, completion: asyncio.Future[int]) -> None:
+        if self._opening_hello is None:
+            return
+        if completion.cancelled() or completion.exception() is not None:
+            self._failed_session_open()
+        else:
+            self._on_flushed()
 
     def _on_flushed(self) -> None:
         if self._opening_hello is not None and self._stdin_closed():

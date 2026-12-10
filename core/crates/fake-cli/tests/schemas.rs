@@ -1292,6 +1292,27 @@ fn fake_core_scenarios_are_validated() {
     }
 }
 
+#[test]
+fn fake_core_shares_stdout_close_and_keeps_stdin_close_local() {
+    let schemas = registry();
+    let core_schema = fake_cli::schemas::schema("fake-core-scenario.schema.json").unwrap();
+    let cli = validator(&schemas, "fake-cli-scenario.schema.json");
+    let core = validator(&schemas, "fake-core-scenario.schema.json");
+    let shared = json!({"$ref": "fake-cli-scenario.schema.json#/$defs/step_close_stdout"});
+    assert!(
+        core_schema["$defs"]["step"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .contains(&shared)
+    );
+    let stdout = json!({"close_stdout": true});
+    let stdin = json!({"close_stdin": true});
+    assert!(core.is_valid(&json!({"steps": [stdout]})));
+    assert!(cli.is_valid(&json!({"session": {"script": [stdout]}})));
+    assert!(core.is_valid(&json!({"steps": [stdin]})));
+    assert!(!cli.is_valid(&json!({"session": {"script": [stdin]}})));
+}
+
 /// The `sdk` conformance cases as (path below the area without extension, case).
 fn sdk_cases() -> Vec<(String, Value)> {
     let root = repository().join("protocol/conformance/sdk");

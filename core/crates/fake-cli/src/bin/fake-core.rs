@@ -533,6 +533,9 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         .into_iter()
         .find(|(name, _)| step.contains_key(&format!("close_{name}")))
     {
+        if matches!(stream, Stream::Stdin) {
+            shared.shutdown()?;
+        }
         stdio::close(&[stream]).map_err(|error| format!("close_{name}: {error}"))?;
         shared.record(&format!("closed_{name}"), Value::Null)?;
     } else if let Some(spawn) = step.get("spawn").and_then(Value::as_object) {
