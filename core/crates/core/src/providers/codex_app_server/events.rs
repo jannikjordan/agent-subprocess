@@ -30,7 +30,8 @@ impl TextPrefix {
 
 #[derive(Default)]
 pub(super) struct TurnEvents {
-    output: HashMap<String, TextPrefix>,
+    // A reserved command has no prefix until its first delta arrives.
+    output: HashMap<String, Option<TextPrefix>>,
     output_history: OutputHistory,
 }
 
@@ -196,7 +197,7 @@ impl TurnEvents {
             self.output_history.remember(id);
             if let Some(output) = item["aggregatedOutput"].as_str() {
                 tool_text(&mut data, "output", output, &mut remaining);
-            } else if let Some(saved) = saved {
+            } else if let Some(Some(saved)) = saved {
                 tool_text(&mut data, "output", &saved.text, &mut remaining);
                 if saved.truncated {
                     data["truncated"] = json!(true);
@@ -204,6 +205,10 @@ impl TurnEvents {
             } else if incomplete {
                 data["truncated"] = json!(true);
             }
+        } else if self.output.len() < OUTPUT_SLOTS && !self.output_history.may_contain(id) {
+            // Reserve admission while the ID is known fresh. Later filter collisions
+            // cannot invalidate it, even before the first delta.
+            self.output.entry(id.to_owned()).or_default();
         }
         data
     }
@@ -212,9 +217,10 @@ impl TurnEvents {
         let id = params["itemId"].as_str().filter(|id| is_wire_id(id))?;
         let Some(delta) = params["delta"].as_str() else {
             // A malformed delta leaves a gap in this command's output.
-            if let Some(saved) = self.output.get_mut(id) {
+            if let Some(Some(saved)) = self.output.get_mut(id) {
                 saved.truncated = true;
             } else {
+                self.output.remove(id);
                 self.output_history.remember(id);
             }
             return None;
@@ -228,14 +234,16 @@ impl TurnEvents {
 
     fn record_output(&mut self, id: &str, delta: &str) {
         if let Some(saved) = self.output.get_mut(id) {
-            saved.append(delta);
+            saved.get_or_insert_with(TextPrefix::default).append(delta);
             return;
         }
         if self.output_history.may_contain(id) {
             return;
         }
         if self.output.len() < OUTPUT_SLOTS {
-            self.output.entry(id.to_owned()).or_default().append(delta);
+            let mut saved = TextPrefix::default();
+            saved.append(delta);
+            self.output.insert(id.to_owned(), Some(saved));
         } else if !delta.is_empty() {
             self.output_history.remember(id);
         }
@@ -489,9 +497,34 @@ mod tests {
     }
 
     #[test]
+    fn fresh_start_keeps_its_output_slot_after_a_history_collision() {
+        let mut turn = TurnEvents {
+            output_history: OutputHistory::Filtered(OutputFilter::new()),
+            ..TurnEvents::default()
+        };
+        assert!(!turn.output_history.may_contain("fresh"));
+        turn.command("fresh", "started", &Value::Null, false);
+
+        // Set the bits unrelated IDs could set before the command's first delta.
+        let OutputHistory::Filtered(filter) = &mut turn.output_history else {
+            panic!("expected a history filter");
+        };
+        for (word, mask) in filter.locations("fresh") {
+            filter.words[word] |= mask;
+        }
+        assert!(turn.output_history.may_contain("fresh"));
+        turn.record_output("fresh", "fresh ");
+        turn.record_output("fresh", "output");
+        let data = turn.command("fresh", "completed", &Value::Null, true);
+        assert_eq!(data["output"], "fresh output");
+        assert!(data.get("truncated").is_none());
+    }
+
+    #[test]
     fn saturated_output_history_marks_uncertain_fallback_as_truncated() {
         let mut turn = TurnEvents::default();
         turn.record_output("cached", "known output");
+        turn.command("silent", "started", &Value::Null, false);
         let mut filter = OutputFilter::new();
         filter.words.fill(u64::MAX);
         turn.output_history = OutputHistory::Filtered(filter);
@@ -503,22 +536,28 @@ mod tests {
         let cached = turn.command("cached", "completed", &Value::Null, true);
         assert_eq!(cached["output"], "known output");
         assert!(cached.get("truncated").is_none());
+        let silent = turn.command("silent", "completed", &Value::Null, true);
+        assert!(silent.get("output").is_none());
+        assert!(silent.get("truncated").is_none());
     }
 
     #[test]
     fn malformed_output_delta_stops_the_prefix_even_when_later_deltas_are_valid() {
         let mut turn = TurnEvents::default();
         turn.record_output("cached", "prefix");
-        for id in ["cached", "uncached"] {
+        turn.command("reserved", "started", &Value::Null, false);
+        for id in ["cached", "reserved", "uncached"] {
             assert!(turn.output(&json!({"itemId":id,"delta":17})).is_none());
             turn.record_output(id, "suffix");
         }
         let cached = turn.command("cached", "completed", &Value::Null, true);
         assert_eq!(cached["output"], "prefix");
         assert_eq!(cached["truncated"], true);
-        let uncached = turn.command("uncached", "completed", &Value::Null, true);
-        assert!(uncached.get("output").is_none());
-        assert_eq!(uncached["truncated"], true);
+        for id in ["reserved", "uncached"] {
+            let data = turn.command(id, "completed", &Value::Null, true);
+            assert!(data.get("output").is_none());
+            assert_eq!(data["truncated"], true);
+        }
     }
 
     #[test]
