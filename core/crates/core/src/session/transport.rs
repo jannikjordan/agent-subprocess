@@ -3,7 +3,8 @@
 use crate::failure::{Failure, Result};
 use crate::process::{self, Stop};
 use crate::session::{
-    ApprovalWrite, CONTROL_QUEUE, Control, ProviderEvent, ProviderEvents, Transport, approval,
+    ApprovalWrite, CONTROL_QUEUE, Control, ProviderEvent, ProviderEvents, TitleControl, Transport,
+    approval,
 };
 use serde_json::Value;
 use std::future::Future;
@@ -329,7 +330,7 @@ fn writer_closed() -> io::Error {
 /// Keep control alive after a provider failure until the session driver drains.
 pub(crate) fn worker(
     events: ProviderEvents,
-    supports_title: bool,
+    title_control: TitleControl,
     run: impl for<'a> FnOnce(
         &'a mut mpsc::Receiver<Control>,
         &'a Arc<ProviderEvents>,
@@ -369,7 +370,7 @@ pub(crate) fn worker(
             }
         }
     });
-    Transport::managed(control, supports_title, async move {
+    Transport::managed(control, title_control, async move {
         shutdown.request(process::StopReason::Cancel);
         let _ = worker.await;
     })

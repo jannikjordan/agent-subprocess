@@ -1,6 +1,16 @@
 use super::*;
 
+#[path = "i2b/review.rs"]
+mod review;
+
 const TEXT: usize = 256 * 1024;
+
+fn initialize_rename() -> Vec<Value> {
+    let mut steps = initialize(Some("default"));
+    steps.last_mut().unwrap()["send"]["response"]["response"]["commands"] =
+        json!([{"name":"rename","builtin":true,"description":"Rename","argumentHint":"title"}]);
+    steps
+}
 
 fn template(name: &str) -> Value {
     send(json!({"$template":format!("claude.{name}")}))
@@ -171,7 +181,7 @@ fn claude_title_confirmation_survives_a_saturated_writer() {
     }
     let mut work = Workspace::new();
     work.test_env(hooks::WRITER_GATE, work.root.path.display().to_string());
-    let mut steps = initialize(Some("default"));
+    let mut steps = initialize_rename();
     steps.extend([
         user("hello", "default"),
         init("default"),
@@ -190,7 +200,7 @@ fn claude_title_confirmation_survives_a_saturated_writer() {
         send(json!({"$template":"claude.session_title_changed","title":"Confirmed title"})),
         init("default"),
         send(json!({"$template":"claude.assistant","message":{"model":"<synthetic>"}})),
-        send(json!({"$template":"claude.result_renamed","title":"Confirmed title"})),
+        send(json!({"$template":"claude.result_renamed","result":"Session renamed to: Confirmed title"})),
         tool(&json!({"file_path":"notes.txt"})),
         deny(TOOL),
         json!({"touch":"rename-output-sent"}),
@@ -288,6 +298,11 @@ fn claude_handoff_matches_across_workspaces_and_bounds_the_advisory_listing() {
     for (agents, busy, unavailable) in [
         (json!({"result":[peer]}), true, false),
         (json!({"result":[]}), false, false),
+        (
+            json!({"result":[{"kind":"background","cwd":"elsewhere","startedAt":1,"state":"blocked"}]}),
+            false,
+            false,
+        ),
         (json!({"raw":format!("invalid {SECRET}")}), false, true),
         (json!({"raw":" ".repeat(TEXT + 1)}), false, true),
         (
@@ -348,18 +363,23 @@ fn plan_reply(core: &mut Core, request: &Value, command: &str, mode: &str) {
 
 #[test]
 fn claude_plan_exit_denies_late_edits_and_reopens_only_in_the_selected_mode() {
+    if hooks_ignored() {
+        return;
+    }
     for (mode, native, attested) in [
         ("accept_edits", "acceptEdits", true),
         ("ask", "manual", false),
     ] {
-        let work = Workspace::new();
+        let mut work = Workspace::new();
+        work.gate("plan-accept-receipt");
         let input = json!({"file_path":"notes.txt","content":"new"});
         let mut first = initialize(Some("plan"));
         first.extend([
             user("plan notes","default"), exit_plan(), init("plan"),
             response("exit-plan", json!({"behavior":"deny","interrupt":true,
                 "message":format!("The user approved the plan. This turn ends; work continues in a new turn in {mode}.")})),
-            tool(&input), deny(TOOL), template("result_interrupted"),
+            tool(&input), deny(TOOL), json!({"touch":"late-edit-denied"}),
+            json!({"wait_for_file":"resume"}), template("result_interrupted"),
         ]);
         let mut core = work.open(
             &work.script(first, "plan", false),
@@ -406,6 +426,9 @@ fn claude_plan_exit_denies_late_edits_and_reopens_only_in_the_selected_mode() {
         );
 
         plan_reply(&mut core, &request, "accept", mode);
+        work.wait("exited");
+        work.wait("late-edit-denied");
+        work.touch("resume");
         let mut receipts = 0;
         let ended = until(&core, |frame| {
             assert_ne!(frame["kind"], "approval_request");

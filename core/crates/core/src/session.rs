@@ -645,7 +645,7 @@ impl ProviderEvents {
     /// Recheck the turn before sending a prompt that waited on attestation or a claim.
     pub(crate) fn send_if_active<E>(
         &self,
-        turn: u64,
+        turn: Option<u64>,
         send: impl FnOnce() -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
         let state = self.gate.lock().unwrap();
@@ -653,7 +653,7 @@ impl ProviderEvents {
         self.stop.with_reason(|stop| {
             if state.draining
                 || state.input_closed
-                || turn <= state.grants_closed_through
+                || turn.is_some_and(|turn| turn <= state.grants_closed_through)
                 || stop.is_some()
                 || close.is_some()
             {
@@ -724,9 +724,17 @@ pub(crate) trait Adapter {
     ) -> Transport;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleControl {
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    Unsupported,
+    Independent,
+    Prompt,
+}
+
 pub(crate) struct Transport {
     control: mpsc::Sender<Control>,
-    supports_title: bool,
+    title_control: TitleControl,
     tasks: Vec<JoinHandle<()>>,
     // The adapter retains its containment owner until the session asks it to settle.
     cleanup: Option<Pin<Box<dyn Future<Output = Result<()>>>>>,
@@ -739,14 +747,27 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    pub(crate) fn with_cleanup(mut self, followup: impl Future<Output = ()> + 'static) -> Self {
+        let cleanup = self.cleanup.take();
+        self.cleanup = Some(Box::pin(async move {
+            let outcome = match cleanup {
+                Some(cleanup) => cleanup.await,
+                None => Ok(()),
+            };
+            followup.await;
+            outcome
+        }));
+        self
+    }
+
     pub(crate) fn managed(
         control: mpsc::Sender<Control>,
-        supports_title: bool,
+        title_control: TitleControl,
         cleanup: impl Future<Output = ()> + 'static,
     ) -> Self {
         Self {
             control,
-            supports_title,
+            title_control,
             tasks: Vec::new(),
             // A managed adapter's worker contains its own process, so its
             // cleanup has no failure for the session to report.
@@ -1031,6 +1052,8 @@ struct Session<'a> {
     interrupt_ack: bool,
     buffered_at_drain: usize,
     staged_provider_event: Option<ProviderEvent>,
+    #[cfg(debug_assertions)]
+    plan_receipt_released: bool,
     #[cfg(test)]
     before_pump: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
@@ -1042,7 +1065,7 @@ struct Session<'a> {
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Option<Command>, String)>,
     pending_title: Option<(Command, Option<String>)>,
-    supports_title: bool,
+    title_control: TitleControl,
     mode_changes_after: Option<u64>,
     turn: Option<Turn>,
     turn_count: u64,
@@ -1180,6 +1203,8 @@ impl<'a> Session<'a> {
             interrupt_ack: false,
             buffered_at_drain: 0,
             staged_provider_event: None,
+            #[cfg(debug_assertions)]
+            plan_receipt_released: false,
             #[cfg(test)]
             before_pump: None,
             #[cfg(test)]
@@ -1191,7 +1216,7 @@ impl<'a> Session<'a> {
             pending_send: None,
             pending_mode: None,
             pending_title: None,
-            supports_title: transport.supports_title,
+            title_control: transport.title_control,
             mode_changes_after: None,
             turn: None,
             turn_count: 0,
@@ -1220,6 +1245,18 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         let control = self.control.clone();
         while !self.closing {
+            #[cfg(debug_assertions)]
+            if matches!(
+                self.staged_provider_event,
+                Some(ProviderEvent::ApprovalDispatched(
+                    _,
+                    approval::Outcome::PlanAccepted(_)
+                ))
+            ) && !self.plan_receipt_released
+            {
+                crate::hooks::pause_at("plan-accept-receipt").await;
+                self.plan_receipt_released = true;
+            }
             if stop.is_set() {
                 return Err(input_stop(stop, frames, close, &self.commands));
             }
@@ -1233,6 +1270,10 @@ impl<'a> Session<'a> {
                 } else {
                     error
                 });
+            }
+            #[cfg(debug_assertions)]
+            if self.staged_provider_event.is_some() {
+                continue;
             }
             let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
             let interrupt = self.interrupt.as_ref().map(|pending| pending.deadline);
@@ -1404,7 +1445,7 @@ impl<'a> Session<'a> {
             {
                 None => invalid(),
                 Some(title)
-                    if self.supports_title
+                    if self.title_control != TitleControl::Unsupported
                         && self.startup.is_none()
                         && self.pending_mode.is_none()
                         && self.pending_title.is_none() =>
@@ -1594,7 +1635,8 @@ impl<'a> Session<'a> {
             && if self.pending_mode.is_some() {
                 self.approvals.is_empty()
             } else {
-                (self.pending_send.is_some() && self.pending_title.is_none())
+                (self.pending_send.is_some()
+                    && (self.title_control != TitleControl::Prompt || self.pending_title.is_none()))
                     || self
                         .pending_title
                         .as_ref()
@@ -1690,6 +1732,18 @@ impl<'a> Session<'a> {
             .take()
             .or_else(|| events.try_recv().ok())
         {
+            #[cfg(debug_assertions)]
+            if !self.closing
+                && !self.plan_receipt_released
+                && matches!(
+                    event,
+                    ProviderEvent::ApprovalDispatched(_, approval::Outcome::PlanAccepted(_))
+                )
+                && crate::hooks::exit_gate_directory("plan-accept-receipt").is_some()
+            {
+                self.staged_provider_event = Some(event);
+                break;
+            }
             outcome = outcome.and(self.provider_event(event, stop));
             if outcome.is_err() && !self.closing {
                 break;
@@ -2227,7 +2281,7 @@ mod tests {
         let (control, controls) = mpsc::channel(1);
         let transport = Transport {
             control,
-            supports_title: false,
+            title_control: TitleControl::Unsupported,
             tasks: Vec::new(),
             cleanup: None,
             trace_cleanup: false,
@@ -2494,7 +2548,7 @@ mod tests {
         with_turn(|mut session, mut controls, provider, mut events, _| {
             runtime().block_on(async {
                 session.turn = None;
-                session.supports_title = true;
+                session.title_control = TitleControl::Independent;
                 let (_frames, mut frames) = mpsc::channel(1);
                 let (close_tx, mut close) = watch::channel(None);
                 let (arm, _) = watch::channel(None);

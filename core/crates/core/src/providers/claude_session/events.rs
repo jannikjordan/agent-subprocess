@@ -1,9 +1,10 @@
 use super::codec;
 use crate::failure::Result;
 use crate::providers::session_events::{
-    DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text,
+    DATA, IdHistory, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text,
+    tool_value,
 };
-use crate::session::{ProviderEvents, approval::over_preview_cap};
+use crate::session::ProviderEvents;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,9 +13,10 @@ const TASKS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Events {
-    calls: HashMap<String, Option<Call>>,
+    calls: HashMap<String, Call>,
+    seen_calls: IdHistory,
     tasks: BTreeMap<String, (String, &'static str)>,
-    tasks_incomplete: bool,
+    task_snapshot_complete: bool,
 }
 
 struct Call {
@@ -78,14 +80,17 @@ impl Events {
             (Some("assistant"), Some(blocks)) => {
                 if parent.is_none()
                     && frame["message"]["model"] != "<synthetic>"
-                    && let Some(text) = output_text(&frame["message"]["content"])
+                    && let Some(text) = output_text(&frame["message"]["content"], false)
                 {
                     emit(
                         events,
                         turn,
                         "answer_snapshot",
                         json!({
-                            "text":text.text, "truncated":text.truncated,
+                            "text":text.text, "truncated":text.truncated || frame["aborted"] == true
+                                || frame["truncated"] == true || frame["message"]["truncated"] == true
+                                || frame["error"] == "max_output_tokens"
+                                || matches!(frame["message"]["stop_reason"].as_str(), Some("max_tokens" | "model_context_window_exceeded")),
                         }),
                     )
                     .await?;
@@ -123,18 +128,19 @@ impl Events {
         let (Ok(id), Ok(name)) = (codec::id(&block["id"]), codec::id(&block["name"])) else {
             return Ok(());
         };
-        if let Some(previous) = self.calls.get_mut(id) {
+        if self.seen_calls.may_contain(id) {
             // Different calls with the same ID cannot safely share one result.
-            *previous = None;
+            self.calls.remove(id);
             return Ok(());
         }
+        self.seen_calls.remember(id);
         let call = Call {
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
         let mut data = call.event(id, "started");
         if self.calls.len() < CALLS {
-            self.calls.insert(id.to_owned(), Some(call));
+            self.calls.insert(id.to_owned(), call);
         } else {
             data["truncated"] = json!(true);
         }
@@ -150,16 +156,10 @@ impl Events {
                 .filter(|path| path.len() <= TEXT)
                 .collect::<Vec<_>>()
         );
-        let bytes = paths.to_string().len();
-        if bytes <= budget && !paths.as_array().unwrap().is_empty() {
-            budget -= bytes;
+        if paths.as_array().is_some_and(|paths| !paths.is_empty()) {
             data["paths"] = paths;
         }
-        if !over_preview_cap(input) && input.to_string().len() <= budget {
-            data["input"] = input.clone();
-        } else {
-            data["truncated"] = json!(true);
-        }
+        tool_value(&mut data, "input", input, &mut budget);
         emit(events, turn, "tool_call", data).await
     }
 
@@ -174,13 +174,14 @@ impl Events {
         let Ok(id) = codec::id(&block["tool_use_id"]) else {
             return Ok(());
         };
-        let call = self.calls.get_mut(id).filter(|call| {
-            call.as_ref()
-                .is_some_and(|call| call.parent.as_deref() == parent)
-        });
-        let Some(call) = call.and_then(Option::take) else {
+        if !self
+            .calls
+            .get(id)
+            .is_some_and(|call| call.parent.as_deref() == parent)
+        {
             return Ok(());
-        };
+        }
+        let call = self.calls.remove(id).expect("matched call");
         let failed =
             block["is_error"] == true || (call.name == "Bash" && structured["interrupted"] == true);
         let mut data = call.event(id, if failed { "failed" } else { "completed" });
@@ -189,41 +190,62 @@ impl Events {
             file_result(&mut data, &mut budget, structured, &call.name);
         }
         let bash = call.name == "Bash";
-        let output = if bash && structured["stdout"].is_string() && structured["isImage"] != true {
-            &structured["stdout"]
-        } else {
-            &block["content"]
-        };
-        if let Some(text) = output_text(output) {
-            tool_text(&mut data, "output", &text.text, &mut budget);
-            if text.truncated
-                || structured["file"]["truncatedByTokenCap"] == true
-                || (bash && structured["persistedOutputPath"].is_string())
+        let image = structured["type"] == "image" || (bash && structured["isImage"] == true);
+        let output = if bash
+            && !image
+            && let Some(stdout) = structured["stdout"].as_str()
+        {
+            let mut output = TextPrefix::default();
+            output.append(stdout);
+            if let Some(stderr) = structured["stderr"]
+                .as_str()
+                .filter(|text| !text.is_empty())
             {
+                if !stdout.is_empty() && !stdout.ends_with('\n') {
+                    output.append("\n");
+                }
+                output.append(stderr);
+            }
+            Some(output)
+        } else {
+            output_text(&block["content"], true)
+        };
+        if let Some(text) = output {
+            if !text.text.is_empty() || !text.truncated {
+                tool_text(&mut data, "output", &text.text, &mut budget);
+            }
+            if text.truncated {
                 data["truncated"] = json!(true);
             }
+        }
+        if image
+            || structured["file"]["truncatedByTokenCap"] == true
+            || (bash && structured["persistedOutputPath"].is_string())
+        {
+            data["truncated"] = json!(true);
         }
         emit(events, turn, "tool_call", data).await?;
         if !failed && parent.is_none() {
             if call.name == "TodoWrite"
                 && let Some(todos) = structured["newTodos"].as_array()
             {
-                emit(
-                    events,
-                    turn,
-                    "plan",
-                    plan(todos.iter().filter_map(|todo| {
-                        Some((todo["content"].as_str()?, task_status(&todo["status"])?))
-                    })),
-                )
-                .await?;
+                let mut data = plan(todos.iter().filter_map(|todo| {
+                    Some((todo["content"].as_str()?, task_status(&todo["status"])?))
+                }));
+                if data["entries"]
+                    .as_array()
+                    .is_some_and(|entries| entries.len() < todos.len())
+                {
+                    data["truncated"] = json!(true);
+                }
+                emit(events, turn, "plan", data).await?;
             } else if self.task_result(&call.name, structured) {
                 let mut data = plan(
                     self.tasks
                         .values()
                         .map(|(text, status)| (text.as_str(), *status)),
                 );
-                if self.tasks_incomplete {
+                if !self.task_snapshot_complete {
                     data["truncated"] = json!(true);
                 }
                 emit(events, turn, "plan", data).await?;
@@ -241,7 +263,7 @@ impl Events {
                     return false;
                 };
                 self.tasks.clear();
-                self.tasks_incomplete = false;
+                self.task_snapshot_complete = true;
                 for task in tasks {
                     self.save_task(task, None);
                 }
@@ -251,15 +273,23 @@ impl Events {
                     return false;
                 };
                 let status = &result["statusChange"]["to"];
+                let updated_fields = result["updatedFields"].as_array();
+                self.task_snapshot_complete &= updated_fields.is_some();
                 if status == "deleted" {
                     self.tasks.remove(id);
+                } else if updated_fields
+                    .is_some_and(|fields| fields.iter().any(|field| field == "subject"))
+                {
+                    // The receipt confirms a rename without returning the new subject.
+                    self.tasks.remove(id);
+                    self.task_snapshot_complete = false;
                 } else if let Some(status) = task_status(status)
                     && let Some(task) = self.tasks.get_mut(id)
                 {
                     task.1 = status;
                 } else {
                     // A status update alone cannot identify an unseen task's text.
-                    self.tasks_incomplete = true;
+                    self.task_snapshot_complete = false;
                 }
             }
             _ => return false,
@@ -282,12 +312,12 @@ impl Events {
                 - existing;
             if self.tasks.len() < TASKS || self.tasks.contains_key(id) {
                 let chunk = prefix(text, TEXT.min(DATA - retained));
-                self.tasks_incomplete |= chunk.len() < text.len();
+                self.task_snapshot_complete &= chunk.len() == text.len();
                 self.tasks.insert(id.to_owned(), (chunk.to_owned(), status));
                 return;
             }
         }
-        self.tasks_incomplete = true;
+        self.task_snapshot_complete = false;
     }
 }
 
@@ -300,23 +330,26 @@ fn task_status(value: &Value) -> Option<&'static str> {
     }
 }
 
-fn output_text(value: &Value) -> Option<TextPrefix> {
+fn output_text(value: &Value, mark_omitted: bool) -> Option<TextPrefix> {
     let mut output = TextPrefix::default();
     if let Some(text) = value.as_str() {
         output.append(text);
         return Some(output);
     }
-    let mut texts = value
-        .as_array()?
-        .iter()
-        .filter(|block| block["type"] == "text")
-        .filter_map(|block| block["text"].as_str())
-        .peekable();
-    texts.peek()?;
-    for text in texts {
-        output.append(text);
+    let mut seen = false;
+    let mut omitted = false;
+    for block in value.as_array()? {
+        if block["type"] == "text"
+            && let Some(text) = block["text"].as_str()
+        {
+            output.append(text);
+            seen = true;
+        } else {
+            omitted = true;
+        }
     }
-    Some(output)
+    output.truncated |= mark_omitted && omitted;
+    (seen || output.truncated).then_some(output)
 }
 
 fn file_result(data: &mut Value, budget: &mut usize, result: &Value, name: &str) {
@@ -342,7 +375,6 @@ fn file_result(data: &mut Value, budget: &mut usize, result: &Value, name: &str)
         patch.text.is_empty() && (kind == "update" || result["content"].as_str() != Some(""))
     });
     let patch = patch.unwrap_or_default();
-    *budget = budget.saturating_sub(json!([path]).to_string().len());
     file_changes(
         data,
         vec![json!({"path":path,"kind":kind,"diff":patch.text})],
@@ -362,8 +394,17 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
             "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
         ));
         let (mut old, mut new) = (0, 0);
+        let mut continuation = false;
         for line in hunk["lines"].as_array()? {
             let line = line.as_str()?;
+            if line
+                .strip_suffix('\r')
+                .unwrap_or(line)
+                .contains(['\r', '\n'])
+            {
+                return None;
+            }
+            let marker = line == r"\ No newline at end of file";
             match line.as_bytes().first()? {
                 b' ' => {
                     old += 1;
@@ -371,9 +412,10 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
                 }
                 b'-' => old += 1,
                 b'+' => new += 1,
-                b'\\' => {}
+                b'\\' if marker && continuation => {}
                 _ => return None,
             }
+            continuation = !marker;
             output.append(line);
             output.append("\n");
         }

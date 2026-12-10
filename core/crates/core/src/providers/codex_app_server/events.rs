@@ -1,100 +1,21 @@
 use super::approvals;
 use crate::failure::Result;
 use crate::protocol::is_wire_id;
-#[cfg(test)]
-use crate::providers::session_events::json_prefix;
 use crate::providers::session_events::{
-    self, DATA, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
+    self, DATA, IdHistory, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
 };
+#[cfg(test)]
+use crate::providers::session_events::{EXACT_HISTORY_IDS, IdFilter, json_prefix};
 use crate::session::ProviderEvents;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::collections::HashMap;
 
 const OUTPUT_SLOTS: usize = 16;
-const EXACT_OUTPUT_HISTORY_IDS: usize = 256;
-const OUTPUT_HISTORY_WORDS: usize = 512;
-
 #[derive(Default)]
 pub(super) struct TurnEvents {
     // A reserved command has no prefix until its first delta arrives.
     output: HashMap<String, Option<TextPrefix>>,
-    output_history: OutputHistory,
-}
-
-// Keep evidence for the entire turn, including completed IDs whose cache was freed.
-enum OutputHistory {
-    Exact(HashSet<String>),
-    Filtered(OutputFilter),
-}
-
-impl Default for OutputHistory {
-    fn default() -> Self {
-        Self::Exact(HashSet::new())
-    }
-}
-
-impl OutputHistory {
-    fn may_contain(&self, id: &str) -> bool {
-        match self {
-            Self::Exact(ids) => ids.contains(id),
-            Self::Filtered(filter) => filter.may_contain(id),
-        }
-    }
-
-    fn remember(&mut self, id: &str) {
-        match self {
-            Self::Exact(ids) if ids.contains(id) => {}
-            Self::Exact(ids) if ids.len() < EXACT_OUTPUT_HISTORY_IDS => {
-                ids.insert(id.to_owned());
-            }
-            Self::Exact(ids) => {
-                let mut filter = OutputFilter::new();
-                for previous in ids.drain() {
-                    filter.insert(&previous);
-                }
-                filter.insert(id);
-                *self = Self::Filtered(filter);
-            }
-            Self::Filtered(filter) => filter.insert(id),
-        }
-    }
-}
-
-// The Bloom filter never forgets an ID. Collisions can suppress a valid fallback,
-// but cannot allow an incomplete stream to be reported as complete.
-struct OutputFilter {
-    words: Box<[u64; OUTPUT_HISTORY_WORDS]>,
-    hash: RandomState,
-}
-
-impl OutputFilter {
-    fn new() -> Self {
-        Self {
-            words: Box::new([0; OUTPUT_HISTORY_WORDS]),
-            hash: RandomState::new(),
-        }
-    }
-
-    fn locations(&self, id: &str) -> [(usize, u64); 3] {
-        let hash = self.hash.hash_one(id);
-        [0, 16, 32].map(|shift| {
-            let bit = ((hash >> shift) as usize) % (OUTPUT_HISTORY_WORDS * 64);
-            (bit / 64, 1 << (bit % 64))
-        })
-    }
-
-    fn may_contain(&self, id: &str) -> bool {
-        self.locations(id)
-            .into_iter()
-            .all(|(word, mask)| self.words[word] & mask != 0)
-    }
-
-    fn insert(&mut self, id: &str) {
-        for (word, mask) in self.locations(id) {
-            self.words[word] |= mask;
-        }
-    }
+    output_history: IdHistory,
 }
 
 impl TurnEvents {
@@ -280,7 +201,7 @@ mod tests {
     #[test]
     fn replayed_starts_keep_lost_output_incomplete_after_history_overflow() {
         let mut turn = TurnEvents::default();
-        let overflow_id = OUTPUT_SLOTS + EXACT_OUTPUT_HISTORY_IDS;
+        let overflow_id = OUTPUT_SLOTS + EXACT_HISTORY_IDS;
         for id in 0..=overflow_id + 1 {
             let started = id == OUTPUT_SLOTS;
             let id = id.to_string();
@@ -308,14 +229,14 @@ mod tests {
     #[test]
     fn output_history_allows_fresh_commands_and_keeps_completed_ids_retired() {
         let mut turn = TurnEvents::default();
-        for id in 0..=OUTPUT_SLOTS + EXACT_OUTPUT_HISTORY_IDS {
+        for id in 0..=OUTPUT_SLOTS + EXACT_HISTORY_IDS {
             turn.record_output(&id.to_string(), "prefix");
         }
         turn.command("0", "completed", &Value::Null, true);
-        assert!(matches!(turn.output_history, OutputHistory::Filtered(_)));
+        assert!(matches!(turn.output_history, IdHistory::Filtered(_)));
 
         // A genuine new ID can collide with the filter. Select one proven absent.
-        let fresh = (0..EXACT_OUTPUT_HISTORY_IDS)
+        let fresh = (0..EXACT_HISTORY_IDS)
             .map(|index| format!("fresh-{index}"))
             .find(|id| !turn.output_history.may_contain(id))
             .expect("fresh ID outside the loss history");
@@ -345,14 +266,14 @@ mod tests {
     #[test]
     fn fresh_start_keeps_its_output_slot_after_a_history_collision() {
         let mut turn = TurnEvents {
-            output_history: OutputHistory::Filtered(OutputFilter::new()),
+            output_history: IdHistory::Filtered(IdFilter::new()),
             ..TurnEvents::default()
         };
         assert!(!turn.output_history.may_contain("fresh"));
         turn.command("fresh", "started", &Value::Null, false);
 
         // Set the bits unrelated IDs could set before the command's first delta.
-        let OutputHistory::Filtered(filter) = &mut turn.output_history else {
+        let IdHistory::Filtered(filter) = &mut turn.output_history else {
             panic!("expected a history filter");
         };
         for (word, mask) in filter.locations("fresh") {
@@ -371,9 +292,9 @@ mod tests {
         let mut turn = TurnEvents::default();
         turn.record_output("cached", "known output");
         turn.command("silent", "started", &Value::Null, false);
-        let mut filter = OutputFilter::new();
+        let mut filter = IdFilter::new();
         filter.words.fill(u64::MAX);
-        turn.output_history = OutputHistory::Filtered(filter);
+        turn.output_history = IdHistory::Filtered(filter);
         turn.command("uncertain", "started", &Value::Null, false);
         turn.record_output("uncertain", "unverified");
         let data = turn.command("uncertain", "completed", &Value::Null, true);

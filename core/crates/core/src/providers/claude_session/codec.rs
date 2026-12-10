@@ -16,6 +16,22 @@ pub(super) fn id(value: &Value) -> Result<&str> {
         .ok_or_else(|| invalid().into())
 }
 
+pub(super) fn supports_rename(commands: &Value) -> bool {
+    let Some(commands) = commands.as_array() else {
+        return false;
+    };
+    let mut candidates = commands.iter().filter(|command| {
+        command["name"] == "rename"
+            || command["aliases"]
+                .as_array()
+                .is_some_and(|aliases| aliases.iter().any(|alias| alias == "rename"))
+    });
+    candidates
+        .next()
+        .is_some_and(|command| command["name"] == "rename" && command["builtin"] == true)
+        && candidates.next().is_none()
+}
+
 impl crate::session::transport::DecodeFrame for Value {
     fn decode(line: &[u8]) -> Option<Self> {
         parse_object(std::str::from_utf8(line).ok()?, &Shape::Unique).map(Value::Object)

@@ -145,6 +145,14 @@ pub fn exit_gate(label: &str) {
     wait_for_resume(&directory);
 }
 
+#[cfg(debug_assertions)]
+pub(crate) async fn pause_at(label: &str) {
+    if exit_gate_directory(label).is_some() {
+        let label = label.to_owned();
+        let _ = tokio::task::spawn_blocking(move || exit_gate(&label)).await;
+    }
+}
+
 pub(crate) fn exit_gate_directory(label: &str) -> Option<std::path::PathBuf> {
     let value = get(EXIT_GATE)?.into_string().ok()?;
     let (hook_label, directory) = value.split_once(':')?;

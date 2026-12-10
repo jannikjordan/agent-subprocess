@@ -280,9 +280,15 @@ fn status(core: &Core, command: &str, accepted: bool) -> Value {
     data
 }
 
-fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
+fn finish(core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
+    finish_with(core, code, |frame| {
+        assert_ne!(frame["kind"], forbidden_kind, "{frame}")
+    })
+}
+
+fn finish_with(mut core: Core, code: Option<&str>, mut check: impl FnMut(&Value)) -> Value {
     let frame = until(&core, |frame| {
-        assert_ne!(frame["kind"], forbidden_kind, "{frame}");
+        check(frame);
         assert!(!frame.to_string().contains(SECRET));
         frame["type"] == "finished"
     });

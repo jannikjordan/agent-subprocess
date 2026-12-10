@@ -3,6 +3,8 @@
 use crate::failure::Result;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 
 pub(super) const TEXT: usize = 256 * 1024;
 pub(super) const DATA: usize = 1024 * 1024;
@@ -72,6 +74,31 @@ pub(super) fn tool_text(data: &mut Value, field: &str, text: &str, budget: &mut 
         }
     }
     data["truncated"] = json!(true);
+}
+
+pub(super) fn tool_value(data: &mut Value, field: &str, value: &Value, budget: &mut usize) {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("Tool data exceeds its wire budget"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut remaining = Budget(*budget);
+    if serde_json::to_writer(&mut remaining, value).is_ok() {
+        *budget = remaining.0;
+        data[field] = value.clone();
+    } else {
+        data["truncated"] = json!(true);
+    }
 }
 
 pub(super) async fn emit(
@@ -182,4 +209,82 @@ pub(super) fn plan<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> V
         entries.push(entry);
     }
     json!({"entries":entries,"truncated":truncated})
+}
+
+pub(super) const EXACT_HISTORY_IDS: usize = 256;
+const HISTORY_WORDS: usize = 512;
+
+// Remember retired identities even after their active payloads have been dropped.
+pub(super) enum IdHistory {
+    Exact(HashSet<String>),
+    Filtered(IdFilter),
+}
+
+impl Default for IdHistory {
+    fn default() -> Self {
+        Self::Exact(HashSet::new())
+    }
+}
+
+impl IdHistory {
+    pub(super) fn may_contain(&self, id: &str) -> bool {
+        match self {
+            Self::Exact(ids) => ids.contains(id),
+            Self::Filtered(filter) => filter.may_contain(id),
+        }
+    }
+
+    pub(super) fn remember(&mut self, id: &str) {
+        match self {
+            Self::Exact(ids) if ids.contains(id) => {}
+            Self::Exact(ids) if ids.len() < EXACT_HISTORY_IDS => {
+                ids.insert(id.to_owned());
+            }
+            Self::Exact(ids) => {
+                let mut filter = IdFilter::new();
+                for previous in ids.drain() {
+                    filter.insert(&previous);
+                }
+                filter.insert(id);
+                *self = Self::Filtered(filter);
+            }
+            Self::Filtered(filter) => filter.insert(id),
+        }
+    }
+}
+
+// The Bloom filter never forgets an ID. Collisions can suppress a valid fallback,
+// but cannot allow an incomplete stream to be reported as complete.
+pub(super) struct IdFilter {
+    pub(super) words: Box<[u64; HISTORY_WORDS]>,
+    hash: RandomState,
+}
+
+impl IdFilter {
+    pub(super) fn new() -> Self {
+        Self {
+            words: Box::new([0; HISTORY_WORDS]),
+            hash: RandomState::new(),
+        }
+    }
+
+    pub(super) fn locations(&self, id: &str) -> [(usize, u64); 3] {
+        let hash = self.hash.hash_one(id);
+        [0, 16, 32].map(|shift| {
+            let bit = ((hash >> shift) as usize) % (HISTORY_WORDS * 64);
+            (bit / 64, 1 << (bit % 64))
+        })
+    }
+
+    fn may_contain(&self, id: &str) -> bool {
+        self.locations(id)
+            .into_iter()
+            .all(|(word, mask)| self.words[word] & mask != 0)
+    }
+
+    fn insert(&mut self, id: &str) {
+        for (word, mask) in self.locations(id) {
+            self.words[word] |= mask;
+        }
+    }
 }

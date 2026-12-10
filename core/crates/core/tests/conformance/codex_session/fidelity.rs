@@ -351,3 +351,35 @@ fn saturated_event_lane_delivers_confirmed_and_provider_titles_with_one_result()
     );
     assert_eq!(discards, 2, "one snapshot and one reserved title");
 }
+
+#[test]
+fn codex_starts_a_turn_while_the_native_rename_reply_is_pending() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut steps = open_trusted(&work, attested(&work, false));
+    steps.extend(feature_query(6, Some(false)));
+    let mut started = start_response();
+    started["send"]["id"] = json!(8);
+    steps.extend([
+        expect_rename(7, "Pending title"),
+        json!({"touch":"rename-dispatched"}),
+        turn_start(8, TEXT),
+        started,
+        json!({"send":{"id":7,"result":{}}}),
+        completed(),
+        json!({"touch":NATIVE_WRITES_DONE}),
+    ]);
+    let mut core = work.start(true, &script(steps), json!({}));
+    await_mode(&core, "ask");
+    command(
+        &mut core,
+        json!({"type":"set_title","command_id":"rename","title":"Pending title"}),
+    );
+    work.wait("rename-dispatched");
+    send(&mut core, "send", TEXT);
+    result(&core, "send", None);
+    result(&core, "rename", None);
+    finish_fidelity_turn(&work, core);
+}

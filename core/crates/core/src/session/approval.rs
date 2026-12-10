@@ -162,7 +162,8 @@ fn complete_action(action: &Value, required: &[&str]) -> bool {
                         })
                 }
                 "permissions" => value.is_object(),
-                "tool" | "plan" | "command" | "cwd" => value.is_string(),
+                "plan" => value.as_str().is_some_and(|text| !text.trim().is_empty()),
+                "tool" | "command" | "cwd" => value.is_string(),
                 _ => true,
             })
         })
