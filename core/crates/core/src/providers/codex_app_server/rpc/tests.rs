@@ -253,7 +253,7 @@ async fn cancelled_read_preserves_partial_frame_for_the_next_poll() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_times_out_with_a_silent_peer() {
     let (mut silent_peer, input) = duplex(128);
     let (writer, mut peer) = outgoing(4096);
@@ -280,7 +280,7 @@ async fn initialize_times_out_with_a_silent_peer() {
     assert!(silent_peer.write_all(b"{}\n").await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
     let (mut silent_peer, input) = duplex(128);
     let (writer, mut peer) = outgoing(8);
@@ -306,7 +306,7 @@ async fn initialize_timeout_closes_both_pipes_after_a_partial_write() {
     assert!(silent_peer.write_all(b"{}\n").await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn initialize_times_out_if_the_final_notification_cannot_flush() {
     let (writer, mut peer) = outgoing(8);
     let (mut fake_stdout, stdout) = duplex(256);

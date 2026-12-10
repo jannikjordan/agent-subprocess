@@ -101,7 +101,8 @@ impl Workspace {
         core
     }
 
-    fn script(&self, steps: Vec<Value>, mode: &str, resume: bool) -> Value {
+    fn script(&self, mut steps: Vec<Value>, mode: &str, resume: bool) -> Value {
+        steps.push(json!({"touch":output_marker(resume)}));
         let mut argv = vec![
             "--print",
             "--input-format",
@@ -137,6 +138,23 @@ impl Workspace {
 
     fn records(&self) -> Vec<Value> {
         observations(&self.root.path.join("claude.observations.jsonl")).unwrap()
+    }
+
+    fn wait_for_output(&self, resume: bool) {
+        self.wait(output_marker(resume));
+    }
+
+    fn close_after_output(&self, core: &mut Core, resume: bool) {
+        self.wait_for_output(resume);
+        close(core);
+    }
+}
+
+fn output_marker(resume: bool) -> &'static str {
+    if resume {
+        "reopened-output-sent"
+    } else {
+        "initial-output-sent"
     }
 }
 
@@ -287,7 +305,7 @@ fn claude_launch_and_descendant_use_the_allowlist() {
             json!({"env_passthrough":if passthrough { vec![KEY] } else { vec![] }}),
         );
         session(&core, "awaiting_attestation", "ask");
-        close(&mut core);
+        work.close_after_output(&mut core, false);
         finish(core, None, "turn_started");
         let records = work.records();
         let provider = records
@@ -451,6 +469,7 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         tool(&input),
         json!({"wait_for_file":"withdraw"}),
         send(json!({"$template":"claude.control_cancel_request"})),
+        json!({"wait_for_file":"finish-turn"}),
         result(),
     ]);
     let script = work.script(steps, "manual", false);
@@ -502,7 +521,9 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         status(&core, "late", false)["error"]["reason"],
         "request_not_pending"
     );
-    close(&mut core);
+    work.touch("finish-turn");
+    until(&core, |frame| frame["kind"] == "turn_finished");
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
     assert!(work.records().iter().any(|r| r["completed"] == true));
 }
@@ -527,6 +548,7 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
     core.send(&json!({"type":"approval_reply","command_id":"one-time","request_id":prior["request_id"],"decision":"allow"}));
     status(&core, "one-time", true);
     until(&core, |frame| frame["kind"] == "turn_finished");
+    work.wait_for_output(false);
 
     let mut reopened = initialize(Some("plan"));
     reopened.extend([
@@ -576,7 +598,7 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
     core.send(&json!({"type":"approval_reply","command_id":"deny","request_id":pending["request_id"],"decision":"deny"}));
     status(&core, "deny", true);
     until(&core, |frame| frame["kind"] == "turn_finished");
-    close(&mut core);
+    work.close_after_output(&mut core, true);
     finish(core, None, "approval_request");
     assert_eq!(
         work.records()
@@ -647,7 +669,7 @@ fn claude_interrupt_refuses_pending_approval_and_waits_for_the_turn_result() {
     prompt(&mut core, "two", "two");
     let frame = until(&core, |frame| frame["kind"] == "turn_finished");
     assert_eq!(frame["data"]["outcome"], "completed", "{frame}");
-    close(&mut core);
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
     assert!(work.records().iter().any(|r| r["completed"] == true));
 }
@@ -718,7 +740,7 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
     until(&core, |frame| {
         frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed"
     });
-    close(&mut core);
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
 }
 
@@ -844,6 +866,7 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
     assert_eq!(entry["version"], "2.7.900 (Claude Code)");
     let mut core = work.open(&json!({}), json!({"executable":null}));
     session(&core, "awaiting_attestation", "ask");
+    work.wait(&format!("second/{}", output_marker(false)));
     close(&mut core);
     finish(core, None, "approval_request");
     assert!(
@@ -973,7 +996,7 @@ fn claude_startup_idle_and_full_table_deny_unknown_requests() {
         assert_ne!(frame["kind"], "approval_request", "{frame}");
         frame["kind"] == "turn_finished"
     });
-    close(&mut core);
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
 }
 
@@ -1023,7 +1046,7 @@ fn claude_oversized_held_requests_are_refusal_only() {
         status(&core, &format!("deny-{index}"), true);
     }
     until(&core, |frame| frame["kind"] == "turn_finished");
-    close(&mut core);
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
     assert!(work.records().iter().any(|r| r["completed"] == true));
 }
@@ -1050,6 +1073,7 @@ fn claude_reopen_keeps_implicit_and_explicit_config_separate_from_the_claim() {
         work.touch("store-ready");
         prompt(&mut core, "one", "first");
         until(&core, |frame| frame["kind"] == "turn_finished");
+        work.wait_for_output(false);
         write_scenario(
             &work.root.path.join("claude.scenario.json"),
             &work.script(initialize(Some("plan")), "plan", true),
@@ -1057,7 +1081,7 @@ fn claude_reopen_keeps_implicit_and_explicit_config_separate_from_the_claim() {
         );
         core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
         status(&core, "mode", true);
-        close(&mut core);
+        work.close_after_output(&mut core, true);
         finish(core, None, "approval_request");
         let records = work.records();
         let configs: Vec<_> = records
@@ -1089,7 +1113,7 @@ fn claude_reopen_refuses_when_the_effective_selection_cannot_be_pinned() {
         status(&core, "mode", false)["error"]["code"],
         "unsupported_operation"
     );
-    close(&mut core);
+    work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
     assert_eq!(
         work.records()
@@ -1129,7 +1153,7 @@ fn claude_interrupt_ack_keeps_a_completed_result_in_either_order() {
             }
             accepted == 1 && completed == 1
         });
-        close(&mut core);
+        work.close_after_output(&mut core, false);
         finish(core, None, "turn_finished");
     }
 }
@@ -1172,6 +1196,7 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 prompt(&mut core, "hello", "send");
                 if stage == "claude-store-reopen" {
                     until(&core, |frame| frame["kind"] == "turn_finished");
+                    work.wait_for_output(false);
                     core.send(
                         &json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}),
                     );
@@ -1243,7 +1268,7 @@ fn claude_queued_approval_is_revalidated_after_withdrawal_or_close() {
             core.send(&json!({"type":"approval_reply","command_id":"replacement","request_id":new["request_id"],"decision":"deny"}));
             status(&core, "replacement", true);
             until(&core, |frame| frame["kind"] == "turn_finished");
-            close(&mut core);
+            work.close_after_output(&mut core, false);
         } else {
             close(&mut core);
             let mut closed = false;
@@ -1279,12 +1304,18 @@ fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
     session(&core, "awaiting_attestation", "ask");
     prompt(&mut core, "one", "first");
     until(&core, |frame| frame["kind"] == "turn_finished");
+    work.wait_for_output(false);
 
     let mut steps = initialize(Some("plan"));
+    steps.pop().unwrap();
     let mut changed = init("plan");
     changed["send"]["model"] = json!("different-model");
-    // Early attestation after a reopen must compare against the pinned model.
-    steps.insert(1, changed);
+    // The failed attestation terminates the handshake before initialize can reply.
+    steps.extend([
+        json!({"touch":"reopen-initialize-received"}),
+        json!({"wait_for_file":"send-reopen-attestation"}),
+        changed,
+    ]);
     let mut script = work.script(steps, "plan", true);
     let argv = script["session"]["expect_argv"]["equals"]
         .as_array_mut()
@@ -1298,6 +1329,8 @@ fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
     );
 
     core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+    work.wait("reopen-initialize-received");
+    work.touch("send-reopen-attestation");
     finish(core, Some("unsupported_setting"), "session");
     assert_eq!(
         work.records()
