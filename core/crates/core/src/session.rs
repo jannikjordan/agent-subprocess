@@ -344,7 +344,14 @@ impl Transport {
         Self {
             control,
             tasks: Vec::new(),
-            cleanup: Some(Box::pin(cleanup)),
+            // A managed adapter's worker contains its own process, so its
+            // cleanup has no failure for the session to report.
+            cleanup: Some(Box::pin(async move {
+                cleanup.await;
+                Ok(())
+            })),
+            #[cfg(debug_assertions)]
+            trace_cleanup: false,
             #[cfg(debug_assertions)]
             observations: watch::channel(scripted::Observations::default()).0,
             #[cfg(debug_assertions)]
