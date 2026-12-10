@@ -652,18 +652,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn title_event(&mut self, title: Value, set: bool) -> Result<()> {
-        if self.title != title || self.title_set != set {
-            self.title = title;
-            self.title_set = set;
-            self.events
-                .send(ProviderEvent::SessionEvent(
-                    "title",
-                    json!({"title":self.title,"title_source":self.title_source()}),
-                ))
-                .await?;
-        }
-        Ok(())
+    fn update_title(&mut self, title: Value, set: bool) -> Value {
+        self.title = title;
+        self.title_set = set;
+        json!({"title":self.title,"title_source":self.title_source()})
     }
 
     async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
@@ -724,8 +716,10 @@ impl<'a> Connection<'a> {
             {
                 name_ack(&result)?;
                 let rename = self.rename.take().expect("matching rename");
-                self.title_event(json!(rename.title.trim()), true).await?;
-                self.events.send(ProviderEvent::TitleResult(None)).await?;
+                let title = self.update_title(json!(rename.title.trim()), true);
+                self.events
+                    .send(ProviderEvent::TitleResult(Ok(title)))
+                    .await?;
                 Ok(())
             }
             Message::Error { id, error }
@@ -733,7 +727,7 @@ impl<'a> Connection<'a> {
             {
                 self.rename = None;
                 self.events
-                    .send(ProviderEvent::TitleResult(Some(remote_failure(
+                    .send(ProviderEvent::TitleResult(Err(remote_failure(
                         &error, None,
                     ))))
                     .await?;
@@ -755,7 +749,10 @@ impl<'a> Connection<'a> {
                         let title = params["threadName"].clone();
                         // The notification following a successful setter confirms the same name.
                         if title != self.title {
-                            self.title_event(title, false).await?;
+                            let data = self.update_title(title, false);
+                            self.events
+                                .send(ProviderEvent::SessionEvent("title", data))
+                                .await?;
                         }
                     }
                     _ => {

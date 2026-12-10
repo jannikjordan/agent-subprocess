@@ -502,8 +502,12 @@ enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    // At saturation one reserved slot carries the latest provider title.
+    TitleUpdate,
     DrainEvent,
-    Command(OwnedSemaphorePermit),
+    Command(Arc<OwnedSemaphorePermit>),
+    // The command's credit covers its confirmation until both frames are written.
+    ConfirmedTitle(Arc<OwnedSemaphorePermit>),
     // The turn's terminal permit also covers its one start frame.
     TurnStart,
     TurnEnd(OwnedSemaphorePermit),
@@ -543,22 +547,7 @@ impl Queue {
         }
         if self.discard_at.is_some_and(|at| Instant::now() >= at) {
             self.discard_at = None;
-            let mut retained = VecDeque::new();
-            while let Some(pending) = self.frames.pop_front() {
-                match pending {
-                    Pending::Session(
-                        frame,
-                        SessionCapacity::Event
-                        | SessionCapacity::Report
-                        | SessionCapacity::DrainEvent,
-                    ) => {
-                        self.count(&frame, false);
-                    }
-                    pending => retained.push_back(pending),
-                }
-            }
-            self.frames = retained;
-            self.session_events = 0;
+            self.discard_after_grace();
         }
         let frame = self.frames.pop_front();
         if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
@@ -577,6 +566,33 @@ impl Queue {
                 json!({"reason": reason, "count": std::mem::take(&mut self.counts[index])});
             Some(Pending::Session(frame, SessionCapacity::Report))
         })
+    }
+
+    fn discard_after_grace(&mut self) {
+        // A newer provider title may be in an ordinary slot behind the reserved one.
+        // Keep its position relative to confirmed renames and other protected frames.
+        let latest_title = self.frames.iter().rposition(|pending| {
+            matches!(pending, Pending::Session(frame,
+                SessionCapacity::Event | SessionCapacity::DrainEvent | SessionCapacity::TitleUpdate)
+                if frame["kind"] == "title")
+        });
+        for (index, pending) in std::mem::take(&mut self.frames).into_iter().enumerate() {
+            match pending {
+                Pending::Session(frame, _) if Some(index) == latest_title => {
+                    self.frames
+                        .push_back(Pending::Session(frame, SessionCapacity::TitleUpdate));
+                }
+                Pending::Session(
+                    frame,
+                    SessionCapacity::Event
+                    | SessionCapacity::Report
+                    | SessionCapacity::DrainEvent
+                    | SessionCapacity::TitleUpdate,
+                ) => self.count(&frame, false),
+                pending => self.frames.push_back(pending),
+            }
+        }
+        self.session_events = 0;
     }
 
     fn count(&mut self, frame: &Value, updates: bool) {
@@ -725,6 +741,12 @@ impl Writer {
     pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
         let mut delivered = true;
         self.with_queue(|queue| {
+            let capacity = match capacity {
+                SessionCapacity::TitleUpdate if queue.session_events < WRITER_QUEUE => {
+                    SessionCapacity::Event
+                }
+                capacity => capacity,
+            };
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
                     queue.count(&frame, droppable(&frame));
@@ -735,6 +757,16 @@ impl Writer {
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
                 }),
+                SessionCapacity::TitleUpdate => {
+                    let reserved = queue.frames.iter().position(|pending| {
+                        matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))
+                    });
+                    if let Some(index) = reserved
+                        && let Some(Pending::Session(previous, _)) = queue.frames.remove(index)
+                    {
+                        queue.count(&previous, false);
+                    }
+                }
                 SessionCapacity::Command(_) => {
                     queue.commands.push_back(Pending::Session(frame, capacity));
                     return;
@@ -829,14 +861,18 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             }
         };
         let mut reservation = None;
+        let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Session(mut frame, capacity)), _) => {
-                if let SessionCapacity::Command(permit)
-                | SessionCapacity::TurnEnd(permit)
-                | SessionCapacity::ApprovalEnd(permit) = capacity
-                {
-                    reservation = Some(permit);
+                match capacity {
+                    SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
+                        command_credit = Some(permit);
+                    }
+                    SessionCapacity::TurnEnd(permit) | SessionCapacity::ApprovalEnd(permit) => {
+                        reservation = Some(permit);
+                    }
+                    _ => {}
                 }
                 sequence += 1;
                 frame["sequence"] = json!(sequence);
@@ -881,6 +917,7 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             return;
         }
         drop(reservation);
+        drop(command_credit);
         #[cfg(debug_assertions)]
         if value["kind"] == "turn_started"
             && let Some(directory) = frame_gate.take()
@@ -970,6 +1007,65 @@ mod tests {
     }
 
     #[test]
+    fn provider_titles_use_ordinary_slots_before_replacing_reserved_updates() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for name in ["first", "second"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        for _ in 2..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        for name in ["superseded", "latest"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("first")));
+        assert_eq!(writer.take_session_event(), Some(title("second")));
+        for _ in 2..WRITER_QUEUE {
+            assert_eq!(writer.take_session_event(), Some(Value::Null));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":1})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
+    fn close_cutoff_keeps_the_latest_provider_title_in_event_order() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        assert!(writer.session_event(title("older"), SessionCapacity::TitleUpdate));
+        assert_eq!(writer.take_session_event(), Some(Value::Null));
+
+        let credit = Arc::new(writer.command_slots_for_test());
+        let confirmed = title("confirmed");
+        let receipt = json!({"kind":"command_result","data":{"command_id":"rename","outcome":"accepted","error":null}});
+        assert!(writer.session_event(
+            confirmed.clone(),
+            SessionCapacity::ConfirmedTitle(Arc::clone(&credit))
+        ));
+        assert!(writer.session_event(title("latest"), SessionCapacity::TitleUpdate));
+        assert!(writer.session_event(receipt.clone(), SessionCapacity::Command(credit)));
+
+        writer.discard_session_events_after(Instant::now());
+        assert_eq!(writer.take_session_event(), Some(receipt));
+        assert_eq!(writer.take_session_event(), Some(confirmed));
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":WRITER_QUEUE})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
     fn close_counts_protected_and_progress_discards_together() {
         let writer = idle_writer();
         for kind in ["answer_delta", "answer_snapshot", "answer_delta"] {
@@ -991,7 +1087,7 @@ mod tests {
         for _ in 0..WRITER_QUEUE {
             assert!(writer.session_event(Value::Null, SessionCapacity::Event));
             let result = writer.command_slot().await.unwrap();
-            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result)));
+            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result.into())));
         }
         assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
         assert!(
