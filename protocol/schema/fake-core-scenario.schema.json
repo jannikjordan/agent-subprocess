@@ -131,17 +131,7 @@
           }
         },
         {
-          "description": "Close stdout while the process keeps running.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "close_stdout"
-          ],
-          "properties": {
-            "close_stdout": {
-              "const": true
-            }
-          }
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_close_stdout"
         },
         {
           "description": "Start a child that inherits stdout and stderr and keeps them open until the release file exists or hold_ms milliseconds have passed, then exits. It creates the ready file once it holds them. The child outlives the fake-core. ready and release come together or not at all. With acknowledge, the child writes one line to the stdout it holds after it saw the release file (never when hold_ms ran out), so a runner can prove the pipe was still open.",

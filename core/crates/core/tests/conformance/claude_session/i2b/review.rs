@@ -1,6 +1,6 @@
 use super::*;
 
-fn rename(core: &mut Core, command: &str, title: &str) {
+pub(super) fn rename(core: &mut Core, command: &str, title: &str) {
     core.send(&json!({"type":"set_title","command_id":command,"title":title}));
 }
 
@@ -265,7 +265,7 @@ fn incomplete_plan_text_is_denial_only() {
     );
 }
 
-fn title_frame(subtype: &str, title: &str, id: &str) -> Value {
+pub(super) fn title_frame(subtype: &str, title: &str, id: &str) -> Value {
     let mut frame = json!({"$template":format!("claude.{subtype}"),"title":title,"uuid":id});
     if subtype == "result_renamed" {
         frame["result"] = json!(format!("Session renamed to: {title}"));
@@ -279,7 +279,7 @@ fn captured_user(text: &str, session: &str, variable: &str) -> Value {
     step
 }
 
-fn confirmed_title(core: &Core, command: &str, title: &str) {
+pub(super) fn confirmed_title(core: &Core, command: &str, title: &str) {
     let (mut first_title, mut first_receipt) = (false, false);
     until(core, |frame| {
         if frame["kind"] == "title" {

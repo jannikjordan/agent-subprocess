@@ -21,6 +21,7 @@
 //! merge patch, RFC 7396, so `null` removes a key).
 
 use crate::scenario::Observer;
+use crate::stdio::{self, Stream};
 use crate::steps::{StepResult, common_step, count, status, stdout, wait_for_file, write_bytes};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -270,6 +271,8 @@ impl Session<'_> {
             self.capture(step, &frame)?;
         } else if step.contains_key("expect_eof") {
             self.wait_for_eof(timeout(step)?)?;
+        } else if step.contains_key("close_stdout") {
+            stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
         } else if step.contains_key("stop_reading") {
             self.stop_reading.store(true, Ordering::SeqCst);
             self.observer.record(json!({ "stopped_reading": true }))?;

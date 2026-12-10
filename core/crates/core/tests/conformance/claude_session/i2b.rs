@@ -1,12 +1,18 @@
 use super::*;
 
+#[path = "i2b/modes.rs"]
+mod modes;
 #[path = "i2b/review.rs"]
 mod review;
 
 const TEXT: usize = 256 * 1024;
 
 fn initialize_rename() -> Vec<Value> {
-    let mut steps = initialize(Some("default"));
+    initialize_rename_in("default")
+}
+
+fn initialize_rename_in(mode: &str) -> Vec<Value> {
+    let mut steps = initialize(Some(mode));
     steps.last_mut().unwrap()["send"]["response"]["response"]["commands"] =
         json!([{"name":"rename","builtin":true,"description":"Rename","argumentHint":"title"}]);
     steps
@@ -351,7 +357,8 @@ fn claude_handoff_matches_across_workspaces_and_bounds_the_advisory_listing() {
 fn exit_plan() -> Value {
     send(
         json!({"$template":"claude.can_use_tool","request_id":"exit-plan","request":{
-            "tool_use_id":"plan-tool","tool_name":"ExitPlanMode","input":{"plan":"Edit the notes","planFilePath":"plan.md"}
+            "tool_use_id":"plan-tool","tool_name":"ExitPlanMode","auto_mode_offered":true,
+            "input":{"plan":"Edit the notes","planFilePath":"plan.md"}
         }}),
     )
 }
@@ -374,6 +381,7 @@ fn claude_plan_exit_denies_late_edits_and_reopens_only_in_the_selected_mode() {
     ] {
         let mut work = Workspace::new();
         work.gate("plan-accept-receipt");
+        work.test_env(hooks::PERMISSION_MODE_CANDIDATE, modes::CANDIDATES);
         let input = json!({"file_path":"notes.txt","content":"new"});
         let mut first = initialize(Some("plan"));
         first.extend([
@@ -396,11 +404,14 @@ fn claude_plan_exit_denies_late_edits_and_reopens_only_in_the_selected_mode() {
             request["action"],
             json!({"plan":"Edit the notes","next_modes":["ask","accept_edits"]})
         );
-        plan_reply(&mut core, &request, "invalid-mode", "plan");
-        assert_eq!(
-            status(&core, "invalid-mode", false)["error"]["reason"],
-            "decision_not_offered"
-        );
+        for invalid in ["plan", "auto_review", "full_access"] {
+            let command = format!("invalid-{invalid}");
+            plan_reply(&mut core, &request, &command, invalid);
+            assert_eq!(
+                status(&core, &command, false)["error"]["reason"],
+                "decision_not_offered"
+            );
+        }
 
         let mut reopened = initialize(Some(native));
         reopened.insert(1, init(native));
