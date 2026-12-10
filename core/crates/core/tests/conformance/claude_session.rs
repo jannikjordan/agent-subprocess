@@ -484,6 +484,7 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
     let mut steps = initialize(None);
     steps.extend([
         user("hello", "default"), tool(&input), init("default"),
+        json!({"touch":"tool-approval-written"}),
         response(TOOL, json!({"behavior":"allow","updatedInput":input})),
         send(json!({"type":"control_request","request_id":"unknown","request":{"subtype":"unknown_method"}})),
         deny("unknown"),
@@ -511,7 +512,21 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         json!({"tool":"Write","input":input,"paths":["notes.txt"]})
     );
     assert_eq!(tool["decisions"], json!(["allow", "deny", "cancel"]));
+    work.wait("tool-approval-written");
     let request_id = &tool["request_id"];
+    let duplicate = format!(
+        r#"{{"type":"approval_reply","command_id":"duplicate-decision","request_id":{request_id},"decision":1e309,"decision":"deny"}}"#
+    );
+    core.send_raw(format!("{duplicate}\n").as_bytes()).unwrap();
+    assert_eq!(
+        status(&core, "duplicate-decision", false)["error"]["code"],
+        "invalid_request"
+    );
+    assert!(
+        work.records()
+            .iter()
+            .all(|entry| entry["received"]["type"] != "control_response")
+    );
     let mixed = format!(
         r#"{{"type":"approval_reply","command_id":"mixed","request_id":{request_id},"review_id":{{"number":1e309}},"decision":"allow"}}"#
     );
@@ -1049,6 +1064,12 @@ fn rejected_permission_switches_leave_the_original_provider_usable() {
         assert_eq!(provider_frames(), before);
     }
     for (kind, command, fields) in [
+        (
+            "send",
+            "duplicate-text",
+            r#","text":1e309,"text":"unexpected""#,
+        ),
+        ("close", "duplicate-close-member", r#","extra":0,"extra":1"#),
         ("set_mode", "missing-mode", ""),
         ("set_mode", "mode-range", r#","approval_mode":1e309"#),
         (

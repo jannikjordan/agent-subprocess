@@ -835,8 +835,11 @@ operation. A command after a run's or an inventory's operation frame, an
 schema or reuses a `command_id`: the core stops or drains the operation
 and writes a failed `finished` with `invalid_request`. A
 command as the first frame is not attributable: the core writes nothing
-more and exits with status 2. A command value the schema accepts but the
-core does not offer is a rejected `command_result`, not a frame error.
+more and exits with status 2. A command with repeated top-level members
+receives a rejected `command_result` with `invalid_request` if its first
+`command_id` is valid and unused. The core leaves the session open and
+sends nothing to the provider for that command. A command value the schema accepts but
+the core does not offer is a rejected `command_result`, not a frame error.
 
 ## Error codes
 

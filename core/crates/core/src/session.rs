@@ -1026,13 +1026,18 @@ async fn settle_preparation_close(
     write_command_result(writer, id, &command, writer.close_slot().into(), None);
     for _ in 0..frames.len() {
         match frames.try_recv() {
-            Ok(Inbound::Command(command, _)) => {
+            Ok(Inbound::Command(command, frame)) => {
                 admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
                 let slot = writer
                     .command_slot()
                     .await
                     .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
-                write_command_result(writer, id, &command, slot.into(), Some(&session_closing()));
+                let error = if frame.is_empty() {
+                    invalid()
+                } else {
+                    session_closing()
+                };
+                write_command_result(writer, id, &command, slot.into(), Some(&error));
             }
             // The marker represents dropped commands, not a malformed frame.
             Ok(Inbound::SessionOverflow) => break,
@@ -1390,7 +1395,11 @@ impl<'a> Session<'a> {
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::Admitted)
         });
-        let kind = frame["type"].as_str().ok_or_else(invalid)?;
+        let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+            self.reset_idle();
+            self.result(command, Some(&invalid()));
+            return Ok(());
+        };
         let mode = (kind == "set_mode").then(|| mode_request(&frame));
         let rejection = match kind {
             _ if self.closing => session_closing(),
