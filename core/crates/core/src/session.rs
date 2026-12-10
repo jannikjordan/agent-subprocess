@@ -4,6 +4,7 @@ mod approval;
 #[cfg(debug_assertions)]
 mod scripted;
 
+use crate::claims::{Claim, Store};
 use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
@@ -12,6 +13,7 @@ use crate::providers::{is_session_id, validate_model_effort};
 use crate::user_cli::NONESSENTIAL_ENV;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::pin::Pin;
@@ -39,6 +41,7 @@ struct OpenSession {
     mode: String,
     selection: ModelSelection,
     title: Option<String>,
+    resume: Option<String>,
     startup: f64,
     turn: Option<f64>,
     idle: Option<f64>,
@@ -100,10 +103,9 @@ impl OpenSession {
         }
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
+        let resume = optional("resume_session_id")?;
         if title.as_ref().is_some_and(String::is_empty)
-            || optional("resume_session_id")?
-                .as_deref()
-                .is_some_and(|id| !is_session_id(id))
+            || resume.as_deref().is_some_and(|id| !is_session_id(id))
         {
             return Err(invalid());
         }
@@ -130,6 +132,7 @@ impl OpenSession {
             mode: mode(frame.get("approval_mode").ok_or_else(invalid)?)?.to_owned(),
             selection,
             title,
+            resume,
             startup: seconds(&frame, "startup_timeout_seconds")?.unwrap_or(120.0),
             turn: seconds(&frame, "turn_deadline_seconds")?,
             idle: seconds(&frame, "idle_close_seconds")?,
@@ -337,6 +340,9 @@ impl Drop for ProviderEvents {
 }
 
 trait Adapter {
+    /// The environment this adapter will pass to its provider.
+    fn environment(&self) -> &[(OsString, OsString)];
+
     fn start(self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport;
 }
 
@@ -384,11 +390,20 @@ pub(crate) async fn run(
             adapter = adapter(startup) => adapter?,
             () = stop.wait() => return Err(input_stop(stop, &mut frames, &close, &HashSet::new())),
         };
-        Ok((adapter, request, startup))
+        let path = id
+            .provider
+            .store(adapter.environment(), Path::new(&request.cwd));
+        let store = Store::new(id.provider, path);
+        let claim = request
+            .resume
+            .as_deref()
+            .map(|id| store.resume(id))
+            .transpose()?;
+        Ok((adapter, request, startup, store, claim))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok((adapter, request, startup)) => {
+        Ok((adapter, request, startup, store, claim)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
             let transport = adapter.start(
@@ -404,7 +419,15 @@ pub(crate) async fn run(
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup);
+            let mut session = Session::new(
+                &id,
+                writer,
+                &request,
+                &transport,
+                gate,
+                stop,
+                (startup, store, claim),
+            );
             let outcome = session
                 .drive(
                     &mut frames,
@@ -449,7 +472,7 @@ pub(crate) async fn run(
                 cleanup.await;
             }
             crate::process::settle_orphans().await;
-            release_writer_claim();
+            let outcome = outcome.and(Claim::release(session.claim.take()));
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
             } else {
@@ -475,9 +498,6 @@ pub(crate) async fn run(
         "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
     }));
 }
-
-// I1c releases the writer claim at this point, after containment settles.
-fn release_writer_claim() {}
 
 struct Command {
     id: String,
@@ -515,6 +535,8 @@ struct Session<'a> {
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
+    store: Store,
+    claim: Option<Claim>,
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
     turn: Option<Turn>,
@@ -640,7 +662,7 @@ impl<'a> Session<'a> {
         transport: &Transport,
         gate: Arc<Mutex<ProviderState>>,
         stop: &'a Stop,
-        startup: Instant,
+        (startup, store, claim): (Instant, Store, Option<Claim>),
     ) -> Self {
         Self {
             id,
@@ -658,6 +680,8 @@ impl<'a> Session<'a> {
             #[cfg(test)]
             before_drain_wait: None,
             request,
+            store,
+            claim,
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
@@ -1108,7 +1132,12 @@ impl<'a> Session<'a> {
                     self.startup_controls.remove(&id);
                 }
             }
-            ProviderEvent::Ready(report) if !self.closing => {
+            ProviderEvent::Ready(report) => {
+                self.store
+                    .ready(&mut self.claim, report["native_session_id"].as_str())?;
+                if self.closing {
+                    return Ok(());
+                }
                 if report["approval_mode"] != self.request.mode || report["cwd"] != self.request.cwd
                 {
                     return Err(Failure::new(
@@ -1514,6 +1543,7 @@ mod tests {
                 effort: None,
             },
             title: None,
+            resume: None,
             startup: 120.0,
             turn: None,
             approval_timeout: None,
@@ -1543,7 +1573,7 @@ mod tests {
             &transport,
             gate,
             &stop,
-            Instant::now(),
+            (Instant::now(), Store::new(id.provider, None), None),
         );
         session.startup = None;
         session.turn = Some(Turn {

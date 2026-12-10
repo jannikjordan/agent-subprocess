@@ -13,6 +13,7 @@
     "session": "persistent",
     "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
   },
+  "setup": {"resume_store": true},
   "fake": {
     "codex": {
       "version": "codex-cli 0.171.0",

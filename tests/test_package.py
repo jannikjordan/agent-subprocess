@@ -379,6 +379,13 @@ class PackageTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "admits no feature skip"):
                 package.check_unpassed("python", self.unpassed(**reasons, skipped="feature_skipped"), record)
 
+    def test_windows_release_feature_skips_include_invalid_resumes(self):
+        with patch.dict(package.HOST_TAGS, windows_only=True), patch.object(package, "supported_features", return_value=set()):
+            skipped = package.feature_skips("python")
+        self.assertIn("errors/resume_id_not_canonical", skipped)
+        self.assertIn("errors/codex_resume_missing_cd", skipped)
+        self.assertNotIn("argv/codex_resume_prompt_only", skipped)
+
     def test_python_declares_wire_features_only(self):
         self.assertTrue(package.supported_features("python") <= {"output_schema", "session", "reports"})
 

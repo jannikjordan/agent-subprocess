@@ -82,14 +82,18 @@ def opt_in_fields(spec: dict) -> dict:
     return {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
 
 
-def needs_hooks(case: dict) -> bool:
+def needs_hooks(case: dict, windows: bool = os.name == "nt") -> bool:
     """The release rule of docs/protocol.md: a wire case that leaves a
     provider to discovery, sets a core test hook or requires a debug-only
     (test seam) feature."""
     setup = case.get("setup", {})
     sets_hook = any(key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {}))
     needs_seam = bool(set(case.get("requires", ())) & set(CORE_FEATURES["debug_only"]))
-    return case["operation"] != "discover" and ("path_executables" in setup or sets_hook or needs_seam)
+    request = case.get("request", {})
+    needs_fake_profile = windows and request.get("provider") == "codex" and setup.get("resume_store") is True
+    return case["operation"] != "discover" and (
+        "path_executables" in setup or sets_hook or needs_seam or needs_fake_profile
+    )
 
 
 def exclusion(case: dict) -> str | None:
@@ -545,6 +549,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if setup.get("codex_config_in_parent"):
             (self.root / ".codex").mkdir()
         spec = case["request"]
+        if "resume_session_id" in spec and (spec["provider"] != "codex" or setup.get("resume_store")):
+            (self.root / "elsewhere" / f".{spec['provider']}").mkdir(parents=True, exist_ok=True)
         request = RunRequest(
             spec["provider"],
             workspace,
@@ -620,6 +626,12 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
                     self.assertEqual(exclusion(case), reason)
                     for operation in RUST_ONLY:
                         self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
+
+    def test_windows_release_runs_rejected_resumes_without_a_scratch_profile(self):
+        cases = {path: case for _, path, case in load_cases()}
+        self.assertFalse(needs_hooks(cases["errors/resume_id_not_canonical"], windows=True))
+        self.assertFalse(needs_hooks(cases["errors/codex_resume_missing_cd"], windows=True))
+        self.assertTrue(needs_hooks(cases["argv/codex_resume_prompt_only"], windows=True))
 
     def test_a_missing_production_feature_stays_a_feature_skip_on_release(self):
         case = {"operation": "run", "requires": ["reports"]}

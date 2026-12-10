@@ -495,17 +495,19 @@ class FeatureTest(unittest.TestCase):
         stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
         self.assertEqual(stream.accept(dump({**HELLO, "features": ["session"]})).features, ("session",))
 
-    def test_session_not_found_needs_a_resume_not_just_a_session(self):
+    def test_resume_errors_need_a_resume_not_just_a_session(self):
         failed = {**RESULT, "status": "failed", "text": None}
-        error = {"code": "session_not_found", "message": "x"}
-        frame = {"type": "finished", "result": {**failed, "error": error}}
         hello = {**HELLO, "features": ["session"]}
-        fresh = InboundFrames("r1", "claude", frozenset({"session"}))
-        fresh.accept(dump(hello))
-        self.assert_core_error(fresh, frame)
-        resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
-        resumed.accept(dump(hello))
-        self.assertEqual(resumed.accept(dump(frame)).result.error.code, "session_not_found")
+        for code in ("session_not_found", "session_busy"):
+            with self.subTest(code=code):
+                error = {"code": code, "message": "x"}
+                frame = {"type": "finished", "result": {**failed, "error": error}}
+                fresh = InboundFrames("r1", "claude", frozenset({"session"}))
+                fresh.accept(dump(hello))
+                self.assert_core_error(fresh, frame)
+                resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
+                resumed.accept(dump(hello))
+                self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
 
 
 class RunFramesTest(unittest.TestCase):

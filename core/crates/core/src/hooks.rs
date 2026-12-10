@@ -10,7 +10,8 @@ use std::ffi::OsString;
 pub const SYSTEM_BIN_DIRS: &str = "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS";
 /// Replaces the macOS `/Applications` directory.
 pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
-/// Drops discovery candidates outside this directory and reports them on stderr.
+/// Drops discovery candidates outside this directory and reports them on
+/// stderr. Also confines writer claims and the fake Windows Codex profile.
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.
 pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";

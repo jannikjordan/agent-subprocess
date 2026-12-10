@@ -455,6 +455,10 @@
             "missing"
           ]
         },
+        "resume_store": {
+          "description": "A resume fixture that reaches the session store. Codex requires a debug scratch profile on Windows.",
+          "type": "boolean"
+        },
         "codex_config_in_parent": {
           "description": "Create a .codex directory in the workspace's parent.",
           "type": "boolean"

@@ -1,6 +1,7 @@
 //! The two operations: one provider run and one provider inventory.
 
 use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::claims::{Claim, Store};
 use crate::compat::Installation;
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
@@ -8,8 +9,8 @@ use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
-    codex_run_launch, config_path, run_launch,
+    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
+    claude_launch, codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -143,6 +144,7 @@ struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
     writer: &'a Writer,
+    claim: Option<Claim>,
 }
 
 impl RunState<'_> {
@@ -228,6 +230,12 @@ async fn execute(
         .await?;
         installation.argv
     };
+    if let Some(id) = request.resume_session_id.as_deref() {
+        let provider = request.provider;
+        // run_child uses the same cached restricted launch environment.
+        let store = Store::new(provider, provider.store(&child_environment(), &cwd));
+        state.claim = Some(store.resume(id)?);
+    }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
@@ -292,6 +300,7 @@ pub struct RunOutcome {
     provider: Provider,
     error: Option<Failure>,
     decoder: Decoder,
+    claim: Option<Claim>,
 }
 
 impl RunOutcome {
@@ -299,10 +308,11 @@ impl RunOutcome {
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
     pub fn finish(self, stop: &Stop) -> Value {
+        let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error
+            self.error.or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -337,6 +347,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
             .persistent(request.persistent, request.resume_session_id.as_deref()),
         answer_bytes: 0,
         writer,
+        claim: None,
     };
     let outcome = execute(&request, &mut state, stop, deadline).await;
     RunOutcome {
@@ -344,6 +355,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
+        claim: state.claim,
     }
 }
 

@@ -62,7 +62,11 @@ _OPT_IN_FIELDS = {
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
 _OPT_IN_EVENT_KINDS = {"report": "reports"}
 _OPT_IN_EVENT_MEMBERS = {"report": "reports"}
-_OPT_IN_ERROR_CODES = {"output_invalid": "output_schema", "session_not_found": "resume_session_id"}
+_OPT_IN_ERROR_CODES = {
+    "output_invalid": "output_schema",
+    "session_not_found": "resume_session_id",
+    "session_busy": "resume_session_id",
+}
 _OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema"}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")

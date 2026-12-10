@@ -1,0 +1,241 @@
+//! Exclusive writer claims shared by persistent runs and interactive sessions.
+
+mod sha256;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix::Namespace;
+#[cfg(windows)]
+use windows::Namespace;
+
+use crate::failure::Failure;
+use crate::platform::{self, Identity};
+use crate::providers::{Provider, is_session_id};
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::{Component, PathBuf};
+
+const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
+
+/// Keep the file open until the provider and its children have been cleaned up.
+pub(crate) struct Claim {
+    file: File,
+    id: String,
+}
+
+impl Claim {
+    pub(crate) fn release(claim: Option<Self>) -> Result<(), Failure> {
+        if let Some(claim) = claim {
+            claim.unlock()?;
+        }
+        Ok(())
+    }
+
+    fn unlock(&self) -> Result<(), Failure> {
+        // Windows can defer releasing a lock when its handle closes.
+        self.file.unlock().map_err(|_| claim_error())
+    }
+}
+
+/// The store used by an adapter, before the native session ID is known.
+pub(crate) struct Store {
+    provider: Provider,
+    path: Option<PathBuf>,
+}
+
+impl Store {
+    pub(crate) fn new(provider: Provider, path: Option<PathBuf>) -> Self {
+        Self { provider, path }
+    }
+
+    pub(crate) fn resume(&self, id: &str) -> Result<Claim, Failure> {
+        self.acquire(id, true)
+    }
+
+    fn acquire(&self, id: &str, resume: bool) -> Result<Claim, Failure> {
+        if !is_session_id(id) {
+            return Err(Failure::protocol(
+                "The provider reported an invalid session ID.",
+            ));
+        }
+        let path = self.path.as_deref().ok_or_else(store_error)?;
+        let identity = platform::resolve(path)
+            .and_then(|path| Identity::of(&path))
+            .map_err(|error| {
+                if resume && error.kind() == io::ErrorKind::NotFound {
+                    Failure::new(
+                        "session_not_found",
+                        "The provider's session store does not exist.",
+                    )
+                } else {
+                    store_error()
+                }
+            })?;
+        let key = claim_key(self.provider, &identity, id);
+        let file = open_claim(&key).map_err(|_| claim_error())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Claim {
+                file,
+                id: id.into(),
+            }),
+            Err(TryLockError::WouldBlock) => Err(Failure::new(
+                "session_busy",
+                "Another library operation is writing to this session.",
+            )),
+            Err(TryLockError::Error(_)) => Err(claim_error()),
+        }
+    }
+
+    /// Claim a fresh ID before readiness or the first send. A resume is already
+    /// claimed, so its reported ID must match the one requested.
+    pub(crate) fn ready(&self, claim: &mut Option<Claim>, id: Option<&str>) -> Result<(), Failure> {
+        if let Some(held) = claim {
+            if id != Some(held.id.as_str()) {
+                return Err(Failure::protocol(
+                    "The provider reported a different session ID.",
+                ));
+            }
+        } else if let Some(id) = id {
+            *claim = Some(self.acquire(id, false)?);
+        }
+        Ok(())
+    }
+}
+
+fn store_error() -> Failure {
+    Failure::new(
+        "core_error",
+        "The provider's session store could not be resolved.",
+    )
+}
+
+fn claim_error() -> Failure {
+    Failure::new(
+        "core_error",
+        "The session writer claim could not be acquired.",
+    )
+}
+
+fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
+    crate::hooks::get(crate::hooks::CONFINE)
+        .map(|path| {
+            let path = PathBuf::from(path);
+            (path.clone(), path)
+        })
+        .or_else(Namespace::account_paths)
+}
+
+fn open_claim(key: &str) -> io::Result<File> {
+    let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
+    open_claim_in(anchor, &base, key)
+}
+
+fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::Result<File> {
+    let relative = base
+        .strip_prefix(&anchor)
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let security = Namespace::new()?;
+    security.verify_directory(&anchor, false)?;
+    for part in relative.components().chain(
+        CLAIM_DIRECTORY_COMPONENTS
+            .into_iter()
+            .map(|name| Component::Normal(name.as_ref())),
+    ) {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
+        anchor.push(name);
+        let private = !base.starts_with(&anchor);
+        match security.verify_directory(&anchor, private) {
+            Ok(()) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match security.create_directory(&anchor) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        security.verify_directory(&anchor, private)?;
+    }
+    security.open_file(&anchor.join(key))
+}
+
+fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
+    let mut bytes = provider.name().as_bytes().to_vec();
+    bytes.push(0);
+    bytes.extend_from_slice(&store.0.to_le_bytes());
+    bytes.extend_from_slice(&store.1.to_le_bytes());
+    bytes.extend_from_slice(id.as_bytes());
+    format!("{}.lock", sha256::hex(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn production_namespace_probe() {
+        if std::env::var_os("WRITER_CLAIM_PROBE").is_some() {
+            println!("path={:?}", namespace_paths().expect("account namespace"));
+        }
+    }
+
+    #[test]
+    fn production_namespace_ignores_environment() {
+        let fixture = platform::TemporaryDirectory::new().unwrap();
+        let probe = |home: &std::path::Path| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "claims::tests::production_namespace_probe",
+                    "--nocapture",
+                ])
+                .env_remove(crate::hooks::CONFINE)
+                .env("WRITER_CLAIM_PROBE", "1")
+                .envs(
+                    ["HOME", "XDG_STATE_HOME", "USERPROFILE", "LOCALAPPDATA"]
+                        .map(|key| (key, home)),
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            stdout
+                .lines()
+                .find(|line| line.starts_with("path="))
+                .unwrap()
+                .to_owned()
+        };
+        let homes = ["synthetic-one", "synthetic-two"].map(|name| fixture.path().join(name));
+        for home in &homes {
+            fs::create_dir(home).unwrap();
+            assert!(home.is_absolute());
+        }
+        assert!(probe(&homes[0]) == probe(&homes[1]));
+    }
+
+    #[test]
+    fn explicit_unlock_releases_a_live_handle() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let path = directory.path().join("claim");
+        let writer = fs::File::create(&path).unwrap();
+        writer.try_lock().unwrap();
+        let claim = Claim {
+            file: writer,
+            id: String::new(),
+        };
+        claim.unlock().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        drop(claim);
+    }
+}

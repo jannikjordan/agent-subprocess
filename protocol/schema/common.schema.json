@@ -40,7 +40,7 @@
       }
     },
     "error_code": {
-      "description": "Codes of a run or an inventory. session_busy joins them for persistent resume runs once the writer claim ships (docs/protocol.md, Error codes).",
+      "description": "Codes of a run or an inventory. session_busy and session_not_found apply to runs that request a resume.",
       "enum": [
         "cli_missing",
         "invalid_request",
@@ -55,7 +55,8 @@
         "timeout",
         "cancelled",
         "core_error",
-        "session_not_found"
+        "session_not_found",
+        "session_busy"
       ]
     },
     "error": {
@@ -98,7 +99,6 @@
         },
         {
           "enum": [
-            "session_busy",
             "turn_active",
             "session_closing",
             "unsupported_operation",
@@ -343,7 +343,13 @@
           ]
         },
         "error": {
-          "$ref": "#/$defs/optional_error"
+          "$ref": "#/$defs/optional_error",
+          "not": {
+            "type": "object",
+            "properties": {
+              "code": {"enum": ["session_busy", "session_not_found"]}
+            }
+          }
         }
       }
     },

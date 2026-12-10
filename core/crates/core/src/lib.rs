@@ -8,6 +8,7 @@
 //! directly; the binary is the supported interface.
 
 mod auth;
+mod claims;
 mod compat;
 pub mod discovery;
 mod evidence;

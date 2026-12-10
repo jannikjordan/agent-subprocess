@@ -67,9 +67,10 @@ const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
 const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 2] = [
+const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
+    ("session_busy", "resume_session_id"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -181,7 +182,7 @@ fn hooks_ignored() -> bool {
 /// names an absolute executable for each provider, so a release core never
 /// reaches an installed CLI. Discovery cases call the library in process
 /// and run on every build.
-fn needs_debug_core(case: &Value) -> bool {
+fn needs_debug_core(case: &Value, windows: bool) -> bool {
     let setup = &case["setup"];
     let sets_hook = setup["host_env"]
         .as_object()
@@ -193,8 +194,13 @@ fn needs_debug_core(case: &Value) -> bool {
         .flatten()
         .filter_map(Value::as_str)
         .any(|feature| debug_only.iter().any(|listed| listed == feature));
+    let needs_fake_profile =
+        windows && case["request"]["provider"] == "codex" && setup["resume_store"] == true;
     case["operation"] != "discover"
-        && (setup.get("path_executables").is_some() || sets_hook || needs_seam)
+        && (setup.get("path_executables").is_some()
+            || sets_hook
+            || needs_seam
+            || needs_fake_profile)
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -476,7 +482,13 @@ impl Case<'_> {
         }
         // Every discovery root and, without PATH entries, PATH itself point
         // here: an empty directory that belongs to the case.
-        fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
+        let home = self.root.path.join("elsewhere");
+        fs::create_dir_all(&home).unwrap();
+        if self.case.get("adapter").is_some() {
+            for store in [".claude", ".codex"] {
+                fs::create_dir_all(home.join(store)).unwrap();
+            }
+        }
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
@@ -562,6 +574,17 @@ impl Case<'_> {
         }
         let request = &self.case["request"];
         let provider = request["provider"].as_str().unwrap();
+        if request.get("resume_session_id").is_some()
+            && (provider != "codex" || self.setup()["resume_store"] == true)
+        {
+            fs::create_dir_all(
+                self.root
+                    .path
+                    .join("elsewhere")
+                    .join(format!(".{provider}")),
+            )
+            .unwrap();
+        }
         let run_id = run_id();
         let mut frame = json!({
             "type": "run",
@@ -2266,7 +2289,7 @@ fn expected_skip(case: &Value, release: bool) -> Option<String> {
     if !excluded.is_empty() {
         return Some(format!("not for this host ({})", excluded.join(", ")));
     }
-    if release && needs_debug_core(case) {
+    if release && needs_debug_core(case, cfg!(windows)) {
         return Some(NEEDS_DEBUG_CORE.to_owned());
     }
     let shipped = expected_features(release);
@@ -2405,11 +2428,30 @@ fn a_seam_case_needs_the_debug_core() {
         Some(NEEDS_DEBUG_CORE)
     );
     let production = json!({"operation": "session", "requires": ["no_such_production_feature"]});
-    assert!(!needs_debug_core(&production));
+    assert!(!needs_debug_core(&production, cfg!(windows)));
     assert_eq!(
         expected_skip(&production, true).as_deref(),
         Some("the build does not ship no_such_production_feature")
     );
+}
+
+#[test]
+fn windows_release_runs_rejected_resumes_without_a_scratch_profile() {
+    let path = repository().join("protocol/conformance/cases");
+    let case =
+        |name| -> Value { serde_json::from_slice(&fs::read(path.join(name)).unwrap()).unwrap() };
+    assert!(!needs_debug_core(
+        &case("errors/resume_id_not_canonical.json"),
+        true
+    ));
+    assert!(!needs_debug_core(
+        &case("errors/codex_resume_missing_cd.json"),
+        true
+    ));
+    assert!(needs_debug_core(
+        &case("argv/codex_resume_prompt_only.json"),
+        true
+    ));
 }
 
 #[test]
@@ -3064,6 +3106,7 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
         (result(json!({ "structured_output": {} })), "output_schema"),
         (failed("output_invalid"), "output_schema"),
         (failed("session_not_found"), "resume_session_id"),
+        (failed("session_busy"), "resume_session_id"),
         (inventory, "resume_session_id"),
     ] {
         assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");

@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::{errors, link_directory, private_directory, registry, validator};
+use common::{errors, private_directory, registry, validator};
+use fake_cli::executable::link_directory;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -609,6 +610,22 @@ fn scenario_paths_cannot_leave_their_directory() {
     let mut core = Core::start(json!({ "observe": "../elsewhere.jsonl", "steps": [] }));
     assert_eq!(core.exit_code(), Some(2));
     assert!(!core.directory.join("../elsewhere.jsonl").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_junction_accepts_mixed_separators_and_shell_characters() {
+    let root = private_directory();
+    let target = root.join("mixed path/target & %SystemRoot%");
+    let link = root.join("junction & %SystemRoot%");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("marker"), b"junction target").unwrap();
+
+    link_directory(&link, &target);
+
+    assert_eq!(fs::read(link.join("marker")).unwrap(), b"junction target");
+    fs::remove_dir(&link).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

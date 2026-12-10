@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 #[allow(
     dead_code,
@@ -39,6 +40,55 @@ impl Provider {
             Self::Codex => "codex",
             Self::Claude => "claude",
         }
+    }
+
+    /// Locate the native store from the environment and cwd used to launch the CLI.
+    pub(crate) fn store(self, env: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
+        let (variable, directory) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Self::Codex => ("CODEX_HOME", ".codex"),
+        };
+        let get = |name: &str| {
+            env.iter()
+                .rfind(|(key, _)| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(OsStr::new(name))
+                    } else {
+                        key == name
+                    }
+                })
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.is_empty())
+        };
+        // Codex 0.175.0 reads CODEX_HOME with std::env::var and ignores non-Unicode values.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/home-dir/src/lib.rs
+        let configured =
+            get(variable).filter(|path| self != Self::Codex || path.to_str().is_some());
+        let path = match configured {
+            Some(path) => path.into(),
+            None => self.store_home(&get)?.join(directory),
+        };
+        Some(cwd.join(path))
+    }
+
+    #[cfg(unix)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        let _ = self;
+        get("HOME")
+            .or_else(platform::account_home)
+            .map(PathBuf::from)
+    }
+
+    #[cfg(windows)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Profile;
+        // Codex uses the profile folder even when USERPROFILE is overridden.
+        let home = match self {
+            Self::Claude => get("USERPROFILE").map(PathBuf::from),
+            Self::Codex => crate::hooks::get(crate::hooks::CONFINE)
+                .map(|root| PathBuf::from(root).join("elsewhere")),
+        };
+        home.or_else(|| platform::known_folder(&FOLDERID_Profile))
     }
 }
 
@@ -1423,4 +1473,25 @@ mod tests {
         );
         assert!(recognized_error("something else").is_none());
     }
+}
+
+#[test]
+fn non_unicode_codex_home_uses_the_same_store_as_the_restricted_launch() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+    #[cfg(unix)]
+    let invalid = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = OsString::from_wide(&[0xd800]);
+
+    let cwd = std::env::current_dir().unwrap();
+    let restricted = [("HOME".into(), cwd.clone().into_os_string())];
+    let mut interactive = restricted.to_vec();
+    interactive.push(("CODEX_HOME".into(), invalid));
+    assert_eq!(
+        Provider::Codex.store(&interactive, &cwd),
+        Provider::Codex.store(&restricted, &cwd),
+    );
 }

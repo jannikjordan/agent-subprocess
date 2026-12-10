@@ -783,7 +783,7 @@ def feature_skips(sdk: str) -> set[str]:
     Derived independently of the runner: a case is host-eligible by its tags
     and an operation SDK runners take (`rust_only_operations`),
     a release core skips a case that leaves a provider to discovery, sets
-    a test hook or requires a debug-only feature before its features count,
+    a test hook or needs a scratch Windows Codex profile or a debug-only feature,
     and the rest is skipped when it requires a feature outside
     `sdks/<sdk>/supported-features.json`.
     """
@@ -794,9 +794,13 @@ def feature_skips(sdk: str) -> set[str]:
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
         setup = case.get("setup", {})
+        request = case.get("request", {})
+        fake_profile = (
+            HOST_TAGS["windows_only"] and request.get("provider") == "codex" and setup.get("resume_store") is True
+        )
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
-        ) or bool(debug_only & set(case.get("requires", ())))
+        ) or bool(debug_only & set(case.get("requires", ()))) or fake_profile
         eligible = case["operation"] not in rust_only and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
         if eligible and not hooks and set(case.get("requires", ())) - supported:
             skipped.add(file.relative_to(WIRE_CASES).with_suffix("").as_posix())
