@@ -4,10 +4,10 @@ import asyncio
 import os
 import unittest
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from _binaries import needs_debug_core
-from _process_fixture import lock_held
+from _process_fixture import ProcessHandle, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
 from _session_cases import BOUND
 from agent_subprocess import (
@@ -396,23 +396,44 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.terminal(events, "closed", error=None)
         self.assertEqual(len(self.session_launches("claude")), 1)
 
+    def _assert_idle_provider_exited(self, lock, process):
+        # Windows can keep a lock held after its owning process exits.
+        if process is not None:
+            self.assertTrue(process.exited(), "The idle provider still runs at the terminal result.")
+        else:
+            self.assert_released([lock])
+
+    def test_idle_provider_exit_check_allows_delayed_lock_release(self):
+        process = Mock(spec=ProcessHandle)
+        process.exited.side_effect = (False, True)
+        with patch.object(self, "assert_released", side_effect=AssertionError("Lock still held.")):
+            with self.assertRaisesRegex(AssertionError, "idle provider still runs"):
+                self._assert_idle_provider_exited("idle-provider.lock", process)
+            self._assert_idle_provider_exited("idle-provider.lock", process)
+
     async def test_native_close_stops_an_idle_provider_that_does_not_read(self):
         lock = "idle-provider.lock"
+        pid_file = "idle-provider.pid"
         scenario = claude_scenario(
             self.workspace, "manual", {"stop_reading": True}, {"touch": "not-reading"},
             {"wait_for_file": "allow-fake-exit"},
         )
-        scenario["session"]["before"] = [{"hold_lock": lock}]
+        scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
         async with self.client("claude", scenario) as client:
             async with await self.open(client, "claude") as session:
                 events = session.events()
                 await self.until(events, SessionState)
                 await self.written("not-reading")
                 self.assertTrue(lock_held(self.root / lock))
+                process = None
+                if os.name == "nt":
+                    process = ProcessHandle(int((self.root / pid_file).read_text(encoding="ascii")))
+                    self.addCleanup(process.close)
+                    self.assertFalse(process.exited())
                 await self.accepted(session.interrupt())
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
-                self.assert_released([lock])
+                self._assert_idle_provider_exited(lock, process)
         self.assertEqual(len(self.session_launches("claude")), 1)
 
     @needs_debug_core

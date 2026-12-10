@@ -15,6 +15,29 @@ from scripts import check_examples
 
 
 class ExampleCheckerTest(unittest.TestCase):
+    def test_examples_can_stage_below_a_traversal_only_parent(self):
+        listdir = os.listdir
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            parent = root / "traversal-only"
+            usable = parent / "temp"
+            usable.mkdir(parents=True)
+            fallback = root / "fallback"
+            fallback.mkdir()
+
+            def restricted_listdir(directory):
+                if directory == parent:
+                    raise PermissionError("The fixture permits traversal but denies listing.")
+                return listdir(directory)
+
+            environment = {"TMPDIR": str(usable), "TEMP": str(fallback), "TMP": ""}
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(os, "listdir", side_effect=restricted_listdir),
+                check_examples.staging_directory() as staging,
+            ):
+                self.assertEqual(Path(staging).parent, usable)
+
     def test_examples_use_a_clean_profile_temp_when_system_temp_is_denied(self):
         create = tempfile.TemporaryDirectory
         with create() as temporary:

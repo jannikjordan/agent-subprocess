@@ -43,6 +43,17 @@ class ArgumentParser(argparse.ArgumentParser):
         return f"{__doc__}\nUsage:{super().format_help().removeprefix('usage:')}"
 
 
+def _has_provider_config(directory: Path) -> bool:
+    # Traversal can be permitted even when listing the directory is denied.
+    for name in PROVIDER_CONFIG:
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def staging_directory() -> tempfile.TemporaryDirectory:
     """Create a writable scratch directory with no checkout or config ancestor."""
     candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
@@ -58,9 +69,7 @@ def staging_directory() -> tempfile.TemporaryDirectory:
             ancestors = (base, *base.parents)
             if any(directory.samefile(REPOSITORY) for directory in ancestors):
                 continue
-            # Inspect names without following or opening any provider config.
-            if any(name.casefold() in PROVIDER_CONFIG
-                   for directory in ancestors for name in os.listdir(directory)):
+            if any(_has_provider_config(directory) for directory in ancestors):
                 continue
             return tempfile.TemporaryDirectory(dir=base)
         except (OSError, RuntimeError):
