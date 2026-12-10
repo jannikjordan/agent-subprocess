@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Replacement and withdrawal after control enqueue each invalidate the old grant before it reaches provider input.",
+  "description": "Replacement and withdrawal resolve queued grants while adapter dispatch is stalled. Withdrawal also lets the turn finish before dispatch resumes.",
   "operation": "session",
   "requires": ["x_test_interactive", "x_test_interactive_control"],
   "request": {"provider": "codex", "approval_mode": "ask"},
@@ -9,6 +9,7 @@
       {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}, "as":"native"},
       {"await_core": {"approval_dispatch":"replace"}},
       {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Read","input":{},"paths":[]}}, "as":"native"},
+      {"await_core":{"command_result":"replace"}},
       {"await_reply":"native"},
       {"finish":"completed"}
     ],
@@ -16,8 +17,9 @@
       {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}, "as":"native"},
       {"await_core": {"approval_dispatch":"withdraw"}},
       {"withdraw":"native"},
-      {"dispatch_approval":{}},
-      {"finish":"completed"}
+      {"finish":"completed"},
+      {"wait_for_file":{"path":"withdrawal-observed"}},
+      {"dispatch_approval":{}}
     ]
   ]},
   "script": [
@@ -30,7 +32,8 @@
     {"send":"Synthetic task."},
     {"await_event":{"kind":"approval_request"},"capture":"withdrawn"},
     {"reply":{"request":"withdrawn","decision":"allow"},"as":"withdraw"},
-    {"await_event":{"kind":"turn_finished"}},
+    {"await_event":{"kind":"turn_finished","data":{"outcome":"completed"}}},
+    {"touch":"withdrawal-observed"},
     {"close":{}}
   ],
   "expect": {

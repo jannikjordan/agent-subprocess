@@ -193,7 +193,7 @@ enum ProviderEvent {
 struct ProviderState {
     live: Vec<approval::Key>,
     next_instance: u64,
-    ended_turn: u64,
+    grants_closed_through: u64,
     connected: bool,
     draining: bool,
     input_closed: bool,
@@ -204,7 +204,7 @@ impl Default for ProviderState {
         Self {
             live: Vec::new(),
             next_instance: 0,
-            ended_turn: 0,
+            grants_closed_through: 0,
             connected: true,
             draining: false,
             input_closed: false,
@@ -244,7 +244,7 @@ impl ProviderEvents {
             }
             ProviderEvent::Withdraw(key) => state.live.retain(|live| live != key),
             ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
-                state.ended_turn = state.ended_turn.max(*turn);
+                state.grants_closed_through = state.grants_closed_through.max(*turn);
             }
             _ => {}
         }
@@ -278,7 +278,9 @@ impl ProviderEvents {
                         "draining"
                     } else if dispatch.deadline.is_some_and(|at| Instant::now() >= at) {
                         "timed_out"
-                    } else if dispatch.reason == "answered" && reply.key.turn <= state.ended_turn {
+                    } else if dispatch.reason == "answered"
+                        && reply.key.turn <= state.grants_closed_through
+                    {
                         "turn_ended"
                     } else {
                         dispatch.reason
@@ -289,6 +291,10 @@ impl ProviderEvents {
                         reply.fields.clear();
                     }
                     apply(&reply)?;
+                    if reply.decision == "cancel" {
+                        state.grants_closed_through =
+                            state.grants_closed_through.max(reply.key.turn);
+                    }
                     state.live.swap_remove(index);
                     Outcome::Applied(reason, reply.decision)
                 }
@@ -410,21 +416,20 @@ pub(crate) async fn run(
                 )
                 .await;
             let outcome = session
-                .drain(outcome, &mut frames, &close, &mut events, stop)
+                .drain(
+                    outcome,
+                    &mut frames,
+                    &close,
+                    &mut events,
+                    stop,
+                    Instant::now() + CLOSE_GRACE,
+                )
                 .await;
             for task in transport.tasks.into_iter().chain([timer]) {
                 task.abort();
                 let _ = task.await;
             }
-            while let Some(pending) = session.approvals.first() {
-                let outcome = if pending.terminal == Some("provider_withdrawn") {
-                    approval::Outcome::Gone
-                } else {
-                    approval::Outcome::Unwritable("draining")
-                };
-                session.resolve_approval(0, outcome);
-            }
-            session.finish_turn();
+            let outcome = outcome.and(session.finish_provider(&mut events));
             let pending_error = outcome
                 .as_ref()
                 .err()
@@ -505,6 +510,8 @@ struct Session<'a> {
     staged_provider_event: Option<ProviderEvent>,
     #[cfg(test)]
     before_pump: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    before_drain_wait: Option<Box<dyn FnOnce()>>,
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
@@ -648,6 +655,8 @@ impl<'a> Session<'a> {
             staged_provider_event: None,
             #[cfg(test)]
             before_pump: None,
+            #[cfg(test)]
+            before_drain_wait: None,
             request,
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
@@ -932,8 +941,8 @@ impl<'a> Session<'a> {
         close: &watch::Receiver<Option<String>>,
         events: &mut mpsc::Receiver<ProviderEvent>,
         stop: &Stop,
+        until: Instant,
     ) -> Result<()> {
-        let until = Instant::now() + CLOSE_GRACE;
         let close_input_by = until - CLOSE_GRACE / 2;
         if stop.reason() == Some(StopReason::Cancel)
             && outcome
@@ -958,6 +967,10 @@ impl<'a> Session<'a> {
             {
                 self.interrupt(None)?;
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(before_drain_wait) = self.before_drain_wait.take() {
+                before_drain_wait();
             }
             tokio::select! {
                 biased;
@@ -1014,18 +1027,7 @@ impl<'a> Session<'a> {
                     return Err(provider_exit());
                 }
             }
-            let mut outcome = Ok(());
-            while let Some(event) = self
-                .staged_provider_event
-                .take()
-                .or_else(|| events.try_recv().ok())
-            {
-                outcome = outcome.and(self.provider_event(event, stop));
-                if outcome.is_err() && !self.closing {
-                    break;
-                }
-            }
-            outcome
+            self.consume_provider_events(events, stop)
         });
         if outcome.is_err() && !self.closing {
             return outcome;
@@ -1060,6 +1062,36 @@ impl<'a> Session<'a> {
                 self.begin_turn(permit);
             }
         }
+        outcome
+    }
+
+    fn consume_provider_events(
+        &mut self,
+        events: &mut mpsc::Receiver<ProviderEvent>,
+        stop: Option<StopReason>,
+    ) -> Result<()> {
+        let mut outcome = Ok(());
+        while let Some(event) = self
+            .staged_provider_event
+            .take()
+            .or_else(|| events.try_recv().ok())
+        {
+            outcome = outcome.and(self.provider_event(event, stop));
+            if outcome.is_err() && !self.closing {
+                break;
+            }
+        }
+        outcome
+    }
+
+    fn finish_provider(&mut self, events: &mut mpsc::Receiver<ProviderEvent>) -> Result<()> {
+        // Once the adapter has stopped, this is the last chance to account
+        // for its published receipts before declaring the remaining writes lost.
+        let outcome = self.consume_provider_events(events, self.stop.reason());
+        while !self.approvals.is_empty() {
+            self.resolve_approval(0, approval::Outcome::Unwritable("draining"));
+        }
+        self.finish_turn();
         outcome
     }
 
@@ -1118,7 +1150,7 @@ impl<'a> Session<'a> {
                     .iter()
                     .position(|pending| pending.request.key == key)
                 {
-                    self.approvals[index].terminal = Some("provider_withdrawn");
+                    self.resolve_approval(index, approval::Outcome::Gone);
                 }
             }
             ProviderEvent::ApprovalDispatched(instance, outcome) => {
@@ -1180,10 +1212,12 @@ impl<'a> Session<'a> {
     }
 
     fn approval(&mut self, request: approval::Request) -> Result<()> {
-        for old in &mut self.approvals {
-            if old.request.key.same_native(&request.key) {
-                old.terminal = Some("provider_withdrawn");
-            }
+        if let Some(index) = self
+            .approvals
+            .iter()
+            .position(|old| old.request.key.same_native(&request.key))
+        {
+            self.resolve_approval(index, approval::Outcome::Replaced);
         }
         let turn = request.key.turn;
         let mut pending = approval::Pending {
@@ -1271,10 +1305,6 @@ impl<'a> Session<'a> {
                     continue;
                 }
                 let reason = match pending.terminal {
-                    Some("provider_withdrawn") => {
-                        self.resolve_approval(index, Outcome::Gone);
-                        continue;
-                    }
                     _ if self.closing || stop.is_some() || close_before_commit.is_some() => {
                         "draining"
                     }
@@ -1369,7 +1399,7 @@ impl<'a> Session<'a> {
 
     fn deny(&mut self, reason: &'static str, when: impl Fn(&approval::Pending) -> bool) {
         for pending in &mut self.approvals {
-            if pending.terminal != Some("provider_withdrawn") && when(pending) {
+            if when(pending) {
                 pending.terminal = Some(reason);
             }
         }
@@ -1536,7 +1566,7 @@ mod tests {
             },
             credit: None,
             preview: json!({"kind":"tool","preview_complete":true,
-                "decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}),
+                "decisions":["allow","deny","cancel"],"action":{"tool":"Write","input":{},"paths":[]}}),
         }
     }
 
@@ -1629,6 +1659,122 @@ mod tests {
     }
 
     #[test]
+    fn applied_cancel_refuses_a_grant_already_queued_for_the_same_turn() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                let mut queued = Vec::new();
+                for decision in ["cancel", "allow"] {
+                    provider
+                        .send(ProviderEvent::Approval(request(decision)))
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let issued = session.writer.take_session_event().unwrap();
+                    session
+                        .approval_reply(
+                            Command {
+                                id: decision.into(),
+                                result: session.writer.command_slots_for_test(),
+                            },
+                            json!({"request_id":issued["data"]["request_id"], "decision":decision})
+                                .as_object()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                        panic!("missing approval dispatch");
+                    };
+                    assert_eq!(dispatch.reply.decision, decision);
+                    queued.push(dispatch);
+                }
+                // Both replies reached the adapter queue. Apply both before
+                // letting the driver see the cancel receipt or issue interrupt.
+                let mut applied = Vec::new();
+                for dispatch in queued {
+                    provider
+                        .dispatch(dispatch, |reply| {
+                            applied.push(reply.decision.clone());
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(applied, ["cancel", "deny"]);
+                session.pump(&mut events, &close, false).unwrap();
+                for (id, outcome) in [("cancel", "accepted"), ("allow", "rejected")] {
+                    let result = session.writer.take_session_event().unwrap();
+                    assert_eq!(result["data"]["command_id"], id);
+                    assert_eq!(result["data"]["outcome"], outcome);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn drain_cutoff_preserves_a_dispatch_receipt_already_published() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_frames, mut frames) = mpsc::channel(1);
+                let (_, close) = watch::channel(None);
+                provider
+                    .send(ProviderEvent::Approval(request("refusal")))
+                    .await
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let issued = session.writer.take_session_event().unwrap();
+                session
+                    .approval_reply(
+                        Command {
+                            id: "deny".into(),
+                            result: session.writer.command_slots_for_test(),
+                        },
+                        json!({"request_id":issued["data"]["request_id"], "decision":"deny"})
+                            .as_object()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                    panic!("missing refusal dispatch");
+                };
+                let send = provider.events.clone();
+                session.before_drain_wait = Some(Box::new(move || {
+                    assert!(
+                        send.try_send(ProviderEvent::ApprovalDispatched(
+                            dispatch.reply.key.instance,
+                            approval::Outcome::Applied("draining", "deny".into()),
+                        ))
+                        .is_ok()
+                    );
+                }));
+                // Publish after the last pump with the drain timer already ready.
+                session
+                    .drain(
+                        Ok(()),
+                        &mut frames,
+                        &close,
+                        &mut events,
+                        session.stop,
+                        Instant::now() - Duration::from_secs(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(events.len(), 1, "the deadline should win the select");
+                drop(provider);
+                session.finish_provider(&mut events).unwrap();
+                let result = session.writer.take_session_event().unwrap();
+                assert_eq!(result["data"]["outcome"], "rejected");
+                assert_eq!(result["data"]["error"]["reason"], "request_not_pending");
+                let resolution = session.writer.take_session_event().unwrap();
+                assert_eq!(resolution["data"]["reason"], "draining");
+                assert_eq!(resolution["data"]["decision"], "deny");
+            });
+        });
+    }
+
+    #[test]
     fn driver_preserves_buffered_completion_at_disconnect_and_stop_boundaries() {
         for eof in [false, true] {
             with_turn(|mut session, _controls, provider, mut events, stop| {
@@ -1672,7 +1818,14 @@ mod tests {
                     );
                     drop(connected_at_stop);
                     session
-                        .drain(outcome, &mut frames, &close, &mut events, session.stop)
+                        .drain(
+                            outcome,
+                            &mut frames,
+                            &close,
+                            &mut events,
+                            session.stop,
+                            Instant::now() + CLOSE_GRACE,
+                        )
                         .await
                         .unwrap_err();
                     for _ in 0..protocol::WRITER_QUEUE {

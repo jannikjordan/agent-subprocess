@@ -583,6 +583,9 @@ authorizes something it could not show.
 An `approval_reply` names one offered decision. The adapter checks the
 specific native request instance, its deadline, and the session state
 when dispatching the reply. The command result reflects that dispatch.
+Applying an approval `cancel` closes the turn to further grants at the
+adapter. Withdrawal or replacement settles the invalidated instance as
+soon as the core receives the event.
 The core rejects a reply to a request that is not pending (never issued,
 already answered or withdrawn: reason `request_not_pending`), a decision
 or field that does not belong to the request's kind (`wrong_kind`,
@@ -685,6 +688,8 @@ cutoff, the session reports `provider_error`.
   it counts them and reports the count in one `notice` with reason
   `events_discarded` in the reserved notice slot, written before
   `finished`.
+- The core processes dispatch receipts already published at the drain
+  deadline before reporting any unresolved write as lost.
 - `finished` is the last frame, written after cleanup.
 
 SDK side, the same rules in every SDK:
