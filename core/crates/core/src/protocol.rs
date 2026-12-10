@@ -502,8 +502,12 @@ enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    // Provider titles are state. One slot carries the latest unwritten update.
+    TitleUpdate,
     DrainEvent,
-    Command(OwnedSemaphorePermit),
+    Command(Arc<OwnedSemaphorePermit>),
+    // The command's credit covers its confirmation until both frames are written.
+    ConfirmedTitle(Arc<OwnedSemaphorePermit>),
     // The turn's terminal permit also covers its one start frame.
     TurnStart,
     TurnEnd(OwnedSemaphorePermit),
@@ -735,6 +739,9 @@ impl Writer {
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
                 }),
+                SessionCapacity::TitleUpdate => queue.frames.retain(|pending| {
+                    !matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))
+                }),
                 SessionCapacity::Command(_) => {
                     queue.commands.push_back(Pending::Session(frame, capacity));
                     return;
@@ -829,14 +836,18 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             }
         };
         let mut reservation = None;
+        let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Session(mut frame, capacity)), _) => {
-                if let SessionCapacity::Command(permit)
-                | SessionCapacity::TurnEnd(permit)
-                | SessionCapacity::ApprovalEnd(permit) = capacity
-                {
-                    reservation = Some(permit);
+                match capacity {
+                    SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
+                        command_credit = Some(permit);
+                    }
+                    SessionCapacity::TurnEnd(permit) | SessionCapacity::ApprovalEnd(permit) => {
+                        reservation = Some(permit);
+                    }
+                    _ => {}
                 }
                 sequence += 1;
                 frame["sequence"] = json!(sequence);
@@ -881,6 +892,7 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             return;
         }
         drop(reservation);
+        drop(command_credit);
         #[cfg(debug_assertions)]
         if value["kind"] == "turn_started"
             && let Some(directory) = frame_gate.take()
@@ -991,7 +1003,7 @@ mod tests {
         for _ in 0..WRITER_QUEUE {
             assert!(writer.session_event(Value::Null, SessionCapacity::Event));
             let result = writer.command_slot().await.unwrap();
-            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result)));
+            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result.into())));
         }
         assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
         assert!(

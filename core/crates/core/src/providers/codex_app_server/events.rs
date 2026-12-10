@@ -3,14 +3,34 @@ use crate::failure::Result;
 use crate::protocol::is_wire_id;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const TEXT: usize = 256 * 1024;
 const DATA: usize = 1024 * 1024;
+const OUTPUT_SLOTS: usize = 16;
+const LOST_OUTPUT_IDS: usize = 256;
+
+#[derive(Default)]
+struct TextPrefix {
+    text: String,
+    truncated: bool,
+}
+
+impl TextPrefix {
+    fn append(&mut self, text: &str) {
+        if !self.truncated {
+            let chunk = prefix(text, TEXT - self.text.len());
+            self.text.push_str(chunk);
+            self.truncated = chunk.len() < text.len();
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct TurnEvents {
-    output: HashMap<String, (String, bool)>,
+    output: HashMap<String, TextPrefix>,
+    lost_output: HashSet<String>,
+    lost_output_overflow: bool,
 }
 
 impl TurnEvents {
@@ -41,7 +61,10 @@ impl TurnEvents {
             }
             "turn/diff/updated" => {
                 let mut data = tool("turn-diff", "apply_patch", "edit", "updated");
-                text_field(&mut data, "diff", &params["diff"]);
+                if let Some(diff) = params["diff"].as_str() {
+                    let mut remaining = DATA;
+                    tool_text(&mut data, "diff", diff, &mut remaining);
+                }
                 Some(("tool_call", data))
             }
             "turn/plan/updated" => plan(&params["plan"]).map(|data| ("plan", data)),
@@ -73,45 +96,70 @@ impl TurnEvents {
                     .is_string()
                     .then_some(("answer_snapshot", data))
             }
-            "commandExecution" => {
-                let mut data = tool(id, "commandExecution", "command", status);
-                text_field(&mut data, "command", &item["command"]);
-                text_field(&mut data, "cwd", &item["cwd"]);
-                if let Some(exit) = item["exitCode"].as_i64() {
-                    data["exit_code"] = json!(exit);
-                }
-                if completed {
-                    let saved = self.output.remove(id);
-                    if item["aggregatedOutput"].is_string() {
-                        text_field(&mut data, "output", &item["aggregatedOutput"]);
-                    } else if let Some((output, truncated)) = saved {
-                        data["output"] = json!(output);
-                        if truncated {
-                            data["truncated"] = json!(true);
-                        }
-                    }
-                }
-                Some(("tool_call", data))
-            }
+            "commandExecution" => Some(("tool_call", self.command(id, status, item, completed))),
             "fileChange" => patch_event(&item["id"], status, &item["changes"]),
             _ => None,
         }
     }
 
+    fn command(&mut self, id: &str, status: &str, item: &Value, completed: bool) -> Value {
+        let mut data = tool(id, "commandExecution", "command", status);
+        let mut remaining = DATA;
+        if let Some(command) = item["command"].as_str() {
+            tool_text(&mut data, "command", command, &mut remaining);
+        }
+        if let Some(cwd) = item["cwd"].as_str() {
+            data["cwd"] = json!(cwd);
+        }
+        if let Some(exit) = item["exitCode"].as_i64() {
+            data["exit_code"] = json!(exit);
+        }
+        if completed {
+            let saved = self.output.remove(id);
+            let lost = self.lost_output.remove(id) || self.lost_output_overflow;
+            if let Some(output) = item["aggregatedOutput"].as_str() {
+                tool_text(&mut data, "output", output, &mut remaining);
+            } else if let Some(saved) = saved {
+                tool_text(&mut data, "output", &saved.text, &mut remaining);
+                if saved.truncated {
+                    data["truncated"] = json!(true);
+                }
+            } else if lost {
+                data["truncated"] = json!(true);
+            }
+        }
+        data
+    }
+
     fn output(&mut self, params: &Value) -> Option<(&'static str, Value)> {
         let id = params["itemId"].as_str().filter(|id| is_wire_id(id))?;
         let delta = params["delta"].as_str()?;
-        if self.output.len() < 16 || self.output.contains_key(id) {
-            let (output, truncated) = self.output.entry(id.to_owned()).or_default();
-            if !*truncated {
-                let chunk = prefix(delta, TEXT - output.len());
-                output.push_str(chunk);
-                *truncated = chunk.len() < delta.len();
+        self.record_output(id, delta);
+        let mut data = tool(id, "commandExecution", "command", "updated");
+        let mut remaining = DATA;
+        tool_text(&mut data, "output", delta, &mut remaining);
+        Some(("tool_call", data))
+    }
+
+    fn record_output(&mut self, id: &str, delta: &str) {
+        if let Some(saved) = self.output.get_mut(id) {
+            saved.append(delta);
+            return;
+        }
+        if self.lost_output_overflow || self.lost_output.contains(id) {
+            return;
+        }
+        if self.output.len() < OUTPUT_SLOTS {
+            self.output.entry(id.to_owned()).or_default().append(delta);
+        } else if !delta.is_empty() {
+            if self.lost_output.len() < LOST_OUTPUT_IDS {
+                self.lost_output.insert(id.to_owned());
+            } else {
+                // After forgetting IDs, a later delta on any uncached ID could be a suffix.
+                self.lost_output.clear();
+                self.lost_output_overflow = true;
             }
         }
-        let mut data = tool(id, "commandExecution", "command", "updated");
-        text_field(&mut data, "output", &params["delta"]);
-        Some(("tool_call", data))
     }
 }
 
@@ -119,30 +167,47 @@ fn patch_event(id: &Value, status: &str, changes: &Value) -> Option<(&'static st
     let changes = approvals::changes(changes)?;
     let id = id.as_str().filter(|id| is_wire_id(id))?;
     let mut data = tool(id, "apply_patch", "edit", status);
-    let mut diff = String::new();
-    let mut paths = Vec::new();
-    let mut bytes = 0;
-    for change in changes {
-        let path = change["path"].as_str()?;
-        let patch = change["diff"].as_str()?;
-        let size = change["path"].to_string().len() + 1;
-        if bytes + size > DATA / 2 {
+    let mut remaining = DATA - r#"{"changes":[]}"#.len();
+    let mut retained = Vec::new();
+    for mut change in changes {
+        let diff = std::mem::replace(&mut change["diff"], json!(""));
+        let bytes = change.to_string().len() + usize::from(!retained.is_empty());
+        if bytes > remaining {
             data["truncated"] = json!(true);
             break;
         }
-        bytes += size;
-        paths.push(json!(path));
-        if !diff.is_empty() && !diff.ends_with('\n') && diff.len() < TEXT {
-            diff.push('\n');
+        remaining -= bytes;
+        retained.push((change, diff));
+    }
+
+    let mut paths = Vec::new();
+    let mut combined = TextPrefix::default();
+    let mut typed = Vec::with_capacity(retained.len());
+    // Account for every retained path before spending the rest of the budget on diffs.
+    for (mut change, diff) in retained {
+        paths.push(change["path"].clone());
+        if let Some(destination) = change.get("move_path") {
+            paths.push(destination.clone());
         }
-        let chunk = prefix(patch, TEXT - diff.len());
-        diff.push_str(chunk);
-        if chunk.len() < patch.len() {
+        let diff = diff.as_str()?;
+        if !combined.text.is_empty() && !combined.text.ends_with('\n') {
+            combined.append("\n");
+        }
+        combined.append(diff);
+        let (chunk, bytes) = json_prefix(diff, remaining);
+        remaining -= bytes;
+        change["diff"] = json!(chunk);
+        if chunk.len() < diff.len() {
             data["truncated"] = json!(true);
         }
+        typed.push(change);
     }
+    data["input"] = json!({"changes":typed});
     data["paths"] = json!(paths);
-    data["diff"] = json!(diff);
+    tool_text(&mut data, "diff", &combined.text, &mut remaining);
+    if combined.truncated {
+        data["truncated"] = json!(true);
+    }
     Some(("tool_call", data))
 }
 
@@ -211,20 +276,74 @@ fn text_field(data: &mut Value, field: &str, text: &Value) {
     }
 }
 
-async fn emit(events: &ProviderEvents, turn: u64, kind: &str, mut data: Value) -> Result<()> {
-    if kind == "tool_call" {
-        for field in ["output", "diff", "paths", "command", "cwd"] {
-            if data.to_string().len() <= DATA {
-                break;
-            }
-            if let Some(fields) = data.as_object_mut() {
-                fields.remove(field);
-            }
-            data["truncated"] = json!(true);
+// Count the JSON string contents. The caller budgets its quotes separately.
+fn json_prefix(text: &str, budget: usize) -> (&str, usize) {
+    let text = prefix(text, TEXT);
+    let mut bytes = 0;
+    for (index, ch) in text.char_indices() {
+        let cost = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if bytes + cost > budget {
+            return (&text[..index], bytes);
+        }
+        bytes += cost;
+    }
+    (text, bytes)
+}
+
+fn tool_text(data: &mut Value, field: &str, text: &str, budget: &mut usize) {
+    if let Some(available) = budget.checked_sub(2) {
+        let (chunk, bytes) = json_prefix(text, available);
+        *budget -= bytes + 2;
+        data[field] = json!(chunk);
+        if chunk.len() == text.len() {
+            return;
         }
     }
+    data["truncated"] = json!(true);
+}
+
+async fn emit(events: &ProviderEvents, turn: u64, kind: &str, data: Value) -> Result<()> {
     events
         .send(ProviderEvent::Event(turn, kind.to_owned(), data))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_loss_tracking_marks_uncached_output_as_incomplete() {
+        let mut turn = TurnEvents::default();
+        for id in 0..OUTPUT_SLOTS + LOST_OUTPUT_IDS + 1 {
+            turn.record_output(&id.to_string(), "prefix");
+        }
+        assert_eq!(turn.output.len(), OUTPUT_SLOTS);
+        assert!(turn.lost_output.is_empty());
+        assert_eq!(
+            turn.command("0", "completed", &Value::Null, true)["output"],
+            "prefix"
+        );
+
+        let id = OUTPUT_SLOTS.to_string();
+        turn.record_output(&id, "suffix");
+        let data = turn.command(&id, "completed", &Value::Null, true);
+        assert_eq!(data["truncated"], true);
+        assert!(data.get("output").is_none());
+    }
+
+    #[test]
+    fn json_prefix_counts_the_same_escapes_as_the_wire_serializer() {
+        let text = (0..=127).map(char::from).collect::<String>() + "é🦀";
+        for (index, ch) in text.char_indices() {
+            let bytes = json!(&text[..index]).to_string().len() - 2;
+            let next_bytes = json!(&text[..index + ch.len_utf8()]).to_string().len() - 2;
+            assert_eq!(json_prefix(&text, next_bytes - 1), (&text[..index], bytes));
+        }
+    }
 }

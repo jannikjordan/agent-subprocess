@@ -157,7 +157,7 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Event(u64, String, Value),
     SessionEvent(&'static str, Value),
-    TitleResult(Option<Failure>),
+    TitleResult(std::result::Result<Value, Failure>),
     Approval(approval::Request),
     Withdraw(approval::Key),
     ApprovalDispatched(u64, approval::Outcome),
@@ -755,7 +755,7 @@ fn write_command_result(
     writer: &Writer,
     id: &RunIdentity,
     command: &str,
-    slot: OwnedSemaphorePermit,
+    slot: Arc<OwnedSemaphorePermit>,
     error: Option<&Failure>,
 ) {
     writer.session_event(json!({
@@ -774,7 +774,7 @@ async fn settle_preparation_close(
 ) -> Result<()> {
     let mut admitted = HashSet::new();
     admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
-    write_command_result(writer, id, &command, writer.close_slot(), None);
+    write_command_result(writer, id, &command, writer.close_slot().into(), None);
     for _ in 0..frames.len() {
         match frames.try_recv() {
             Ok(Inbound::Command(command, _)) => {
@@ -783,7 +783,7 @@ async fn settle_preparation_close(
                     .command_slot()
                     .await
                     .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
-                write_command_result(writer, id, &command, slot, Some(&session_closing()));
+                write_command_result(writer, id, &command, slot.into(), Some(&session_closing()));
             }
             // The marker represents dropped commands, not a malformed frame.
             Ok(Inbound::SessionOverflow) => break,
@@ -1106,7 +1106,20 @@ impl<'a> Session<'a> {
     }
 
     fn result(&self, command: Command, error: Option<&Failure>) {
-        write_command_result(self.writer, self.id, &command.id, command.result, error);
+        self.result_with_title(command, error, None);
+    }
+
+    fn result_with_title(&self, command: Command, error: Option<&Failure>, title: Option<Value>) {
+        let credit = Arc::new(command.result);
+        if let Some(title) = title {
+            self.emit(
+                "title",
+                None,
+                title,
+                SessionCapacity::ConfirmedTitle(Arc::clone(&credit)),
+            );
+        }
+        write_command_result(self.writer, self.id, &command.id, credit, error);
         #[cfg(debug_assertions)]
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::ResultQueued)
@@ -1535,15 +1548,21 @@ impl<'a> Session<'a> {
                     self.interrupt(None)?;
                 }
             }
+            ProviderEvent::SessionEvent("title", data) => {
+                self.emit("title", None, data, SessionCapacity::TitleUpdate);
+            }
             ProviderEvent::SessionEvent(kind, data) => {
                 if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
                     self.backlog = true;
                     self.interrupt(None)?;
                 }
             }
-            ProviderEvent::TitleResult(error) => {
+            ProviderEvent::TitleResult(outcome) => {
                 if let Some((command, _)) = self.pending_title.take() {
-                    self.result(command, error.as_ref());
+                    match outcome {
+                        Ok(title) => self.result_with_title(command, None, Some(title)),
+                        Err(error) => self.result(command, Some(&error)),
+                    }
                     self.reset_idle();
                 }
             }
