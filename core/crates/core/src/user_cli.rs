@@ -50,7 +50,6 @@ const USER_CONFIG_KEYS: &[&str] = &[
 ];
 
 /// Build a `user_cli` child environment from the platform-normalized host environment.
-#[allow(dead_code, reason = "The session adapters will use this at launch.")]
 pub(crate) fn launch_environment(
     source: &Environment,
     env_passthrough: &[String],

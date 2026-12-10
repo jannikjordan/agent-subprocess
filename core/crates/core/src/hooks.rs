@@ -59,6 +59,8 @@ pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
+/// A provider whose unshipped interactive adapter is enabled in a debug run.
+pub const INTERACTIVE_PROVIDERS: &str = "AGENT_SUBPROCESS_CORE_TEST_INTERACTIVE_PROVIDERS";
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 

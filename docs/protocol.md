@@ -470,25 +470,28 @@ Workspace trust. `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
 never overrides a provider's own trust decision:
 
-- Codex: the core decides before any provider process starts. It reads
-  the Codex configuration itself (the user's `config.toml` and the
-  project entries, with Codex's own precedence: the `cwd` entry before the
-  git root entry) and takes the effective trust decision for the actual
-  `cwd` from it. A workspace that is not explicitly trusted is refused
-  with `unsupported_setting` and reason `workspace_untrusted` before
-  spawn, in every mode, unless `trust_workspace` is true. With
-  `trust_workspace` an undecided workspace starts, and Codex records trust
-  as its own CLI does, by writing a trust entry into the user's Codex
-  configuration (at the scope Codex chooses). That write is persistent and
-  visible outside the app, so the app should ask its user before it sets
-  `trust_workspace`. An explicit `untrusted` decision is refused even with
-  `trust_workspace`. The library never passes a trust override. Residual,
-  documented: an edit of the user's own Codex configuration between the
-  core's read and the thread start is applied by Codex as the user's
-  current decision.
+- Codex starts the App Server and checks the projects map returned by
+  `config/read` before opening the thread. It checks the exact `cwd` entry
+  first, then the Git repository root. An explicit `untrusted` entry is
+  refused with `unsupported_setting` and reason `workspace_untrusted`.
+  An undecided workspace gets the same error unless `trust_workspace` is
+  true. With that opt-in, Codex may persist trust in the user's
+  `config.toml` at the scope Codex chooses. The app should ask its user
+  before setting the opt-in. Without it, a fresh `thread/start` inherits the
+  App Server's working directory. Codex requires an explicit request
+  `cwd` to write a trust entry during startup. The core checks trust again
+  before accepting a prompt. [Codex 0.175.0 trust-write condition](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477)
 - Claude: print mode shows no trust dialog and runs the project's hooks
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.
+
+Codex session open requires the SQLite directory to resolve within the
+claimed `CODEX_HOME`. The core checks managed requirements, the effective
+`sqlite_home` setting and the child environment before opening or resuming
+a thread. An external or unverifiable directory returns `unsupported_setting`.
+Keep the SQLite configuration stable while the App Server starts. Codex
+opens its thread store at launch, and its configuration RPCs read the
+current settings.
 
 The first `session` event reports the native session ID once known, the
 mode, model, workspace and title. `state` is `attested` when the core has
@@ -536,14 +539,20 @@ to a run or an inventory.
   neither turn boundary.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
-- `interrupt` ends the running turn as `interrupted`. Before dispatch it
-  rejects a pending send without turn boundaries. An idle interrupt is
-  accepted and changes nothing. With a running turn its `command_result`
-  follows the provider's acknowledgement of the interrupt, which the core
-  reads even while the SDK reads no events; the 30 s control reply bound
-  applies, and its expiry is a provider failure that drains the session. `set_mode` is accepted only between turns
+- `interrupt` requests cancellation of a running turn. Its `command_result`
+  follows the provider's acknowledgement. The turn outcome can still be `completed`
+  if the turn finished as the interrupt arrived. Before dispatch, an
+  interrupt rejects a pending send without turn boundaries. An idle
+  interrupt is accepted. The core reads the acknowledgement even while
+  the SDK reads no events. If it takes more than 30 s, the session drains
+  with a provider failure.
+- `set_mode` is accepted only between turns
   (`turn_active` otherwise) and reopens the provider on the same native
   session in the new mode; the new mode is reported once attested.
+  A fresh Codex thread returns `unsupported_operation` for `set_mode` before
+  its first turn. [Codex 0.175.0 creates the rollout on the first turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
+  Codex also returns `unsupported_operation` when its effective reasoning
+  effort is unset and cannot be carried across a reopen.
   `set_title` uses the provider's official path, else `unsupported_operation`.
 - Precedence when commands meet: `close` over `interrupt` over `send`.
   After `close` or `cancel` the session is draining and rejects every
@@ -809,7 +818,7 @@ core does not offer is a rejected `command_result`, not a frame error.
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
-| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the writer claim for the native session. |
+| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |

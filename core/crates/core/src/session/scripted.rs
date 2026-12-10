@@ -153,11 +153,16 @@ pub(super) fn load(path: &Path) -> Result<Script> {
 }
 
 impl Adapter for Script {
-    fn environment(&self) -> &[(OsString, OsString)] {
-        &self.environment
+    fn store(&self, provider: crate::providers::Provider, cwd: &Path) -> super::Store {
+        super::Store::new(provider, provider.store(&self.environment, cwd))
     }
 
-    fn start(mut self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport {
+    fn start(
+        mut self: Box<Self>,
+        request: &OpenSession,
+        events: ProviderEvents,
+        _startup: Instant,
+    ) -> Transport {
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
@@ -241,7 +246,7 @@ impl Adapter for Script {
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             trace_cleanup,
             observations,
-            admission_dir,
+            admission_dir: Some(admission_dir),
         }
     }
 }
@@ -281,6 +286,7 @@ impl Script {
                     self.record()?;
                     publish(events, ProviderEvent::Interrupted(turn)).await?
                 }
+                Control::SetMode { .. } => return Err(bad_script()),
                 Control::Approval(dispatch) => {
                     events
                         .dispatch(dispatch, |reply| self.record_reply(reply))
@@ -332,7 +338,7 @@ impl Script {
                     if data["cwd"] == "elsewhere" {
                         report["cwd"] = json!(self.directory.join("elsewhere"));
                     }
-                    ProviderEvent::Ready(report)
+                    ProviderEvent::Ready(report, None)
                 }
                 "event" => {
                     let kind = data["kind"]

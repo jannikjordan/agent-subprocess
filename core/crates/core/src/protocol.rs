@@ -92,7 +92,7 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ModelSelection {
     pub model: Option<String>,
     pub effort: Option<String>,
