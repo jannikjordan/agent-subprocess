@@ -25,11 +25,11 @@ pub(super) enum Kind {
     Question,
 }
 
+#[derive(Clone)]
 pub(super) struct Pending {
     pub id: RequestId,
     pub item: String,
     pub kind: Kind,
-    permissions: Value,
 }
 
 impl Kind {
@@ -51,7 +51,12 @@ impl Kind {
         }
     }
 
-    pub fn preview(self, params: &Value, patch: Option<&Value>) -> Value {
+    pub fn preview(
+        self,
+        params: &Value,
+        patch: Option<&Value>,
+        command_scope_known: bool,
+    ) -> Value {
         let local = params["environmentId"].is_null() || params["environmentId"] == "local";
         let reason = &params["reason"];
         let (kind, action, decisions, complete) = match self {
@@ -69,7 +74,8 @@ impl Kind {
                 if !params["commandActions"].is_null() {
                     action["command_actions"] = params["commandActions"].clone();
                 }
-                let complete = params["additionalPermissions"].is_null()
+                let complete = command_scope_known
+                    && params["additionalPermissions"].is_null()
                     && if network.is_null() {
                         nonempty(&command) && nonempty(&cwd)
                     } else {
@@ -138,19 +144,6 @@ impl Kind {
 }
 
 impl Pending {
-    pub fn new(id: RequestId, item: String, kind: Kind, mut params: Value) -> Self {
-        Self {
-            id,
-            item,
-            kind,
-            permissions: if kind == Kind::Permissions {
-                params["permissions"].take()
-            } else {
-                Value::Null
-            },
-        }
-    }
-
     pub fn response(&self, reply: &approval::Reply) -> Value {
         match (self.kind, reply.decision.as_str()) {
             (Kind::Command | Kind::File, decision) => DECISIONS
@@ -160,7 +153,14 @@ impl Pending {
                     || self.kind.refusal(),
                     |(native, _)| json!({"decision":native}),
                 ),
-            (Kind::Permissions, "grant") => permission_reply(self.permissions.clone()),
+            (Kind::Permissions, "grant") => reply
+                .fields
+                .get("permissions")
+                .filter(|permissions| permissions.is_object())
+                .map_or_else(
+                    || self.kind.refusal(),
+                    |permissions| permission_reply(permissions.clone()),
+                ),
             (Kind::Question, "answer") => {
                 let answers = reply.fields["answers"]
                     .as_object()

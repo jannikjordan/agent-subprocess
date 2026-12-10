@@ -1,8 +1,14 @@
 //! Codex App Server's newline-delimited JSON-RPC transport.
 
+use super::approvals::Pending;
+use crate::failure::Failure;
 use crate::providers::{Shape, parse_object};
+use crate::session::{ProviderEvents, approval};
 use serde_json::{Map, Value, json};
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -160,9 +166,13 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 }
 
-struct Outbound {
-    line: Vec<u8>,
-    flushed: Option<oneshot::Sender<()>>,
+enum Outbound {
+    Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    Approval(
+        Arc<ProviderEvents>,
+        Box<approval::Dispatch>,
+        Option<Pending>,
+    ),
 }
 
 /// Queue frames for the sole owner of provider stdin.
@@ -178,10 +188,17 @@ impl Writer {
         let (queue, mut pending) = mpsc::channel::<Outbound>(WRITE_QUEUE_CAPACITY);
         let worker = tokio::spawn(async move {
             while let Some(frame) = pending.recv().await {
-                output.write_all(&frame.line).await?;
-                output.flush().await?;
-                if let Some(flushed) = frame.flushed {
-                    let _ = flushed.send(());
+                match frame {
+                    Outbound::Frame(line, flushed) => {
+                        output.write_all(&line).await?;
+                        output.flush().await?;
+                        if let Some(flushed) = flushed {
+                            let _ = flushed.send(());
+                        }
+                    }
+                    Outbound::Approval(events, dispatch, pending) => {
+                        write_approval(&mut output, &events, *dispatch, pending.as_ref()).await?;
+                    }
                 }
             }
             Ok(())
@@ -194,19 +211,16 @@ impl Writer {
     }
 
     fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
-        }
-        self.queue
-            .try_send(Outbound { line, flushed })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => writer_closed(),
-            })
+        self.queue(Outbound::Frame(encode(message)?, flushed))
+    }
+
+    fn queue(&self, frame: Outbound) -> io::Result<()> {
+        self.queue.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
+            }
+            mpsc::error::TrySendError::Closed(_) => writer_closed(),
+        })
     }
 
     async fn failure(&mut self) -> io::Error {
@@ -251,6 +265,15 @@ impl Writer {
         self.enqueue(json!({ "id": id.to_json(), "result": result }), None)
     }
 
+    pub(super) fn approval(
+        &self,
+        events: Arc<ProviderEvents>,
+        dispatch: approval::Dispatch,
+        pending: Option<Pending>,
+    ) -> io::Result<()> {
+        self.queue(Outbound::Approval(events, Box::new(dispatch), pending))
+    }
+
     pub(super) fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
         self.enqueue(
             json!({ "id": id.to_json(), "error": { "code": -32601, "message": "Method not found" } }),
@@ -268,6 +291,78 @@ impl Writer {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Codex RPC close timed out"))?
             .map_err(|_| writer_closed())?
     }
+}
+
+fn encode(message: Value) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    if line.len() > MAX_LINE_BYTES {
+        return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
+    }
+    Ok(line)
+}
+
+async fn write_approval(
+    output: &mut (impl AsyncWrite + Unpin),
+    events: &ProviderEvents,
+    dispatch: approval::Dispatch,
+    pending: Option<&Pending>,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if crate::hooks::enabled(crate::hooks::EXIT_GATE) {
+        tokio::task::spawn_blocking(|| crate::hooks::exit_gate("codex-approval-write"))
+            .await
+            .map_err(io::Error::other)?;
+    }
+    let mut decision = String::new();
+    let mut line = Vec::new();
+    let mut offset = 0;
+    let failed = || {
+        Failure::new(
+            "provider_error",
+            "The Codex approval reply could not be written.",
+        )
+    };
+    events
+        .dispatch_when_written(dispatch, |cx, reply| {
+            let Some(reply) = reply else {
+                // Mio reports a Windows pipe write's eventual error on the
+                // next write. A zero-byte probe waits for that result.
+                #[cfg(windows)]
+                ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
+                return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
+            };
+            if decision != reply.decision {
+                if offset != 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                let pending = pending.ok_or_else(failed)?;
+                line = encode(json!({"id":pending.id.to_json(),"result":pending.response(reply)}))
+                    .map_err(|_| failed())?;
+                decision.clone_from(&reply.decision);
+            }
+            while offset < line.len() {
+                // Leave the closing brace out of a partial frame. On Windows
+                // the pipe also waits for the prefix write before taking this tail.
+                let tail = line.len() - 2;
+                let end = if offset < tail { tail } else { line.len() };
+                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..end]))
+                    .map_err(|_| failed())?;
+                if bytes == 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                offset += bytes;
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+        .map_err(|_| writer_closed())?;
+    // A withdrawn request may have left an incomplete frame. Further writes
+    // would append a different request to that frame, so close the pipe.
+    if offset != 0 && offset != line.len() {
+        return Err(writer_closed());
+    }
+    Ok(())
 }
 
 impl Drop for Writer {

@@ -7,8 +7,13 @@ const PERMISSIONS: &str = "item/permissions/requestApproval";
 const QUESTION: &str = "item/tool/requestUserInput";
 
 fn start_turn(work: &Workspace, body: Vec<Value>) -> Core {
+    start_turn_with(work, feature_query(6, Some(false)), body)
+}
+
+fn start_turn_with(work: &Workspace, features: [Value; 2], body: Vec<Value>) -> Core {
     let mut steps = open_trusted(work, attested(work, false));
-    steps.push(turn_start(6, TEXT));
+    steps.extend(features);
+    steps.push(turn_start(7, TEXT));
     steps.extend(body);
     let mut core = work.start(true, &script(steps), json!({}));
     await_mode(&core, "ask");
@@ -26,7 +31,7 @@ fn approval_turn(work: &Workspace, request: Value, result: Value) -> Core {
 }
 
 fn start_response() -> Value {
-    json!({"send":{"$template":"codex.turn_response","id":6}})
+    json!({"send":{"$template":"codex.turn_response","id":7}})
 }
 
 fn completed() -> Value {
@@ -44,11 +49,30 @@ fn request(id: Value, method: &str, extra: Value) -> Value {
     let mut step = note(method, extra);
     step["send"]["id"] = id;
     let params = step["send"]["params"].as_object_mut().unwrap();
-    params.entry("itemId").or_insert(json!("item-1"));
-    if method != QUESTION {
+    if matches!(method, COMMAND | FILE | PERMISSIONS | QUESTION) {
+        params.entry("itemId").or_insert(json!("item-1"));
+    }
+    if matches!(method, COMMAND | FILE | PERMISSIONS) {
         params
             .entry("startedAtMs")
             .or_insert(json!(1765300000000_u64));
+    }
+    if let Some(root) = std::env::var_os("AS_CODEX_TEST_SCHEMA_DIR") {
+        let schema = match method {
+            COMMAND => "CommandExecutionRequestApprovalParams",
+            FILE => "FileChangeRequestApprovalParams",
+            PERMISSIONS => "PermissionsRequestApprovalParams",
+            QUESTION => "ToolRequestUserInputParams",
+            "mcpServer/elicitation/request" => "McpServerElicitationRequestParams",
+            "item/tool/call" => "DynamicToolCallParams",
+            _ => return step,
+        };
+        let bytes = fs::read(PathBuf::from(root).join(format!("{schema}.json"))).unwrap();
+        let schema = serde_json::from_slice(&bytes).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&step["send"]["params"])
+            .unwrap();
     }
     step
 }
@@ -86,6 +110,13 @@ fn verify_reply_and_close(core: Core) {
     close(core);
 }
 
+fn hold_writer(work: &mut Workspace) {
+    work.env.push((
+        hooks::EXIT_GATE.into(),
+        format!("codex-approval-write:{}", work.root.path.display()).into(),
+    ));
+}
+
 #[test]
 fn command_approvals_show_only_the_offered_action() {
     if hooks_ignored() {
@@ -93,7 +124,15 @@ fn command_approvals_show_only_the_offered_action() {
     }
     let work = Workspace::new();
     let command = "/bin/zsh -lc 'touch marker'";
-    for case in ["explicit", "default", "network", "decline"] {
+    for case in [
+        "explicit",
+        "default",
+        "network",
+        "decline",
+        "enabled",
+        "unknown",
+        "turn_grants",
+    ] {
         let mut params = json!({"command":command,"cwd":work.cwd});
         let (choices, decision, native) = match case {
             "explicit" => {
@@ -113,26 +152,50 @@ fn command_approvals_show_only_the_offered_action() {
                     "acceptForSession",
                 )
             }
-            "decline" => {
-                params["availableDecisions"] = json!(["decline"]);
+            "enabled" | "unknown" | "turn_grants" | "decline" => {
+                params["availableDecisions"] = if case == "decline" {
+                    json!(["decline"])
+                } else {
+                    json!(["accept", "decline"])
+                };
                 (json!(["decline"]), "decline", "decline")
             }
             _ => (json!(["accept", "cancel"]), "accept", "accept"),
         };
+        let enabled = match case {
+            "enabled" => Some(true),
+            "unknown" => None,
+            _ => Some(false),
+        };
         let request = request(json!("rpc-0"), COMMAND, params.clone());
-        let mut core = approval_turn(&work, request, json!({"decision":native}));
+        let native = response(json!("rpc-0"), json!({"decision":native}));
+        let mut features = feature_query(6, enabled);
+        if case == "turn_grants" {
+            features[1]["send"]["result"]["data"][0]["enabled"] = json!(true);
+        }
+        let mut core = start_turn_with(
+            &work,
+            features,
+            vec![start_response(), request, native, completed()],
+        );
         let approval = event(&core, "approval_request");
         let preview = &approval["data"];
         assert_eq!(preview["kind"], "command");
-        assert_eq!(preview["preview_complete"], true);
+        let complete = enabled == Some(false) && case != "turn_grants";
+        assert_eq!(preview["preview_complete"], complete, "{case}");
         assert_eq!(preview["decisions"], choices);
-        let action = &preview["action"];
-        assert_eq!(action["network"], params["networkApprovalContext"]);
-        assert_eq!(action["command"], params["command"].as_str().unwrap_or(""));
-        assert_eq!(action["cwd"], params["cwd"].as_str().unwrap_or(""));
-        assert_eq!(action["reason"], params["reason"]);
-        assert_eq!(action["command_actions"], params["commandActions"]);
-        assert!(action.get("proposedExecpolicyAmendment").is_none());
+        if complete {
+            let action = &preview["action"];
+            assert_eq!(action["network"], params["networkApprovalContext"]);
+            assert_eq!(action["command"], params["command"].as_str().unwrap_or(""));
+            assert_eq!(action["cwd"], params["cwd"].as_str().unwrap_or(""));
+            assert_eq!(action["reason"], params["reason"]);
+            assert_eq!(action["command_actions"], params["commandActions"]);
+            assert!(action.get("proposedExecpolicyAmendment").is_none());
+        } else {
+            reply(&mut core, &approval, "unsafe", "accept", None);
+            result(&core, "unsafe", Some("invalid_request"));
+        }
         reply(
             &mut core,
             &approval,
@@ -164,7 +227,7 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
         let added = json!([{"path":target,"kind":{"type":"add"},"diff":"Complete content\n"}]);
         let moved = json!([{"path":target,"kind":{"type":"update","move_path":work.cwd.join("moved.txt")},
             "diff":"A revised patch\n"}]);
-        let mut steps = vec![start_response()];
+        let mut steps = Vec::new();
         if case != "missing" {
             let (item, turn) = match case {
                 "wrong_item" => ("unrelated", TURN_ID),
@@ -198,11 +261,18 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
             _ => ("decline", "decline", json!(["decline", "cancel"])),
         };
         let id = json!(7);
-        steps.extend([
-            request(id.clone(), FILE, json!({"grantRoot":grant})),
-            response(id, json!({"decision":native})),
-            completed(),
-        ]);
+        let file = request(id.clone(), FILE, json!({"grantRoot":grant}));
+        if case == "grant_root" {
+            steps.extend([
+                request(json!(0), FILE, json!({"turnId":"another-turn"})),
+                file,
+                start_response(),
+                response(json!(0), json!({"decision":"decline"})),
+            ]);
+        } else {
+            steps.extend([start_response(), file]);
+        }
+        steps.extend([response(id, json!({"decision":native})), completed()]);
         let mut core = start_turn(&work, steps);
         let approval = event(&core, "approval_request");
         let preview = &approval["data"];
@@ -270,7 +340,7 @@ fn permission_and_question_replies_use_only_the_displayed_data() {
         let (kind, extra, choices) = if method == QUESTION {
             (
                 "question",
-                json!({"questions":[question]}),
+                json!({"isBlocking":true,"questions":[question]}),
                 json!(["answer", "deny"]),
             )
         } else {
@@ -316,14 +386,27 @@ fn unsupported_server_requests_get_only_refusals() {
     }
     let work = Workspace::new();
     let methods = [
-        ("mcpServer/elicitation/request", json!({"action":"decline"})),
-        ("item/tool/call", json!({"contentItems":[],"success":false})),
-        (COMMAND, json!({"decision":"decline"})),
-        ("future/approval", Value::Null),
+        (
+            "mcpServer/elicitation/request",
+            json!({"serverName":"fixture","mode":"form",
+            "message":"Provide notes","requestedSchema":{"type":"object","properties":{}}}),
+            json!({"action":"decline"}),
+        ),
+        (
+            "item/tool/call",
+            json!({"callId":"call-1","tool":"test_tool","arguments":{}}),
+            json!({"contentItems":[],"success":false}),
+        ),
+        (
+            COMMAND,
+            json!({"kind":"humanCommand","command":"printf notes","cwd":work.cwd}),
+            json!({"decision":"decline"}),
+        ),
+        ("future/approval", json!({}), Value::Null),
     ];
     let mut steps = vec![start_response()];
-    for (method, denial) in &methods {
-        steps.push(request(json!(0), method, json!({"kind":"humanCommand"})));
+    for (method, params, denial) in &methods {
+        steps.push(request(json!(0), method, params.clone()));
         if denial.is_null() {
             steps.push(expect(
                 json!({"id":0,"error":{"code":-32601,"message":"Method not found"}}),
@@ -334,7 +417,7 @@ fn unsupported_server_requests_get_only_refusals() {
     }
     steps.push(completed());
     let core = start_turn(&work, steps);
-    for (method, _) in methods {
+    for (method, _, _) in methods {
         let frame = read_until(&core, |frame| {
             assert_ne!(frame["kind"], "approval_request");
             frame["kind"] == "notice"
@@ -354,8 +437,10 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
     if hooks_ignored() {
         return;
     }
-    let work = Workspace::new();
-    let call = json!({"command":"printf notes","cwd":work.cwd});
+    let mut work = Workspace::new();
+    hold_writer(&mut work);
+    let call =
+        json!({"command":"printf notes","cwd":work.cwd,"availableDecisions":["accept","decline"]});
     let mut core = start_turn(
         &work,
         vec![
@@ -371,30 +456,30 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
                 "thread/name/updated",
                 json!({"threadName":"Wrong identities ignored"}),
             ),
+            json!({"wait_for_file":"withdraw-real"}),
             note("serverRequest/resolved", json!({"requestId":1})),
             request(json!(1), COMMAND, call),
-            response(json!(1), json!({"decision":"accept"})),
+            response(json!(1), json!({"decision":"decline"})),
             note("serverRequest/resolved", json!({"requestId":1})),
             completed(),
         ],
     );
     let first = event(&core, "approval_request");
+    reply(&mut core, &first, "queued", "accept", None);
+    work.wait("exited");
     work.touch("withdraw");
     read_until(&core, |frame| {
         assert_ne!(frame["kind"], "approval_resolved");
         frame["kind"] == "title"
     });
-    let withdrawal = event(&core, "approval_resolved");
-    assert_eq!(
-        withdrawal["data"],
-        json!({"request_id":first["data"]["request_id"],
-        "reason":"provider_withdrawn","decision":null})
-    );
+    work.touch("withdraw-real");
+    withdrawn_while_queued(&core, &first);
+    work.touch("resume");
     let second = event(&core, "approval_request");
     assert_ne!(first["data"]["request_id"], second["data"]["request_id"]);
     reply(&mut core, &first, "stale", "accept", None);
     result(&core, "stale", Some("invalid_request"));
-    reply(&mut core, &second, "live", "accept", None);
+    reply(&mut core, &second, "live", "decline", None);
     let mut receipts = Vec::new();
     read_until(&core, |frame| {
         if matches!(
@@ -408,7 +493,7 @@ fn withdrawal_invalidates_one_rpc_id_and_preserves_a_later_dispatch() {
     assert_eq!(receipts.len(), 2, "{receipts:?}");
     assert!(receipts.iter().any(|frame| frame["data"]
         == json!({
-        "request_id":second["data"]["request_id"],"reason":"answered","decision":"accept"})));
+        "request_id":second["data"]["request_id"],"reason":"answered","decision":"decline"})));
     assert!(
         receipts
             .iter()
@@ -422,7 +507,8 @@ fn patch_updated_after_preview_withdraws_and_declines_the_old_action() {
     if hooks_ignored() {
         return;
     }
-    let work = Workspace::new();
+    let mut work = Workspace::new();
+    hold_writer(&mut work);
     let mut core = start_turn(
         &work,
         vec![
@@ -442,16 +528,111 @@ fn patch_updated_after_preview_withdraws_and_declines_the_old_action() {
     );
     let old = event(&core, "approval_request");
     assert_eq!(old["data"]["preview_complete"], true);
+    reply(&mut core, &old, "queued", "accept", None);
+    work.wait("exited");
     work.touch("change-patch");
-    assert_eq!(
-        event(&core, "approval_resolved")["data"]["reason"],
-        "provider_withdrawn"
-    );
-    reply(&mut core, &old, "stale", "accept", None);
-    result(&core, "stale", Some("invalid_request"));
+    withdrawn_while_queued(&core, &old);
+    work.touch("resume");
     work.touch("stale-checked");
     event(&core, "turn_finished");
     close(core);
+}
+
+fn withdrawn_while_queued(core: &Core, approval: &Value) {
+    let (mut rejected, mut withdrawn) = (false, false);
+    read_until(core, |frame| {
+        let data = &frame["data"];
+        if frame["kind"] == "command_result" && data["command_id"] == "queued" {
+            assert_eq!(data["error"]["reason"], "request_not_pending");
+            rejected = true;
+        }
+        if frame["kind"] == "approval_resolved" {
+            assert_eq!(
+                *data,
+                json!({"request_id":approval["data"]["request_id"],
+                "reason":"provider_withdrawn","decision":null})
+            );
+            withdrawn = true;
+        }
+        rejected && withdrawn
+    });
+}
+
+#[test]
+fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    hold_writer(&mut work);
+    let cmd = json!({"command":"printf notes","cwd":work.cwd});
+    let mut core = start_turn(
+        &work,
+        vec![
+            start_response(),
+            request(json!(0), FILE, json!({})),
+            request(json!(1), COMMAND, cmd.clone()),
+            response(json!(0), json!({"decision":"cancel"})),
+            response(json!(1), json!({"decision":"decline"})),
+            expect(
+                json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}}),
+            ),
+            json!({"send":{"id":8,"result":{}}}),
+            note(
+                "turn/completed",
+                json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
+            ),
+        ],
+    );
+    let cancel = event(&core, "approval_request");
+    let old = event(&core, "approval_request");
+    reply(&mut core, &cancel, "cancel", "cancel", None);
+    work.wait("exited");
+    reply(&mut core, &old, "queued", "accept", None);
+    command(
+        &mut core,
+        json!({"type":"set_mode","command_id":"barrier","approval_mode":"plan"}),
+    );
+    result(&core, "barrier", Some("turn_active"));
+    work.touch("resume");
+    result(&core, "cancel", None);
+    result(&core, "queued", Some("invalid_request"));
+    event(&core, "turn_finished");
+
+    let mut steps = preflight(&work, work.trusted());
+    steps.extend([
+        expect_thread(&work, true, true),
+        request(json!(1), COMMAND, cmd.clone()),
+        response(json!(1), json!({"decision":"decline"})),
+        json!({"touch":"attesting"}),
+        json!({"wait_for_file":"attested"}),
+        json!({"send":attested(&work, true)}),
+    ]);
+    steps.extend(feature_query(5, Some(false)));
+    steps.extend([
+        turn_start(6, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        request(json!(1), COMMAND, cmd),
+        response(json!(1), json!({"decision":"accept"})),
+        completed(),
+    ]);
+    work.replace(&script(steps));
+    command(
+        &mut core,
+        json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}),
+    );
+    work.wait("attesting");
+    reply(&mut core, &old, "attestation-stale", "accept", None);
+    result(&core, "attestation-stale", Some("invalid_request"));
+    work.touch("attested");
+    await_mode(&core, "plan");
+    send(&mut core, "next", TEXT);
+    let new = event(&core, "approval_request");
+    assert_ne!(old["data"]["request_id"], new["data"]["request_id"]);
+    reply(&mut core, &old, "old", "accept", None);
+    result(&core, "old", Some("invalid_request"));
+    reply(&mut core, &new, "decision", "accept", None);
+    verify_reply_and_close(core);
 }
 
 #[test]
@@ -460,6 +641,7 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
         return;
     }
     let work = Workspace::new();
+    let oversized = json!({"cwd":work.cwd,"permissions":{"fileSystem":{"read":[work.home.join("p".repeat(256 * 1024))]}}});
     let core = start_turn(
         &work,
         vec![
@@ -469,11 +651,15 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
                 PERMISSIONS,
                 json!({"permissions":{"network":{"enabled":true}},"cwd":work.cwd}),
             ),
+            request(json!(1), PERMISSIONS, oversized.clone()),
+            request(json!(2), PERMISSIONS, oversized),
             response(json!(0), json!({"permissions":{},"scope":"turn"})),
+            response(json!(1), json!({"permissions":{},"scope":"turn"})),
+            response(json!(2), json!({"permissions":{},"scope":"turn"})),
             expect(
-                json!({"method":"turn/interrupt","id":7,"params":{"threadId":ID,"turnId":TURN_ID}}),
+                json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
-            json!({"send":{"id":7,"result":{}}}),
+            json!({"send":{"id":8,"result":{}}}),
             note(
                 "turn/completed",
                 json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),
@@ -481,6 +667,11 @@ fn codex_close_drains_a_pending_permission_with_an_empty_turn_grant() {
         ],
     );
     event(&core, "approval_request");
+    for _ in 0..2 {
+        let next = event(&core, "approval_request");
+        assert_eq!(next["data"]["decisions"], json!(["deny"]));
+        assert_eq!(next["data"]["truncated"], true);
+    }
     close(core);
     assert!(
         work.records()
@@ -597,15 +788,18 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
         rename(6, "Initial"),
         json!({"send":{"id":6,"result":{}}}),
         name_update(ID, json!("Initial")),
-        turn_start(7, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":7}}),
-        rename(8, "Renamed"),
-        json!({"send":{"id":8,"result":{}}}),
+    ]);
+    steps.extend(feature_query(7, Some(false)));
+    steps.extend([
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
+        rename(9, "Renamed"),
+        json!({"send":{"id":9,"result":{}}}),
         name_update(ID, json!("Renamed")),
         name_update(OTHER_ID, json!("Wrong thread")),
         name_update(ID, json!("From provider")),
-        rename(9, "Rejected"),
-        json!({"send":{"id":9,"error":{"code":-32602,"message":"invalid"}}}),
+        rename(10, "Rejected"),
+        json!({"send":{"id":10,"error":{"code":-32602,"message":"invalid"}}}),
         name_update(ID, Value::Null),
         completed(),
     ]);

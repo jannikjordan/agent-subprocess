@@ -627,9 +627,21 @@ complete), the action may be partial, and only refusing
 decisions (`deny`, `decline`, `cancel`) are offered: an app never
 authorizes something it could not show.
 
+Codex command approvals offer affirmative decisions only when the thread's
+`experimentalFeature/list` response verifies both `exec_permission_approvals`
+and `request_permissions_tool` are disabled. An enabled or unverified setting
+makes the preview incomplete and limits decisions to refusals. Codex 0.175.0
+can include inline requests or grants already approved for the turn in a
+command's filesystem and network scope. It omits that field for clients
+without experimental API access.
+[Feature flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/features/src/lib.rs#L1620-L1643),
+[command permission handling](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/preparation.rs#L273-L318),
+[thread feature lookup](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/catalog_processor.rs#L352-L415),
+[transport filtering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/transport.rs#L184-L205).
+
 An `approval_reply` names one offered decision. The adapter checks the
 specific native request instance, its deadline, and the session state
-when dispatching the reply. The command result reflects that dispatch.
+at the native write boundary. The command result reflects the write outcome.
 Applying an approval `cancel` closes the turn to further grants at the
 adapter. Withdrawal or replacement settles the invalidated instance as
 soon as the core receives the event.

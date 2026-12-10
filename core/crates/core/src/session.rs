@@ -18,6 +18,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -169,6 +170,7 @@ pub(crate) enum ProviderEvent {
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Key>,
+    writing: Option<u64>,
     next_instance: u64,
     grants_closed_through: u64,
     connected: bool,
@@ -180,6 +182,7 @@ impl Default for ProviderState {
     fn default() -> Self {
         Self {
             live: Vec::new(),
+            writing: None,
             next_instance: 0,
             grants_closed_through: 0,
             connected: true,
@@ -206,6 +209,15 @@ impl ProviderEvents {
             ProviderEvent::Approval(request) => {
                 if state.input_closed {
                     return Ok(());
+                }
+                if state
+                    .live
+                    .iter()
+                    .any(|key| Some(key.instance) == state.writing && key.same_native(&request.key))
+                {
+                    return Err(Failure::protocol(
+                        "The provider reused an approval being written.",
+                    ));
                 }
                 request.credit = Some(
                     Arc::clone(&self.approvals)
@@ -239,69 +251,130 @@ impl ProviderEvents {
         dispatch: approval::Dispatch,
         apply: impl FnOnce(&approval::Reply) -> Result<()>,
     ) -> Result<()> {
-        use approval::Outcome;
-        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
-        let mut state = self.gate.lock().unwrap();
-        let close = self.close.borrow();
-        self.stop.with_reason(|stop| {
-            let mut reply = dispatch.reply;
-            let instance = reply.key.instance;
-            let outcome = match state
-                .live
-                .iter()
-                .position(|key| key.same_native(&reply.key))
-            {
-                None => Outcome::Gone,
-                Some(index) if state.live[index] != reply.key => Outcome::Replaced,
-                Some(index) => {
-                    let reason = if state.draining || stop.is_some() || close.is_some() {
-                        "draining"
-                    } else if dispatch.deadline.is_some_and(|at| Instant::now() >= at) {
-                        "timed_out"
-                    } else if dispatch.reason == "answered"
-                        && reply.key.turn <= state.grants_closed_through
-                    {
-                        "turn_ended"
-                    } else {
-                        dispatch.reason
-                    };
-                    if reason != dispatch.reason {
-                        reply.decision = dispatch.refusal.to_owned();
-                        reply.fields.clear();
-                    }
-                    let applied = apply(&reply);
-                    state.live.swap_remove(index);
-                    if let Err(failure) = applied {
-                        permit.send(ProviderEvent::ApprovalDispatched(
-                            instance,
-                            Outcome::Unwritable(reason),
-                        ));
-                        return Err(failure);
-                    }
-                    if reply.decision == "cancel" {
-                        state.grants_closed_through =
-                            state.grants_closed_through.max(reply.key.turn);
-                    }
-                    Outcome::Applied(reason, reply.decision)
-                }
-            };
-            permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
-            Ok(())
+        let mut apply = Some(apply);
+        self.dispatch_when_written(dispatch, |_, reply| {
+            Poll::Ready(reply.map_or(Ok(()), |reply| {
+                apply.take().expect("dispatch applies once")(reply)
+            }))
         })
+        .await
     }
 
-    /// Withdraw the current instance of the native request, if it is still live.
-    pub(crate) async fn withdraw_request(&self, generation: u64, request: &str) -> Result<()> {
+    /// Validate again on each write poll, while holding the same gate as withdrawal.
+    pub(crate) async fn dispatch_when_written(
+        &self,
+        dispatch: approval::Dispatch,
+        mut write: impl FnMut(&mut std::task::Context<'_>, Option<&approval::Reply>) -> Poll<Result<()>>,
+    ) -> Result<()> {
+        use approval::Outcome;
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
-        let mut state = self.gate.lock().unwrap();
-        if let Some(index) = state
-            .live
-            .iter()
-            .position(|key| key.generation == generation && key.request == request)
-        {
-            permit.send(ProviderEvent::Withdraw(state.live.swap_remove(index)));
+        let instance = dispatch.reply.key.instance;
+        let (mut outcome, mut result) = std::future::poll_fn(|cx| {
+            let mut state = self.gate.lock().unwrap();
+            let close = self.close.borrow();
+            self.stop.with_reason(|stop| {
+                let reply = &dispatch.reply;
+                let outcome = match state
+                    .live
+                    .iter()
+                    .position(|key| key.same_native(&reply.key))
+                {
+                    None => Outcome::Gone,
+                    Some(index) if state.live[index] != reply.key => Outcome::Replaced,
+                    Some(index) => {
+                        let reason = if state.draining || stop.is_some() || close.is_some() {
+                            "draining"
+                        } else if dispatch.deadline.is_some_and(|at| Instant::now() >= at) {
+                            "timed_out"
+                        } else if dispatch.reason == "answered"
+                            && reply.key.turn <= state.grants_closed_through
+                        {
+                            "turn_ended"
+                        } else {
+                            dispatch.reason
+                        };
+                        let refusal;
+                        let reply = if reason == dispatch.reason {
+                            reply
+                        } else {
+                            refusal = approval::Reply {
+                                key: reply.key.clone(),
+                                decision: dispatch.refusal.to_owned(),
+                                fields: Map::new(),
+                                credit: None,
+                            };
+                            &refusal
+                        };
+                        if let Err(failure) = std::task::ready!(write(cx, Some(reply))) {
+                            state.live.swap_remove(index);
+                            return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
+                        }
+                        state.writing = Some(instance);
+                        if reply.decision == "cancel" {
+                            state.grants_closed_through =
+                                state.grants_closed_through.max(reply.key.turn);
+                        }
+                        Outcome::Applied(reason, reply.decision.clone())
+                    }
+                };
+                Poll::Ready((outcome, Ok(())))
+            })
+        })
+        .await;
+        if let Outcome::Applied(reason, _) = outcome {
+            // The complete frame has reached the native write call. On Windows,
+            // the pipe may still be completing that write in the kernel.
+            result = std::future::poll_fn(|cx| write(cx, None)).await;
+            if result.is_err() {
+                outcome = Outcome::Unwritable(reason);
+            }
+            let mut state = self.gate.lock().unwrap();
+            state.writing = None;
+            state.live.retain(|key| key.instance != instance);
+            permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
+        } else {
+            permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
         }
-        Ok(())
+        result
+    }
+
+    /// Withdraw matching requests before waiting to publish their events.
+    pub(crate) async fn withdraw_requests(
+        &self,
+        generation: u64,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>> {
+        let withdrawn: Vec<_> = {
+            let mut state = self.gate.lock().unwrap();
+            let writing = state.writing;
+            state
+                .live
+                .extract_if(.., |key| {
+                    Some(key.instance) != writing
+                        && key.generation == generation
+                        && matches(&key.request)
+                })
+                .collect()
+        };
+        let mut requests = Vec::with_capacity(withdrawn.len());
+        for key in withdrawn {
+            requests.push(key.request.clone());
+            self.events
+                .send(ProviderEvent::Withdraw(key))
+                .await
+                .map_err(|_| provider_exit())?;
+        }
+        Ok(requests)
+    }
+
+    pub(crate) fn retain_live<T>(&self, generation: u64, pending: &mut HashMap<String, T>) {
+        let state = self.gate.lock().unwrap();
+        pending.retain(|request, _| {
+            state
+                .live
+                .iter()
+                .any(|key| key.generation == generation && key.request == *request)
+        });
     }
 
     /// Once the native turn is ending, queued replies can only refuse.
@@ -1840,7 +1913,14 @@ mod tests {
 
     #[test]
     fn approval_dispatch_checks_expiry_and_stop_with_full_event_lane() {
-        for trigger in ["deadline", "eof", "cancel", "turn_end"] {
+        for trigger in [
+            "deadline",
+            "eof",
+            "cancel",
+            "turn_end",
+            "broken_pipe",
+            "write_completion",
+        ] {
             with_turn(|mut session, mut controls, provider, mut events, stop| {
                 runtime().block_on(async {
                     let (_, close) = watch::channel(None);
@@ -1873,18 +1953,48 @@ mod tests {
                         "deadline" => dispatch.deadline = Some(Instant::now()),
                         "eof" => stop.request(StopReason::Eof),
                         "cancel" => stop.request(StopReason::Cancel),
+                        "broken_pipe" | "write_completion" => {}
                         _ => provider
                             .send(ProviderEvent::Finished(1, "completed"))
                             .await
                             .unwrap(),
                     }
-                    provider
-                        .dispatch(dispatch, |reply| {
-                            assert_eq!(reply.decision, "deny", "{trigger}");
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
+                    if matches!(trigger, "broken_pipe" | "write_completion") {
+                        use tokio::io::AsyncWrite;
+                        let (mut output, input) = tokio::io::duplex(16);
+                        drop(input);
+                        let error = provider
+                            .dispatch_when_written(dispatch, |cx, reply| {
+                                if let Some(reply) = reply {
+                                    assert_eq!(reply.decision, "allow");
+                                    if trigger == "write_completion" {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                }
+                                Pin::new(&mut output)
+                                    .poll_write(cx, b"reply")
+                                    .map(|result| {
+                                        result.map(|_| ()).map_err(|error| {
+                                            assert_eq!(
+                                                error.kind(),
+                                                std::io::ErrorKind::BrokenPipe
+                                            );
+                                            provider_exit()
+                                        })
+                                    })
+                            })
+                            .await
+                            .unwrap_err();
+                        assert_eq!(error.code, "provider_error");
+                    } else {
+                        provider
+                            .dispatch(dispatch, |reply| {
+                                assert_eq!(reply.decision, "deny", "{trigger}");
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                    }
                     session.closing = true;
                     session.pump(&mut events, &close, false).unwrap();
                     let output: Vec<_> =

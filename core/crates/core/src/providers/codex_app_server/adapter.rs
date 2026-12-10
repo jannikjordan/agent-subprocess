@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -118,6 +119,7 @@ impl Adapter for AppServer {
             title: request.title.clone(),
         };
         let worker = tokio::spawn(async move {
+            let events = Arc::new(events);
             if let Err(error) = self
                 .run(requested, startup, &mut controls, &events, &stop)
                 .await
@@ -164,7 +166,7 @@ impl AppServer {
         mut request: NativeSession,
         mut startup: Instant,
         controls: &mut mpsc::Receiver<Control>,
-        events: &ProviderEvents,
+        events: &Arc<ProviderEvents>,
         stop: &Stop,
     ) -> Result<()> {
         loop {
@@ -247,10 +249,12 @@ struct Connection<'a> {
     model: Value,
     title: Value,
     title_set: bool,
-    events: &'a ProviderEvents,
+    events: &'a Arc<ProviderEvents>,
     generation: u64,
     pending: HashMap<String, Pending>,
     rename: Option<Rename>,
+    feature_request: Option<RequestId>,
+    command_scope_known: bool,
 }
 
 struct Rename {
@@ -265,7 +269,7 @@ impl<'a> Connection<'a> {
         stdout: ChildOutput,
         request: &mut NativeSession,
         server: &AppServer,
-        events: &'a ProviderEvents,
+        events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
@@ -298,6 +302,8 @@ impl<'a> Connection<'a> {
             generation: request.generation,
             pending: HashMap::new(),
             rename: None,
+            feature_request: None,
+            command_scope_known: false,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -390,6 +396,10 @@ impl<'a> Connection<'a> {
             connection.title = json!(title.trim());
             connection.title_set = true;
         }
+        connection.feature_request = Some(connection.request(
+            "experimentalFeature/list",
+            json!({"threadId": connection.thread}),
+        )?);
         Ok(connection)
     }
 
@@ -585,7 +595,10 @@ impl<'a> Connection<'a> {
                     }
                     Some(Control::Interrupt(_)) => {}
                     Some(Control::SetTitle(title)) => self.rename(title)?,
-                    Some(Control::Approval(dispatch)) => self.dispatch(dispatch).await?,
+                    Some(Control::Approval(dispatch)) => {
+                        let pending = self.pending.get(&dispatch.reply.key.request).cloned();
+                        self.writer.approval(Arc::clone(self.events), dispatch, pending).map_err(write_failure)?;
+                    }
                     Some(Control::Close) | None => closing = true,
                     _ => return Err(unexpected_control().into()),
                 },
@@ -637,11 +650,58 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn handle(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
+    async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+        if let Some(turn) = turn.as_deref_mut().filter(|turn| turn.start.is_some()) {
+            let early = match &message {
+                Message::Request {
+                    method,
+                    params: Some(params),
+                    id,
+                } if params["threadId"] == self.thread => {
+                    Some(params.to_string().len() + method.len() + id.to_json().to_string().len())
+                }
+                Message::Notification {
+                    method,
+                    params: Some(params),
+                } if params["threadId"] == self.thread && method != "thread/name/updated" => {
+                    Some(params.to_string().len() + method.len())
+                }
+                _ => None,
+            };
+            if let Some(bytes) = early {
+                turn.early_bytes += bytes;
+                if turn.early_bytes > 2 * 1024 * 1024 || turn.early.len() == 32 {
+                    return Err(
+                        Failure::protocol("Too many Codex events before turn start.").into(),
+                    );
+                }
+                turn.early.push(message);
+                return Ok(());
+            }
+        }
+        self.handle_confirmed(message, turn.as_deref_mut()).await?;
+        if let Some(turn) = turn.filter(|turn| turn.start.is_none()) {
+            for message in std::mem::take(&mut turn.early) {
+                self.handle_confirmed(message, Some(turn)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
         match message {
             Message::Request { id, method, params } => {
                 self.server_request(id, &method, params.unwrap_or(Value::Null), turn.as_deref())
                     .await
+            }
+            Message::Response { id, result } if self.feature_request.as_ref() == Some(&id) => {
+                self.feature_request = None;
+                self.command_scope_known = command_scope_known(&result);
+                Ok(())
+            }
+            Message::Error { id, .. } if self.feature_request.as_ref() == Some(&id) => {
+                self.feature_request = None;
+                Ok(())
             }
             Message::Response { id, result }
                 if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
@@ -684,19 +744,7 @@ impl<'a> Connection<'a> {
                     }
                     _ => {
                         if let Some(turn) = turn {
-                            if turn.start.is_some() {
-                                // The model can emit events while turn/start is still returning.
-                                turn.early_bytes += params.to_string().len() + method.len();
-                                if turn.early_bytes > 2 * 1024 * 1024 || turn.early.len() == 32 {
-                                    return Err(Failure::protocol(
-                                        "Too many Codex events before turn start.",
-                                    )
-                                    .into());
-                                }
-                                turn.early.push((method, params));
-                            } else {
-                                self.turn_notification(turn, &method, params).await?;
-                            }
+                            self.turn_notification(turn, &method, params).await?;
                         }
                     }
                 }
@@ -705,11 +753,7 @@ impl<'a> Connection<'a> {
             Message::Notification { .. } => Ok(()),
             message => {
                 let turn = turn.ok_or_else(unexpected_response)?;
-                turn.receive(message)?;
-                for (method, params) in std::mem::take(&mut turn.early) {
-                    self.turn_notification(turn, &method, params).await?;
-                }
-                Ok(())
+                turn.receive(message)
             }
         }
     }
@@ -789,7 +833,7 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         };
-        let preview = kind.preview(&params, turn.patches.get(item));
+        let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_known);
         let item = item.to_owned();
         let request = approval::Request {
             key: approval::Key {
@@ -802,24 +846,9 @@ impl<'a> Connection<'a> {
             preview,
             credit: None,
         };
-        self.pending
-            .insert(key, Pending::new(id, item, kind, params));
+        self.events.retain_live(self.generation, &mut self.pending);
+        self.pending.insert(key, Pending { id, item, kind });
         self.events.send(ProviderEvent::Approval(request)).await?;
-        Ok(())
-    }
-
-    async fn dispatch(&mut self, dispatch: approval::Dispatch) -> Result<()> {
-        self.events
-            .dispatch(dispatch, |reply| {
-                let pending = self
-                    .pending
-                    .remove(&reply.key.request)
-                    .ok_or_else(unexpected_response)?;
-                self.writer
-                    .respond(&pending.id, pending.response(reply))
-                    .map_err(|error| write_failure(error).into_failure())
-            })
-            .await?;
         Ok(())
     }
 
@@ -827,8 +856,11 @@ impl<'a> Connection<'a> {
         if self.pending.remove(key).is_none() {
             return Ok(false);
         }
-        self.events.withdraw_request(self.generation, key).await?;
-        Ok(true)
+        Ok(!self
+            .events
+            .withdraw_requests(self.generation, |request| request == key)
+            .await?
+            .is_empty())
     }
 
     async fn unsupported(&mut self, method: &str, turn: Option<&Turn>) -> Result<()> {
@@ -859,16 +891,18 @@ impl<'a> Connection<'a> {
         };
         turn.patches.update(id, patch);
         // A later patch cannot be authorized by an approval for the old preview.
-        let changed: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.item == id && pending.kind == Kind::File)
-            .map(|(key, pending)| (key.clone(), pending.id.clone()))
-            .collect();
-        for (key, request) in changed {
-            self.withdraw(&key).await?;
+        let changed = self
+            .events
+            .withdraw_requests(self.generation, |key| {
+                self.pending
+                    .get(key)
+                    .is_some_and(|pending| pending.item == id && pending.kind == Kind::File)
+            })
+            .await?;
+        for key in changed {
+            let pending = self.pending.remove(&key).expect("live native patch");
             self.writer
-                .respond(&request, Kind::File.refusal())
+                .respond(&pending.id, Kind::File.refusal())
                 .map_err(write_failure)?;
         }
         Ok(())
@@ -908,7 +942,7 @@ struct Turn {
     interrupt_ack: bool,
     patches: approvals::Patches,
     events: events::TurnEvents,
-    early: Vec<(String, Value)>,
+    early: Vec<Message>,
     early_bytes: usize,
 }
 
@@ -973,6 +1007,23 @@ fn string_value(value: &Value) -> Value {
 
 fn request_key(id: &RequestId) -> String {
     id.to_json().to_string()
+}
+
+fn command_scope_known(result: &Value) -> bool {
+    let Some(data) = result["data"].as_array() else {
+        return false;
+    };
+    // Codex can attach both inline requests and preapproved turn grants.
+    result["nextCursor"].is_null()
+        && ["exec_permission_approvals", "request_permissions_tool"]
+            .iter()
+            .all(|name| {
+                let mut matching = data.iter().filter(|feature| feature["name"] == *name);
+                matching
+                    .next()
+                    .is_some_and(|feature| feature["enabled"] == false)
+                    && matching.next().is_none()
+            })
 }
 
 fn name_ack(result: &Value) -> Result<()> {

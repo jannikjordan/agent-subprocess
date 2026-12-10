@@ -303,10 +303,13 @@ impl Pending {
             }
             _ => {}
         }
-        Ok(self.request.reply(
-            decision,
-            permitted.and_then(|key| frame.get(key).map(|value| (key, value))),
-        ))
+        let field = if decision == "grant" {
+            // Only dispatch a copy of the exact scope the app approved.
+            Some(("permissions", &preview["action"]["permissions"]))
+        } else {
+            permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
+        };
+        Ok(self.request.reply(decision, field))
     }
 }
 
@@ -377,20 +380,11 @@ fn answers_cover_exactly_the_displayed_questions() {
     use serde_json::json;
     let question =
         |id| json!({"id":id,"question":"Pick","multi_select":false,"options":[{"label":"A"}]});
-    let mut request = test_request(
+    let pending = test_pending(test_request(
         "question",
         "answer",
         json!({"questions":[question("one"),question("two")]}),
-    );
-    request.normalize().unwrap();
-    let pending = Pending {
-        visible: None,
-        request,
-        deadline: None,
-        terminal: None,
-        answer: None,
-        in_flight: false,
-    };
+    ));
     for (answers, valid) in [
         (json!({}), false),
         (json!({"one":"A"}), false),
@@ -402,6 +396,41 @@ fn answers_cover_exactly_the_displayed_questions() {
             pending.validate_reply(frame.as_object().unwrap()).is_ok(),
             valid
         );
+    }
+}
+
+#[cfg(test)]
+fn test_pending(mut request: Request) -> Pending {
+    request.normalize().unwrap();
+    Pending {
+        visible: None,
+        request,
+        deadline: None,
+        terminal: None,
+        answer: None,
+        in_flight: false,
+    }
+}
+
+#[test]
+fn permission_dispatch_carries_only_the_complete_preview_scope() {
+    use serde_json::json;
+    let options = json!({"decision":"grant","permissions":{"network":{"enabled":true}}});
+    for (length, grantable) in [(12, true), (256 * 1024 + 1, false)] {
+        let scope = json!({"fileSystem":{"read":["p".repeat(length)]}});
+        let pending = test_pending(test_request(
+            "permissions",
+            "grant",
+            json!({"permissions":scope}),
+        ));
+        let reply = pending.validate_reply(options.as_object().unwrap());
+        if grantable {
+            assert_eq!(reply.unwrap().fields["permissions"], scope);
+        } else {
+            assert!(reply.is_err());
+            assert_eq!(pending.request.preview["action"], json!({}));
+            assert!(pending.request.denial().fields.is_empty());
+        }
     }
 }
 

@@ -157,6 +157,19 @@ fn config_read(work: &Workspace, projects: Value, id: u64) -> [Value; 2] {
     ]
 }
 
+fn feature_query(id: u64, enabled: Option<bool>) -> [Value; 2] {
+    let feature = |name, enabled| {
+        json!({"name":name,"enabled":enabled,
+        "defaultEnabled":false,"stage":"underDevelopment"})
+    };
+    let mut data = vec![feature("request_permissions_tool", false)];
+    data.extend(enabled.map(|on| feature("exec_permission_approvals", on)));
+    [
+        json!({"expect":{"id":id,"method":"experimentalFeature/list","params":{"threadId":ID}},"exact":true}),
+        json!({"send":{"id":id,"result":{"data":data,"nextCursor":null}}}),
+    ]
+}
+
 fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
     let mut params = json!({
         "approvalPolicy":"on-request", "approvalsReviewer":"user",
@@ -360,6 +373,7 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         if !undecided {
             steps.extend(config_read(&work, projects, 5));
         }
+        steps.extend(feature_query(if undecided { 5 } else { 6 }, Some(false)));
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
         command(&mut core, json!({"type":"close","command_id":"close"}));
@@ -710,6 +724,7 @@ fn codex_thread_open_keeps_sqlite_inside_the_claimed_home() {
                 json!({"send":attested(&work, false)}),
             ]);
             steps.extend(config_read(&work, work.trusted(), 5));
+            steps.extend(feature_query(6, Some(false)));
         }
         let mut core = work.start(true, &script(steps), extra);
         if allowed {
@@ -740,6 +755,7 @@ fn codex_binds_a_native_default_home_when_it_is_created() {
         fs::create_dir(work.home.parent().unwrap()).unwrap();
         work.env.push(("CODEX_HOME".into(), "".into()));
         let mut steps = open_trusted(&work, attested(&work, false));
+        steps.extend(feature_query(6, Some(false)));
         steps.insert(1, json!({"mkdir":"elsewhere/.codex"}));
         let extra = if resume {
             json!({"resume_session_id":ID})
@@ -778,11 +794,9 @@ fn codex_close_cuts_off_a_send_during_the_store_check() {
         hooks::EXIT_GATE.into(),
         format!("store-send:{}", work.root.path.display()).into(),
     ));
-    let mut core = work.start(
-        true,
-        &script(open_trusted(&work, attested(&work, false))),
-        json!({}),
-    );
+    let mut steps = open_trusted(&work, attested(&work, false));
+    steps.extend(feature_query(6, Some(false)));
+    let mut core = work.start(true, &script(steps), json!({}));
     await_mode(&core, "ask");
     send(&mut core, "held", "Synthetic prompt");
     work.wait("exited");
@@ -808,7 +822,8 @@ fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
         .as_object_mut()
         .unwrap()
         .remove("model_reasoning_effort");
-    for (id, text) in [(6, "First"), (7, "Still on the original child")] {
+    steps.extend(feature_query(6, Some(false)));
+    for (id, text) in [(7, "First"), (8, "Still on the original child")] {
         steps.extend([
             turn_start(id, text),
             json!({"send":{"$template":"codex.turn_response","id":id}}),
@@ -886,10 +901,11 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         let mut steps = preflight(&work, work.trusted());
         steps.extend([open, json!({"send":attested(&work, false)})]);
         steps.extend(config_read(&work, work.trusted(), 5));
+        steps.extend(feature_query(6, Some(false)));
         steps.extend([
-            turn_start(6, "First"),
+            turn_start(7, "First"),
             json!({"send":{"$template":"codex.turn_completed"}}),
-            json!({"send":{"$template":"codex.turn_response","id":6}}),
+            json!({"send":{"$template":"codex.turn_response","id":7}}),
         ]);
         let mut core = work.start(true, &script(steps), extra);
         await_mode(&core, "ask");
@@ -926,22 +942,23 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         if !identity_changed && !mismatch {
             let completion = json!({"send":{"$template":"codex.turn_completed"}});
             let reply = if case == "model" {
-                json!({"send":{"id":6,"result":{}}})
+                json!({"send":{"id":7,"result":{}}})
             } else {
-                json!({"send":{"id":6,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
+                json!({"send":{"id":7,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
             };
             let race = if case == "model" {
                 [reply, completion]
             } else {
                 [completion, reply]
             };
-            steps.extend([turn_start(5, "Next"),
-                json!({"send":{"$template":"codex.turn_response","id":5}}),
-                json!({"expect":{"id":6,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
+            steps.extend(feature_query(5, Some(false)));
+            steps.extend([turn_start(6, "Next"),
+                json!({"send":{"$template":"codex.turn_response","id":6}}),
+                json!({"expect":{"id":7,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
             steps.extend(race);
             steps.extend([
-                turn_start(7, "After interrupt"),
-                json!({"send":{"$template":"codex.turn_response","id":7}}),
+                turn_start(8, "After interrupt"),
+                json!({"send":{"$template":"codex.turn_response","id":8}}),
                 json!({"send":{"$template":"codex.turn_completed"}}),
             ]);
         }
