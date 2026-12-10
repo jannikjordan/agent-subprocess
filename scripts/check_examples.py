@@ -5,11 +5,15 @@ renamed test file would pass unnoticed.
 """
 
 import argparse
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples/python"
+REPOSITORY = Path(__file__).resolve().parents[1]
+EXAMPLES = Path("examples/python")
+FAKE_HELP = Path("protocol/conformance/help")
 
 
 def load(examples: Path) -> unittest.TestSuite:
@@ -41,12 +45,19 @@ def main() -> int:
     parser = ArgumentParser(prog="check_examples.py")
     parser.add_argument("--verbose", action="store_true", help="name every test")
     args = parser.parse_args()
-    try:
-        suite = load(EXAMPLES)
-    except ValueError as error:
-        print(error, file=sys.stderr)
-        return 1
-    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
+    with tempfile.TemporaryDirectory() as temporary:
+        # Examples use their script directory as the workspace. Keep it
+        # outside checkout ancestors that might have project CLI config.
+        root = Path(temporary)
+        examples = root / EXAMPLES
+        shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REPOSITORY / FAKE_HELP, root / FAKE_HELP)
+        try:
+            suite = load(examples)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

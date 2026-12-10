@@ -13,6 +13,7 @@ from _binaries import debug_core, needs_debug_core
 from _process_fixture import RELEASE_BOUND, eventually, lock_held
 from _repository import REPOSITORY
 from _scenarios import install_fake, wait_for_path
+from _session_cases import ADAPTER_HOOK, adapter_handoff
 from test_conformance import confined_environment
 
 from agent_subprocess import Client, SessionRequest, _session_api
@@ -105,10 +106,8 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
         (root / "elsewhere" / ".codex").mkdir(parents=True)
         adapter = case["adapter"]
         executable = install_fake(root, _PROVIDER, adapter["contain_fake_process"])
-        handoff = root / "adapter.json"
-        handoff.write_text(json.dumps({"adapter": adapter, "case_dir": str(root)}), "utf-8")
         environment = confined_environment(dict(os.environ), {}, root, "")
-        environment["AGENT_SUBPROCESS_CORE_TEST_ADAPTER"] = str(handoff)
+        environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
         return case, root, workspace, executable, environment
 
     @needs_debug_core

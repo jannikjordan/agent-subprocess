@@ -1,6 +1,6 @@
 """Run the shared conformance cases in protocol/conformance through the public API.
 
-Each run or inventory case becomes one test that drives `Client` with the
+Each run, session or inventory case becomes one test that drives `Client` with the
 Rust fake CLI from core/crates/fake-cli, located or built by _binaries, and
 the core the SDK resolves: the debug core in a checkout, the bundled release
 core in the release smoke. Discovery cases call the core's discovery code in
@@ -33,6 +33,7 @@ from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, miss
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
+from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
@@ -66,6 +67,7 @@ RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
+SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 
 
 def load_cases() -> list[tuple[str, str, dict]]:
@@ -107,9 +109,17 @@ def exclusion(case: dict) -> str | None:
         return HOST_EXCLUDED
     if EXPECT_CORE and needs_hooks(case):
         return RELEASE_SKIPPED
-    if missing_features(case):
+    if unsupported_features(case):
         return FEATURE_SKIPPED
     return None
+
+
+def unsupported_features(case: dict) -> list[str]:
+    """Features missing after accounting for the S14 runner's debug seam."""
+    missing = missing_features(case)
+    if case["operation"] == "session" and "adapter" in case:
+        return [feature for feature in missing if feature not in SESSION_SEAMS]
+    return missing
 
 
 def confined_environment(
@@ -367,7 +377,7 @@ class _CaseMixin:
 
 
 class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
-    """Run and inventory cases through the public API with the fake CLI."""
+    """Drive the public API with shared process and session scenarios."""
 
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
@@ -375,7 +385,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.core = real_core()
         if "path_executables" in case.get("setup", {}) and (problem := discovery_problem(self.core)):
             self.fail(f"refused before launch, discovery is not proven confined: {problem}")
-        await (self.check_run if case["operation"] == "run" else self.check_inventory)(case)
+        handlers = {"run": self.check_run, "list_providers": self.check_inventory, "session": self.check_session}
+        await handlers[case["operation"]](case)
 
     def executables(self, case):
         """Overrides for every provider not left to discovery."""
@@ -587,6 +598,28 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assert_observed(case, None)
         views = self.assert_providers(expect["providers"], providers, self.fake)
         self.assert_redacted(views, expect.get("redacted", ()))
+
+    async def check_session(self, case):
+        """Run an S14 case on the real core with its declared adapter or fake CLI."""
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        setup = {**case.get("setup", {})}
+        environment = setup["host_env"] = {**setup.get("host_env", {})}
+        executables = self.executables(case)
+        if "adapter" in case:
+            adapter = case["adapter"]
+            environment[ADAPTER_HOOK] = adapter_handoff(self.root, adapter)
+            if "contain_fake_process" in adapter:
+                provider = case["request"]["provider"]
+                executables[provider] = install_fake(self.root, provider, adapter["contain_fake_process"])
+        for config, relative in (("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex")):
+            path = self.root / "elsewhere" / relative
+            path.mkdir(parents=True)
+            environment.setdefault(config, str(path))
+        script = SessionScript(self, case)
+        with self.confined_discovery(setup):
+            await script.drive(Client(executables=executables), script.request(workspace))
+        self.assert_observed(case, workspace)
 
 
 class RunnerSelfTest(_CaseMixin, unittest.TestCase):
@@ -822,7 +855,7 @@ class CaseFilesTest(unittest.TestCase):
     def test_every_area_has_cases(self):
         areas = {path.split("/")[0] for _, path, _ in load_cases()}
         self.assertTrue(
-            {"argv", "decode", "discovery", "errors", "inventory", "lifecycle"} <= areas
+            {"argv", "decode", "discovery", "errors", "inventory", "lifecycle", "session"} <= areas
         )
 
 
@@ -845,7 +878,7 @@ def tearDownModule():
 
 def _case_test(name: str, path: str, case: dict):
     async def test(self):
-        if missing := missing_features(case):
+        if missing := unsupported_features(case):
             OUTCOMES.skip(FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}")
         await OUTCOMES.record(path, self.check(case))
 
