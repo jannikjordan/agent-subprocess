@@ -2,27 +2,30 @@
 
 mod codec;
 
-use super::{
-    Launch, Provider, config_path, is_session_id, missing_session_failure, recognized_error,
-};
+use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
-use crate::process::{self, ChildInput, ChildOutput, Spec, Stop, StopReason};
+use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Transport,
+    Transport, transport,
 };
-use codec::{Approval, Reader};
+use codec::Approval;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::AsyncWriteExt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+const STORE_FAILURE: &str = "The Claude session store lookup failed.";
 
 fn native_mode(mode: &str) -> &str {
     match mode {
@@ -44,9 +47,19 @@ fn check_mode(requested: &str, effective: &Value) -> Result<()> {
     .into())
 }
 
-/// Check the visible options for both open and reopen using the installed CLI's help.
-pub(crate) fn requirements(selection: &ModelSelection) -> Launch {
-    launch("ask", selection, Some(""))
+/// The recorded Claude support decision used before probing or opening a session.
+pub(crate) fn supported(provider: Provider) -> bool {
+    provider == Provider::Claude
+        && crate::evidence::supports(provider, crate::evidence::INTERACTIVE)
+}
+
+/// Visible options for open and reopen, shared by inventory and launch.
+pub(crate) fn requirements() -> Launch {
+    let selection = ModelSelection {
+        model: Some(String::new()),
+        effort: Some(String::new()),
+    };
+    launch("ask", &selection, Some(""))
 }
 
 fn launch(mode: &str, selection: &ModelSelection, resume: Option<&str>) -> Launch {
@@ -94,7 +107,7 @@ pub(crate) async fn prepare(
         Provider::Claude,
         platform,
         executable,
-        &[&requirements(&request.selection)],
+        &[&requirements()],
         cwd,
         stop,
         startup,
@@ -109,13 +122,13 @@ pub(crate) async fn prepare(
         Provider::Claude.store(&request.environment, cwd),
     );
     let resume = request.resume.is_some();
-    let bind = tokio::task::spawn_blocking(move || {
+    let bind = transport::bounded_fs("claude-store-bind", startup, STORE_FAILURE, move || {
         store.bind(resume, !resume)?;
-        Ok::<_, Failure>(store)
+        Ok(store)
     });
     let store = process::before_stop(bind, stop, startup)
         .await?
-        .map_err(|_| Failure::new("core_error", "The Claude session store lookup failed."))??;
+        .map_err(Error::into_failure)?;
     Ok(Claude {
         executable: installation.argv,
         store,
@@ -137,6 +150,7 @@ enum Next {
         mode: String,
         deadline: Instant,
         id: String,
+        selection: ModelSelection,
     },
 }
 
@@ -151,8 +165,6 @@ impl Adapter for Claude {
         events: ProviderEvents,
         startup: Instant,
     ) -> Transport {
-        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
-        let (shutdown, stop) = process::stop_channel();
         let settings = Settings {
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
@@ -161,33 +173,8 @@ impl Adapter for Claude {
             resume: request.resume.clone(),
             generation: 1,
         };
-        let worker = tokio::spawn(async move {
-            if let Err(error) = self
-                .run(settings, startup, &mut controls, &events, &stop)
-                .await
-                && !stop.is_set()
-                && events
-                    .send(ProviderEvent::Failed(error.into_failure()))
-                    .await
-                    .is_ok()
-                && events.input_lost().await.is_ok()
-            {
-                // Keep the failure observable while the driver accounts for pending commands.
-                loop {
-                    tokio::select! {
-                        () = stop.wait() => break,
-                        command = controls.recv() => {
-                            if matches!(command, Some(Control::Close) | None) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Transport::managed(control, async move {
-            shutdown.request(StopReason::Cancel);
-            let _ = worker.await;
+        transport::worker(events, false, move |controls, events, stop| {
+            Box::pin(async move { self.run(settings, startup, controls, events, stop).await })
         })
     }
 }
@@ -198,15 +185,27 @@ impl Claude {
         mut settings: Settings,
         mut startup: Instant,
         controls: &mut mpsc::Receiver<Control>,
-        events: &ProviderEvents,
+        events: &Arc<ProviderEvents>,
         stop: &Stop,
     ) -> Result<()> {
         loop {
-            self.store.verify()?;
-            let mut env = settings.environment.clone();
-            if let Some(home) = self.store.bound_path() {
-                env.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
-                env.push(("CLAUDE_CONFIG_DIR".into(), config_path(home)?.into()));
+            let store = self.store.clone();
+            let stage = if settings.generation == 1 {
+                "claude-store-spawn"
+            } else {
+                "claude-store-reopen"
+            };
+            tokio::select! {
+                biased;
+                command = controls.recv() => {
+                    if !matches!(command, Some(Control::Close) | None) {
+                        return Err(codec::invalid().into());
+                    }
+                    events.close_input(|| {}).await?;
+                    return Ok(());
+                }
+                () = stop.wait() => return Ok(()),
+                checked = transport::bounded_fs(stage, startup, STORE_FAILURE, move || store.verify()) => checked?,
             }
             let launch = launch(
                 &settings.mode,
@@ -214,11 +213,12 @@ impl Claude {
                 settings.resume.as_deref(),
             );
             let mut argv = process::command(&self.executable, launch.argv());
-            // C2 established stdio routing. The CLI intentionally hides this option from --help.
+            // S1 C2 established stdio routing for this hidden option.
             argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
             let spec = Spec {
                 argv,
-                env,
+                // The claim path is separate from Claude's implicit configuration.
+                env: settings.environment.clone(),
                 cwd: PathBuf::from(&settings.cwd),
                 label: "session",
             };
@@ -228,12 +228,8 @@ impl Claude {
                 stop,
                 startup,
                 |stdin, stdout| {
-                    self.exchange(
-                        stdin,
-                        stdout,
-                        &settings,
+                    Connection::new(&settings, events, &self.store, stdin, stdout).exchange(
                         controls,
-                        events,
                         startup,
                         &initialized,
                     )
@@ -254,73 +250,24 @@ impl Claude {
             )
             .await?
             {
-                Next::Close => return Ok(()),
-                Next::Reopen { mode, deadline, id } => {
+                Next::Close => {
+                    events.close_input(|| {}).await?;
+                    return Ok(());
+                }
+                Next::Reopen {
+                    mode,
+                    deadline,
+                    id,
+                    selection,
+                } => {
                     settings.mode = mode;
                     settings.resume = Some(id);
+                    settings.selection = selection;
                     settings.generation += 1;
                     startup = deadline;
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn exchange(
-        &self,
-        stdin: ChildInput,
-        stdout: ChildOutput,
-        settings: &Settings,
-        controls: &mut mpsc::Receiver<Control>,
-        events: &ProviderEvents,
-        startup: Instant,
-        initialized: &AtomicBool,
-    ) -> Result<Next> {
-        let (out, mut queue) = mpsc::channel(CONTROL_QUEUE);
-        let mut connection = Connection {
-            settings,
-            events,
-            store: &self.store,
-            input: Some(out),
-            reader: Reader::new(stdout),
-            native_id: settings.resume.clone(),
-            model: Value::Null,
-            turn: None,
-            approvals: HashMap::new(),
-            attested: false,
-            failed: false,
-            closing: false,
-        };
-        let drive = async move {
-            let open = tokio::select! {
-                biased;
-                command = controls.recv() => {
-                    if !matches!(command, Some(Control::Close) | None) {
-                        return Ok(Err(codec::invalid().into()));
-                    }
-                    return Ok(connection.close().await.map(|()| Next::Close));
-                }
-                result = timeout_at(startup.min(Instant::now() + CONTROL_TIMEOUT), connection.initialize()) => result,
-            };
-            match open {
-                Ok(Ok(())) => initialized.store(true, Ordering::Relaxed),
-                Ok(Err(error)) => return Ok(Err(error)),
-                Err(_) => return Ok(Err(Failure::timeout().into())),
-            }
-            Ok(connection.drive(controls).await)
-        };
-        let write = async move {
-            let mut stdin = stdin;
-            while let Some(line) = queue.recv().await {
-                let mut bytes = serde_json::to_vec(&line).map_err(std::io::Error::other)?;
-                bytes.push(b'\n');
-                stdin.write_all(&bytes).await?;
-                stdin.flush().await?;
-            }
-            Ok::<(), Error>(())
-        };
-        let (next, ()) = tokio::try_join!(drive, write)?;
-        next
     }
 }
 
@@ -333,40 +280,108 @@ struct Turn {
 
 struct Connection<'a> {
     settings: &'a Settings,
-    events: &'a ProviderEvents,
+    events: &'a Arc<ProviderEvents>,
     store: &'a Store,
-    input: Option<mpsc::Sender<Value>>,
-    reader: Reader,
+    writer: transport::Writer,
+    reader: transport::Reader<BufReader<ChildOutput>, Value>,
     native_id: Option<String>,
-    model: Value,
+    model: Option<String>,
+    effort: Option<String>,
     turn: Option<Turn>,
-    approvals: HashMap<String, Approval>,
+    held: HashMap<String, Approval>,
+    pending: HashMap<String, Option<Arc<Value>>>,
+    attest_by: Option<Instant>,
     attested: bool,
     failed: bool,
-    closing: bool,
+}
+
+fn read_failure(error: transport::ReadError) -> Error {
+    match error {
+        transport::ReadError::Io(error) => error.into(),
+        _ => codec::invalid().into(),
+    }
 }
 
 fn connection_closed() -> Failure {
     Failure::new("provider_error", "The Claude session connection closed.")
 }
 
-fn enqueue(input: &Option<mpsc::Sender<Value>>, frame: Value) -> Result<()> {
-    input
-        .as_ref()
-        .ok_or_else(connection_closed)?
-        .try_send(frame)
-        .map_err(|_| connection_closed())?;
-    Ok(())
+fn control_deadline(stage: &str) -> Instant {
+    Instant::now() + crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
 }
 
-impl Connection<'_> {
-    fn send(&self, frame: Value) -> Result<()> {
-        enqueue(&self.input, frame)
+impl<'a> Connection<'a> {
+    fn new(
+        settings: &'a Settings,
+        events: &'a Arc<ProviderEvents>,
+        store: &'a Store,
+        stdin: ChildInput,
+        stdout: ChildOutput,
+    ) -> Self {
+        Self {
+            settings,
+            events,
+            store,
+            writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
+            reader: transport::Reader::new(BufReader::new(stdout)),
+            native_id: settings.resume.clone(),
+            model: None,
+            effort: settings.selection.effort.clone(),
+            turn: None,
+            held: HashMap::new(),
+            pending: HashMap::new(),
+            attest_by: None,
+            attested: false,
+            failed: false,
+        }
     }
 
-    async fn initialize(&mut self) -> Result<()> {
+    async fn exchange(
+        mut self,
+        controls: &mut mpsc::Receiver<Control>,
+        startup: Instant,
+        initialized: &AtomicBool,
+    ) -> Result<Next> {
+        let deadline = startup.min(control_deadline("claude-initialize"));
+        tokio::select! {
+            biased;
+            command = controls.recv() => {
+                if !matches!(command, Some(Control::Close) | None) {
+                    return Err(codec::invalid().into());
+                }
+                self.writer.finish().await?;
+                return Ok(Next::Close);
+            }
+            result = timeout_at(deadline, self.initialize(startup)) => match result {
+                Ok(result) => result?,
+                Err(_) if Instant::now() >= startup => return Err(Failure::timeout().into()),
+                Err(_) => return Err(Failure::new("provider_error", "Claude did not answer initialize.")
+                    .into()),
+            }
+        }
+        process::check_deadline(startup)?;
+        initialized.store(true, Ordering::Relaxed);
+        self.drive(controls).await
+    }
+
+    fn send(&self, frame: Value) -> Result<()> {
+        self.writer
+            .send(frame)
+            .map_err(|_| connection_closed().into())
+    }
+
+    async fn read(&mut self) -> Result<Value> {
+        tokio::select! {
+            biased;
+            error = self.writer.failure() => Err(error.into()),
+            frame = self.reader.next() => frame.map_err(read_failure)?.ok_or_else(|| connection_closed().into()),
+        }
+    }
+
+    async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
-        while let Some(frame) = self.reader.next().await? {
+        loop {
+            let frame = self.read().await?;
             match frame["type"].as_str() {
                 Some("control_response") => {
                     let response = &frame["response"];
@@ -389,16 +404,15 @@ impl Connection<'_> {
                     if let Some(mode) = body.get("current_permission_mode") {
                         check_mode(&self.settings.mode, mode)?;
                     }
-                    // Older CLIs omit the mode. Their first system/init is the gate for approvals.
                     return Ok(());
                 }
-                Some("control_request") => {
-                    self.send(codec::deny(codec::id(&frame["request_id"])?, None, false))?;
+                Some("control_request") => self.approval(frame, false).await?,
+                Some("system") if frame["subtype"] == "init" => {
+                    self.attest(&frame, startup).await?
                 }
                 _ => {}
             }
         }
-        Err(connection_closed().into())
     }
 
     fn report(&self, state: &str) -> Value {
@@ -408,68 +422,109 @@ impl Connection<'_> {
         })
     }
 
+    fn can_reopen(&self) -> Option<u64> {
+        (self.attested && self.model.is_some() && self.effort.is_some()).then_some(0)
+    }
+
     async fn drive(mut self, controls: &mut mpsc::Receiver<Control>) -> Result<Next> {
+        let state = if self.attested {
+            "attested"
+        } else {
+            "awaiting_attestation"
+        };
         self.events
-            .send(ProviderEvent::Ready(
-                self.report("awaiting_attestation"),
-                self.native_id.as_ref().map(|_| 0),
-            ))
+            .send(ProviderEvent::Ready(self.report(state), self.can_reopen()))
             .await?;
+        let mut changed = self.events.approval_changes();
+        let mut closing = false;
         loop {
+            if closing && self.events.close_input(|| {}).await? {
+                self.writer.finish().await?;
+                return Ok(Next::Close);
+            }
+            let attest_by = self.attest_by;
             tokio::select! {
+                error = self.writer.failure() => return Err(error.into()),
+                Ok(()) = changed.changed() => self.events.retain_live(self.settings.generation, &mut self.pending),
+                () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
+                    self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.")
+                        .into()).await?;
+                }
                 frame = self.reader.next() => {
-                    let Some(frame) = frame? else {
-                        return if self.input.is_none() { Ok(Next::Close) } else { Err(connection_closed().into()) };
-                    };
-                    if self.input.is_some() && let Err(error) = self.receive(frame).await {
-                        self.refuse_unpublished()?;
-                        self.failed = true;
-                        self.events.send(ProviderEvent::Failed(error.into_failure())).await?;
+                    let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
+                    if let Err(error) = self.receive(frame, closing).await {
+                        self.fail(error).await?;
                     }
                 }
-                command = controls.recv(), if self.input.is_some() => match command {
-                    Some(Control::Send { turn: id, text }) if !self.failed && !self.closing && self.turn.is_none() => {
-                        self.send(codec::user(text, self.native_id.as_deref()))?;
-                        self.turn = Some(Turn { id, interrupt: None, interrupt_ack: false, outcome: None });
+                command = controls.recv() => match command {
+                    Some(Control::Send { turn, text }) if !self.failed && !closing && self.turn.is_none() => {
+                        if let Err(error) = self.start_turn(turn, text).await {
+                            self.fail(error).await?;
+                        }
                     }
-                    Some(Control::SetMode { mode, deadline }) if !self.failed && !self.closing && self.turn.is_none() => {
+                    Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
-                        return Ok(Next::Reopen { mode, deadline, id });
+                        let selection = ModelSelection { model: self.model, effort: self.effort };
+                        self.writer.finish().await?;
+                        return Ok(Next::Reopen { mode, deadline, id, selection });
                     }
                     Some(Control::Interrupt(id)) => self.interrupt(id).await?,
                     Some(Control::Approval(dispatch)) => {
-                        let id = dispatch.reply.key.request.clone();
-                        let input = &self.input;
-                        let approvals = &mut self.approvals;
-                        self.events.dispatch(dispatch, |reply| {
-                            let approval = approvals.get(&id).ok_or_else(codec::invalid)?;
-                            enqueue(input, approval.reply(reply)).map_err(Error::into_failure)?;
-                            approvals.remove(&id);
-                            Ok(())
-                        }).await?;
+                        let input = self.pending.get(&dispatch.reply.key.request).cloned();
+                        self.writer.approval(Arc::clone(self.events), dispatch, move |reply| {
+                            input.as_ref().map(|input| codec::reply(input.as_deref(), reply))
+                        })?;
                     }
-                    Some(Control::Close) | None => self.closing = true,
+                    Some(Control::Close) | None => {
+                        self.refuse_held()?;
+                        closing = true;
+                    }
                     _ => return Err(codec::invalid().into()),
                 },
-            }
-            if self.closing && self.input.is_some() {
-                self.close().await?;
             }
         }
     }
 
-    async fn close(&mut self) -> Result<()> {
-        self.refuse_unpublished()?;
+    async fn start_turn(&mut self, id: u64, text: String) -> Result<()> {
+        // Read frames already available before submitting a prompt, even if a
+        // queued SDK send became ready alongside an early system/init.
+        let until = control_deadline("claude-attestation");
+        loop {
+            process::check_deadline(until)?;
+            let frame = tokio::select! {
+                biased;
+                frame = self.read() => frame?,
+                () = std::future::ready(()) => {
+                    if !self.reader.has_partial() {
+                        break;
+                    }
+                    timeout_at(until, self.read()).await.map_err(|_| Failure::timeout())??
+                }
+            };
+            self.receive(frame, false).await?;
+        }
+        self.send(codec::user(text, self.native_id.as_deref()))?;
+        self.turn = Some(Turn {
+            id,
+            interrupt: None,
+            interrupt_ack: false,
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    async fn fail(&mut self, error: Error) -> Result<()> {
+        self.events.stop_grants(u64::MAX);
+        self.failed = true;
+        self.refuse_held()?;
         self.events
-            .close_input(|| {
-                self.input.take();
-            })
+            .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
         Ok(())
     }
 
     async fn interrupt(&mut self, id: u64) -> Result<()> {
-        self.refuse_unpublished()?;
+        self.refuse_held()?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
@@ -480,40 +535,53 @@ impl Connection<'_> {
         Ok(())
     }
 
-    // An approval seen before the workspace check is held privately. A failed
-    // attestation or a drain returns only refusals for those native requests.
-    fn refuse_unpublished(&mut self) -> Result<()> {
-        let mut refusals = Vec::new();
-        self.approvals.retain(|id, approval| {
-            if approval.request.is_some() {
-                refusals.push(codec::deny(id, None, false));
-                false
-            } else {
-                true
-            }
-        });
-        for refusal in refusals {
-            self.send(refusal)?;
+    fn refuse_held(&mut self) -> Result<()> {
+        self.attest_by = None;
+        for (id, _) in std::mem::take(&mut self.held) {
+            self.send(codec::deny(&id, None, false))?;
         }
         Ok(())
     }
 
-    async fn receive(&mut self, frame: Value) -> Result<()> {
+    async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
         match frame["type"].as_str() {
-            Some("control_request") => self.approval(&frame).await?,
+            Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
-                if self.approvals.remove(id).is_some() {
-                    self.events.withdraw(self.settings.generation, id).await?;
+                self.held.remove(id);
+                for id in self
+                    .events
+                    .withdraw_requests(self.settings.generation, |request| request == id)
+                    .await?
+                {
+                    self.pending.remove(&id);
                 }
             }
-            Some("system") if frame["subtype"] == "init" && self.turn.is_some() && !self.failed => {
-                self.attest(&frame).await?;
+            Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
+                let was_attested = self.attested;
+                self.attest(
+                    &frame,
+                    self.attest_by
+                        .unwrap_or_else(|| control_deadline("claude-attestation")),
+                )
+                .await?;
+                if !was_attested {
+                    self.events
+                        .send(ProviderEvent::Attested(
+                            self.report("attested"),
+                            self.can_reopen(),
+                        ))
+                        .await?;
+                    self.attest_by = None;
+                    for (id, approval) in std::mem::take(&mut self.held) {
+                        self.publish(id, approval).await?;
+                    }
+                }
             }
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
-                    && turn.interrupt.as_deref() == frame["response"]["request_id"].as_str()
                     && turn.interrupt.is_some()
+                    && turn.interrupt.as_deref() == frame["response"]["request_id"].as_str()
                 {
                     if frame["response"]["subtype"] != "success" {
                         return Err(Failure::new(
@@ -526,7 +594,7 @@ impl Connection<'_> {
                 }
             }
             Some("result") if self.turn.is_some() => {
-                self.refuse_unpublished()?;
+                self.refuse_held()?;
                 if self
                     .native_id
                     .as_deref()
@@ -536,21 +604,27 @@ impl Connection<'_> {
                 }
                 let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
                     (Some("success"), Some(false)) if self.attested => "completed",
+                    (Some(_), Some(true)) if frame["terminal_reason"] == "aborted_tools" => {
+                        "interrupted"
+                    }
                     (Some(_), Some(true)) => "failed",
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
-                self.turn.as_mut().unwrap().outcome = Some(outcome);
+                let turn = self.turn.as_mut().unwrap();
+                self.events.stop_grants(turn.id);
+                turn.outcome = Some(outcome);
             }
             _ => {}
         }
         if let Some(turn) = self.turn.as_ref().filter(|turn| {
             turn.outcome.is_some() && (turn.interrupt.is_none() || turn.interrupt_ack)
         }) {
+            let outcome = turn.outcome.unwrap();
             let event = if turn.interrupt_ack {
-                ProviderEvent::Interrupted(turn.id)
+                ProviderEvent::FinishedAfterInterrupt(turn.id, outcome)
             } else {
-                ProviderEvent::Finished(turn.id, turn.outcome.unwrap())
+                ProviderEvent::Finished(turn.id, outcome)
             };
             self.turn = None;
             self.events.send(event).await?;
@@ -558,7 +632,17 @@ impl Connection<'_> {
         Ok(())
     }
 
-    async fn attest(&mut self, frame: &Value) -> Result<()> {
+    fn observe_effort(&mut self, value: &Value) -> Result<()> {
+        if let Some(effort) = value.as_str().filter(|effort| super::is_token(effort)) {
+            if self.settings.generation > 1 && self.effort.as_deref() != Some(effort) {
+                return Err(selection_mismatch().into());
+            }
+            self.effort = Some(effort.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn attest(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
         check_mode(&self.settings.mode, &frame["permissionMode"])?;
         if frame["cwd"].as_str().is_none_or(|cwd| {
             crate::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
@@ -575,66 +659,88 @@ impl Connection<'_> {
                 is_session_id(id) && self.native_id.as_deref().is_none_or(|old| old == *id)
             })
             .ok_or_else(codec::invalid)?;
+        let model = frame["model"]
+            .as_str()
+            .filter(|model| super::is_token(model));
+        if self.settings.generation > 1 && self.settings.selection.model.as_deref() != model {
+            return Err(selection_mismatch().into());
+        }
+        self.observe_effort(&frame["effort"])?;
         if !self.attested {
-            self.store.bind(false, false)?;
-            self.store.verify()?;
+            let store = self.store.clone();
+            transport::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
+                store.bind(false, false)?;
+                store.verify()
+            })
+            .await?;
             self.native_id = Some(id.to_owned());
-            self.model = json!(
-                frame["model"]
-                    .as_str()
-                    .filter(|model| super::is_token(model))
-            );
-            self.events
-                .send(ProviderEvent::Attested(self.report("attested")))
-                .await?;
+            self.model = model.map(str::to_owned);
             self.attested = true;
-            for approval in self.approvals.values_mut() {
-                if let Some(request) = approval.request.take() {
-                    self.events.send(ProviderEvent::Approval(request)).await?;
-                }
-            }
         }
         Ok(())
     }
 
-    async fn approval(&mut self, frame: &Value) -> Result<()> {
-        let id = codec::id(&frame["request_id"])?;
-        if self.approvals.contains_key(id) || self.approvals.len() >= CONTROL_QUEUE {
+    async fn publish(&mut self, id: String, approval: Approval) -> Result<()> {
+        if let Err(error) = self
+            .events
+            .send(ProviderEvent::Approval(approval.request))
+            .await
+        {
+            self.send(codec::deny(&id, None, false))?;
+            return Err(error.into());
+        }
+        self.pending.insert(id, approval.input);
+        Ok(())
+    }
+
+    async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
+        let id = codec::id(&frame["request_id"])?.to_owned();
+        let data = &mut frame["request"];
+        let method = data["subtype"]
+            .as_str()
+            .filter(|name| crate::protocol::is_wire_id(name))
+            .unwrap_or("control_request");
+        let tool = data["tool_name"]
+            .as_str()
+            .filter(|tool| !tool.is_empty() && *tool != "ExitPlanMode");
+        let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
+            self.send(codec::deny(&id, None, false))?;
+            let notice = json!({"reason":"unsupported_request", "method":method});
+            let event = self.turn.as_ref().map_or_else(
+                || ProviderEvent::SessionEvent("notice", notice.clone()),
+                |turn| ProviderEvent::Event(turn.id, "notice".into(), notice.clone()),
+            );
+            self.events.send(event).await?;
+            return Ok(());
+        };
+        let Some(turn) = self.turn.as_ref().filter(|turn| {
+            !self.failed && !closing && turn.outcome.is_none() && turn.interrupt.is_none()
+        }) else {
+            return self.send(codec::deny(&id, None, false));
+        };
+        if self.held.contains_key(&id) || self.held.len() >= CONTROL_QUEUE {
             return Err(codec::invalid().into());
         }
-        let Some(turn) = self.turn.as_ref().filter(|turn| {
-            !self.failed && !self.closing && turn.outcome.is_none() && turn.interrupt.is_none()
-        }) else {
-            return self.send(codec::deny(id, None, false));
-        };
-        let data = &frame["request"];
-        let approval = match Approval::new(self.settings.generation, turn.id, id, data) {
-            Ok(Some(approval)) => approval,
-            unsupported => {
-                self.send(codec::deny(id, None, false))?;
-                unsupported?;
-                let method = data["subtype"]
-                    .as_str()
-                    .filter(|name| crate::protocol::is_wire_id(name))
-                    .unwrap_or("control_request");
-                self.events
-                    .send(ProviderEvent::Event(
-                        turn.id,
-                        "notice".into(),
-                        json!({
-                            "reason":"unsupported_request", "method":method,
-                        }),
-                    ))
-                    .await?;
-                return Ok(());
-            }
-        };
-        let approval = self.approvals.entry(id.to_owned()).or_insert(approval);
-        if self.attested
-            && let Some(request) = approval.request.take()
-        {
-            self.events.send(ProviderEvent::Approval(request)).await?;
+        let approval = Approval::new(self.settings.generation, turn.id, &id, data, &tool).or_else(
+            |error| {
+                self.send(codec::deny(&id, None, false))?;
+                Err(error)
+            },
+        )?;
+        if self.attested {
+            self.publish(id, approval).await?;
+        } else {
+            self.held.insert(id, approval);
+            self.attest_by
+                .get_or_insert_with(|| control_deadline("claude-attestation"));
         }
         Ok(())
     }
+}
+
+fn selection_mismatch() -> Failure {
+    Failure::new(
+        "unsupported_setting",
+        "Claude changed the model or effort during reopen.",
+    )
 }

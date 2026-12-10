@@ -1,6 +1,6 @@
 use super::{
-    Core, GIVE_UP, Launch, Line, PathBuf, TempDir, Value, confined_env, fake_override, fs, json,
-    observations, write_scenario,
+    Core, GIVE_UP, Launch, Line, PathBuf, TempDir, Value, confined_env, fake_override, fs, hooks,
+    hooks_ignored, json, observations, write_scenario,
 };
 
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
@@ -11,7 +11,9 @@ const TOOL: &str = "native-approval";
 struct Workspace {
     root: TempDir,
     cwd: PathBuf,
-    config: PathBuf,
+    config: Option<PathBuf>,
+    host_env: Vec<(String, String)>,
+    path: Option<String>,
 }
 
 impl Workspace {
@@ -21,23 +23,60 @@ impl Workspace {
         let config = root.path.join("claude-config");
         fs::create_dir(&cwd).unwrap();
         fs::create_dir(&config).unwrap();
-        Self { root, cwd, config }
+        Self {
+            root,
+            cwd,
+            config: Some(config),
+            host_env: Vec::new(),
+            path: None,
+        }
+    }
+
+    fn implicit_config(&mut self, precreate: bool) {
+        let home = self.root.path.join("home");
+        fs::create_dir(&home).unwrap();
+        if precreate {
+            fs::create_dir(home.join(".claude")).unwrap();
+        }
+        let home = home.into_os_string().into_string().unwrap();
+        self.host_env
+            .extend([("HOME".into(), home.clone()), ("USERPROFILE".into(), home)]);
+        self.config = None;
+    }
+
+    fn test_env(&mut self, key: &str, value: impl Into<String>) {
+        self.host_env.push((key.into(), value.into()));
+    }
+
+    fn wait(&self, file: &str) {
+        assert!(
+            super::common::eventually(GIVE_UP, || self.root.path.join(file).exists()),
+            "{file}"
+        );
+    }
+
+    fn touch(&self, file: &str) {
+        fs::write(self.root.path.join(file), "").unwrap();
+    }
+
+    fn gate(&mut self, label: &str) {
+        self.test_env(
+            hooks::EXIT_GATE,
+            format!("{label}:{}", self.root.path.display()),
+        );
     }
 
     fn core(&self) -> Core {
+        let mut env = vec![
+            ("DO_NOT_TRACK".into(), "0".into()),
+            (KEY.into(), SECRET.into()),
+        ];
+        if let Some(config) = &self.config {
+            env.push(("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into()));
+        }
+        env.extend(self.host_env.clone());
         Core::start(Launch {
-            env: confined_env(
-                &self.root.path,
-                None,
-                &[
-                    (
-                        "CLAUDE_CONFIG_DIR".into(),
-                        self.config.to_str().unwrap().into(),
-                    ),
-                    ("DO_NOT_TRACK".into(), "0".into()),
-                    (KEY.into(), SECRET.into()),
-                ],
-            ),
+            env: confined_env(&self.root.path, self.path.clone(), &env),
             ..Launch::default()
         })
     }
@@ -55,6 +94,9 @@ impl Workspace {
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
+        if self.path.is_some() {
+            request.as_object_mut().unwrap().remove("executable");
+        }
         core.send(&request);
         core
     }
@@ -77,6 +119,8 @@ impl Workspace {
             "low",
         ];
         if resume {
+            let model = argv.iter().position(|arg| *arg == "--model").unwrap() + 1;
+            argv[model] = "claude-haiku-5-5";
             argv.extend(["--resume", ID]);
         }
         argv.extend(["--permission-prompt-tool", "stdio"]);
@@ -196,7 +240,7 @@ fn status(core: &Core, command: &str, accepted: bool) -> Value {
     data
 }
 
-fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) {
+fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) -> Value {
     let frame = until(&core, |frame| {
         assert_ne!(frame["kind"], forbidden_kind, "{frame}");
         assert!(!frame.to_string().contains(SECRET));
@@ -205,11 +249,16 @@ fn finish(mut core: Core, code: Option<&str>, forbidden_kind: &str) {
     assert_eq!(frame["session"]["error"]["code"], json!(code), "{frame}");
     assert_eq!(
         frame["session"]["status"],
-        if code.is_some() { "failed" } else { "closed" }
+        match code {
+            Some("timeout") => "timed_out",
+            Some(_) => "failed",
+            None => "closed",
+        }
     );
     assert!(matches!(core.next_line(GIVE_UP), Some(Line::Eof)));
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     assert!(!core.stderr_text().contains(SECRET));
+    frame["session"]["error"].clone()
 }
 
 fn prompt(core: &mut Core, text: &str, command: &str) {
@@ -373,7 +422,7 @@ fn claude_second_check_denies_held_requests_and_interrupts() {
             deny(TOOL),
         ]);
         steps.extend(interrupt(1));
-        steps.push(send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":ID})));
+        steps.push(send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":ID})));
         let script = work.script(steps, "manual", false);
         let mut core = work.open(&script, json!({}));
         session(&core, "awaiting_attestation", "ask");
@@ -552,7 +601,7 @@ fn claude_interrupt_refuses_pending_approval_and_waits_for_the_turn_result() {
     steps.extend([
         json!({"touch":"interrupt-ack-sent"}),
         json!({"wait_for_file":"finish-interrupted-turn"}),
-        send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":ID})),
+        send(json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","session_id":ID})),
         user("two", ID), init("default"), result(),
     ]);
     let mut core = work.open(&work.script(steps, "manual", false), json!({}));
@@ -601,4 +650,660 @@ fn claude_interrupt_refuses_pending_approval_and_waits_for_the_turn_result() {
     close(&mut core);
     finish(core, None, "approval_request");
     assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_early_init_is_attested_before_a_queued_prompt() {
+    for (before_response, wrong_mode) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let work = Workspace::new();
+        let mut steps = initialize(None);
+        let response = steps.pop().unwrap()["send"].clone();
+        let bad = json!({
+            "type":"system","subtype":"init","session_id":ID,"model":"claude-haiku-5-5",
+            "cwd":if wrong_mode { &work.cwd } else { &work.root.path },
+            "permissionMode":if wrong_mode { "acceptEdits" } else { "default" },
+        });
+        let (first, second) = if before_response {
+            (bad, response)
+        } else {
+            (response, bad)
+        };
+        steps.push(json!({"stdout":format!("{first}\n{second}\n")}));
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        prompt(&mut core, "must never reach Claude", "queued");
+        finish(core, Some("unsupported_setting"), "approval_request");
+        assert!(
+            !work
+                .records()
+                .iter()
+                .any(|r| r["received"]["type"] == "user")
+        );
+    }
+
+    let work = Workspace::new();
+    let mut steps = initialize(None);
+    let response = steps.pop().unwrap()["send"].clone();
+    steps.extend([
+        json!({"stdout":format!("{response}\n{{\"type\":")}),
+        json!({"wait_for_file":"finish-early-init"}),
+        json!({"stdout":format!(
+            "\"system\",\"subtype\":\"init\",\"permissionMode\":\"auto\",\"cwd\":{},\"session_id\":\"{ID}\"}}\n",
+            json!(work.cwd)
+        )}),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    prompt(&mut core, "must never reach Claude", "queued");
+    status(&core, "queued", true);
+    work.touch("finish-early-init");
+    finish(core, Some("unsupported_setting"), "approval_request");
+    assert!(
+        !work
+            .records()
+            .iter()
+            .any(|r| r["received"]["type"] == "user")
+    );
+
+    let work = Workspace::new();
+    let mut steps = initialize(None);
+    steps.insert(1, init("default"));
+    steps.extend([user("hello", ID), result()]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    assert_eq!(
+        session(&core, "attested", "ask")["data"]["native_session_id"],
+        ID
+    );
+    prompt(&mut core, "hello", "send");
+    until(&core, |frame| {
+        frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed"
+    });
+    close(&mut core);
+    finish(core, None, "approval_request");
+}
+
+#[test]
+fn claude_rejects_duplicate_control_members() {
+    for raw in [
+        r#"{"type":"control_response","response":{"request_id":"initialize","subtype":"success",
+            "response":{"current_permission_mode":"bypassPermissions","current_permission_mode":"default"}}}"#,
+        r#"{"type":"control_request","request_id":"other","request_id":"native-approval",
+            "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool","input":{}}}"#,
+        r#"{"type":"control_request","request_id":"native-approval","request":{"subtype":"can_use_tool",
+            "tool_name":"Write","tool_use_id":"tool","input":{"file_path":"one","file_path":"two"}}}"#,
+    ] {
+        let work = Workspace::new();
+        let during_start = raw.contains("current_permission_mode");
+        let mut steps = if during_start {
+            vec![initialize(None).remove(0)]
+        } else {
+            initialize(None)
+        };
+        if !during_start {
+            steps.extend([user("hello", "default"), init("default")]);
+        }
+        steps.push(json!({"stdout":format!("{}\n", raw.replace('\n', ""))}));
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        prompt(&mut core, "hello", "queued");
+        finish(core, Some("protocol_error"), "approval_request");
+        assert!(
+            !work
+                .records()
+                .iter()
+                .any(|r| r["received"]["type"] == "control_response")
+        );
+    }
+}
+
+#[test]
+fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.test_env(hooks::EVIDENCE_OFF, "claude:interactive");
+    let mut script = work.script(initialize(Some("default")), "manual", false);
+    signed_in(&mut script);
+    let executable = fake_override(&work.root.path, "claude", &script);
+    let entry = inventory(&work, json!(executable));
+    assert_eq!(entry["compatible"], true);
+    assert_eq!(entry["features"], Value::Null);
+    let before = work.records();
+    finish(
+        work.open(&script, json!({})),
+        Some("unsupported_setting"),
+        "session",
+    );
+    assert_eq!(work.records(), before);
+}
+
+fn signed_in(script: &mut Value) {
+    script["account"]["result"] = json!({
+        "loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max",
+    });
+}
+
+fn inventory(work: &Workspace, claude: Value) -> Value {
+    let mut core = work.core();
+    assert!(
+        core.hello()["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("interactive"))
+    );
+    let mut frame = json!({"type":"list_providers","deadline_seconds":10,"include_usage":false,
+        "executables":{"codex":[work.root.path.join("absent.exe")]}});
+    if !claude.is_null() {
+        frame["executables"]["claude"] = claude;
+    }
+    core.send(&frame);
+    let frame = until(&core, |frame| frame["type"] == "finished");
+    assert!(core.wait_exit(GIVE_UP).unwrap().success());
+    frame["providers"][1].clone()
+}
+
+#[test]
+fn claude_inventory_and_open_select_the_same_interactive_candidate() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let install = |place: &str, version: &str, omit: Option<&str>| {
+        let directory = work.root.path.join(place);
+        fs::create_dir(&directory).unwrap();
+        let binary = directory.join(name);
+        super::executable::copy(super::common::fake_cli(), &binary).unwrap();
+        let mut script = work.script(initialize(Some("default")), "manual", false);
+        script["version"] = json!(version);
+        if let Some(omit) = omit {
+            script["help"]["omit"] = json!([omit]);
+        }
+        signed_in(&mut script);
+        write_scenario(
+            &directory.join("claude.scenario.json"),
+            &script,
+            "records.jsonl",
+        );
+        directory
+    };
+    let first = install("first", "2.1.340 (Claude Code)", Some("--resume"));
+    let second = install("second", "2.7.900 (Claude Code)", None);
+    work.path = Some(
+        std::env::join_paths([&first, &second])
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    );
+    let entry = inventory(&work, Value::Null);
+    assert_eq!(entry["features"], json!(["interactive"]));
+    assert_eq!(entry["version"], "2.7.900 (Claude Code)");
+    let mut core = work.open(&json!({}), json!({"executable":null}));
+    session(&core, "awaiting_attestation", "ask");
+    close(&mut core);
+    finish(core, None, "approval_request");
+    assert!(
+        !observations(&first.join("records.jsonl"))
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "session")
+    );
+    assert!(
+        observations(&second.join("records.jsonl"))
+            .unwrap()
+            .iter()
+            .any(|r| r["completed"] == true)
+    );
+}
+
+#[test]
+fn claude_control_timeout_distinguishes_startup_and_attestation() {
+    if hooks_ignored() {
+        return;
+    }
+    for (stage, reason, startup, code) in [
+        (
+            "claude-initialize",
+            Some("initialize_timeout"),
+            10.0,
+            "provider_error",
+        ),
+        ("claude-initialize", None, 1.0, "timeout"),
+        (
+            "claude-attestation",
+            Some("attestation_timeout"),
+            10.0,
+            "unsupported_setting",
+        ),
+    ] {
+        let mut work = Workspace::new();
+        let millis = if reason.is_none() { 5000 } else { 500 };
+        work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{stage}:{millis}"));
+        let mut steps = initialize(None);
+        let attestation = stage == "claude-attestation";
+        if attestation {
+            steps.extend([
+                user("hello", "default"),
+                tool(&json!({"file_path":"x"})),
+                deny(TOOL),
+            ]);
+            steps.extend(interrupt(1));
+            steps.push(send(
+                json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                "terminal_reason":"aborted_tools","session_id":ID}),
+            ));
+        } else {
+            steps.pop();
+        }
+        let mut core = work.open(
+            &work.script(steps, "manual", false),
+            json!({"startup_timeout_seconds":startup}),
+        );
+        if attestation {
+            session(&core, "awaiting_attestation", "ask");
+            prompt(&mut core, "hello", "send");
+        }
+        let error = finish(core, Some(code), "approval_request");
+        assert_eq!(error["reason"], Value::Null);
+        if matches!(reason, Some("initialize_timeout")) {
+            assert_eq!(error["message"], "Claude did not answer initialize.");
+        } else if attestation {
+            assert_eq!(error["message"], "Claude did not attest the workspace.");
+        }
+        if attestation {
+            assert!(work.records().iter().any(|r| r["completed"] == true));
+        }
+    }
+}
+
+#[test]
+fn claude_startup_idle_and_full_table_deny_unknown_requests() {
+    let work = Workspace::new();
+    let mut steps = initialize(None);
+    let init_ack = steps.pop().unwrap();
+    let unknown =
+        |id: &str| send(json!({"type":"control_request","request_id":id,"request":{"subtype":id}}));
+    steps.extend([
+        unknown("during-startup"),
+        deny("during-startup"),
+        init_ack,
+        unknown("while-idle"),
+        deny("while-idle"),
+        user("hello", "default"),
+    ]);
+    let capacity = super::common::runner_constants()["session_queue_frames"]
+        .as_u64()
+        .unwrap();
+    let section = (0..capacity + 2).map(|id| format!("held-{id}"));
+    for id in section.clone() {
+        steps.push(send(
+            json!({"$template":"claude.can_use_tool","request_id":id}),
+        ));
+    }
+    steps.extend([unknown("with-full-table"), deny("with-full-table")]);
+    for id in section {
+        steps.push(send(
+            json!({"$template":"claude.control_cancel_request","request_id":id}),
+        ));
+    }
+    steps.extend([init("default"), result()]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    let mut startup = false;
+    let mut idle = false;
+    let mut ready = false;
+    until(&core, |frame| {
+        if frame["kind"] == "notice" {
+            assert_eq!(frame["data"]["reason"], "unsupported_request");
+            assert!(frame["turn_id"].is_null());
+            startup |= frame["data"]["method"] == "during-startup";
+            idle |= frame["data"]["method"] == "while-idle";
+        }
+        ready |= frame["kind"] == "session";
+        startup && idle && ready
+    });
+    prompt(&mut core, "hello", "send");
+    let notice = until(&core, |frame| frame["data"]["method"] == "with-full-table");
+    assert_eq!(notice["data"]["reason"], "unsupported_request");
+    assert_eq!(notice["turn_id"], "t1");
+    until(&core, |frame| {
+        assert_ne!(frame["kind"], "approval_request", "{frame}");
+        frame["kind"] == "turn_finished"
+    });
+    close(&mut core);
+    finish(core, None, "approval_request");
+}
+
+#[test]
+fn claude_oversized_held_requests_are_refusal_only() {
+    let work = Workspace::new();
+    let mut steps = initialize(None);
+    steps.push(user("hello", "default"));
+    let large = json!({"file_path":"notes.txt","content":"x".repeat(300 * 1024)});
+    for id in 0..4 {
+        steps.push(send(json!({"$template":"claude.can_use_tool","request_id":format!("large-{id}"),"request":{"input":large}})));
+    }
+    steps.push(init("default"));
+    // Held request iteration is unordered. The ID is still unique per response.
+    let mut last = deny("large-3");
+    last["defer"] = json!(
+        (0..3)
+            .map(|id| json!({"response":{"request_id":format!("large-{id}")}}))
+            .collect::<Vec<_>>()
+    );
+    steps.push(last);
+    for id in 0..3 {
+        let mut refusal = deny(&format!("large-{id}"));
+        refusal["defer"] = json!(
+            (0..3)
+                .filter(|other| *other != id)
+                .map(|other| json!({"response":{"request_id":format!("large-{other}")}}))
+                .collect::<Vec<_>>()
+        );
+        steps.push(refusal);
+    }
+    steps.push(result());
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "hello", "send");
+    let mut requests = Vec::new();
+    for _ in 0..4 {
+        let data = approval(&core);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["preview_complete"], false);
+        assert_eq!(data["action"], json!({}));
+        assert_eq!(data["decisions"], json!(["deny", "cancel"]));
+        requests.push(data["request_id"].clone());
+    }
+    for (index, id) in requests.iter().enumerate() {
+        core.send(&json!({"type":"approval_reply","command_id":format!("deny-{index}"),"request_id":id,"decision":"deny"}));
+        status(&core, &format!("deny-{index}"), true);
+    }
+    until(&core, |frame| frame["kind"] == "turn_finished");
+    close(&mut core);
+    finish(core, None, "approval_request");
+    assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_reopen_keeps_implicit_and_explicit_config_separate_from_the_claim() {
+    for implicit in [None, Some(true), Some(false)] {
+        let mut work = Workspace::new();
+        if let Some(precreate) = implicit {
+            work.implicit_config(precreate);
+        }
+        let mut steps = initialize(Some("default"));
+        steps.extend([
+            user("one", "default"),
+            json!({"wait_for_file":"store-ready"}),
+            init("default"),
+            result(),
+        ]);
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        if implicit == Some(false) {
+            fs::create_dir(work.root.path.join("home/.claude")).unwrap();
+        }
+        work.touch("store-ready");
+        prompt(&mut core, "one", "first");
+        until(&core, |frame| frame["kind"] == "turn_finished");
+        write_scenario(
+            &work.root.path.join("claude.scenario.json"),
+            &work.script(initialize(Some("plan")), "plan", true),
+            "claude.observations.jsonl",
+        );
+        core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+        status(&core, "mode", true);
+        close(&mut core);
+        finish(core, None, "approval_request");
+        let records = work.records();
+        let configs: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
+            .map(|r| r["env"]["CLAUDE_CONFIG_DIR"].clone())
+            .collect();
+        assert_eq!(configs, [json!(work.config), json!(work.config)]);
+    }
+}
+
+#[test]
+fn claude_reopen_refuses_when_the_effective_selection_cannot_be_pinned() {
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    steps.extend([user("one", "default"), init("default"), result()]);
+    let mut script = work.script(steps, "manual", false);
+    let argv = script["session"]["expect_argv"]["equals"]
+        .as_array_mut()
+        .unwrap();
+    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
+    argv.drain(index..index + 2);
+    let mut core = work.open(&script, json!({"effort":null}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "one", "first");
+    until(&core, |frame| frame["kind"] == "turn_finished");
+    core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+    assert_eq!(
+        status(&core, "mode", false)["error"]["code"],
+        "unsupported_operation"
+    );
+    close(&mut core);
+    finish(core, None, "approval_request");
+    assert_eq!(
+        work.records()
+            .iter()
+            .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn claude_interrupt_ack_keeps_a_completed_result_in_either_order() {
+    for ack_first in [true, false] {
+        let work = Workspace::new();
+        let mut steps = initialize(Some("default"));
+        let [request, ack] = interrupt(1);
+        steps.extend([user("one", "default"), init("default"), request]);
+        if ack_first {
+            steps.extend([ack, result()]);
+        } else {
+            steps.extend([result(), ack]);
+        }
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        prompt(&mut core, "one", "one");
+        session(&core, "attested", "ask");
+        core.send(&json!({"type":"interrupt","command_id":"interrupt"}));
+        let (mut accepted, mut completed) = (0, 0);
+        until(&core, |frame| {
+            if frame["data"]["command_id"] == "interrupt" {
+                assert_eq!(frame["data"]["outcome"], "accepted", "{frame}");
+                accepted += 1;
+            }
+            if frame["kind"] == "turn_finished" {
+                assert_eq!(frame["data"]["outcome"], "completed", "{frame}");
+                completed += 1;
+            }
+            accepted == 1 && completed == 1
+        });
+        close(&mut core);
+        finish(core, None, "turn_finished");
+    }
+}
+
+#[test]
+fn claude_store_work_leaves_close_and_deadlines_responsive() {
+    if hooks_ignored() {
+        return;
+    }
+    for deadline in [false, true] {
+        for stage in [
+            "claude-store-bind",
+            "claude-store-spawn",
+            "claude-store-attest",
+            "claude-store-reopen",
+        ] {
+            let mut work = Workspace::new();
+            work.gate(stage);
+            let mut steps = initialize(Some("default"));
+            steps.extend([user("hello", "default"), init("default")]);
+            if stage == "claude-store-attest" {
+                steps.extend(interrupt(1));
+                steps.push(send(
+                    json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                    "terminal_reason":"aborted_tools","session_id":ID}),
+                ));
+            } else {
+                steps.push(result());
+            }
+            let timeout = if deadline { 1 } else { 10 };
+            if deadline && stage == "claude-store-attest" {
+                work.test_env(hooks::SESSION_CONTROL_TIMEOUT, "claude-attestation:500");
+            }
+            let mut core = work.open(
+                &work.script(steps, "manual", false),
+                json!({"startup_timeout_seconds":timeout}),
+            );
+            if matches!(stage, "claude-store-attest" | "claude-store-reopen") {
+                session(&core, "awaiting_attestation", "ask");
+                prompt(&mut core, "hello", "send");
+                if stage == "claude-store-reopen" {
+                    until(&core, |frame| frame["kind"] == "turn_finished");
+                    core.send(
+                        &json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}),
+                    );
+                }
+            }
+            work.wait("exited");
+            if deadline {
+                let frame = until(&core, |frame| frame["type"] == "finished");
+                assert_eq!(
+                    frame["session"]["error"]["code"], "timeout",
+                    "{stage}: {frame}"
+                );
+                work.touch("resume");
+                assert!(core.wait_exit(GIVE_UP).unwrap().success());
+            } else {
+                close(&mut core);
+                status(&core, "close", true);
+                work.touch("resume");
+                finish(core, None, "approval_request");
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_queued_approval_is_revalidated_after_withdrawal_or_close() {
+    if hooks_ignored() {
+        return;
+    }
+    for withdrawn in [true, false] {
+        let mut work = Workspace::new();
+        work.gate("claude-approval-write");
+        let old = json!({"file_path":"old.txt","content":"old"});
+        let replacement = json!({"file_path":"new.txt","content":"new"});
+        let mut steps = initialize(Some("default"));
+        steps.extend([user("hello", "default"), init("default"), tool(&old)]);
+        if withdrawn {
+            steps.extend([
+                json!({"wait_for_file":"withdraw"}),
+                send(json!({"$template":"claude.control_cancel_request"})),
+                tool(&replacement),
+                deny(TOOL),
+                result(),
+            ]);
+        } else {
+            steps.push(deny(TOOL));
+            steps.extend(interrupt(1));
+            steps.push(send(
+                json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                "terminal_reason":"aborted_tools","session_id":ID}),
+            ));
+        }
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        prompt(&mut core, "hello", "send");
+        let old = approval(&core);
+        core.send(&json!({"type":"approval_reply","command_id":"stalled","request_id":old["request_id"],"decision":"allow"}));
+        work.wait("exited");
+        if withdrawn {
+            work.touch("withdraw");
+            let new = until(&core, |frame| {
+                assert_ne!(frame["data"]["outcome"], "accepted", "{frame}");
+                frame["kind"] == "approval_request"
+            })["data"]
+                .clone();
+            assert_ne!(old["request_id"], new["request_id"]);
+            assert_eq!(new["action"]["input"], replacement);
+            work.touch("resume");
+            core.send(&json!({"type":"approval_reply","command_id":"replacement","request_id":new["request_id"],"decision":"deny"}));
+            status(&core, "replacement", true);
+            until(&core, |frame| frame["kind"] == "turn_finished");
+            close(&mut core);
+        } else {
+            close(&mut core);
+            let mut closed = false;
+            until(&core, |frame| {
+                if frame["data"]["command_id"] == "stalled" {
+                    assert_eq!(frame["data"]["outcome"], "rejected", "{frame}");
+                }
+                closed |= frame["data"]["command_id"] == "close";
+                closed
+            });
+            work.touch("resume");
+            status(&core, "stalled", false);
+        }
+        finish(core, None, "approval_request");
+        assert!(work.records().iter().any(|r| r["completed"] == true));
+    }
+}
+
+#[test]
+fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    let mut system = init("default");
+    system["send"]["effort"] = json!("medium");
+    steps.extend([user("one", "default"), system, result()]);
+    let mut script = work.script(steps, "manual", false);
+    let argv = script["session"]["expect_argv"]["equals"]
+        .as_array_mut()
+        .unwrap();
+    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
+    argv.drain(index..index + 2);
+    let mut core = work.open(&script, json!({"effort":null}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "one", "first");
+    until(&core, |frame| frame["kind"] == "turn_finished");
+
+    let mut steps = initialize(Some("plan"));
+    let mut changed = init("plan");
+    changed["send"]["model"] = json!("different-model");
+    // Early attestation after a reopen must compare against the pinned model.
+    steps.insert(1, changed);
+    let mut script = work.script(steps, "plan", true);
+    let argv = script["session"]["expect_argv"]["equals"]
+        .as_array_mut()
+        .unwrap();
+    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
+    argv[index + 1] = json!("medium");
+    write_scenario(
+        &work.root.path.join("claude.scenario.json"),
+        &script,
+        "claude.observations.jsonl",
+    );
+
+    core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+    finish(core, Some("unsupported_setting"), "session");
+    assert_eq!(
+        work.records()
+            .iter()
+            .filter(|r| r["received"]["type"] == "user")
+            .count(),
+        1
+    );
 }

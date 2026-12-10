@@ -61,6 +61,13 @@ pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
 /// A provider whose unshipped interactive adapter is enabled in a debug run.
 pub const INTERACTIVE_PROVIDERS: &str = "AGENT_SUBPROCESS_CORE_TEST_INTERACTIVE_PROVIDERS";
+/// `<label>:<milliseconds>`: shorten a native session control deadline in tests.
+pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CONTROL_TIMEOUT";
+
+pub(crate) fn session_control_timeout(label: &str) -> Option<std::time::Duration> {
+    labeled_duration(SESSION_CONTROL_TIMEOUT, label)
+}
+
 /// The marker the core prints on stderr when confinement dropped a candidate.
 pub const ESCAPE_MARKER: &str = "test-hook: discovery candidate outside confinement";
 
@@ -131,18 +138,17 @@ pub fn settle_hold() -> Option<(std::time::Duration, std::path::PathBuf)> {
 
 /// Hold the thread at the [`EXIT_GATE`] for `label`, if the hook names it.
 pub fn exit_gate(label: &str) {
-    let Some(value) = get(EXIT_GATE).and_then(|value| value.into_string().ok()) else {
-        return;
-    };
-    let Some(directory) = value
-        .split_once(':')
-        .filter(|(hook_label, _)| *hook_label == label)
-        .map(|(_, directory)| std::path::PathBuf::from(directory))
-    else {
+    let Some(directory) = exit_gate_directory(label) else {
         return;
     };
     let _ = std::fs::write(directory.join("exited"), b"");
     wait_for_resume(&directory);
+}
+
+pub(crate) fn exit_gate_directory(label: &str) -> Option<std::path::PathBuf> {
+    let value = get(EXIT_GATE)?.into_string().ok()?;
+    let (hook_label, directory) = value.split_once(':')?;
+    (hook_label == label).then(|| std::path::PathBuf::from(directory))
 }
 
 /// Signal a complete-frame boundary before selecting any more frames.

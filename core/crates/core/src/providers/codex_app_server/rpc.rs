@@ -1,16 +1,30 @@
 //! Codex App Server's newline-delimited JSON-RPC transport.
 
+use super::approvals::Pending;
 use crate::providers::{Shape, parse_object};
+use crate::session::{ProviderEvents, approval, transport};
 use serde_json::{Map, Value, json};
 use std::io;
+#[cfg(test)]
+use std::pin::Pin;
+use std::sync::Arc;
+#[cfg(test)]
+use std::task::Poll;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::io::AsyncBufRead;
+#[cfg(test)]
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
+use transport::Input;
+#[cfg(test)]
+use transport::MAX_LINE_BYTES;
+pub(crate) use transport::ReadError;
+#[cfg(all(test, windows))]
+use transport::encode;
 
-// Thread results and escaped tool data can be larger than one capped SDK field.
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const WRITE_QUEUE_CAPACITY: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -21,7 +35,7 @@ pub(crate) enum RequestId {
 }
 
 impl RequestId {
-    fn decode(value: Value) -> Option<Self> {
+    pub(super) fn decode(value: Value) -> Option<Self> {
         match value {
             Value::String(text) => Some(Self::Text(text)),
             Value::Number(number) => number.as_i64().map(Self::Number),
@@ -29,7 +43,7 @@ impl RequestId {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
         match self {
             Self::Number(number) => Value::from(*number),
             Self::Text(text) => Value::from(text.as_str()),
@@ -116,122 +130,45 @@ impl Message {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum ReadError {
-    Io(io::Error),
-    LineTooLong,
-    UnterminatedLine,
-    InvalidMessage,
-}
-
-/// Read provider stdout one frame at a time, retaining partial data across cancellation.
-pub(crate) struct Reader<R> {
-    input: R,
-    line: Vec<u8>,
-}
-
-impl<R: AsyncBufRead + Unpin> Reader<R> {
-    /// Wrap a buffered provider stdout stream.
-    pub(crate) fn new(input: R) -> Self {
-        Self {
-            input,
-            line: Vec::new(),
-        }
-    }
-
-    /// Read and decode one frame. A framing error ends the connection.
-    pub(crate) async fn next(&mut self) -> Result<Option<Message>, ReadError> {
-        let remaining = MAX_LINE_BYTES - self.line.len();
-        (&mut self.input)
-            .take(remaining as u64)
-            .read_until(b'\n', &mut self.line)
-            .await
-            .map_err(ReadError::Io)?;
-        match self.line.last() {
-            None => Ok(None),
-            Some(b'\n') => {
-                let message = Message::decode(&self.line).ok_or(ReadError::InvalidMessage);
-                self.line.clear();
-                message.map(Some)
-            }
-            Some(_) if self.line.len() == MAX_LINE_BYTES => Err(ReadError::LineTooLong),
-            Some(_) => Err(ReadError::UnterminatedLine),
-        }
+impl transport::DecodeFrame for Message {
+    fn decode(line: &[u8]) -> Option<Self> {
+        Self::decode(line)
     }
 }
 
-struct Outbound {
-    line: Vec<u8>,
-    flushed: Option<oneshot::Sender<()>>,
-}
+pub(crate) type Reader<R> = transport::Reader<R, Message>;
 
-/// Queue frames for the sole owner of provider stdin.
 pub(crate) struct Writer {
-    queue: mpsc::Sender<Outbound>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    wire: transport::Writer,
     next_id: Option<i64>,
 }
 
 impl Writer {
-    /// Start writing queued frames independently of provider stdout.
-    pub(crate) fn new<W: AsyncWrite + Unpin + Send + 'static>(mut output: W) -> Self {
-        let (queue, mut pending) = mpsc::channel::<Outbound>(WRITE_QUEUE_CAPACITY);
-        let worker = tokio::spawn(async move {
-            while let Some(frame) = pending.recv().await {
-                output.write_all(&frame.line).await?;
-                output.flush().await?;
-                if let Some(flushed) = frame.flushed {
-                    let _ = flushed.send(());
-                }
-            }
-            Ok(())
-        });
+    pub(super) fn new(output: impl Input) -> Self {
         Self {
-            queue,
-            worker: Some(worker),
+            wire: transport::Writer::new(
+                output,
+                WRITE_QUEUE_CAPACITY,
+                "Codex",
+                "codex-approval-write",
+            ),
             next_id: Some(1),
         }
     }
 
-    fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
-        }
-        self.queue
-            .try_send(Outbound { line, flushed })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => writer_closed(),
-            })
-    }
-
     async fn failure(&mut self) -> io::Error {
-        let Some(worker) = &mut self.worker else {
-            return writer_closed();
-        };
-        let outcome = worker.await;
-        self.worker = None;
-        match outcome {
-            Ok(Err(error)) => error,
-            _ => writer_closed(),
-        }
+        self.wire.failure().await
     }
 
     fn enqueue_for_flush(&self, message: Value) -> io::Result<oneshot::Receiver<()>> {
-        let (flushed, confirmation) = oneshot::channel();
-        self.enqueue(message, Some(flushed))?;
-        Ok(confirmation)
+        self.wire.enqueue_for_flush(message)
     }
 
     fn request_with(&mut self, frame: impl FnOnce(i64) -> Value) -> io::Result<RequestId> {
         let id = self
             .next_id
             .ok_or_else(|| io::Error::other("Codex RPC IDs exhausted"))?;
-        self.enqueue(frame(id), None)?;
+        self.wire.send(frame(id))?;
         self.next_id = id.checked_add(1);
         Ok(RequestId::Number(id))
     }
@@ -243,32 +180,36 @@ impl Writer {
 
     /// Queue a notification, which has no request ID.
     pub(crate) fn notify(&self, method: &str, params: Option<Value>) -> io::Result<()> {
-        self.enqueue(notification_frame(method, params), None)
+        self.wire.send(notification_frame(method, params))
     }
 
     /// Queue a response carrying the original server request ID.
     pub(crate) fn respond(&self, id: &RequestId, result: Value) -> io::Result<()> {
-        self.enqueue(json!({ "id": id.to_json(), "result": result }), None)
+        self.wire
+            .send(json!({ "id": id.to_json(), "result": result }))
     }
 
-    fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
-        self.enqueue(
+    pub(super) fn approval(
+        &self,
+        events: Arc<ProviderEvents>,
+        dispatch: approval::Dispatch,
+        pending: Option<Pending>,
+    ) -> io::Result<()> {
+        self.wire.approval(events, dispatch, move |reply| {
+            let pending = pending.as_ref()?;
+            Some(json!({"id":pending.id.to_json(),"result":pending.response(reply)}))
+        })
+    }
+
+    pub(super) fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
+        self.wire.send(
             json!({ "id": id.to_json(), "error": { "code": -32601, "message": "Method not found" } }),
-            None,
         )
     }
-}
 
-impl Drop for Writer {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.abort();
-        }
+    pub(super) async fn finish(self) -> io::Result<()> {
+        self.wire.finish().await
     }
-}
-
-fn writer_closed() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "Codex RPC writer closed")
 }
 
 fn request_frame(id: i64, method: &str, params: Value) -> Value {
@@ -321,11 +262,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     writer: &mut Writer,
     handled_methods: &[&str],
 ) -> Result<Option<Received>, ExchangeError> {
-    let message = tokio::select! {
-        biased;
-        error = writer.failure() => return Err(ExchangeError::Write(error)),
-        result = reader.next() => result.map_err(ExchangeError::Read)?,
-    };
+    let message = receive_raw(reader, writer).await?;
     let Some(message) = message else {
         return Ok(None);
     };
@@ -335,6 +272,17 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
             Ok(Some(Received::UnsupportedRequest { method }))
         }
         message => Ok(Some(Received::Message(message))),
+    }
+}
+
+pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+    reader: &mut Reader<R>,
+    writer: &mut Writer,
+) -> Result<Option<Message>, ExchangeError> {
+    tokio::select! {
+        biased;
+        error = writer.failure() => Err(ExchangeError::Write(error)),
+        result = reader.next() => result.map_err(ExchangeError::Read),
     }
 }
 

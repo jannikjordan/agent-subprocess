@@ -7,7 +7,7 @@ use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
-use crate::protocol::{InventoryFrame, ModelSelection, RunFrame, Writer};
+use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
     claude_launch, claude_session, codex_run_launch, config_path, run_launch,
@@ -48,7 +48,38 @@ pub(crate) async fn find_installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
+    select_installation(
+        provider,
+        platform,
+        executable,
+        (launches, None),
+        cwd,
+        stop,
+        deadline,
+    )
+    .await
+    .map(|(installation, _)| installation)
+}
+
+// Prefer a candidate that supports the feature the session adapter will use,
+// while retaining the restricted-run inventory result when none does.
+async fn select_installation<'a>(
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+    (required, preferred): (&[&Launch], Option<&Launch>),
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<(Installation<'a>, bool)> {
     let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline);
+    let inspect = async |installation: &mut Installation<'_>| -> Result<bool> {
+        installation.check(required).await?;
+        match preferred {
+            Some(launch) => Ok(installation.missing(&[launch]).await?.is_none()),
+            None => Ok(false),
+        }
+    };
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -64,16 +95,18 @@ pub(crate) async fn find_installation<'a>(
         }
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
-        installation.check(launches).await?;
-        return Ok(installation);
+        let preferred = inspect(&mut installation).await?;
+        return Ok((installation, preferred));
     }
+    let mut first_compatible = None;
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
     for binary in discovery::host_candidates(provider, platform) {
         let mut installation = candidate(vec![binary.into_os_string()]);
-        match installation.check(launches).await {
-            Ok(()) => {}
+        match inspect(&mut installation).await {
+            Ok(true) => return Ok((installation, true)),
+            Ok(false) => {}
             // A later candidate may still work; a vanished one explains nothing.
             Err(Error::Os(error)) => {
                 match error.kind() {
@@ -90,11 +123,19 @@ pub(crate) async fn find_installation<'a>(
             Err(error) => return Err(error),
         }
         if installation.compatible() {
-            return Ok(installation);
+            if preferred.is_none() {
+                return Ok((installation, false));
+            }
+            first_compatible.get_or_insert(installation);
+        } else {
+            first_incompatible.get_or_insert(installation);
         }
-        first_incompatible.get_or_insert(installation);
     }
-    without_compatible(first_incompatible, denial.or(launch_error))
+    without_compatible(
+        first_compatible.or(first_incompatible),
+        denial.or(launch_error),
+    )
+    .map(|installation| (installation, false))
 }
 
 /// What discovery reports when no candidate is compatible.
@@ -422,32 +463,23 @@ async fn probe_provider(
         ),
     };
     let account = account_launch(info.provider, check.path())?;
-    let mut installation = find_installation(
+    let preferred = claude_session::supported(info.provider).then(claude_session::requirements);
+    let (mut installation, interactive) = select_installation(
         info.provider,
         platform,
         executable,
-        &[&account, &run],
+        (&[&account, &run], preferred.as_ref()),
         check.path(),
         stop,
         deadline,
     )
     .await?;
+    info.interactive = interactive;
     info.executable = installation
         .argv
         .first()
         .map(|path| platform::display_path(path));
     info.compatible = installation.compatible();
-    // S1 C1-C5 and C9 passed, and Q6(a) permits the late attestation fallback.
-    if info.provider == Provider::Claude {
-        let selection = ModelSelection {
-            model: None,
-            effort: None,
-        };
-        info.interactive = installation
-            .missing(&[&claude_session::requirements(&selection)])
-            .await?
-            .is_none();
-    }
     let outcome = account_info(
         info,
         &mut installation,

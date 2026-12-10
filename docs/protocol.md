@@ -627,9 +627,25 @@ complete), the action may be partial, and only refusing
 decisions (`deny`, `decline`, `cancel`) are offered: an app never
 authorizes something it could not show.
 
+The core requests `exec_permission_approvals=false` and
+`request_permissions_tool=false` at each Codex launch. Codex 0.175.0 applies
+CLI overrides as session flags, then applies managed feature requirements,
+which can force either setting on. Command previews remain incomplete and
+refusal-only because the thread feature lookup reloads configuration while
+command preparation reads the session's original features. A lookup that
+reports both settings disabled can also expose `cancel` when Codex offers it.
+Codex omits the additional permission scope for clients without experimental
+API access.
+[CLI session flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/loader/mod.rs#L465-L470),
+[managed feature precedence](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L206),
+[session features](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/session/mod.rs#L5231-L5233),
+[command permission handling](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/preparation.rs#L273-L318),
+[thread feature lookup](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/catalog_processor.rs#L352-L415),
+[transport filtering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/transport.rs#L184-L205).
+
 An `approval_reply` names one offered decision. The adapter checks the
 specific native request instance, its deadline, and the session state
-when dispatching the reply. The command result reflects that dispatch.
+at the native write boundary. The command result reflects the write outcome.
 Applying an approval `cancel` closes the turn to further grants at the
 adapter. Withdrawal or replacement settles the invalidated instance as
 soon as the core receives the event.

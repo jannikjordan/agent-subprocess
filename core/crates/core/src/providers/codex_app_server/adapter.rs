@@ -1,18 +1,21 @@
-use super::{Sandbox, ThreadSettings, launch, rpc, trust};
+use super::{Sandbox, ThreadSettings, approvals, events, launch, rpc, trust};
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
-use crate::process::{self, ChildInput, ChildOutput, Spec, Stop, StopReason};
+use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Transport,
+    Transport, approval, transport,
 };
+use approvals::{Kind, Pending};
 use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -77,10 +80,11 @@ pub(crate) async fn prepare(
 struct NativeSession {
     cwd: PathBuf,
     selection: ModelSelection,
-    reopened: bool,
+    generation: u64,
     trust_workspace: bool,
     mode: String,
     resume: Option<String>,
+    title: Option<String>,
 }
 
 enum Next {
@@ -103,44 +107,17 @@ impl Adapter for AppServer {
         events: ProviderEvents,
         startup: Instant,
     ) -> Transport {
-        let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
-        let (shutdown, stop) = process::stop_channel();
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
-            reopened: false,
+            generation: 1,
             trust_workspace: request.trust_workspace,
             mode: request.mode.clone(),
             resume: request.resume.clone(),
+            title: request.title.clone(),
         };
-        let worker = tokio::spawn(async move {
-            if let Err(error) = self
-                .run(requested, startup, &mut controls, &events, &stop)
-                .await
-                && !stop.is_set()
-                && events
-                    .send(ProviderEvent::Failed(error.into_failure()))
-                    .await
-                    .is_ok()
-            {
-                // Keep the control channel alive until the driver consumes the
-                // failure and enters its normal drain.
-                loop {
-                    tokio::select! {
-                        () = stop.wait() => break,
-                        command = controls.recv() => {
-                            if matches!(command, Some(Control::Close) | None) {
-                                let _ = events.close_input(|| {}).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        Transport::managed(control, async move {
-            shutdown.request(StopReason::Cancel);
-            let _ = worker.await;
+        transport::worker(events, true, move |controls, events, stop| {
+            Box::pin(async move { self.run(requested, startup, controls, events, stop).await })
         })
     }
 }
@@ -151,7 +128,7 @@ impl AppServer {
         mut request: NativeSession,
         mut startup: Instant,
         controls: &mut mpsc::Receiver<Control>,
-        events: &ProviderEvents,
+        events: &Arc<ProviderEvents>,
         stop: &Stop,
     ) -> Result<()> {
         loop {
@@ -182,7 +159,7 @@ impl AppServer {
             let context = &mut request;
             let controls = &mut *controls;
             match process::with_session_child(spec, stop, startup, |stdin, stdout| async move {
-                let opened = Connection::open(stdin, stdout, context, self, startup);
+                let opened = Connection::open(stdin, stdout, context, self, events, startup);
                 let connection = tokio::select! {
                     biased;
                     control = controls.recv() => return match control {
@@ -203,7 +180,7 @@ impl AppServer {
                         mode_changes_after,
                     ))
                     .await?;
-                connection.drive(controls, events, &self.store).await
+                connection.drive(controls, &self.store).await
             })
             .await?
             {
@@ -218,7 +195,7 @@ impl AppServer {
                 } => {
                     request.mode = mode;
                     request.resume = Some(thread);
-                    request.reopened = true;
+                    request.generation += 1;
                     startup = deadline;
                 }
             }
@@ -226,28 +203,49 @@ impl AppServer {
     }
 }
 
-struct Connection {
+struct Connection<'a> {
     reader: rpc::Reader<BufReader<ChildOutput>>,
     writer: rpc::Writer,
     home: PathBuf,
     thread: String,
     model: Value,
     title: Value,
+    title_set: bool,
+    events: &'a Arc<ProviderEvents>,
+    generation: u64,
+    pending: HashMap<String, Pending>,
+    rename: Option<Rename>,
+    feature_request: Option<RequestId>,
+    command_flags_reported_off: bool,
 }
 
-impl Connection {
+struct Rename {
+    id: RequestId,
+    title: String,
+    deadline: Instant,
+}
+
+impl<'a> Connection<'a> {
     async fn open(
         stdin: ChildInput,
         stdout: ChildOutput,
         request: &mut NativeSession,
         server: &AppServer,
+        events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
-        let (reader, writer, initialize) = rpc::initialize(reader, writer, startup, |_| {})
-            .await
-            .map_err(|error| {
+        let mut unsupported = Vec::new();
+        let (reader, writer, initialize) = rpc::initialize(reader, writer, startup, |event| {
+            if let Received::UnsupportedRequest { method } = event
+                && unsupported.len() < CONTROL_QUEUE
+            {
+                unsupported.push(method);
+            }
+        })
+        .await
+        .map_err(|error| {
             if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
                 control_timeout()
             } else {
@@ -261,7 +259,17 @@ impl Connection {
             thread: String::new(),
             model: Value::Null,
             title: Value::Null,
+            title_set: false,
+            events,
+            generation: request.generation,
+            pending: HashMap::new(),
+            rename: None,
+            feature_request: None,
+            command_flags_reported_off: false,
         };
+        for method in unsupported {
+            connection.unsupported(&method, None).await?;
+        }
         Self::verify_store(&connection.home, &server.store, "store-initialize", startup).await?;
         let requirements = connection
             .call("configRequirements/read", Value::Null, startup, None)
@@ -327,7 +335,7 @@ impl Connection {
         if effective.model.as_deref().is_none_or(str::is_empty) {
             return Err(Failure::protocol("Codex returned an invalid effective model.").into());
         }
-        if request.reopened && request.selection != effective {
+        if request.generation > 1 && request.selection != effective {
             return Err(Failure::new(
                 "unsupported_setting",
                 "Codex changed the model or effort during reopen.",
@@ -337,6 +345,23 @@ impl Connection {
         connection.model = json!(effective.model);
         request.selection = effective;
         connection.title = string_value(&opened["thread"]["name"]);
+        if let Some(title) = request.title.take() {
+            let result = connection
+                .call(
+                    "thread/name/set",
+                    connection.name_params(&title),
+                    startup,
+                    None,
+                )
+                .await?;
+            name_ack(&result)?;
+            connection.title = json!(title.trim());
+            connection.title_set = true;
+        }
+        connection.feature_request = Some(connection.request(
+            "experimentalFeature/list",
+            json!({"threadId": connection.thread}),
+        )?);
         Ok(connection)
     }
 
@@ -393,8 +418,22 @@ impl Connection {
         json!({
             "native_session_id": self.thread, "state": "attested",
             "approval_mode": request.mode, "model": self.model, "cwd": request.cwd,
-            "title": self.title, "title_source": if self.title.is_null() { "unknown" } else { "provider" },
+            "title": self.title, "title_source": self.title_source(),
         })
+    }
+
+    fn title_source(&self) -> &'static str {
+        if self.title_set {
+            "set"
+        } else if self.title.is_null() {
+            "unknown"
+        } else {
+            "provider"
+        }
+    }
+
+    fn name_params(&self, title: &str) -> Value {
+        json!({"threadId":self.thread,"name":title})
     }
 
     async fn call(
@@ -410,14 +449,17 @@ impl Connection {
         timeout_at(deadline, async {
             loop {
                 match self.receive().await? {
-                    Received::Message(Message::Response { id, result }) if id == pending => {
+                    Message::Response { id, result } if id == pending => {
                         return Ok(result);
                     }
-                    Received::Message(Message::Error { id, error }) if id == pending => {
+                    Message::Error { id, error } if id == pending => {
                         return Err(remote_failure(&error, resume).into());
                     }
-                    Received::Message(Message::Notification { .. })
-                    | Received::UnsupportedRequest { .. } => {}
+                    Message::Request { id, method, params } => {
+                        self.server_request(id, &method, params.unwrap_or(Value::Null), None)
+                            .await?;
+                    }
+                    Message::Notification { .. } => {}
                     _ => return Err(unexpected_response().into()),
                 }
             }
@@ -438,70 +480,104 @@ impl Connection {
             .map_err(|error| exchange_failure(ExchangeError::Write(error)).into())
     }
 
-    async fn receive(&mut self) -> Result<Received> {
-        // All server requests use the transport's refusal path until I3b
-        // connects the typed approval handlers.
-        rpc::receive(&mut self.reader, &mut self.writer, &[])
+    async fn receive(&mut self) -> Result<Message> {
+        let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
             .await
             .and_then(|frame| frame.ok_or(ExchangeError::Eof))
-            .map_err(|error| exchange_failure(error).into())
+            .map_err(exchange_failure)?;
+        approvals::cap_permission_request(&mut message);
+        Ok(message)
     }
 
     async fn drive(
         mut self,
         controls: &mut mpsc::Receiver<Control>,
-        events: &ProviderEvents,
         store: &Store,
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
+        let mut closing = false;
+        let mut approval_changes = self.events.approval_changes();
+        #[cfg(debug_assertions)]
+        let writer_gate = crate::hooks::exit_gate_directory("codex-approval-write");
         loop {
-            let start_by = turn.as_ref().and_then(|turn| turn.start_by);
+            if closing {
+                if self.events.close_input(|| {}).await? {
+                    self.writer.finish().await.map_err(write_failure)?;
+                    return Ok(Next::Close);
+                }
+                #[cfg(debug_assertions)]
+                if let Some(directory) = &writer_gate {
+                    let _ = crate::hooks::touch(&directory.join("cutoff-pending"));
+                }
+            }
+            let control_by = turn
+                .as_ref()
+                .and_then(|turn| turn.start_by)
+                .into_iter()
+                .chain(self.rename.as_ref().map(|rename| rename.deadline))
+                .min();
             tokio::select! {
-                () = tokio::time::sleep_until(start_by.unwrap_or_else(Instant::now)), if start_by.is_some() => {
+                Ok(()) = approval_changes.changed(), if closing => {}
+                () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
                     return Err(control_timeout().into());
                 }
                 control = controls.recv() => match control {
                     Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
+                        self.writer.finish().await.map_err(write_failure)?;
                         return Ok(Next::Reopen { mode, deadline, thread: self.thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
-                        let checked = Self::verify_store(&self.home, store, "store-send", Instant::now() + CONTROL_TIMEOUT);
-                        tokio::select! {
-                            biased;
-                            control = controls.recv() => match control {
-                                Some(Control::Close) | None => return Ok(Next::Close),
-                                Some(Control::Interrupt(turn)) if turn == id => {
-                                    events.send(ProviderEvent::Interrupted(id)).await?;
-                                    continue;
+                        let home = self.home.clone();
+                        let checked = Self::verify_store(&home, store, "store-send", Instant::now() + CONTROL_TIMEOUT);
+                        tokio::pin!(checked);
+                        let mut title = None;
+                        let send = loop {
+                            tokio::select! {
+                                biased;
+                                control = controls.recv() => match control {
+                                    Some(Control::Close) | None => {
+                                        closing = true;
+                                        break false;
+                                    }
+                                    Some(Control::Interrupt(turn)) if turn == id => {
+                                        self.events.send(ProviderEvent::Interrupted(id)).await?;
+                                        break false;
+                                    }
+                                    Some(Control::SetTitle(name)) => title = Some(name),
+                                    _ => return Err(unexpected_control().into()),
+                                },
+                                result = &mut checked => {
+                                    result?;
+                                    break true;
                                 }
-                                _ => return Err(unexpected_control().into()),
-                            },
-                            result = checked => result?,
+                            }
+                        };
+                        if send {
+                            let start = self.request("turn/start", json!({
+                                "threadId": self.thread,
+                                "input": [{"type":"text", "text":text}],
+                            }))?;
+                            turn = Some(Turn {
+                                id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
+                                ..Turn::default()
+                            });
                         }
-                        let start = self.request("turn/start", json!({
-                            "threadId": self.thread,
-                            "input": [{"type":"text", "text":text}],
-                        }))?;
-                        turn = Some(Turn {
-                            id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
-                            ..Turn::default()
-                        });
+                        if let Some(title) = title.filter(|_| !closing) { self.rename(title)?; }
                     }
                     Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
                         turn.as_mut().unwrap().interrupt = true;
                     }
                     Some(Control::Interrupt(_)) => {}
-                    Some(Control::Close) | None => return Ok(Next::Close),
+                    Some(Control::SetTitle(title)) => self.rename(title)?,
+                    Some(Control::Approval(dispatch)) => {
+                        let pending = self.pending.get(&dispatch.reply.key.request).cloned();
+                        self.writer.approval(Arc::clone(self.events), dispatch, pending).map_err(write_failure)?;
+                    }
+                    Some(Control::Close) | None => closing = true,
                     _ => return Err(unexpected_control().into()),
                 },
                 incoming = self.receive() => {
-                    if let Received::Message(message) = incoming? {
-                        if let Some(turn) = turn.as_mut() {
-                            turn.receive(message, &self.thread)?;
-                        } else if !matches!(message, Message::Notification { .. }) {
-                            return Err(unexpected_response().into());
-                        }
-                    }
+                    self.handle(incoming?, turn.as_mut()).await?;
                 },
             }
             if let Some(active) = turn.as_mut() {
@@ -515,13 +591,304 @@ impl Connection {
                             "threadId": self.thread, "turnId": id,
                         }),
                     )?);
+                    #[cfg(debug_assertions)]
+                    if let Some(directory) = &writer_gate {
+                        let _ = crate::hooks::touch(&directory.join("interrupt-enqueued"));
+                    }
                 }
                 if let Some(event) = active.finished() {
                     turn = None;
-                    events.send(event).await?;
+                    self.events.send(event).await?;
                 }
             }
         }
+    }
+
+    fn rename(&mut self, title: String) -> Result<()> {
+        let id = self.request("thread/name/set", self.name_params(&title))?;
+        self.rename = Some(Rename {
+            id,
+            title,
+            deadline: Instant::now() + CONTROL_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    async fn title_event(&mut self, title: Value, set: bool) -> Result<()> {
+        if self.title != title || self.title_set != set {
+            self.title = title;
+            self.title_set = set;
+            self.events
+                .send(ProviderEvent::SessionEvent(
+                    "title",
+                    json!({"title":self.title,"title_source":self.title_source()}),
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+        if let Some(turn) = turn.as_deref_mut().filter(|turn| turn.start.is_some()) {
+            let early = match &message {
+                Message::Request {
+                    method,
+                    params: Some(params),
+                    id,
+                } if params["threadId"] == self.thread => {
+                    Some(params.to_string().len() + method.len() + id.to_json().to_string().len())
+                }
+                Message::Notification {
+                    method,
+                    params: Some(params),
+                } if params["threadId"] == self.thread && method != "thread/name/updated" => {
+                    Some(params.to_string().len() + method.len())
+                }
+                _ => None,
+            };
+            if let Some(bytes) = early {
+                turn.early_bytes += bytes;
+                if turn.early_bytes > 2 * 1024 * 1024 || turn.early.len() == 32 {
+                    return Err(
+                        Failure::protocol("Too many Codex events before turn start.").into(),
+                    );
+                }
+                turn.early.push(message);
+                return Ok(());
+            }
+        }
+        self.handle_confirmed(message, turn.as_deref_mut()).await?;
+        if let Some(turn) = turn.filter(|turn| turn.start.is_none()) {
+            for message in std::mem::take(&mut turn.early) {
+                self.handle_confirmed(message, Some(turn)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
+        match message {
+            Message::Request { id, method, params } => {
+                self.server_request(id, &method, params.unwrap_or(Value::Null), turn.as_deref())
+                    .await
+            }
+            Message::Response { id, result } if self.feature_request.as_ref() == Some(&id) => {
+                self.feature_request = None;
+                self.command_flags_reported_off = command_flags_reported_off(&result);
+                Ok(())
+            }
+            Message::Error { id, .. } if self.feature_request.as_ref() == Some(&id) => {
+                self.feature_request = None;
+                Ok(())
+            }
+            Message::Response { id, result }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                name_ack(&result)?;
+                let rename = self.rename.take().expect("matching rename");
+                self.title_event(json!(rename.title.trim()), true).await?;
+                self.events.send(ProviderEvent::TitleResult(None)).await?;
+                Ok(())
+            }
+            Message::Error { id, error }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                self.rename = None;
+                self.events
+                    .send(ProviderEvent::TitleResult(Some(remote_failure(
+                        &error, None,
+                    ))))
+                    .await?;
+                Ok(())
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if params["threadId"] == self.thread => {
+                match method.as_str() {
+                    "serverRequest/resolved" => {
+                        if let Some(id) = RequestId::decode(params["requestId"].clone()) {
+                            self.withdraw(&request_key(&id)).await?;
+                        }
+                    }
+                    "thread/name/updated"
+                        if params["threadName"].is_null() || params["threadName"].is_string() =>
+                    {
+                        let title = params["threadName"].clone();
+                        // The notification following a successful setter confirms the same name.
+                        if title != self.title {
+                            self.title_event(title, false).await?;
+                        }
+                    }
+                    _ => {
+                        if let Some(turn) = turn {
+                            self.turn_notification(turn, &method, params).await?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Message::Notification { .. } => Ok(()),
+            message => {
+                let turn = turn.ok_or_else(unexpected_response)?;
+                turn.receive(message)
+            }
+        }
+    }
+
+    async fn turn_notification(
+        &mut self,
+        turn: &mut Turn,
+        method: &str,
+        params: Value,
+    ) -> Result<()> {
+        if method == "turn/completed" {
+            if turn.native.as_deref() == Some(turn_id(&params)?) && !turn.ended() {
+                turn.outcome = Some(match params["turn"]["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("interrupted") => "interrupted",
+                    Some("failed") => "failed",
+                    _ => {
+                        return Err(
+                            Failure::protocol("Codex returned an invalid turn outcome.").into()
+                        );
+                    }
+                });
+                self.events.stop_grants(turn.id);
+            }
+        } else if turn.matches(&params) && !turn.ended() {
+            self.patch_notification(turn, method, &params).await?;
+            turn.events
+                .notification(turn.id, method, &params, self.events)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn server_request(
+        &mut self,
+        id: RequestId,
+        method: &str,
+        params: Value,
+        turn: Option<&Turn>,
+    ) -> Result<()> {
+        let key = request_key(&id);
+        let old = self.withdraw(&key).await?;
+        let turn = turn.filter(|turn| {
+            params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
+        });
+        let Some(kind) = Kind::from_method(method) else {
+            match method {
+                approvals::ELICITATION => self.writer.respond(&id, json!({"action":"decline"})),
+                approvals::DYNAMIC => self
+                    .writer
+                    .respond(&id, json!({"contentItems":[],"success":false})),
+                _ => self.writer.method_not_found(&id),
+            }
+            .map_err(write_failure)?;
+            return self.unsupported(method, turn).await;
+        };
+        if kind == Kind::Command && !params["kind"].is_null() && params["kind"] != "command" {
+            self.writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure)?;
+            return self.unsupported(method, turn).await;
+        }
+        if old {
+            // A duplicate RPC identity cannot safely refer to either action.
+            return self
+                .writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure);
+        }
+        let turn = turn.filter(|turn| !turn.interrupt);
+        let item = params["itemId"]
+            .as_str()
+            .filter(|id| crate::protocol::is_wire_id(id));
+        let (Some(turn), Some(item)) = (turn, item) else {
+            return self
+                .writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure);
+        };
+        let preview = kind.preview(
+            &params,
+            turn.patches.get(item),
+            self.command_flags_reported_off,
+        );
+        let item = item.to_owned();
+        let mut request = approval::Request {
+            key: approval::Key {
+                instance: 0,
+                generation: self.generation,
+                turn: turn.id,
+                request: key.clone(),
+                item: Some(item.clone()),
+            },
+            preview,
+            credit: None,
+        };
+        request.normalize()?;
+        self.events.retain_live(self.generation, &mut self.pending);
+        self.pending.insert(key, Pending { id, item, kind });
+        self.events.send(ProviderEvent::Approval(request)).await?;
+        Ok(())
+    }
+
+    async fn withdraw(&mut self, key: &str) -> Result<bool> {
+        if self.pending.remove(key).is_none() {
+            return Ok(false);
+        }
+        Ok(!self
+            .events
+            .withdraw_requests(self.generation, |request| request == key)
+            .await?
+            .is_empty())
+    }
+
+    async fn unsupported(&mut self, method: &str, turn: Option<&Turn>) -> Result<()> {
+        let data = json!({"reason":"unsupported_request","method":method});
+        let event = match turn {
+            Some(turn) => ProviderEvent::Event(turn.id, "notice".into(), data),
+            None => ProviderEvent::SessionEvent("notice", data),
+        };
+        self.events.send(event).await?;
+        Ok(())
+    }
+
+    async fn patch_notification(
+        &mut self,
+        turn: &mut Turn,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let item = &params["item"];
+        let (id, patch) = match method {
+            "item/started" if item["type"] == "fileChange" => (&item["id"], Some(&item["changes"])),
+            "item/completed" if item["type"] == "fileChange" => (&item["id"], None),
+            "item/fileChange/patchUpdated" => (&params["itemId"], Some(&params["changes"])),
+            _ => return Ok(()),
+        };
+        let Some(id) = id.as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
+            return Ok(());
+        };
+        turn.patches.update(id, patch);
+        // A later patch cannot be authorized by an approval for the old preview.
+        let changed = self
+            .events
+            .withdraw_requests(self.generation, |key| {
+                self.pending
+                    .get(key)
+                    .is_some_and(|pending| pending.item == id && pending.kind == Kind::File)
+            })
+            .await?;
+        for key in changed {
+            let pending = self.pending.remove(&key).expect("live native patch");
+            self.writer
+                .respond(&pending.id, Kind::File.refusal())
+                .map_err(write_failure)?;
+        }
+        Ok(())
     }
 }
 
@@ -530,20 +897,13 @@ async fn bounded_fs<T: Send + 'static>(
     deadline: Instant,
     check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
 ) -> Result<T> {
-    let task = tokio::task::spawn_blocking(move || {
-        crate::hooks::exit_gate(stage);
-        check()
-    });
-    timeout_at(deadline, task)
-        .await
-        .map_err(|_| Failure::timeout())?
-        .map_err(|_| {
-            Failure::new(
-                "core_error",
-                "The Codex filesystem lookup could not finish.",
-            )
-        })?
-        .map_err(Into::into)
+    transport::bounded_fs(
+        stage,
+        deadline,
+        "The Codex filesystem lookup could not finish.",
+        check,
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -552,14 +912,28 @@ struct Turn {
     start: Option<RequestId>,
     start_by: Option<Instant>,
     native: Option<String>,
-    observed_end: Option<(String, &'static str)>,
+    outcome: Option<&'static str>,
     interrupt: bool,
     interrupt_request: Option<RequestId>,
     interrupt_ack: bool,
+    patches: approvals::Patches,
+    events: events::TurnEvents,
+    early: Vec<Message>,
+    early_bytes: usize,
 }
 
 impl Turn {
-    fn receive(&mut self, message: Message, thread: &str) -> Result<()> {
+    fn matches(&self, params: &Value) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|id| params["turnId"] == *id)
+    }
+
+    fn ended(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    fn receive(&mut self, message: Message) -> Result<()> {
         match message {
             Message::Response { id, result } if self.start.as_ref() == Some(&id) => {
                 self.start = None;
@@ -577,33 +951,12 @@ impl Turn {
             {
                 self.interrupt_ack = true;
             }
-            Message::Notification {
-                method,
-                params: Some(params),
-            } if method == "turn/completed" && params["threadId"] == thread => {
-                let id = turn_id(&params)?;
-                if self.native.as_deref().is_none_or(|native| native == id) {
-                    let outcome = match params["turn"]["status"].as_str() {
-                        Some("completed") => "completed",
-                        Some("interrupted") => "interrupted",
-                        Some("failed") => "failed",
-                        _ => {
-                            return Err(Failure::protocol(
-                                "Codex returned an invalid turn outcome.",
-                            )
-                            .into());
-                        }
-                    };
-                    self.observed_end = Some((id.to_owned(), outcome));
-                }
-            }
             Message::Error { id, error }
                 if self.start.as_ref() == Some(&id)
                     || self.interrupt_request.as_ref() == Some(&id) =>
             {
                 return Err(remote_failure(&error, None).into());
             }
-            Message::Notification { .. } => {}
             _ => return Err(unexpected_response().into()),
         }
         Ok(())
@@ -613,8 +966,7 @@ impl Turn {
         if self.interrupt && !self.interrupt_ack {
             return None;
         }
-        let (id, outcome) = self.observed_end.as_ref()?;
-        (self.native.as_deref() == Some(id)).then_some(ProviderEvent::Finished(self.id, outcome))
+        Some(ProviderEvent::Finished(self.id, self.outcome?))
     }
 }
 
@@ -627,6 +979,38 @@ fn turn_id(value: &Value) -> Result<&str> {
 
 fn string_value(value: &Value) -> Value {
     value.as_str().map_or(Value::Null, |value| json!(value))
+}
+
+fn request_key(id: &RequestId) -> String {
+    id.to_json().to_string()
+}
+
+fn command_flags_reported_off(result: &Value) -> bool {
+    let Some(data) = result["data"].as_array() else {
+        return false;
+    };
+    // Codex can attach both inline requests and preapproved turn grants.
+    result["nextCursor"].is_null()
+        && ["exec_permission_approvals", "request_permissions_tool"]
+            .iter()
+            .all(|name| {
+                let mut matching = data.iter().filter(|feature| feature["name"] == *name);
+                matching
+                    .next()
+                    .is_some_and(|feature| feature["enabled"] == false)
+                    && matching.next().is_none()
+            })
+}
+
+fn name_ack(result: &Value) -> Result<()> {
+    if !result.is_object() {
+        return Err(unexpected_response().into());
+    }
+    Ok(())
+}
+
+fn write_failure(error: std::io::Error) -> Error {
+    exchange_failure(ExchangeError::Write(error)).into()
 }
 
 fn unexpected_control() -> Failure {

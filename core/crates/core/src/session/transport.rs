@@ -1,0 +1,448 @@
+//! Framing and receipt-aware stdin for managed provider sessions.
+
+use crate::failure::{Failure, Result};
+use crate::process::{self, Stop};
+use crate::session::{
+    ApprovalWrite, CONTROL_QUEUE, Control, ProviderEvent, ProviderEvents, Transport, approval,
+};
+use serde_json::Value;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Poll, ready};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
+
+// Thread results and escaped tool data can be larger than one capped SDK field.
+pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Io(io::Error),
+    LineTooLong,
+    UnterminatedLine,
+    InvalidMessage,
+}
+
+pub(crate) trait DecodeFrame: Sized {
+    fn decode(line: &[u8]) -> Option<Self>;
+}
+
+/// Read provider stdout one frame at a time, retaining partial data across cancellation.
+pub(crate) struct Reader<R, T> {
+    pub(crate) input: R,
+    line: Vec<u8>,
+    frame: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+            frame: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn has_partial(&self) -> bool {
+        !self.line.is_empty()
+    }
+
+    /// Read and decode one frame. A framing error ends the connection.
+    pub(crate) async fn next(&mut self) -> std::result::Result<Option<T>, ReadError> {
+        let remaining = MAX_LINE_BYTES - self.line.len();
+        (&mut self.input)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
+            .await
+            .map_err(ReadError::Io)?;
+        match self.line.last() {
+            None => Ok(None),
+            Some(b'\n') => {
+                let message = T::decode(&self.line).ok_or(ReadError::InvalidMessage);
+                self.line.clear();
+                message.map(Some)
+            }
+            Some(_) if self.line.len() == MAX_LINE_BYTES => Err(ReadError::LineTooLong),
+            Some(_) => Err(ReadError::UnterminatedLine),
+        }
+    }
+}
+
+type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Sync>;
+
+enum Outbound {
+    Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
+}
+
+/// Queue frames for the sole owner of provider stdin.
+pub(crate) struct Writer {
+    queue: mpsc::Sender<Outbound>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+}
+
+pub(crate) trait Input: AsyncWrite + Unpin + Send + 'static {
+    #[cfg(windows)]
+    fn cancel_write(&mut self) {}
+
+    #[cfg(windows)]
+    fn abandon_write(&self) {}
+}
+
+#[cfg(unix)]
+impl<W: AsyncWrite + Unpin + Send + 'static> Input for W {}
+
+#[cfg(windows)]
+impl Input for crate::process::ChildInput {
+    fn cancel_write(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: this is the live outbound server handle. Only this writer
+        // submits writes, and Mio owns the overlapped state until completion.
+        // ERROR_NOT_FOUND can mean the write already completed.
+        unsafe { CancelIoEx(self.as_raw_handle(), std::ptr::null()) };
+    }
+
+    fn abandon_write(&self) {
+        // Dropping a Mio pipe permits pending writes to continue. Disconnect
+        // cancels them and closes the peer even if it never reads the prefix.
+        let _ = self.disconnect();
+    }
+}
+
+impl Writer {
+    /// Start writing queued frames independently of provider stdout.
+    pub(crate) fn new(
+        mut output: impl Input,
+        capacity: usize,
+        provider: &'static str,
+        approval_gate: &'static str,
+    ) -> Self {
+        let (queue, mut pending) = mpsc::channel::<Outbound>(capacity);
+        let worker = tokio::spawn(async move {
+            while let Some(frame) = pending.recv().await {
+                match frame {
+                    Outbound::Frame(line, flushed) => {
+                        output.write_all(&line).await?;
+                        output.flush().await?;
+                        if let Some(flushed) = flushed {
+                            let _ = flushed.send(());
+                        }
+                    }
+                    Outbound::Approval(events, dispatch, encode_reply) => {
+                        write_approval(
+                            &mut output,
+                            &events,
+                            *dispatch,
+                            encode_reply,
+                            provider,
+                            approval_gate,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(())
+        });
+        Self {
+            queue,
+            worker: Some(worker),
+        }
+    }
+
+    fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
+        self.queue(Outbound::Frame(encode(message)?, flushed))
+    }
+
+    fn queue(&self, frame: Outbound) -> io::Result<()> {
+        self.queue.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "Provider write queue is full")
+            }
+            mpsc::error::TrySendError::Closed(_) => writer_closed(),
+        })
+    }
+
+    pub(crate) async fn failure(&mut self) -> io::Error {
+        let Some(worker) = &mut self.worker else {
+            return writer_closed();
+        };
+        let outcome = worker.await;
+        self.worker = None;
+        match outcome {
+            Ok(Err(error)) => error,
+            _ => writer_closed(),
+        }
+    }
+
+    pub(crate) fn enqueue_for_flush(&self, message: Value) -> io::Result<oneshot::Receiver<()>> {
+        let (flushed, confirmation) = oneshot::channel();
+        self.enqueue(message, Some(flushed))?;
+        Ok(confirmation)
+    }
+
+    pub(crate) fn send(&self, message: Value) -> io::Result<()> {
+        self.enqueue(message, None)
+    }
+
+    pub(crate) fn approval(
+        &self,
+        events: Arc<ProviderEvents>,
+        dispatch: approval::Dispatch,
+        encode_reply: impl Fn(&approval::Reply) -> Option<Value> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.queue(Outbound::Approval(
+            events,
+            Box::new(dispatch),
+            Box::new(encode_reply),
+        ))
+    }
+
+    /// Deliver queued refusals before closing provider stdin.
+    pub(crate) async fn finish(mut self) -> io::Result<()> {
+        let (replacement, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut self.queue, replacement));
+        let worker = self.worker.as_mut().ok_or_else(writer_closed)?;
+        tokio::time::timeout(crate::session::CLOSE_GRACE / 2, worker)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Provider input close timed out"))?
+            .map_err(|_| writer_closed())?
+    }
+}
+
+pub(crate) fn encode(message: Value) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    if line.len() > MAX_LINE_BYTES {
+        return Err(io::Error::other("Provider output exceeds the frame limit"));
+    }
+    Ok(line)
+}
+
+async fn write_approval(
+    output: &mut impl Input,
+    events: &ProviderEvents,
+    dispatch: approval::Dispatch,
+    encode_reply: EncodeApproval,
+    provider: &str,
+    _approval_gate: &'static str,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if crate::hooks::enabled(crate::hooks::EXIT_GATE) {
+        tokio::task::spawn_blocking(move || crate::hooks::exit_gate(_approval_gate))
+            .await
+            .map_err(io::Error::other)?;
+    }
+    let mut decision = String::new();
+    let mut line = Vec::new();
+    let mut offset = 0;
+    let mut end = 0;
+    #[cfg(windows)]
+    let mut cancelled = false;
+    let failed = || {
+        Failure::new(
+            "provider_error",
+            format!("The {provider} approval reply could not be written."),
+        )
+    };
+    events
+        .dispatch_when_written(dispatch, |cx, step| {
+            let reply = match step {
+                ApprovalWrite::Reply(reply) => reply,
+                ApprovalWrite::Complete { cancel } => {
+                    #[cfg(windows)]
+                    {
+                        if cancel && !cancelled {
+                            output.cancel_write();
+                            cancelled = true;
+                        }
+                        // Mio reports the completion status on the next write.
+                        // A zero-byte probe observes it after CancelIoEx as well.
+                        ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
+                    }
+                    #[cfg(unix)]
+                    if cancel {
+                        return Poll::Ready(Err(Failure::timeout()));
+                    }
+                    return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
+                }
+                ApprovalWrite::Abandon => {
+                    return Poll::Ready(if offset == 0 {
+                        Ok(())
+                    } else {
+                        #[cfg(windows)]
+                        output.abandon_write();
+                        Err(failed())
+                    });
+                }
+            };
+            if decision != reply.decision {
+                if offset != 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                line = encode(encode_reply(reply).ok_or_else(failed)?).map_err(|_| failed())?;
+                // On Windows make the closing brace a one-byte write. A
+                // cancelled short write must leave invalid JSON even at EOF.
+                end = line.len() - usize::from(cfg!(windows));
+                decision.clone_from(&reply.decision);
+            }
+            while offset < end {
+                // Leave the closing brace out of a partial frame. On Windows
+                // the pipe also waits for the prefix write before taking this tail.
+                let tail = line.len() - 2;
+                let chunk = if offset < tail { tail } else { end };
+                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..chunk]))
+                    .map_err(|_| failed())?;
+                if bytes == 0 {
+                    return Poll::Ready(Err(failed()));
+                }
+                offset += bytes;
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+        .map_err(|_| writer_closed())?;
+    #[cfg(windows)]
+    if offset != 0 {
+        // A CLI can read a final unterminated line at EOF. Delimit the committed
+        // object before sending another frame on this byte stream.
+        output.write_all(&line[end..]).await?;
+    }
+    Ok(())
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+fn writer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Provider writer closed")
+}
+
+/// Keep control alive after a provider failure until the session driver drains.
+pub(crate) fn worker(
+    events: ProviderEvents,
+    supports_title: bool,
+    run: impl for<'a> FnOnce(
+        &'a mut mpsc::Receiver<Control>,
+        &'a Arc<ProviderEvents>,
+        &'a Stop,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+    + Send
+    + 'static,
+) -> Transport {
+    let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
+    let (shutdown, stop) = process::stop_channel();
+    let worker = tokio::spawn(async move {
+        let events = Arc::new(events);
+        if let Err(error) = run(&mut controls, &events, &stop).await
+            && !stop.is_set()
+            && events
+                .send(ProviderEvent::Failed(error.into_failure()))
+                .await
+                .is_ok()
+        {
+            loop {
+                tokio::select! {
+                    () = stop.wait() => break,
+                    command = controls.recv() => match command {
+                        Some(Control::Approval(dispatch)) => {
+                            let _ = events.send(ProviderEvent::ApprovalDispatched(
+                                dispatch.reply.key.instance,
+                                approval::Outcome::Unwritable(dispatch.reason),
+                            )).await;
+                        }
+                        Some(Control::Close) | None => {
+                            let _ = events.close_input(|| {}).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+    Transport::managed(control, supports_title, async move {
+        shutdown.request(process::StopReason::Cancel);
+        let _ = worker.await;
+    })
+}
+
+/// Run filesystem work off the session runtime, within the caller's budget.
+pub(crate) async fn bounded_fs<T: Send + 'static>(
+    stage: &'static str,
+    deadline: Instant,
+    failure_message: &'static str,
+    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> Result<T> {
+    let task = tokio::task::spawn_blocking(move || {
+        crate::hooks::exit_gate(stage);
+        check()
+    });
+    timeout_at(deadline, task)
+        .await
+        .map_err(|_| Failure::timeout())?
+        .map_err(|_| Failure::new("core_error", failure_message))?
+        .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn broken_pipe_cannot_acknowledge_a_queued_approval() {
+        let (output, peer) = tokio::io::duplex(1);
+        let mut writer = Writer::new(output, 1, "Claude", "transport-test-write");
+        let (events, mut rx) = ProviderEvents::for_test();
+        events
+            .send(ProviderEvent::Approval(approval::Request {
+                key: approval::Key {
+                    instance: 0,
+                    generation: 1,
+                    turn: 1,
+                    request: "native".into(),
+                    item: None,
+                },
+                preview: json!({"kind":"tool"}),
+                credit: None,
+            }))
+            .await
+            .unwrap();
+        let Some(ProviderEvent::Approval(request)) = rx.recv().await else {
+            panic!("expected registered approval");
+        };
+        let instance = request.key.instance;
+        drop(peer);
+        writer
+            .approval(
+                Arc::clone(&events),
+                approval::Dispatch {
+                    reply: approval::Reply {
+                        key: request.key,
+                        decision: "allow".into(),
+                        fields: Default::default(),
+                        credit: request.credit,
+                    },
+                    reason: "answered",
+                    refusal: "deny",
+                    deadline: None,
+                },
+                |reply| Some(json!({"decision": reply.decision})),
+            )
+            .unwrap();
+        assert_eq!(writer.failure().await.kind(), io::ErrorKind::BrokenPipe);
+        assert!(matches!(rx.try_recv(),
+            Ok(ProviderEvent::ApprovalDispatched(id, approval::Outcome::Unwritable("answered"))) if id == instance
+        ));
+    }
+}

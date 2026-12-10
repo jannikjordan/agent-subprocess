@@ -1,12 +1,14 @@
 //! Codex App Server transport and interactive session adapter.
 
-use super::{CODEX_TELEMETRY_CONFIG, Launch, codex_app_server_stdio, config_path};
+use super::{CODEX_COMMON_CONFIG, Launch, codex_app_server_stdio, config_path};
 use crate::failure::Failure;
 use crate::platform;
 use serde_json::{Value, json};
 use std::path::Path;
 
 mod adapter;
+mod approvals;
+mod events;
 #[allow(
     dead_code,
     reason = "The transport retains wire fields and reply methods for approval handlers."
@@ -19,9 +21,9 @@ pub(crate) use adapter::prepare;
 const APPROVAL_POLICY: &str = "on-request";
 const APPROVALS_REVIEWER: &str = "user";
 
-/// Run the App Server over stdio with the common telemetry overrides.
+/// Run the App Server over stdio with the common launch overrides.
 pub(crate) fn launch() -> Launch {
-    let args = CODEX_TELEMETRY_CONFIG
+    let args = CODEX_COMMON_CONFIG
         .into_iter()
         .flat_map(|setting| ["-c".to_owned(), setting.to_owned()]);
     codex_app_server_stdio(args)
