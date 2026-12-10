@@ -580,8 +580,10 @@ complete), the action may be partial, and only refusing
 decisions (`deny`, `decline`, `cancel`) are offered: an app never
 authorizes something it could not show.
 
-An `approval_reply` names one offered decision. The core rejects, and
-never forwards, a reply to a request that is not pending (never issued,
+An `approval_reply` names one offered decision. The adapter checks the
+specific native request instance, its deadline, and the session state
+when dispatching the reply. The command result reflects that dispatch.
+The core rejects a reply to a request that is not pending (never issued,
 already answered or withdrawn: reason `request_not_pending`), a decision
 or field that does not belong to the request's kind (`wrong_kind`,
 `field_not_allowed`) and a decision not offered (`decision_not_offered`),
@@ -663,12 +665,13 @@ Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
 droppable kinds. While the provider can still be written to it denies
 every known and newly arriving approval request. The core asks the
-provider to interrupt an active turn and closes stdin when the provider
-acknowledges it or halfway through `close_grace_seconds`. It closes
-stdin immediately when idle. At the end of the grace period the core
-uses the same process-tree cleanup as a run. If a provider disconnects
-during explicit close before acknowledging interrupt or closing its
-input, the session reports `provider_error`.
+provider to interrupt an active turn. It requests stdin closure after
+the interrupt acknowledgement or halfway through `close_grace_seconds`.
+An idle session requests it immediately. The adapter sends any pending
+refusals before closing stdin and confirms the cutoff. At the end of the
+grace period the core uses the same process-tree cleanup as a run. If a
+provider disconnects during explicit close before confirming the stdin
+cutoff, the session reports `provider_error`.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),

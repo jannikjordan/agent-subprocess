@@ -22,7 +22,6 @@ pub(super) struct Script {
     turns_started: u64,
     stop_reading: bool,
     contain_fake_process: bool,
-    approvals: HashMap<String, approval::Key>,
     replies: Vec<Value>,
     interrupted: bool,
 }
@@ -36,11 +35,13 @@ pub(super) struct Observations {
 #[derive(Default)]
 struct CommandObservation {
     admitted: bool,
+    dispatch_queued: bool,
     result_queued: bool,
 }
 
 pub(super) enum CommandMilestone {
     Admitted,
+    DispatchQueued,
     ResultQueued,
 }
 
@@ -51,6 +52,7 @@ impl Observations {
         };
         match milestone {
             CommandMilestone::Admitted => command.admitted = true,
+            CommandMilestone::DispatchQueued => command.dispatch_queued = true,
             CommandMilestone::ResultQueued => command.result_queued = true,
         }
         true
@@ -68,6 +70,12 @@ impl Observations {
                 .commands
                 .get(id)
                 .is_some_and(|command| command.admitted);
+        }
+        if let Some(id) = data["approval_dispatch"].as_str() {
+            return self
+                .commands
+                .get(id)
+                .is_some_and(|command| command.dispatch_queued);
         }
         data["turn_finished"] == true && turn != 0 && self.finished >= turn
     }
@@ -133,7 +141,6 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         turns_started: 0,
         stop_reading: false,
         contain_fake_process,
-        approvals: HashMap::new(),
         replies: Vec::new(),
         interrupted: false,
     })
@@ -157,7 +164,13 @@ impl Adapter for Script {
                     .flatten(),
             )
             .flat_map(|action| [&action["await_core"], &action["assert_core_pending"]])
-            .flat_map(|barrier| [&barrier["command_result"], &barrier["command_admitted"]])
+            .flat_map(|barrier| {
+                [
+                    &barrier["command_result"],
+                    &barrier["command_admitted"],
+                    &barrier["approval_dispatch"],
+                ]
+            })
             .filter_map(Value::as_str)
             .map(|id| (id.to_owned(), CommandObservation::default()))
             .collect();
@@ -242,11 +255,13 @@ impl Script {
                     self.record()?;
                     publish(events, ProviderEvent::Interrupted(turn)).await?
                 }
-                Control::Approval(reply) => {
-                    self.record_reply(reply)?;
+                Control::Approval(dispatch) => {
+                    events
+                        .dispatch(dispatch, |reply| self.record_reply(reply))
+                        .await?;
                 }
                 Control::Close => {
-                    publish(events, ProviderEvent::InputClosed).await?;
+                    self.complete_input_close(events, controls).await?;
                     break;
                 }
             }
@@ -317,12 +332,12 @@ impl Script {
                         .and_then(Value::as_str)
                         .ok_or_else(bad_script)?;
                     let key = approval::Key {
+                        instance: 0,
                         generation: 1,
                         turn,
                         request: name.to_owned(),
                         item: data["call_id"].as_str().map(str::to_owned),
                     };
-                    self.approvals.insert(name.to_owned(), key.clone());
                     ProviderEvent::Approval(approval::Request {
                         key,
                         preview: data.clone(),
@@ -330,19 +345,15 @@ impl Script {
                     })
                 }
                 "withdraw" => {
-                    let key = self
-                        .approvals
-                        .remove(data.as_str().ok_or_else(bad_script)?)
+                    let key = events
+                        .live_request(data.as_str().ok_or_else(bad_script)?)
                         .ok_or_else(bad_script)?;
                     ProviderEvent::Withdraw(key)
                 }
                 "await_reply" => {
                     let name = data.as_str().ok_or_else(bad_script)?;
-                    while self.approvals.contains_key(name) {
-                        let Some(Control::Approval(reply)) = controls.recv().await else {
-                            return Err(bad_script());
-                        };
-                        self.record_reply(reply)?;
+                    while events.live_request(name).is_some() {
+                        self.dispatch_next_approval(events, controls).await?;
                     }
                     continue;
                 }
@@ -388,7 +399,11 @@ impl Script {
                     }
                     loop {
                         match controls.recv().await {
-                            Some(Control::Approval(reply)) => self.record_reply(reply)?,
+                            Some(Control::Approval(dispatch)) => {
+                                events
+                                    .dispatch(dispatch, |reply| self.record_reply(reply))
+                                    .await?
+                            }
                             Some(Control::Interrupt(id)) if id == turn => break,
                             _ => return Err(bad_script()),
                         }
@@ -400,11 +415,22 @@ impl Script {
                     }
                     ProviderEvent::Interrupted(turn)
                 }
-                "await_close" => {
+                "await_close" | "await_close_request" => {
                     if !matches!(controls.recv().await, Some(Control::Close)) {
                         return Err(bad_script());
                     }
-                    ProviderEvent::InputClosed
+                    if kind == "await_close" {
+                        self.complete_input_close(events, controls).await?;
+                    }
+                    continue;
+                }
+                "confirm_close" => {
+                    self.complete_input_close(events, controls).await?;
+                    continue;
+                }
+                "dispatch_approval" => {
+                    self.dispatch_next_approval(events, controls).await?;
+                    continue;
                 }
                 "exit" => return Ok(false),
                 "stop_reading" => {
@@ -455,11 +481,32 @@ impl Script {
         Ok(true)
     }
 
-    fn record_reply(&mut self, reply: approval::Reply) -> Result<()> {
-        let name = &reply.key.request;
-        if self.approvals.remove(name).as_ref() != Some(&reply.key) {
+    async fn dispatch_next_approval(
+        &mut self,
+        events: &ProviderEvents,
+        controls: &mut mpsc::Receiver<Control>,
+    ) -> Result<()> {
+        let Some(Control::Approval(dispatch)) = controls.recv().await else {
             return Err(bad_script());
+        };
+        events
+            .dispatch(dispatch, |reply| self.record_reply(reply))
+            .await
+    }
+
+    async fn complete_input_close(
+        &mut self,
+        events: &ProviderEvents,
+        controls: &mut mpsc::Receiver<Control>,
+    ) -> Result<()> {
+        while !events.close_input(|| controls.close()).await? {
+            self.dispatch_next_approval(events, controls).await?;
         }
+        Ok(())
+    }
+
+    fn record_reply(&mut self, reply: &approval::Reply) -> Result<()> {
+        let name = &reply.key.request;
         self.replies
             .push(json!({"approval": name, "decision": reply.decision, "fields": reply.fields}));
         self.record()

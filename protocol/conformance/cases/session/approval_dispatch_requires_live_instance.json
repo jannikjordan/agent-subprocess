@@ -1,0 +1,53 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Replacement and withdrawal after control enqueue each invalidate the old grant before it reaches provider input.",
+  "operation": "session",
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
+  "request": {"provider": "codex", "approval_mode": "ask"},
+  "adapter": {"start": [{"report": {}}], "turns": [
+    [
+      {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}, "as":"native"},
+      {"await_core": {"approval_dispatch":"replace"}},
+      {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Read","input":{},"paths":[]}}, "as":"native"},
+      {"await_reply":"native"},
+      {"finish":"completed"}
+    ],
+    [
+      {"approval": {"kind":"tool","preview_complete":true,"decisions":["allow","deny"],"action":{"tool":"Write","input":{},"paths":[]}}, "as":"native"},
+      {"await_core": {"approval_dispatch":"withdraw"}},
+      {"withdraw":"native"},
+      {"dispatch_approval":{}},
+      {"finish":"completed"}
+    ]
+  ]},
+  "script": [
+    {"send":"Synthetic task."},
+    {"await_event":{"kind":"approval_request"},"capture":"original"},
+    {"reply":{"request":"original","decision":"allow"},"as":"replace"},
+    {"await_event":{"kind":"approval_request"},"capture":"replacement"},
+    {"reply":{"request":"replacement","decision":"deny"},"as":"deny"},
+    {"await_event":{"kind":"turn_finished"}},
+    {"send":"Synthetic task."},
+    {"await_event":{"kind":"approval_request"},"capture":"withdrawn"},
+    {"reply":{"request":"withdrawn","decision":"allow"},"as":"withdraw"},
+    {"await_event":{"kind":"turn_finished"}},
+    {"close":{}}
+  ],
+  "expect": {
+    "result":{"status":"closed","error":null},
+    "commands":{
+      "replace":{"outcome":"rejected","code":"invalid_request","reason":"request_not_pending"},
+      "deny":{"outcome":"accepted"},
+      "withdraw":{"outcome":"rejected","code":"invalid_request","reason":"request_not_pending"}
+    },
+    "adapter":{"replies":[{"approval":"native","decision":"deny","fields":{}}]},
+    "events":{
+      "counts":{"approval_request":3,"approval_resolved":3},
+      "in_order":[
+        {"kind":"approval_resolved","data":{"request_id":{"$alias":"original"},"reason":"provider_withdrawn","decision":null}},
+        {"kind":"approval_resolved","data":{"request_id":{"$alias":"replacement"},"reason":"answered","decision":"deny"}},
+        {"kind":"approval_resolved","data":{"request_id":{"$alias":"withdrawn"},"reason":"provider_withdrawn","decision":null}}
+      ]
+    }
+  }
+}

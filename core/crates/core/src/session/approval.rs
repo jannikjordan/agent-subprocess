@@ -8,10 +8,17 @@ use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Key {
+    pub instance: u64,
     pub generation: u64,
     pub turn: u64,
     pub request: String,
     pub item: Option<String>,
+}
+
+impl Key {
+    pub fn same_native(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.request == other.request
+    }
 }
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -23,7 +30,6 @@ pub(super) struct Request {
 }
 
 pub(super) struct Reply {
-    #[cfg(debug_assertions)]
     pub key: Key,
     pub decision: String,
     #[cfg(debug_assertions)]
@@ -31,12 +37,27 @@ pub(super) struct Reply {
     pub credit: Option<OwnedSemaphorePermit>,
 }
 
+pub(super) struct Dispatch {
+    pub reply: Reply,
+    pub reason: &'static str,
+    pub refusal: &'static str,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+pub(super) enum Outcome {
+    Applied(&'static str, String),
+    Gone,
+    Replaced,
+    Unwritable(&'static str),
+}
+
 pub(super) struct Pending {
     pub visible: Option<(String, OwnedSemaphorePermit)>,
     pub request: Request,
     pub deadline: Option<tokio::time::Instant>,
     pub terminal: Option<&'static str>,
-    pub answer: Option<(Command, Reply)>,
+    pub answer: Option<(Command, Option<Reply>)>,
+    pub in_flight: bool,
 }
 
 fn policy(
@@ -201,9 +222,13 @@ impl Request {
         Ok(())
     }
 
-    pub fn refusal(&self) -> Reply {
+    pub fn refusal(&self) -> &'static str {
+        policy(&self.preview["kind"]).0
+    }
+
+    pub fn denial(&self) -> Reply {
         self.reply(
-            policy(&self.preview["kind"]).0,
+            self.refusal(),
             #[cfg(debug_assertions)]
             None,
         )
@@ -215,7 +240,6 @@ impl Request {
         #[cfg(debug_assertions)] field: Option<(&str, &Value)>,
     ) -> Reply {
         Reply {
-            #[cfg(debug_assertions)]
             key: self.key.clone(),
             decision: decision.to_owned(),
             #[cfg(debug_assertions)]
@@ -346,6 +370,7 @@ fn action_shapes_and_staged_decisions() {
 fn test_request(kind: &str, decision: &str, action: Value) -> Request {
     Request {
         key: Key {
+            instance: 0,
             generation: 1,
             turn: 1,
             request: "native".into(),
@@ -373,6 +398,7 @@ fn answers_cover_exactly_the_displayed_questions() {
         deadline: None,
         terminal: None,
         answer: None,
+        in_flight: false,
     };
     for (answers, valid) in [
         (json!({}), false),
@@ -407,6 +433,7 @@ fn incomplete_previews_strip_approval_decisions() {
     ] {
         let mut request = Request {
             key: Key {
+                instance: 0,
                 generation: 1,
                 turn: 1,
                 request: "native".into(),

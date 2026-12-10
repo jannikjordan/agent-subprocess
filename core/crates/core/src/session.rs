@@ -170,7 +170,7 @@ fn validate_env(value: &Value) -> Result<()> {
 enum Control {
     Send { turn: u64, text: String },
     Interrupt(u64),
-    Approval(approval::Reply),
+    Approval(approval::Dispatch),
     Close,
 }
 
@@ -181,34 +181,151 @@ enum ProviderEvent {
     Event(u64, String, Value),
     Approval(approval::Request),
     Withdraw(approval::Key),
+    ApprovalDispatched(u64, approval::Outcome),
     Finished(u64, &'static str),
     Interrupted(u64),
     InputClosed,
     Failed(Failure),
 }
 
-// Publication and control commit share a gate. A queued native withdrawal
-// or replacement is applied before the core can commit a reply or EOF.
-struct ProviderEvents {
-    events: mpsc::Sender<ProviderEvent>,
-    gate: Arc<Mutex<()>>,
-    approvals: Arc<Semaphore>,
+// The adapter serializes native request publication, dispatch and input cutoff.
+struct ProviderState {
+    live: Vec<approval::Key>,
+    next_instance: u64,
+    ended_turn: u64,
+    connected: bool,
+    draining: bool,
+    input_closed: bool,
 }
 
-impl ProviderEvents {
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
-    async fn send(&self, mut event: ProviderEvent) -> Result<()> {
-        if let ProviderEvent::Approval(request) = &mut event {
-            request.credit = Some(
-                Arc::clone(&self.approvals)
-                    .try_acquire_owned()
-                    .map_err(|_| Failure::protocol("The provider has too many live approvals."))?,
-            );
+impl Default for ProviderState {
+    fn default() -> Self {
+        Self {
+            live: Vec::new(),
+            next_instance: 0,
+            ended_turn: 0,
+            connected: true,
+            draining: false,
+            input_closed: false,
         }
+    }
+}
+
+struct ProviderEvents {
+    events: mpsc::Sender<ProviderEvent>,
+    gate: Arc<Mutex<ProviderState>>,
+    approvals: Arc<Semaphore>,
+    stop: Stop,
+    close: watch::Receiver<Option<String>>,
+}
+
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+impl ProviderEvents {
+    async fn send(&self, mut event: ProviderEvent) -> Result<()> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
-        let _publication = self.gate.lock().unwrap();
+        let mut state = self.gate.lock().unwrap();
+        match &mut event {
+            ProviderEvent::Approval(request) => {
+                if state.input_closed {
+                    return Ok(());
+                }
+                request.credit = Some(
+                    Arc::clone(&self.approvals)
+                        .try_acquire_owned()
+                        .map_err(|_| {
+                            Failure::protocol("The provider has too many live approvals.")
+                        })?,
+                );
+                state.next_instance += 1;
+                request.key.instance = state.next_instance;
+                state.live.retain(|key| !key.same_native(&request.key));
+                state.live.push(request.key.clone());
+            }
+            ProviderEvent::Withdraw(key) => state.live.retain(|live| live != key),
+            ProviderEvent::Finished(turn, _) | ProviderEvent::Interrupted(turn) => {
+                state.ended_turn = state.ended_turn.max(*turn);
+            }
+            _ => {}
+        }
         permit.send(event);
         Ok(())
+    }
+
+    // The closure applies the reply to this instance at the provider's input
+    // boundary. A writer must never reinterpret the reply using a reused ID.
+    async fn dispatch(
+        &self,
+        dispatch: approval::Dispatch,
+        apply: impl FnOnce(&approval::Reply) -> Result<()>,
+    ) -> Result<()> {
+        use approval::Outcome;
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let mut state = self.gate.lock().unwrap();
+        let close = self.close.borrow();
+        self.stop.with_reason(|stop| {
+            let mut reply = dispatch.reply;
+            let instance = reply.key.instance;
+            let outcome = match state
+                .live
+                .iter()
+                .position(|key| key.same_native(&reply.key))
+            {
+                None => Outcome::Gone,
+                Some(index) if state.live[index] != reply.key => Outcome::Replaced,
+                Some(index) => {
+                    let reason = if state.draining || stop.is_some() || close.is_some() {
+                        "draining"
+                    } else if dispatch.deadline.is_some_and(|at| Instant::now() >= at) {
+                        "timed_out"
+                    } else if dispatch.reason == "answered" && reply.key.turn <= state.ended_turn {
+                        "turn_ended"
+                    } else {
+                        dispatch.reason
+                    };
+                    if reason != dispatch.reason {
+                        reply.decision = dispatch.refusal.to_owned();
+                        #[cfg(debug_assertions)]
+                        reply.fields.clear();
+                    }
+                    apply(&reply)?;
+                    state.live.swap_remove(index);
+                    Outcome::Applied(reason, reply.decision)
+                }
+            };
+            permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
+            Ok(())
+        })
+    }
+
+    // Keep input writable if a newly published instance still needs a refusal.
+    // Once this succeeds, a later stdout request cannot reopen provider stdin.
+    async fn close_input(&self, cutoff: impl FnOnce()) -> Result<bool> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        let mut state = self.gate.lock().unwrap();
+        if !state.live.is_empty() {
+            return Ok(false);
+        }
+        cutoff();
+        state.input_closed = true;
+        permit.send(ProviderEvent::InputClosed);
+        Ok(true)
+    }
+
+    #[cfg(debug_assertions)]
+    fn live_request(&self, name: &str) -> Option<approval::Key> {
+        self.gate
+            .lock()
+            .unwrap()
+            .live
+            .iter()
+            .find(|key| key.request == name)
+            .cloned()
+    }
+}
+
+impl Drop for ProviderEvents {
+    fn drop(&mut self) {
+        self.gate.lock().unwrap().connected = false;
     }
 }
 
@@ -258,7 +375,7 @@ pub(crate) async fn run(
         let startup = deadline_after(request.startup, start);
         let adapter = tokio::select! {
             adapter = adapter(startup) => adapter?,
-            () = stop.wait() => return Err(input_stop(stop, &mut frames, &HashSet::new())),
+            () = stop.wait() => return Err(input_stop(stop, &mut frames, &close, &HashSet::new())),
         };
         Ok((adapter, request, startup))
     }
@@ -266,13 +383,15 @@ pub(crate) async fn run(
     let (outcome, native_id) = match prepared {
         Ok((adapter, request, startup)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
-            let gate = Arc::new(Mutex::new(()));
+            let gate = Arc::new(Mutex::new(ProviderState::default()));
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
                     events: events_tx,
                     gate: gate.clone(),
                     approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
+                    stop: stop.clone(),
+                    close: close.clone(),
                 },
             );
             let (arm, deadlines) = watch::channel(None);
@@ -296,7 +415,14 @@ pub(crate) async fn run(
                 task.abort();
                 let _ = task.await;
             }
-            session.settle_approvals(&close);
+            while let Some(pending) = session.approvals.first() {
+                let outcome = if pending.terminal == Some("provider_withdrawn") {
+                    approval::Outcome::Gone
+                } else {
+                    approval::Outcome::Unwritable("draining")
+                };
+                session.resolve_approval(0, outcome);
+            }
             session.finish_turn();
             let pending_error = outcome
                 .as_ref()
@@ -369,12 +495,15 @@ struct Session<'a> {
     id: &'a RunIdentity,
     writer: &'a Writer,
     control: mpsc::Sender<Control>,
-    gate: Arc<Mutex<()>>,
+    gate: Arc<Mutex<ProviderState>>,
     stop: &'a Stop,
     input_closing: bool,
     input_closed: bool,
     interrupt_ack: bool,
     buffered_at_drain: usize,
+    staged_provider_event: Option<ProviderEvent>,
+    #[cfg(test)]
+    before_pump: Option<Box<dyn FnOnce()>>,
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     request: &'a OpenSession,
@@ -417,6 +546,7 @@ fn cancelled() -> Failure {
 fn input_stop(
     stop: &Stop,
     frames: &mut mpsc::Receiver<Inbound>,
+    close: &watch::Receiver<Option<String>>,
     admitted: &HashSet<String>,
 ) -> Failure {
     if stop.reason() == Some(StopReason::Invalid) {
@@ -425,6 +555,15 @@ fn input_stop(
     // Stateless frame errors reach Stop directly. Check queued identifiers
     // for the remaining frame error without admitting any more commands.
     let mut queued = HashSet::new();
+    let priority = close.borrow();
+    if priority.has_changed()
+        && let Some(id) = priority.as_ref()
+    {
+        if admitted.contains(id) {
+            return invalid();
+        }
+        queued.insert(id.clone());
+    }
     while let Ok(Inbound::Command(id, _)) = frames.try_recv() {
         if admitted.contains(&id) || !queued.insert(id) {
             return invalid();
@@ -479,7 +618,7 @@ fn queued_duplicate_precedes_cancel() {
                 .unwrap();
         }
         assert_eq!(
-            input_stop(&stop, &mut frames, &admitted).code,
+            input_stop(&stop, &mut frames, &watch::channel(None).1, &admitted).code,
             "invalid_request"
         );
     }
@@ -491,7 +630,7 @@ impl<'a> Session<'a> {
         writer: &'a Writer,
         request: &'a OpenSession,
         transport: &Transport,
-        gate: Arc<Mutex<()>>,
+        gate: Arc<Mutex<ProviderState>>,
         stop: &'a Stop,
         startup: Instant,
     ) -> Self {
@@ -505,6 +644,9 @@ impl<'a> Session<'a> {
             input_closed: false,
             interrupt_ack: false,
             buffered_at_drain: 0,
+            staged_provider_event: None,
+            #[cfg(test)]
+            before_pump: None,
             request,
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
@@ -538,16 +680,26 @@ impl<'a> Session<'a> {
         let control = self.control.clone();
         while !self.closing {
             if stop.is_set() {
-                return Err(input_stop(stop, frames, &self.commands));
+                return Err(input_stop(stop, frames, close, &self.commands));
             }
-            self.pump(events, close, false)?;
+            #[cfg(test)]
+            if let Some(before_pump) = self.before_pump.take() {
+                before_pump();
+            }
+            if let Err(error) = self.pump(events, close, false) {
+                return Err(if stop.is_set() {
+                    input_stop(stop, frames, close, &self.commands)
+                } else {
+                    error
+                });
+            }
             let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
             let interrupt = self.interrupt.as_ref().map(|pending| pending.deadline);
             let startup_reply = self.startup_controls.values().copied().min();
             let approval = self
                 .approvals
                 .iter()
-                .filter(|pending| pending.terminal.is_none())
+                .filter(|pending| !pending.in_flight && pending.terminal.is_none())
                 .filter_map(|pending| pending.deadline)
                 .min();
             let deadline = [
@@ -570,7 +722,7 @@ impl<'a> Session<'a> {
             });
             tokio::select! {
                 biased;
-                () = stop.wait() => return Err(input_stop(stop, frames, &self.commands)),
+                () = stop.wait() => return Err(input_stop(stop, frames, close, &self.commands)),
                 Ok(()) = close.changed() => {
                     let id = close.borrow_and_update().clone().expect("close is set once");
                     self.command(id, json!({"type":"close"}).as_object().unwrap().clone(), self.writer.close_slot())?;
@@ -596,20 +748,15 @@ impl<'a> Session<'a> {
                         return Err(Failure::new("core_error", "The SDK command queue overflowed."));
                     }
                     (Some(Inbound::SessionOverflow) | None, _) => {
-                        return Err(input_stop(stop, frames, &self.commands));
+                        return Err(input_stop(stop, frames, close, &self.commands));
                     }
                     _ => return Err(invalid()),
                 },
                 event = events.recv() => match event {
-                    Some(event) => self.provider_event(event)?,
+                    Some(event) => self.staged_provider_event = Some(event),
                     None => return Err(provider_exit()),
                 },
-                () = control.closed() => {
-                    while let Ok(event) = events.try_recv() {
-                        self.provider_event(event)?;
-                    }
-                    return Err(provider_exit());
-                },
+                () = control.closed() => return Err(provider_exit()),
             }
         }
         Ok(())
@@ -796,8 +943,6 @@ impl<'a> Session<'a> {
         }
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
-        // Buffered provider events need their own bounded space on ordinary EOF.
-        self.buffered_at_drain = events.len();
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
         self.deny("draining", |_| true);
         let control = self.control.clone();
@@ -806,9 +951,6 @@ impl<'a> Session<'a> {
             let polled = self.pump(events, close, eof);
             outcome = outcome.and(polled);
             if events.is_closed() && events.is_empty() {
-                if !self.input_closed && !self.interrupt_ack {
-                    outcome = outcome.and(Err(provider_exit()));
-                }
                 break;
             }
             if self.turn.as_ref().is_some_and(|turn| turn.end.is_none()) && self.interrupt.is_none()
@@ -821,9 +963,7 @@ impl<'a> Session<'a> {
                 () = sleep_until(until) => break,
                 () = sleep_until(close_input_by), if !eof => {},
                 () = stop.wait(), if accept_commands => accept_commands = false,
-                event = events.recv() => if let Some(event) = event {
-                    outcome = outcome.and(self.provider_event(event));
-                },
+                event = events.recv() => self.staged_provider_event = event,
                 _ = control.reserve(), if !control.is_closed()
                     && (self.control_pending() || eof && !self.input_closing) => {},
                 input = receive(frames, self.writer), if accept_commands => match input {
@@ -832,13 +972,17 @@ impl<'a> Session<'a> {
                 },
             }
         }
+        let state = self.gate.lock().unwrap();
+        if !state.connected && !state.input_closed {
+            return outcome.and(Err(provider_exit()));
+        }
         outcome
     }
 
     fn control_pending(&self) -> bool {
         self.approvals
             .iter()
-            .any(|approval| approval.terminal.is_some())
+            .any(|approval| !approval.in_flight && approval.terminal.is_some())
             || self
                 .interrupt
                 .as_ref()
@@ -853,13 +997,37 @@ impl<'a> Session<'a> {
         eof: bool,
     ) -> Result<()> {
         let gate = self.gate.clone();
-        let _publication = gate.lock().unwrap();
-        let mut outcome = Ok(());
-        while let Ok(event) = events.try_recv() {
-            outcome = outcome.and(self.provider_event(event));
-            if outcome.is_err() && !self.closing {
-                return outcome;
+        let mut state = gate.lock().unwrap();
+        if self.closing && !state.draining {
+            state.draining = true;
+            self.buffered_at_drain =
+                events.len() + usize::from(self.staged_provider_event.is_some());
+        }
+        let stop = self.stop.clone();
+        let outcome = stop.with_reason(|stop| {
+            if !self.closing {
+                if stop.is_some() {
+                    return Err(cancelled());
+                }
+                if !state.connected || events.is_closed() || self.control.is_closed() {
+                    return Err(provider_exit());
+                }
             }
+            let mut outcome = Ok(());
+            while let Some(event) = self
+                .staged_provider_event
+                .take()
+                .or_else(|| events.try_recv().ok())
+            {
+                outcome = outcome.and(self.provider_event(event, stop));
+                if outcome.is_err() && !self.closing {
+                    break;
+                }
+            }
+            outcome
+        });
+        if outcome.is_err() && !self.closing {
+            return outcome;
         }
         self.settle_approvals(close);
         self.finish_turn();
@@ -868,7 +1036,7 @@ impl<'a> Session<'a> {
         if self
             .approvals
             .iter()
-            .all(|approval| approval.terminal.is_none())
+            .all(|approval| approval.in_flight || approval.terminal.is_none())
             && let Ok(permit) = control.try_reserve()
         {
             if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent)
@@ -894,7 +1062,7 @@ impl<'a> Session<'a> {
         outcome
     }
 
-    fn provider_event(&mut self, event: ProviderEvent) -> Result<()> {
+    fn provider_event(&mut self, event: ProviderEvent, stop: Option<StopReason>) -> Result<()> {
         let buffered = self.buffered_at_drain > 0;
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
@@ -952,6 +1120,15 @@ impl<'a> Session<'a> {
                     self.approvals[index].terminal = Some("provider_withdrawn");
                 }
             }
+            ProviderEvent::ApprovalDispatched(instance, outcome) => {
+                if let Some(index) = self
+                    .approvals
+                    .iter()
+                    .position(|pending| pending.request.key.instance == instance)
+                {
+                    self.resolve_approval(index, outcome);
+                }
+            }
             ProviderEvent::Finished(turn, outcome) if self.is_active_turn(turn) => {
                 self.deny("turn_ended", |_| true);
                 let (outcome, error) = if self.backlog {
@@ -969,7 +1146,7 @@ impl<'a> Session<'a> {
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
                 self.interrupt_ack = true;
-                let error = self.stop.reason().map(|reason| {
+                let error = stop.map(|reason| {
                     if reason == StopReason::Invalid {
                         invalid()
                     } else {
@@ -1003,9 +1180,7 @@ impl<'a> Session<'a> {
 
     fn approval(&mut self, request: approval::Request) -> Result<()> {
         for old in &mut self.approvals {
-            if old.request.key.generation == request.key.generation
-                && old.request.key.request == request.key.request
-            {
+            if old.request.key.same_native(&request.key) {
                 old.terminal = Some("provider_withdrawn");
             }
         }
@@ -1018,6 +1193,7 @@ impl<'a> Session<'a> {
                 .map(|seconds| deadline_after(seconds, Instant::now())),
             terminal: None,
             answer: None,
+            in_flight: false,
             request,
         };
         if self.closing || self.interrupt.is_some() || !self.is_active_turn(turn) {
@@ -1075,7 +1251,7 @@ impl<'a> Session<'a> {
         match result {
             Ok((index, reply)) => {
                 self.approvals[index].terminal = Some("answered");
-                self.approvals[index].answer = Some((command, reply));
+                self.approvals[index].answer = Some((command, Some(reply)));
             }
             Err(error) => self.result(command, Some(&error)),
         }
@@ -1083,13 +1259,21 @@ impl<'a> Session<'a> {
     }
 
     fn settle_approvals(&mut self, close: &watch::Receiver<Option<String>>) {
+        use approval::Outcome;
         let control = self.control.clone();
         let close_before_commit = close.borrow();
         self.stop.with_reason(|stop| {
             let mut index = 0;
-            while let Some(pending) = self.approvals.get(index) {
+            while let Some(pending) = self.approvals.get_mut(index) {
+                if pending.in_flight {
+                    index += 1;
+                    continue;
+                }
                 let reason = match pending.terminal {
-                    Some("provider_withdrawn") => "provider_withdrawn",
+                    Some("provider_withdrawn") => {
+                        self.resolve_approval(index, Outcome::Gone);
+                        continue;
+                    }
                     _ if self.closing || stop.is_some() || close_before_commit.is_some() => {
                         "draining"
                     }
@@ -1100,54 +1284,86 @@ impl<'a> Session<'a> {
                         continue;
                     }
                 };
-                let permit = if reason == "provider_withdrawn" || self.input_closing {
-                    None
-                } else {
-                    match control.try_reserve() {
-                        Ok(permit) => Some(permit),
-                        Err(mpsc::error::TrySendError::Closed(())) => None,
-                        Err(mpsc::error::TrySendError::Full(())) => {
-                            index += 1;
-                            continue;
+                if self.input_closed {
+                    self.resolve_approval(index, Outcome::Unwritable(reason));
+                    continue;
+                }
+                match control.try_reserve() {
+                    Ok(permit) => {
+                        let mut reply = if reason == "answered" {
+                            pending
+                                .answer
+                                .as_mut()
+                                .and_then(|(_, reply)| reply.take())
+                                .expect("answer is queued once")
+                        } else {
+                            pending.request.denial()
+                        };
+                        reply.credit = pending.request.credit.take();
+                        permit.send(Control::Approval(approval::Dispatch {
+                            reply,
+                            reason,
+                            refusal: pending.request.refusal(),
+                            deadline: pending.deadline,
+                        }));
+                        pending.in_flight = true;
+                        #[cfg(debug_assertions)]
+                        if let Some((command, _)) = &pending.answer {
+                            self.observations.send_if_modified(|state| {
+                                state
+                                    .record(&command.id, scripted::CommandMilestone::DispatchQueued)
+                            });
                         }
                     }
-                };
-                let mut pending = self.approvals.remove(index);
-                let (command, reply) = match pending.answer {
-                    Some((command, reply)) if reason == "answered" => (Some(command), reply),
-                    answer => (
-                        answer.map(|(command, _)| command),
-                        pending.request.refusal(),
-                    ),
-                };
-                let decision = permit.map(|permit| {
-                    let mut reply = reply;
-                    let decision = reply.decision.clone();
-                    reply.credit = pending.request.credit.take();
-                    permit.send(Control::Approval(reply));
-                    decision
-                });
-                if let Some((id, slot)) = pending.visible {
-                    self.emit(
-                        "approval_resolved",
-                        Some(pending.request.key.turn),
-                        json!({"request_id": id, "reason": reason, "decision": decision}),
-                        SessionCapacity::ApprovalEnd(slot),
-                    );
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        self.resolve_approval(index, Outcome::Unwritable(reason));
+                        continue;
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => {}
                 }
-                if let Some(command) = command {
-                    let error = if reason != "answered" {
-                        Some(approval::rejected("request_not_pending"))
-                    } else {
-                        decision.is_none().then(provider_exit)
-                    };
-                    self.result(command, error.as_ref());
-                }
-                if decision.as_deref() == Some("cancel") {
-                    let _ = self.interrupt(None);
-                }
+                index += 1;
             }
         });
+    }
+
+    fn resolve_approval(&mut self, index: usize, outcome: approval::Outcome) {
+        use approval::Outcome;
+        let pending = self.approvals.remove(index);
+        let (reason, decision, error) = match outcome {
+            Outcome::Applied(reason, decision) => (
+                reason,
+                Some(decision),
+                (reason != "answered").then(|| approval::rejected("request_not_pending")),
+            ),
+            Outcome::Gone | Outcome::Replaced => (
+                "provider_withdrawn",
+                None,
+                Some(approval::rejected("request_not_pending")),
+            ),
+            Outcome::Unwritable(reason) => (
+                if reason == "answered" {
+                    "draining"
+                } else {
+                    reason
+                },
+                None,
+                Some(provider_exit()),
+            ),
+        };
+        if let Some((id, slot)) = pending.visible {
+            self.emit(
+                "approval_resolved",
+                Some(pending.request.key.turn),
+                json!({"request_id": id, "reason": reason, "decision": decision}),
+                SessionCapacity::ApprovalEnd(slot),
+            );
+        }
+        if let Some((command, _)) = pending.answer {
+            self.result(command, error.as_ref());
+        }
+        if decision.as_deref() == Some("cancel") {
+            let _ = self.interrupt(None);
+        }
     }
 
     fn deny(&mut self, reason: &'static str, when: impl Fn(&approval::Pending) -> bool) {
@@ -1281,11 +1497,13 @@ mod tests {
             admission_dir: Default::default(),
         };
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
-        let gate = Arc::new(Mutex::new(()));
+        let gate = Arc::new(Mutex::new(ProviderState::default()));
         let provider = ProviderEvents {
             events,
             gate: gate.clone(),
             approvals: Arc::new(Semaphore::new(4)),
+            stop: stop.clone(),
+            close: watch::channel(None).1,
         };
         let mut session = Session::new(
             &id,
@@ -1309,6 +1527,7 @@ mod tests {
     fn request(name: &str) -> approval::Request {
         approval::Request {
             key: approval::Key {
+                instance: 0,
                 generation: 1,
                 turn: 1,
                 request: name.into(),
@@ -1320,169 +1539,228 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn approval_commit_checks_ready_invalidators_and_reserves_resolution() {
-        for trigger in ["deadline", "eof", "cancel", "withdraw", "replace"] {
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn fill_event_lane(session: &Session<'_>) {
+        for _ in 0..protocol::WRITER_QUEUE {
+            assert!(session.emit(
+                "answer_snapshot",
+                Some(1),
+                json!({"text":"full"}),
+                SessionCapacity::Event
+            ));
+        }
+    }
+
+    #[test]
+    fn approval_dispatch_checks_expiry_and_stop_with_full_event_lane() {
+        for trigger in ["deadline", "eof", "cancel", "turn_end"] {
             with_turn(|mut session, mut controls, provider, mut events, stop| {
-                let (_, close) = watch::channel(None);
-                session.approval(request("native")).unwrap();
-                let issued = session.writer.take_session_event().unwrap();
-                for _ in 0..protocol::WRITER_QUEUE {
-                    assert!(session.emit(
-                        "answer_snapshot",
-                        Some(1),
-                        json!({"text":"full"}),
-                        SessionCapacity::Event
-                    ));
-                }
-                let slot = session.writer.command_slots_for_test();
-                session
-                    .approval_reply(
-                        Command {
-                            id: "grant".into(),
-                            result: slot,
-                        },
-                        json!({
-                            "request_id":issued["data"]["request_id"], "decision":"allow"
+                runtime().block_on(async {
+                    let (_, close) = watch::channel(None);
+                    provider
+                        .send(ProviderEvent::Approval(request("native")))
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let issued = session.writer.take_session_event().unwrap();
+                    fill_event_lane(&session);
+                    session
+                        .approval_reply(
+                            Command {
+                                id: "grant".into(),
+                                result: session.writer.command_slots_for_test(),
+                            },
+                            json!({
+                                "request_id":issued["data"]["request_id"], "decision":"allow"
+                            })
+                            .as_object()
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Some(Control::Approval(mut dispatch)) = controls.recv().await else {
+                        panic!("grant did not reach the adapter queue");
+                    };
+                    assert_eq!(dispatch.reply.decision, "allow");
+                    match trigger {
+                        "deadline" => dispatch.deadline = Some(Instant::now()),
+                        "eof" => stop.request(StopReason::Eof),
+                        "cancel" => stop.request(StopReason::Cancel),
+                        _ => provider
+                            .send(ProviderEvent::Finished(1, "completed"))
+                            .await
+                            .unwrap(),
+                    }
+                    provider
+                        .dispatch(dispatch, |reply| {
+                            assert_eq!(reply.decision, "deny", "{trigger}");
+                            Ok(())
                         })
-                        .as_object()
-                        .unwrap(),
-                    )
-                    .unwrap();
-                match trigger {
-                    "deadline" => session.approvals[0].deadline = Some(Instant::now()),
-                    "eof" => stop.request(StopReason::Eof),
-                    "cancel" => stop.request(StopReason::Cancel),
-                    "withdraw" => provider
-                        .events
-                        .try_send(ProviderEvent::Withdraw(request("native").key))
-                        .unwrap_or_else(|_| panic!("queue withdrawal")),
-                    _ => provider
-                        .events
-                        .try_send(ProviderEvent::Approval(request("native")))
-                        .unwrap_or_else(|_| panic!("queue replacement")),
-                }
-                session.pump(&mut events, &close, false).unwrap();
-                let output: Vec<_> =
-                    std::iter::from_fn(|| session.writer.take_session_event()).collect();
-                assert!(
-                    output.iter().any(|frame| frame["kind"] == "command_result"
-                        && frame["data"]["outcome"] == "rejected"),
-                    "{trigger}"
-                );
-                assert_eq!(
-                    output
-                        .iter()
-                        .filter(|frame| frame["kind"] == "approval_resolved"
-                            && frame["data"]["request_id"] == issued["data"]["request_id"])
-                        .count(),
-                    1,
-                    "{trigger}"
-                );
-                if let Ok(Control::Approval(reply)) = controls.try_recv() {
-                    assert_eq!(reply.decision, "deny", "{trigger}");
-                } else {
-                    assert!(matches!(trigger, "withdraw" | "replace"), "{trigger}");
-                }
+                        .await
+                        .unwrap();
+                    session.closing = true;
+                    session.pump(&mut events, &close, false).unwrap();
+                    let output: Vec<_> =
+                        std::iter::from_fn(|| session.writer.take_session_event()).collect();
+                    assert!(
+                        output.iter().any(|frame| frame["kind"] == "command_result"
+                            && frame["data"]["outcome"] == "rejected"),
+                        "{trigger}"
+                    );
+                    assert_eq!(
+                        output
+                            .iter()
+                            .filter(|frame| frame["kind"] == "approval_resolved"
+                                && frame["data"]["request_id"] == issued["data"]["request_id"])
+                            .count(),
+                        1,
+                        "{trigger}"
+                    );
+                })
             });
         }
     }
 
     #[test]
-    fn sdk_eof_flushes_already_queued_provider_completion() {
-        with_turn(|mut session, _controls, provider, mut events, stop| {
-            let (_, mut frames) = mpsc::channel(1);
-            let (_, close) = watch::channel(None);
-            provider
-                .events
-                .try_send(ProviderEvent::Event(
-                    1,
-                    "answer_snapshot".into(),
-                    json!({"text":"final"}),
-                ))
-                .ok()
-                .unwrap();
-            provider
-                .events
-                .try_send(ProviderEvent::Finished(1, "completed"))
-                .ok()
-                .unwrap();
-            for event in [
-                ProviderEvent::Event(1, "answer_snapshot".into(), json!({"text":"late"})),
-                ProviderEvent::Finished(1, "failed"),
-            ] {
-                assert!(provider.events.try_send(event).is_ok());
-            }
-            for _ in 0..protocol::WRITER_QUEUE {
-                assert!(session.emit(
-                    "answer_snapshot",
-                    Some(1),
-                    json!({"text":"full"}),
-                    SessionCapacity::Event
-                ));
-            }
-            stop.request(StopReason::Eof);
-            drop(provider);
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            assert_eq!(
-                runtime
-                    .block_on(session.drain(
-                        Err(cancelled()),
-                        &mut frames,
-                        &close,
-                        &mut events,
-                        session.stop
-                    ))
-                    .unwrap_err()
-                    .code,
-                "cancelled"
-            );
-            for _ in 0..protocol::WRITER_QUEUE {
-                assert_eq!(
-                    session.writer.take_session_event().unwrap()["data"]["text"],
-                    "full"
-                );
-            }
-            let snapshot = session.writer.take_session_event().unwrap();
-            let terminal = session.writer.take_session_event().unwrap();
-            assert_eq!(snapshot["data"]["text"], "final");
-            assert_eq!(terminal["data"]["outcome"], "completed");
-            assert!(session.writer.take_session_event().is_none());
-        });
+    fn driver_preserves_buffered_completion_at_disconnect_and_stop_boundaries() {
+        for eof in [false, true] {
+            with_turn(|mut session, _controls, provider, mut events, stop| {
+                runtime().block_on(async {
+                    let (_, mut frames) = mpsc::channel(1);
+                    let (_, mut close) = watch::channel(None);
+                    let (arm, _) = watch::channel(None);
+                    let (_, mut alarms) = mpsc::channel(1);
+                    for event in [
+                        ProviderEvent::Event(1, "answer_snapshot".into(), json!({"text":"final"})),
+                        ProviderEvent::Finished(1, "completed"),
+                        ProviderEvent::Event(1, "answer_snapshot".into(), json!({"text":"late"})),
+                        ProviderEvent::Finished(1, "failed"),
+                    ] {
+                        provider.send(event).await.unwrap();
+                    }
+                    fill_event_lane(&session);
+                    session.staged_provider_event = events.try_recv().ok();
+                    // Both transitions occur after the outer stop check, before
+                    // the driver takes the selected frame out of the buffer.
+                    let connected_at_stop = if eof {
+                        session.before_pump = Some(Box::new(move || stop.request(StopReason::Eof)));
+                        Some(provider)
+                    } else {
+                        session.before_pump = Some(Box::new(move || drop(provider)));
+                        None
+                    };
+                    let outcome = session
+                        .drive(
+                            &mut frames,
+                            &mut close,
+                            &mut events,
+                            &arm,
+                            &mut alarms,
+                            session.stop,
+                        )
+                        .await;
+                    assert_eq!(
+                        outcome.as_ref().unwrap_err().code,
+                        if eof { "cancelled" } else { "provider_error" }
+                    );
+                    drop(connected_at_stop);
+                    session
+                        .drain(outcome, &mut frames, &close, &mut events, session.stop)
+                        .await
+                        .unwrap_err();
+                    for _ in 0..protocol::WRITER_QUEUE {
+                        assert_eq!(
+                            session.writer.take_session_event().unwrap()["data"]["text"],
+                            "full"
+                        );
+                    }
+                    assert_eq!(
+                        session.writer.take_session_event().unwrap()["data"]["text"],
+                        "final"
+                    );
+                    assert_eq!(
+                        session.writer.take_session_event().unwrap()["data"]["outcome"],
+                        "completed"
+                    );
+                    assert!(session.writer.take_session_event().is_none());
+                })
+            });
+        }
+    }
+
+    #[test]
+    fn driver_validates_priority_close_duplicate_when_stop_is_also_ready() {
+        for reason in [StopReason::Eof, StopReason::Cancel] {
+            with_turn(|mut session, _controls, _provider, mut events, stop| {
+                runtime().block_on(async {
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (close_tx, mut close) = watch::channel(None);
+                    let (arm, _) = watch::channel(None);
+                    let (_, mut alarms) = mpsc::channel(1);
+                    session.commands.insert("reused".to_owned());
+                    close_tx.send_replace(Some("reused".to_owned()));
+                    stop.request(reason);
+                    drop(close_tx);
+                    assert_eq!(
+                        session
+                            .drive(
+                                &mut frames,
+                                &mut close,
+                                &mut events,
+                                &arm,
+                                &mut alarms,
+                                session.stop
+                            )
+                            .await
+                            .unwrap_err()
+                            .code,
+                        "invalid_request"
+                    );
+                })
+            });
+        }
     }
 
     #[test]
     fn saturated_control_and_queued_late_approval_precede_provider_eof() {
         with_turn(|mut session, mut controls, provider, mut events, _| {
-            let (_, close) = watch::channel(None);
-            session.interrupt(None).unwrap();
-            session.pump(&mut events, &close, false).unwrap();
-            session.closing = true;
-            provider
-                .events
-                .try_send(ProviderEvent::Interrupted(1))
-                .ok()
-                .unwrap();
-            for name in ["first", "late"] {
-                provider
-                    .events
-                    .try_send(ProviderEvent::Approval(request(name)))
-                    .ok()
-                    .unwrap();
-            }
-            session.pump(&mut events, &close, false).unwrap();
-            assert!(matches!(controls.try_recv(), Ok(Control::Interrupt(1))));
-            for name in ["first", "late"] {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                session.interrupt(None).unwrap();
                 session.pump(&mut events, &close, false).unwrap();
-                assert!(
-                    matches!(controls.try_recv(), Ok(Control::Approval(reply)) if reply.key.request == name && reply.decision == "deny")
-                );
-            }
-            session.pump(&mut events, &close, false).unwrap();
-            assert!(matches!(controls.try_recv(), Ok(Control::Close)));
+                session.closing = true;
+                provider.send(ProviderEvent::Interrupted(1)).await.unwrap();
+                for name in ["first", "late"] {
+                    provider
+                        .send(ProviderEvent::Approval(request(name)))
+                        .await
+                        .unwrap();
+                }
+                session.pump(&mut events, &close, false).unwrap();
+                assert!(matches!(controls.try_recv(), Ok(Control::Interrupt(1))));
+                for name in ["first", "late"] {
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                        panic!("missing refusal")
+                    };
+                    provider
+                        .dispatch(dispatch, |reply| {
+                            assert_eq!(reply.key.request, name);
+                            assert_eq!(reply.decision, "deny");
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                }
+                session.pump(&mut events, &close, false).unwrap();
+                assert!(matches!(controls.try_recv(), Ok(Control::Close)));
+            })
         });
     }
 }
