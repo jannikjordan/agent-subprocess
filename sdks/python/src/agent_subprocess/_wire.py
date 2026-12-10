@@ -695,18 +695,16 @@ def _matches(pattern: re.Pattern[str]) -> Check:
     return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
-def _whole(minimum: int) -> Check:
-    """A mathematical integer from `minimum` to `MAX_COUNT`, as JSON Schema
+def _whole(minimum: int, maximum: int = MAX_COUNT) -> Check:
+    """A mathematical integer between the given bounds, as JSON Schema
     counts them: 1.0 is one. The test is exact and runs before any conversion."""
 
     def check(value: object) -> bool:
         if type(value) is int:
-            whole = True
-        elif type(value) is Decimal:
-            whole = value == value.to_integral_value()
-        else:
-            return False
-        return whole and minimum <= value <= MAX_COUNT  # type: ignore[operator]
+            return minimum <= value <= maximum
+        if type(value) is Decimal:
+            return minimum <= value <= maximum and value == value.to_integral_value()
+        return False
 
     return check
 

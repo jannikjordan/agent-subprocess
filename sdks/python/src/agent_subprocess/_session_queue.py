@@ -96,10 +96,6 @@ class SessionQueue:
             return True
         if (not control or not _droppable(event)) and self._offer_overflow(event, wire_bytes):
             return True
-        if closing and (
-            kind == "turn_finished" or (kind == "command_result" and data["command_id"] == self._close_id)
-        ) and self._offer_close_control(event, wire_bytes):
-            return True
         if self._close_ack or (closing and kind not in _PROTECTED):
             self._sdk_discarded += 1
             if kind == "turn_finished":
@@ -120,25 +116,6 @@ class SessionQueue:
         else:
             self._reserve.append((event, wire_bytes))
             self._reserve_bytes += wire_bytes
-
-    def _offer_close_control(self, event: _Event, wire_bytes: int) -> bool:
-        # A burst of snapshots can fill the reserve before close reaches the
-        # core. Keep the final outcomes by discarding the newest queued data.
-        reserve = list(self._reserve)
-        used, count = self._reserve_bytes, 0
-        for index in reversed(range(len(reserve))):
-            queued, size = reserve[index]
-            if queued["kind"] in _PROTECTED or queued["kind"] == "turn_started":
-                continue
-            del reserve[index]
-            used -= size
-            count += 1
-            if used + wire_bytes <= self._reserve_limit:
-                self._reserve, self._reserve_bytes = deque(reserve), used
-                self._sdk_discarded += count
-                self._append(event, wire_bytes)
-                return True
-        return False
 
     def _refill(self, ready: deque[_Event], reserve: deque[tuple[_Event, int]]) -> int:
         moved_bytes = 0

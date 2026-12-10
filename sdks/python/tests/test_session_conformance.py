@@ -15,7 +15,7 @@ from _repository import REPOSITORY
 from _scenarios import install_fake, wait_for_path
 from test_conformance import confined_environment
 
-from agent_subprocess import Client, SessionRequest
+from agent_subprocess import Client, SessionRequest, _session_api
 from agent_subprocess._session_queue import SessionQueue
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError
@@ -115,9 +115,24 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
     async def test_public_close_without_consumer_releases_the_provider(self):
         case, root, workspace, executable, environment = self.fixture()
         environment["AGENT_SUBPROCESS_CORE_PATH"] = str(debug_core())
+        saturated = asyncio.Event()
+
+        class PressureQueue(SessionQueue):
+            def __init__(self, session_ref, provider):
+                # The large snapshots cannot use the reserve during close.
+                super().__init__(session_ref, provider, frames=3, reserve_bytes=4096)
+
+            def can_read(self, *, awaiting_result=False):
+                ready = super().can_read(awaiting_result=awaiting_result)
+                if not ready:
+                    saturated.set()
+                return ready
+
         session = None
         try:
-            with patch.dict(os.environ, environment, clear=True):
+            with patch.dict(os.environ, environment, clear=True), patch.object(
+                _session_api, "SessionQueue", PressureQueue,
+            ):
                 async with asyncio.timeout(_BUDGET):
                     session = await Client(executables={_PROVIDER: executable}).open_session(
                         SessionRequest(_PROVIDER, workspace, workspace_trusted=True),
@@ -125,8 +140,10 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await session.send(case["script"][1]["send"])).outcome, "accepted")
                     for name in ("holding-lock", "filled"):
                         self.assertTrue(await wait_for_path(root / name, _BUDGET), name)
+                    await saturated.wait()
                     self.assertTrue(lock_held(root / "provider.lock"))
                     self.assertEqual((await session.close()).outcome, "accepted")
+                    self.assertTrue((root / "interrupt-observed").is_file())
                     self.assertFalse(lock_held(root / "provider.lock"))
                     events = [event async for event in session.events()]
         finally:
@@ -209,6 +226,7 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lock_held(lock), "the provider never held the lock")
         queue.begin_close("close")
         await write(encode_command("close", "close"))
+        self.assertTrue(await wait_for_path(root / "interrupt-observed", _BUDGET))
         self.assertTrue(await wait_for_path(root / "cleanup-started", _BUDGET))
         reader.resume_reading()
 

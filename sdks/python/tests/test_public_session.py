@@ -23,11 +23,12 @@ from agent_subprocess import (
     SessionFinished,
     SessionNotice,
     SessionRequest,
+    UsageUpdate,
 )
 from agent_subprocess import _core, _protocol_tables, _session_api
-from agent_subprocess._session_events import _EVENT_TYPES
+from agent_subprocess._session_events import _EVENT_TYPES, public_event
 from agent_subprocess._session_queue import SessionQueue
-from agent_subprocess._session_wire import _DATA
+from agent_subprocess._session_wire import _DATA, SessionFrames
 
 _READ = {"read_stdin": {"lines": 1}}
 _EOF = {"read_stdin": {}}
@@ -78,7 +79,7 @@ class PublicEventTest(unittest.TestCase):
         sensitive = {
             "action", "call_id", "command", "command_id", "cwd", "diff", "entries", "input",
             "method", "model", "native_session_id", "output", "parent_call_id", "paths",
-            "request_id", "review_id", "session_ref", "text", "title", "tool", "turn_id",
+            "request_id", "review_id", "session_ref", "text", "title", "tool", "turn_id", "usage",
         }
         for kind, cls in _EVENT_TYPES.items():
             with self.subTest(kind=kind):
@@ -95,6 +96,19 @@ class PublicEventTest(unittest.TestCase):
                 )
                 self.assertTrue(cls.__dataclass_params__.frozen)
                 self.assertTrue(all(not model[key].repr for key in sensitive & model.keys()))
+
+    def test_usage_keeps_opaque_counter_keys_out_of_repr(self):
+        script = Script()
+        counters = {"/synthetic/usage/path": 12, "opaque-counter-id": 25}
+        script.event("usage", usage=counters)
+        decoder = SessionFrames(_REF, script.provider)
+        for step in script.steps:
+            frame = decoder.accept(json.dumps(step["emit"]).encode())
+        event = public_event(frame)
+        self.assertIsInstance(event, UsageUpdate)
+        self.assertEqual(event.usage, counters)
+        for key in counters:
+            self.assertNotIn(key, repr(event))
 
 
 class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
@@ -142,6 +156,39 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
                     write.assert_not_called()
                 self.assertIsInstance(event, SessionFinished)
                 self.assertEqual((event.result.status, event.result.error.code), ("failed", "unsupported_setting"))
+
+    async def test_open_frame_that_cannot_flush_times_out_before_returning(self):
+        script = Script()
+        script.steps.extend([{"wait_for_file": "release", "timeout_ms": 15000}, _EOF])
+        aborting = asyncio.Event()
+        original = _core.CoreTransport._give_up_stdin
+
+        def observe_abort(transport):
+            if transport._request_pending:
+                aborting.set()
+            return original(transport)
+
+        with patch.object(_core, "_SESSION_HANDSHAKE_SECONDS", 2.0), patch.object(
+            _core.CoreTransport, "_give_up_stdin", observe_abort,
+        ):
+            async with asyncio.timeout(_BUDGET):
+                # The fake does not read until the SDK aborts a buffered write.
+                opening = asyncio.create_task(self.open(script, title="x" * (4 << 20)))
+                aborted = asyncio.create_task(aborting.wait())
+                try:
+                    await asyncio.wait((opening, aborted), return_when=asyncio.FIRST_COMPLETED)
+                    self.assertFalse(opening.done())
+                    self.assertTrue(aborting.is_set())
+                finally:
+                    (self.case / "release").touch()
+                    aborted.cancel()
+                    await asyncio.gather(aborted, return_exceptions=True)
+                    session = await opening
+                event, = await self.events(session)
+                self.assertEqual((event.result.status, event.result.error.code), ("timed_out", "timeout"))
+                with self.assertRaises(SessionError) as error:
+                    await session.interrupt()
+                self.assertEqual(error.exception.code, "timeout")
 
     async def test_old_core_mode_failures_leave_the_session_usable_and_omit_consent(self):
         script = Script()
@@ -247,6 +294,55 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(mode["acknowledge_unrestricted"], False)
         self.assertEqual((title["title"], close["type"]), (_PRIVATE, "close"))
 
+    async def test_question_and_plan_exit_replies_write_the_exact_core_request_ids(self):
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.result("send")
+        script.event("turn_started", "t1", command_id="send")
+        script.event(
+            "approval_request", "t1", request_id="question-a1", kind="question",
+            decisions=["answer", "deny"], preview_complete=True,
+            action={"questions": [{
+                "id": "q1", "question": "Which option?", "multi_select": False,
+                "options": [{"label": "Synthetic option"}],
+            }]},
+        )
+        script.steps.append(_READ)
+        script.result("answer")
+        script.event(
+            "approval_request", "t1", request_id="plan-a2", kind="plan_exit",
+            decisions=["accept", "deny"], preview_complete=True,
+            action={"plan": "Synthetic plan", "next_modes": ["ask", "accept_edits"]},
+        )
+        script.steps.append(_READ)
+        script.result("accept")
+        script.event("turn_finished", "t1", outcome="plan_accepted", error=None, next_mode="ask")
+        script.steps.append(_READ)
+        script.result("close")
+        script.finish()
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "send", "answer", "accept", "close", approval_mode="plan")
+            await session.send("Plan a synthetic task.")
+            async for event in session.events():
+                if isinstance(event, ApprovalRequest):
+                    if event.approval_kind == "question":
+                        result = await session.reply(
+                            event.request_id, "answer", answers={event.action["questions"][0]["id"]: "Synthetic option"},
+                        )
+                    else:
+                        result = await session.reply(event.request_id, "accept", next_mode="ask")
+                    self.assertEqual(result.outcome, "accepted")
+                elif event.kind == "turn_finished":
+                    await session.close()
+            frames = await self.writes(session)
+        self.assertEqual([frame for frame in frames if frame["type"] == "approval_reply"], [
+            {"type": "approval_reply", "command_id": "answer", "request_id": "question-a1",
+             "decision": "answer", "answers": {"q1": "Synthetic option"}},
+            {"type": "approval_reply", "command_id": "accept", "request_id": "plan-a2",
+             "decision": "accept", "next_mode": "ask"},
+        ])
+
     async def test_interrupt_without_consumer_reads_ack_and_preserves_final_snapshot(self):
         self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
         script = Script()
@@ -284,8 +380,8 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         for i in range(5):
             script.event("answer_snapshot", "t1", text=f"snapshot {i}")
         script.steps.extend([{"touch": "filled"}, _READ])
-        script.event("turn_finished", "t1", outcome="interrupted", error=None)
         script.result("close")
+        script.event("turn_finished", "t1", outcome="interrupted", error=None)
         script.event("notice", reason="events_discarded", count=7)
         script.finish()
 
@@ -296,13 +392,18 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             first, second = await asyncio.gather(session.close(), session.close())
             self.assertIs(first, second)
             self.assertEqual(first.outcome, "accepted")
+            with self.assertRaises(SessionError) as closed:
+                await session.close()
+            self.assertEqual(closed.exception.code, "session_closing")
             events = await self.events(session)
-            await self.writes(session)
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
+                "open_session", "send", "close",
+            ])
         self.assertEqual([event.kind for event in events], [
-            "session", "command_result", "turn_started", "answer_snapshot", "turn_finished",
-            "command_result", "notice", "finished",
+            "session", "command_result", "turn_started", "answer_snapshot", "answer_snapshot",
+            "answer_snapshot", "notice", "finished",
         ])
-        self.assertEqual(events[3].text, "snapshot 0")
+        self.assertEqual([event.text for event in events[3:6]], ["snapshot 0", "snapshot 1", "snapshot 2"])
         notice = events[-2]
         self.assertIsInstance(notice, SessionNotice)
         self.assertEqual((notice.reason, notice.count, notice.core_count, notice.sdk_count), (
@@ -393,3 +494,40 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             frames = await self.writes(session)
             self.assertEqual((await self.events(session))[-1].result.status, "cancelled")
         self.assertEqual([frame["type"] for frame in frames], ["open_session", "cancel"])
+
+    async def test_cancellation_during_context_exit_waits_for_terminal_settlement(self):
+        script = Script()
+        script.steps.extend([_READ, _READ, {"touch": "close-read"}])
+        script.result("close")
+        script.steps.extend([_READ, {"touch": "cancel-read"}, {"wait_for_file": "release", "timeout_ms": 15000}])
+        script.finish(status="cancelled", error={"code": "cancelled", "message": "Cancelled."})
+
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "close")
+
+            async def close_on_exit():
+                async with session:
+                    pass
+
+            task = asyncio.create_task(close_on_exit())
+            try:
+                self.assertTrue(await wait_for_path(self.case / "close-read", _BUDGET))
+                task.cancel()
+                observed = asyncio.create_task(wait_for_path(self.case / "cancel-read", _BUDGET))
+                try:
+                    await asyncio.wait((task, observed), return_when=asyncio.FIRST_COMPLETED)
+                    self.assertFalse(task.done())
+                    self.assertTrue(observed.result())
+                    self.assertIsNone(session._finished)
+                finally:
+                    observed.cancel()
+                    await asyncio.gather(observed, return_exceptions=True)
+            finally:
+                (self.case / "release").touch()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(session._finished.status, "cancelled")
+            self.assertEqual((await self.events(session))[-1].result.status, "cancelled")
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
+                "open_session", "close", "cancel",
+            ])

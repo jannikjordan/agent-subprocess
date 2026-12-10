@@ -3,7 +3,6 @@
 import re
 from collections.abc import Sequence
 from dataclasses import replace
-from decimal import Decimal
 from typing import Any
 
 from . import _protocol_tables as tables
@@ -188,10 +187,6 @@ def _content_text(value: object) -> bool:
     return isinstance(value, str) and len(value) <= limit and len(value.encode("utf-8")) <= limit
 
 
-def _integer(value: object) -> bool:
-    return type(value) is int or (type(value) is Decimal and value == value.to_integral_value())
-
-
 _ERROR = Field(_is_optional_object, inner={
     "code": Field(_one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)),
     "message": Field(_is_nonempty_str),
@@ -209,6 +204,7 @@ _NULLABLE_CONTENT = Field(
     lambda value: value is None or _content_text(value), required=False,
 )
 _USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
+_I64 = _whole(-(1 << 63), (1 << 63) - 1)
 _DECISION = _one_of(*tables.DECISIONS)
 _REVIEW = {"review_id": Field(_REVIEW_ID), "call_id": _OPTIONAL_ID}
 
@@ -274,7 +270,7 @@ _DATA = {
         "command": _NULLABLE_CONTENT,
         "cwd": Field(_is_optional_str, required=False),
         "output": _NULLABLE_CONTENT,
-        "exit_code": Field(lambda value: value is None or _integer(value), required=False),
+        "exit_code": Field(lambda value: value is None or _I64(value), required=False),
         "diff": _NULLABLE_CONTENT,
         "parent_call_id": _OPTIONAL_ID,
         "truncated": _TRUNCATED,
@@ -425,6 +421,8 @@ def _validate_event(frame: dict[str, Any]) -> None:
             data["count"] = int(data["count"])
     elif kind == "usage" and data["usage"] is not None:
         data["usage"] = {key: int(count) for key, count in data["usage"].items()}
+    elif kind == "tool_call" and data.get("exit_code") is not None:
+        data["exit_code"] = int(data["exit_code"])
 
 
 class SessionFrames:

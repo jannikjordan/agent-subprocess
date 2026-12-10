@@ -1991,7 +1991,7 @@
             "type": "dict[str, int] | None",
             "default": null,
             "default_factory": false,
-            "repr": true
+            "repr": false
           }
         ]
       }

@@ -857,6 +857,9 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
     let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
+    let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
+    assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
+    assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
     let files = files(&repository().join("protocol/conformance/codec"), "json");
     assert!(!files.is_empty(), "no codec vectors");
     for path in &files {

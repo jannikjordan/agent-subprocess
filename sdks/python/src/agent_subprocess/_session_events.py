@@ -172,7 +172,7 @@ class UsageUpdate(SessionEvent):
     """The token counters the provider reported."""
 
     kind: Literal["usage"] = field(default="usage", init=False)
-    usage: dict[str, int] | None
+    usage: dict[str, int] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -242,8 +242,6 @@ def public_event(frame: dict[str, Any]) -> SessionEvent:
     for key in ("paths", "decisions", "entries"):
         if key in data:
             data[key] = tuple(data[key])
-    if data.get("exit_code") is not None:
-        data["exit_code"] = int(data["exit_code"])
     if kind == "approval_request":
         data["approval_kind"] = data.pop("kind")
     return _EVENT_TYPES[kind](

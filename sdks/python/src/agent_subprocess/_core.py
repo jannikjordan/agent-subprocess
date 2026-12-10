@@ -843,6 +843,7 @@ class CoreTransport:
         self._on_settled = on_settled
         self._session_sink = session_sink
         self._session_can_read = session_can_read
+        self._opening_hello: Hello | None = None
         self._session_hello: Hello | None = None
         self._flow = asyncio.Event()
         self._watchdog_seconds = watchdog_seconds
@@ -895,7 +896,7 @@ class CoreTransport:
         await asyncio.shield(self._cleaned)
 
     async def session_opened(self) -> Hello | None:
-        """Wait for the open frame to be submitted or the handshake to fail."""
+        """Wait for the open frame to flush or startup to fail."""
         await self._wait_flow(lambda: self._session_hello is not None)
         return self._session_hello
 
@@ -1087,6 +1088,9 @@ class CoreTransport:
         if fd == 1:
             self._stdout.feed_eof()
         if fd == 0 and isinstance(self._operation, SessionOperation):
+            if self._opening_hello is not None:
+                self._give_up_stdin()
+                self._evaluate()
             self.flow_changed()
         self._finish_cleanup()
 
@@ -1238,6 +1242,11 @@ class CoreTransport:
 
     def _on_flushed(self) -> None:
         if self._stdin is not None and self._stdin.get_write_buffer_size() == 0:
+            if self._opening_hello is not None:
+                if self._loop.time() < self._facts.deadline:
+                    self._session_hello, self._opening_hello = self._opening_hello, None
+                    self._facts.deadline = math.inf
+                self._evaluate()
             self._request_pending = False
             self.flow_changed()
 
@@ -1253,6 +1262,7 @@ class CoreTransport:
         if self._gave_up_stdin or self._stdin is None:
             return
         self._gave_up_stdin = True
+        self._opening_hello = None
         self._request_pending = False
         self._request = None
         if not self._stdin.is_closing():
@@ -1288,12 +1298,9 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
-        self._send_request(budget)
         if isinstance(self._operation, SessionOperation):
-            self._session_hello = hello
-            self._facts.deadline = math.inf
-            self.flow_changed()
-            self._evaluate()
+            self._opening_hello = hello
+        self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
 

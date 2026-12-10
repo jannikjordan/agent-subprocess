@@ -185,7 +185,7 @@ class SessionQueueTest(unittest.TestCase):
         queue.offer(_event("notice", None, reason="events_discarded", count=41), 1)
         queue.offer(_event("notice", None, reason="events_discarded", count=20), 1)
         self.assertIs(queue.pop(), first)
-        self.assertIs(queue.pop(), close)
+        self.assertIs(queue.pop(), second)
         self.assertIsNone(queue.pop())
         queue.finish()
         self.assertEqual(queue.pop()["data"], {

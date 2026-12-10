@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from . import _protocol_tables
 from ._core import CoreTransport, InventoryOperation, RunOperation, resolve_core
 from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_api import AssistantSession
@@ -111,7 +112,7 @@ class Client:
         for provider, executable in (executables or {}).items():
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
-                provider not in ("codex", "claude")
+                provider not in _protocol_tables.PROVIDERS
                 or not argv
                 or any(
                     not isinstance(arg, (str, Path)) or "\0" in str(arg) for arg in argv

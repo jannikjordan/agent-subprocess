@@ -114,6 +114,8 @@ class AssistantSession:
 
     async def close(self) -> CommandResult:
         """Close the session, await cleanup and return the core's command result."""
+        if self._close is not None and self._finished is not None:
+            raise SessionError(_CLOSING)
         if self._close is None:
             self._check_open()
             command_id = uuid4().hex
@@ -128,15 +130,25 @@ class AssistantSession:
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         """Close the session on scope exit and drain it on task cancellation."""
-        if isinstance(exc_value, asyncio.CancelledError):
-            self._transport.cancel()
-            await self._transport.result()
-        elif self._finished is None:
-            try:
+        try:
+            if isinstance(exc_value, asyncio.CancelledError):
+                await self._cancel_and_settle()
+            elif self._finished is None:
                 await self.close()
-            except SessionError:
-                if exc_value is None:
-                    raise
+        except asyncio.CancelledError:
+            await self._cancel_and_settle()
+            raise
+        except SessionError:
+            if exc_value is None:
+                raise
+
+    async def _cancel_and_settle(self) -> None:
+        self._transport.cancel()
+        while self._finished is None:
+            try:
+                await self._transport.result()
+            except asyncio.CancelledError:
+                continue
 
     def _check_open(self) -> None:
         if self._close is not None:
