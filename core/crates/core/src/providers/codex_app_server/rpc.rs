@@ -1,0 +1,432 @@
+//! Codex App Server's newline-delimited JSON-RPC transport.
+
+use crate::providers::{Shape, parse_object};
+use serde_json::{Map, Value, json};
+use std::io;
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+// Thread results and escaped tool data can be larger than one capped SDK field.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const WRITE_QUEUE_CAPACITY: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum RequestId {
+    Number(i64),
+    Text(String),
+}
+
+impl RequestId {
+    fn decode(value: Value) -> Option<Self> {
+        match value {
+            Value::String(text) => Some(Self::Text(text)),
+            Value::Number(number) => number.as_i64().map(Self::Number),
+            _ => None,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Number(number) => Value::from(*number),
+            Self::Text(text) => Value::from(text.as_str()),
+        }
+    }
+}
+
+pub(crate) struct RemoteError {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+    pub(crate) data: Option<Value>,
+}
+
+pub(crate) enum Message {
+    Request {
+        id: RequestId,
+        method: String,
+        params: Option<Value>,
+    },
+    Notification {
+        method: String,
+        params: Option<Value>,
+    },
+    Response {
+        id: RequestId,
+        result: Value,
+    },
+    Error {
+        id: RequestId,
+        error: RemoteError,
+    },
+}
+
+fn take_string(fields: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match fields.remove(key)? {
+        Value::String(value) => Some(value),
+        _ => None,
+    }
+}
+
+impl RemoteError {
+    fn decode(value: Value) -> Option<Self> {
+        let Value::Object(mut fields) = value else {
+            return None;
+        };
+        Some(Self {
+            code: fields.remove("code")?.as_i64()?,
+            message: take_string(&mut fields, "message")?,
+            data: fields.remove("data").filter(|value| !value.is_null()),
+        })
+    }
+}
+
+impl Message {
+    pub(super) fn decode(line: &[u8]) -> Option<Self> {
+        // Provider results can authorize startup, so preserve duplicate-key
+        // detection throughout the envelope and its payload.
+        let mut fields = parse_object(std::str::from_utf8(line).ok()?, &Shape::Unique)?;
+        let id = match fields.remove("id") {
+            Some(value) => Some(RequestId::decode(value)?),
+            None => None,
+        };
+        let message = if fields.contains_key("method") {
+            let method = take_string(&mut fields, "method")?;
+            let params = fields.remove("params").filter(|value| !value.is_null());
+            if let Some(id) = id {
+                // App Server requests can carry extension fields alongside the RPC fields.
+                return (!fields.contains_key("result") && !fields.contains_key("error"))
+                    .then_some(Self::Request { id, method, params });
+            }
+            Self::Notification { method, params }
+        } else {
+            let id = id?;
+            match (fields.remove("result"), fields.remove("error")) {
+                (Some(result), None) => Self::Response { id, result },
+                (None, Some(error)) => Self::Error {
+                    id,
+                    error: RemoteError::decode(error)?,
+                },
+                _ => return None,
+            }
+        };
+        fields.is_empty().then_some(message)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Io(io::Error),
+    LineTooLong,
+    UnterminatedLine,
+    InvalidMessage,
+}
+
+/// Read provider stdout one frame at a time, retaining partial data across cancellation.
+pub(crate) struct Reader<R> {
+    input: R,
+    line: Vec<u8>,
+}
+
+impl<R: AsyncBufRead + Unpin> Reader<R> {
+    /// Wrap a buffered provider stdout stream.
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+        }
+    }
+
+    /// Read and decode one frame. A framing error ends the connection.
+    pub(crate) async fn next(&mut self) -> Result<Option<Message>, ReadError> {
+        let remaining = MAX_LINE_BYTES - self.line.len();
+        (&mut self.input)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
+            .await
+            .map_err(ReadError::Io)?;
+        match self.line.last() {
+            None => Ok(None),
+            Some(b'\n') => {
+                let message = Message::decode(&self.line).ok_or(ReadError::InvalidMessage);
+                self.line.clear();
+                message.map(Some)
+            }
+            Some(_) if self.line.len() == MAX_LINE_BYTES => Err(ReadError::LineTooLong),
+            Some(_) => Err(ReadError::UnterminatedLine),
+        }
+    }
+}
+
+struct Outbound {
+    line: Vec<u8>,
+    flushed: Option<oneshot::Sender<()>>,
+}
+
+/// Queue frames for the sole owner of provider stdin.
+pub(crate) struct Writer {
+    queue: mpsc::Sender<Outbound>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+    next_id: Option<i64>,
+}
+
+impl Writer {
+    /// Start writing queued frames independently of provider stdout.
+    pub(crate) fn new<W: AsyncWrite + Unpin + Send + 'static>(mut output: W) -> Self {
+        let (queue, mut pending) = mpsc::channel::<Outbound>(WRITE_QUEUE_CAPACITY);
+        let worker = tokio::spawn(async move {
+            while let Some(frame) = pending.recv().await {
+                output.write_all(&frame.line).await?;
+                output.flush().await?;
+                if let Some(flushed) = frame.flushed {
+                    let _ = flushed.send(());
+                }
+            }
+            Ok(())
+        });
+        Self {
+            queue,
+            worker: Some(worker),
+            next_id: Some(1),
+        }
+    }
+
+    fn enqueue(&self, message: Value, flushed: Option<oneshot::Sender<()>>) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        if line.len() > MAX_LINE_BYTES {
+            return Err(io::Error::other("Codex RPC output exceeds the frame limit"));
+        }
+        self.queue
+            .try_send(Outbound { line, flushed })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "Codex RPC write queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => writer_closed(),
+            })
+    }
+
+    async fn failure(&mut self) -> io::Error {
+        let Some(worker) = &mut self.worker else {
+            return writer_closed();
+        };
+        let outcome = worker.await;
+        self.worker = None;
+        match outcome {
+            Ok(Err(error)) => error,
+            _ => writer_closed(),
+        }
+    }
+
+    fn enqueue_for_flush(&self, message: Value) -> io::Result<oneshot::Receiver<()>> {
+        let (flushed, confirmation) = oneshot::channel();
+        self.enqueue(message, Some(flushed))?;
+        Ok(confirmation)
+    }
+
+    fn request_with(&mut self, frame: impl FnOnce(i64) -> Value) -> io::Result<RequestId> {
+        let id = self
+            .next_id
+            .ok_or_else(|| io::Error::other("Codex RPC IDs exhausted"))?;
+        self.enqueue(frame(id), None)?;
+        self.next_id = id.checked_add(1);
+        Ok(RequestId::Number(id))
+    }
+
+    /// Queue a request and return the ID its response must carry.
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> io::Result<RequestId> {
+        self.request_with(|id| request_frame(id, method, params))
+    }
+
+    /// Queue a notification, which has no request ID.
+    pub(crate) fn notify(&self, method: &str, params: Option<Value>) -> io::Result<()> {
+        self.enqueue(notification_frame(method, params), None)
+    }
+
+    /// Queue a response carrying the original server request ID.
+    pub(crate) fn respond(&self, id: &RequestId, result: Value) -> io::Result<()> {
+        self.enqueue(json!({ "id": id.to_json(), "result": result }), None)
+    }
+
+    fn method_not_found(&self, id: &RequestId) -> io::Result<()> {
+        self.enqueue(
+            json!({ "id": id.to_json(), "error": { "code": -32601, "message": "Method not found" } }),
+            None,
+        )
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+fn writer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Codex RPC writer closed")
+}
+
+fn request_frame(id: i64, method: &str, params: Value) -> Value {
+    json!({ "id": id, "method": method, "params": params })
+}
+
+fn notification_frame(method: &str, params: Option<Value>) -> Value {
+    let mut message = json!({ "method": method });
+    if let Some(params) = params {
+        message["params"] = params;
+    }
+    message
+}
+
+/// Build the stable handshake request shared with the restricted account probe.
+pub(crate) fn initialize_request(id: i64) -> Value {
+    request_frame(
+        id,
+        "initialize",
+        json!({
+            "clientInfo": { "name": "agent_subprocess", "version": env!("CARGO_PKG_VERSION") }
+        }),
+    )
+}
+
+/// Build the notification that acknowledges a successful initialization.
+pub(crate) fn initialized_notification() -> Value {
+    notification_frame("initialized", None)
+}
+
+#[derive(Debug)]
+pub(crate) enum ExchangeError {
+    Read(ReadError),
+    Write(io::Error),
+    Eof,
+    UnexpectedResponse,
+    InvalidInitializeResult,
+    InitializeRejected(i64),
+    Timeout,
+}
+
+pub(crate) enum Received {
+    Message(Message),
+    UnsupportedRequest { method: String },
+}
+
+/// Receive one message. Unknown requests queue a reply while stdout remains readable.
+pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
+    reader: &mut Reader<R>,
+    writer: &mut Writer,
+    handled_methods: &[&str],
+) -> Result<Option<Received>, ExchangeError> {
+    let message = tokio::select! {
+        biased;
+        error = writer.failure() => return Err(ExchangeError::Write(error)),
+        result = reader.next() => result.map_err(ExchangeError::Read)?,
+    };
+    let Some(message) = message else {
+        return Ok(None);
+    };
+    match message {
+        Message::Request { id, method, .. } if !handled_methods.contains(&method.as_str()) => {
+            writer.method_not_found(&id).map_err(ExchangeError::Write)?;
+            Ok(Some(Received::UnsupportedRequest { method }))
+        }
+        message => Ok(Some(Received::Message(message))),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct InitializeResult {
+    pub(crate) user_agent: String,
+    pub(crate) codex_home: String,
+    pub(crate) platform_family: String,
+    pub(crate) platform_os: String,
+}
+
+impl InitializeResult {
+    fn decode(value: &Value) -> Option<Self> {
+        let text = |field| value.get(field)?.as_str().map(str::to_owned);
+        Some(Self {
+            user_agent: text("userAgent")?,
+            codex_home: text("codexHome")?,
+            platform_family: text("platformFamily")?,
+            platform_os: text("platformOs")?,
+        })
+    }
+}
+
+fn dispatch_startup_event(
+    event: Received,
+    on_event: &mut impl FnMut(Received),
+) -> Result<(), ExchangeError> {
+    match event {
+        Received::Message(Message::Notification { .. }) | Received::UnsupportedRequest { .. } => {
+            on_event(event);
+            Ok(())
+        }
+        _ => Err(ExchangeError::UnexpectedResponse),
+    }
+}
+
+/// Complete the handshake within the startup deadline and the RPC time limit.
+/// A failed or cancelled handshake drops both pipes, including after a partial write.
+pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
+    mut reader: Reader<R>,
+    mut writer: Writer,
+    startup_deadline: Instant,
+    mut on_event: impl FnMut(Received),
+) -> Result<(Reader<R>, Writer, InitializeResult), ExchangeError> {
+    let deadline = startup_deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
+    let result = tokio::time::timeout_at(deadline, async {
+        let init_id = writer
+            .request_with(initialize_request)
+            .map_err(ExchangeError::Write)?;
+        let result = loop {
+            match receive(&mut reader, &mut writer, &[]).await? {
+                Some(Received::Message(Message::Response { id, result })) if id == init_id => {
+                    break result;
+                }
+                Some(Received::Message(Message::Error { id, error })) if id == init_id => {
+                    return Err(ExchangeError::InitializeRejected(error.code));
+                }
+                Some(event) => dispatch_startup_event(event, &mut on_event)?,
+                None => return Err(ExchangeError::Eof),
+            }
+        };
+        let result =
+            InitializeResult::decode(&result).ok_or(ExchangeError::InvalidInitializeResult)?;
+        let mut flushed = writer
+            .enqueue_for_flush(initialized_notification())
+            .map_err(ExchangeError::Write)?;
+        // The server can finish writing stdout before it reads stdin. Keep
+        // draining while earlier replies and initialized wait on the write pipe.
+        let mut stdout_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                confirmation = &mut flushed => {
+                    if confirmation.is_err() {
+                        return Err(ExchangeError::Write(writer.failure().await));
+                    }
+                    return Ok(result);
+                }
+                incoming = receive(&mut reader, &mut writer, &[]), if stdout_open => {
+                    match incoming? {
+                        Some(event) => dispatch_startup_event(event, &mut on_event)?,
+                        None => stdout_open = false,
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| ExchangeError::Timeout)??;
+
+    Ok((reader, writer, result))
+}
+
+#[cfg(test)]
+mod tests;

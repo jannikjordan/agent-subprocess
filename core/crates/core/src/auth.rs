@@ -3,6 +3,7 @@
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
+use crate::providers::codex_app_server::rpc::{initialize_request, initialized_notification};
 use crate::providers::{
     Launch, Permission, Provider, Session, Shape, claude_launch, claude_status_launch,
     codex_account_launch, config_path, parse_object,
@@ -357,16 +358,7 @@ struct CodexAccountRead {
 
 impl ControlProbe for CodexAccountRead {
     fn initial(&self) -> Vec<u8> {
-        rpc(&[json!({
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "agent_subprocess",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            },
-        })])
+        rpc(&[initialize_request(1)])
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
@@ -392,7 +384,7 @@ impl ControlProbe for CodexAccountRead {
         if request_id == 1 && !self.initialized {
             self.initialized = true;
             return Ok(Reply::Send(rpc(&[
-                json!({ "method": "initialized" }),
+                initialized_notification(),
                 json!({ "id": 2, "method": "account/read", "params": { "refreshToken": false } }),
             ])));
         }
@@ -641,6 +633,28 @@ async fn check_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_probe_uses_the_stable_handshake_and_reads_without_refresh() {
+        let mut probe = CodexAccountRead {
+            size: 0,
+            initialized: false,
+            include_usage: false,
+            plan: None,
+            limits: Vec::new(),
+        };
+        assert_eq!(probe.initial(), rpc(&[initialize_request(1)]));
+        let Ok(Reply::Send(frames)) = probe.handle(br#"{"id":1,"result":{}}"#) else {
+            panic!("expected the initialized notification and account read request");
+        };
+        assert_eq!(
+            frames,
+            rpc(&[
+                initialized_notification(),
+                json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}}),
+            ])
+        );
+    }
 
     #[test]
     fn codex_limits_prefer_the_codex_bucket() {
