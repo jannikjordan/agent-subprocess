@@ -16,21 +16,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(windows)]
+mod junction;
+
 /// Make a directory alias using a POSIX symlink or an unprivileged Windows junction.
 pub fn link_directory(link: &Path, target: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).expect("create directory symlink");
     #[cfg(windows)]
-    {
-        let status = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .stdout(Stdio::null())
-            .status()
-            .expect("create directory junction");
-        assert!(status.success(), "mklink /J failed");
-    }
+    junction::create(link, target).unwrap_or_else(|error| {
+        panic!(
+            "create directory junction {} -> {}: {error}",
+            link.display(),
+            target.display()
+        )
+    });
 }
 
 /// Write `contents` to `path` as an executable only its owner may use. The

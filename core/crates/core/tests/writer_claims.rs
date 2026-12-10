@@ -125,7 +125,7 @@ impl Fixture {
     }
 
     fn claim_file(&self) -> PathBuf {
-        let directory = self.0.path.join("agent-subprocess/claims");
+        let directory = self.0.path.join("agent-subprocess").join("claims");
         let entries = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -317,14 +317,18 @@ fn permit_other_writers(path: &Path) {
 
 #[cfg(windows)]
 fn grant_everyone(path: &Path, rights: &str) {
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/grant", &format!("*S-1-1-0:{rights}")])
+        .output()
+        .unwrap();
     assert!(
-        std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/grant", &format!("*S-1-1-0:({rights})")])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        output.status.success(),
+        "icacls failed for {} ({}):\n{}{}",
+        path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 }
 
@@ -380,7 +384,7 @@ fn windows_lock_file_refuses_a_read_grant_to_everyone() {
     fixture.dir("default-home/.claude");
     let setup = fixture.run("setup", false, &[]);
     assert_eq!(finish(&setup)["result"]["status"], "succeeded");
-    grant_everyone(&fixture.claim_file(), "GR");
+    grant_everyone(&fixture.claim_file(), "(GR)");
     let run = fixture.run("with-read-grant", false, &[]);
     assert_eq!(finish(&run)["result"]["error"]["code"], "core_error");
 }
