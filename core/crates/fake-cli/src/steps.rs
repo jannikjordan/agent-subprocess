@@ -85,6 +85,9 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         None
     } else if let Some(name) = step.get("touch").and_then(Value::as_str) {
         touch(base, name)?
+    } else if let Some(name) = step.get("mkdir").and_then(Value::as_str) {
+        std::fs::create_dir(resolve(base, name)?).map_err(|error| error.to_string())?;
+        None
     } else if let Some(edit) = step.get("check_file") {
         let name = edit["path"].as_str().ok_or("check_file requires a path")?;
         let before = edit["contents"]

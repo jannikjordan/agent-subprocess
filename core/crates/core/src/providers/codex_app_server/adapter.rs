@@ -46,18 +46,20 @@ pub(crate) async fn prepare(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
     }
-    let mut environment = request.environment.clone();
+    let environment = request.environment.clone();
     let store = Store::new(
         Provider::Codex,
         Provider::Codex.store(&environment, Path::new(&request.cwd)),
     );
     let resume = request.resume.is_some();
-    let binding = tokio::task::spawn_blocking(move || {
-        let mut store = store;
-        let home = OsString::from(super::config_path(store.bind(resume)?)?);
-        Ok::<_, Failure>((store, home))
+    let implicit_home = !environment.iter().any(|(key, value)| {
+        key == "CODEX_HOME" && value.to_str().is_some_and(|path| !path.is_empty())
     });
-    let (store, home) = process::before_stop(binding, stop, startup)
+    let binding = tokio::task::spawn_blocking(move || {
+        store.bind(resume, !resume && implicit_home)?;
+        Ok::<_, Failure>(store)
+    });
+    let store = process::before_stop(binding, stop, startup)
         .await?
         .map_err(|_| {
             Failure::new(
@@ -65,8 +67,6 @@ pub(crate) async fn prepare(
                 "The Codex session store lookup could not finish.",
             )
         })??;
-    environment.retain(|(key, _)| key != "CODEX_HOME");
-    environment.push(("CODEX_HOME".into(), home));
     Ok(AppServer {
         argv: process::command(&installation.argv, launch.argv()),
         environment,
@@ -95,11 +95,6 @@ enum Next {
 impl Adapter for AppServer {
     fn store(&self, _provider: Provider, _cwd: &Path) -> Store {
         self.store.clone()
-    }
-
-    fn mode_changes_after(&self, request: &OpenSession) -> Option<u64> {
-        // Codex 0.175.0 can leave a fresh thread without a resumable rollout.
-        Some(u64::from(request.resume.is_none()))
     }
 
     fn start(
@@ -160,10 +155,27 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
-            self.store.verify()?;
+            let store = self.store.clone();
+            tokio::select! {
+                biased;
+                command = controls.recv() => {
+                    if !matches!(command, Some(Control::Close) | None) {
+                        return Err(unexpected_control().into());
+                    }
+                    events.close_input(|| {}).await?;
+                    return Ok(());
+                }
+                () = stop.wait() => return Ok(()),
+                result = bounded_fs("store-spawn", startup, move || store.verify()) => result?,
+            }
+            let mut env = self.environment.clone();
+            env.retain(|(key, _)| key != "CODEX_HOME");
+            if let Some(home) = self.store.bound_path() {
+                env.push(("CODEX_HOME".into(), super::config_path(home)?.into()));
+            }
             let spec = Spec {
                 argv: self.argv.clone(),
-                env: self.environment.clone(),
+                env,
                 cwd: request.cwd.clone(),
                 label: "session",
             };
@@ -179,8 +191,17 @@ impl AppServer {
                     },
                     result = opened => result?,
                 };
+                // Empty threads may lack a rollout, and null effort cannot be pinned.
+                let mode_changes_after = context
+                    .selection
+                    .effort
+                    .as_ref()
+                    .map(|_| u64::from(context.resume.is_none()));
                 events
-                    .send(ProviderEvent::Ready(connection.report(context)))
+                    .send(ProviderEvent::Ready(
+                        connection.report(context),
+                        mode_changes_after,
+                    ))
                     .await?;
                 connection.drive(controls, events, &self.store).await
             })
@@ -208,6 +229,7 @@ impl AppServer {
 struct Connection {
     reader: rpc::Reader<BufReader<ChildOutput>>,
     writer: rpc::Writer,
+    home: PathBuf,
     thread: String,
     model: Value,
     title: Value,
@@ -223,58 +245,25 @@ impl Connection {
     ) -> Result<Self> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
-        let (reader, writer, _) = rpc::initialize(reader, writer, startup, |_| {})
+        let (reader, writer, initialize) = rpc::initialize(reader, writer, startup, |_| {})
             .await
             .map_err(|error| {
-                if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
-                    control_timeout()
-                } else {
-                    exchange_failure(error)
-                }
-            })?;
+            if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
+                control_timeout()
+            } else {
+                exchange_failure(error)
+            }
+        })?;
         let mut connection = Self {
             reader,
             writer,
+            home: initialize.codex_home.into(),
             thread: String::new(),
             model: Value::Null,
             title: Value::Null,
         };
-        let (method, params) = trust::config_read(&request.cwd)?;
-        let config = connection.call(method, params, startup, None).await?;
-        let cwd = request.cwd.clone();
-        let environment = server.environment.clone();
-        let store = server.store.clone();
-        let lookup = tokio::task::spawn_blocking(move || {
-            crate::hooks::exit_gate("trust");
-            let trust = trust::resolve(&config, &cwd, &environment);
-            store.verify()?;
-            Ok::<_, Failure>(trust)
-        });
-        let decision = timeout_at(startup, lookup)
-            .await
-            .map_err(|_| Failure::timeout())?
-            .map_err(|_| Failure::new("core_error", "The trust lookup could not finish."))??
-            .map_err(|error| match error {
-                trust::TrustReadError::InvalidConfig => {
-                    Failure::protocol("Codex returned invalid workspace trust settings.")
-                }
-                trust::TrustReadError::InspectRoot(error)
-                    if error.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    Failure::new(
-                        "permission_denied",
-                        "The core could not inspect the Codex workspace.",
-                    )
-                }
-                _ => Failure::new(
-                    "core_error",
-                    "The core could not determine Codex workspace trust.",
-                ),
-            })?;
-        decision.authorize(request.trust_workspace).map_err(|_| {
-            Failure::new("unsupported_setting", "Codex workspace trust is required.")
-                .with_reason("workspace_untrusted")
-        })?;
+        Self::verify_store(&connection.home, &server.store, "store-initialize", startup).await?;
+        connection.check_trust(request, server, startup).await?;
 
         let sandbox = if request.mode == "plan" {
             Sandbox::ReadOnly
@@ -282,16 +271,27 @@ impl Connection {
             Sandbox::WorkspaceWrite
         };
         let settings = ThreadSettings::new(&request.cwd, sandbox, request.resume.as_deref())?;
-        let (method, params) = settings.request(
+        let (method, mut params) = settings.request(
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
         );
+        let guarded_start = request.resume.is_none() && !request.trust_workspace;
+        if guarded_start {
+            // Codex uses the process directory when cwd is omitted. Its native
+            // auto-trust branch requires an explicit request cwd.
+            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477
+            params.as_object_mut().expect("thread params").remove("cwd");
+        }
+        Self::verify_store(&connection.home, &server.store, "store-open", startup).await?;
         let opened = connection
             .call(method, params, startup, request.resume.as_deref())
             .await?;
         settings
             .attest(&opened)
             .map_err(super::AttestationRefusal::failure)?;
+        if guarded_start {
+            connection.check_trust(request, server, startup).await?;
+        }
         process::check_deadline(startup)?;
         let thread = opened["thread"]["id"]
             .as_str()
@@ -318,6 +318,54 @@ impl Connection {
         request.selection = effective;
         connection.title = string_value(&opened["thread"]["name"]);
         Ok(connection)
+    }
+
+    async fn verify_store(
+        home: &Path,
+        store: &Store,
+        stage: &'static str,
+        until: Instant,
+    ) -> Result<()> {
+        let home = home.to_owned();
+        let store = store.clone();
+        bounded_fs(stage, until, move || store.verify_reported(&home)).await
+    }
+
+    async fn check_trust(
+        &mut self,
+        request: &NativeSession,
+        server: &AppServer,
+        startup: Instant,
+    ) -> Result<()> {
+        let (method, params) = trust::config_read(&request.cwd)?;
+        let config = self.call(method, params, startup, None).await?;
+        let cwd = request.cwd.clone();
+        let environment = server.environment.clone();
+        let decision = bounded_fs("trust", startup, move || {
+            trust::resolve(&config, &cwd, &environment).map_err(|error| match error {
+                trust::TrustReadError::InvalidConfig => {
+                    Failure::protocol("Codex returned invalid workspace trust settings.")
+                }
+                trust::TrustReadError::InspectRoot(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    Failure::new(
+                        "permission_denied",
+                        "The core could not inspect the Codex workspace.",
+                    )
+                }
+                _ => Failure::new(
+                    "core_error",
+                    "The core could not determine Codex workspace trust.",
+                ),
+            })
+        })
+        .await?;
+        decision.authorize(request.trust_workspace).map_err(|_| {
+            Failure::new("unsupported_setting", "Codex workspace trust is required.")
+                .with_reason("workspace_untrusted")
+                .into()
+        })
     }
 
     fn report(&self, request: &NativeSession) -> Value {
@@ -396,7 +444,19 @@ impl Connection {
                         return Ok(Next::Reopen { mode, deadline, thread: self.thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
-                        store.verify()?;
+                        let checked = Self::verify_store(&self.home, store, "store-send", Instant::now() + CONTROL_TIMEOUT);
+                        tokio::select! {
+                            biased;
+                            control = controls.recv() => match control {
+                                Some(Control::Close) | None => return Ok(Next::Close),
+                                Some(Control::Interrupt(turn)) if turn == id => {
+                                    events.send(ProviderEvent::Interrupted(id)).await?;
+                                    continue;
+                                }
+                                _ => return Err(unexpected_control().into()),
+                            },
+                            result = checked => result?,
+                        }
                         let start = self.request("turn/start", json!({
                             "threadId": self.thread,
                             "input": [{"type":"text", "text":text}],
@@ -442,6 +502,27 @@ impl Connection {
             }
         }
     }
+}
+
+async fn bounded_fs<T: Send + 'static>(
+    stage: &'static str,
+    deadline: Instant,
+    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> Result<T> {
+    let task = tokio::task::spawn_blocking(move || {
+        crate::hooks::exit_gate(stage);
+        check()
+    });
+    timeout_at(deadline, task)
+        .await
+        .map_err(|_| Failure::timeout())?
+        .map_err(|_| {
+            Failure::new(
+                "core_error",
+                "The Codex filesystem lookup could not finish.",
+            )
+        })?
+        .map_err(Into::into)
 }
 
 #[derive(Default)]

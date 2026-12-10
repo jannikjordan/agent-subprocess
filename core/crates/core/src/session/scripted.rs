@@ -319,7 +319,7 @@ impl Script {
                     if data["cwd"] == "elsewhere" {
                         report["cwd"] = json!(self.directory.join("elsewhere"));
                     }
-                    ProviderEvent::Ready(report)
+                    ProviderEvent::Ready(report, None)
                 }
                 "event" => {
                     let kind = data["kind"]

@@ -477,9 +477,10 @@ never overrides a provider's own trust decision:
   An undecided workspace gets the same error unless `trust_workspace` is
   true. With that opt-in, Codex may persist trust in the user's
   `config.toml` at the scope Codex chooses. The app should ask its user
-  before setting the opt-in. The core leaves trust settings to Codex, so
-  configuration changes between the preflight and thread open take effect
-  according to the native App Server rules.
+  before setting the opt-in. Without it, a fresh `thread/start` inherits the
+  App Server's working directory. Codex requires an explicit request
+  `cwd` to write a trust entry during startup. The core checks trust again
+  before accepting a prompt. [Codex 0.175.0 trust-write condition](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477)
 - Claude: print mode shows no trust dialog and runs the project's hooks
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.
@@ -530,16 +531,20 @@ to a run or an inventory.
   neither turn boundary.
 - `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
   SDK rejects a longer text as `invalid_request` before writing.
-- `interrupt` ends the running turn as `interrupted`. Before dispatch it
-  rejects a pending send without turn boundaries. An idle interrupt is
-  accepted and changes nothing. With a running turn its `command_result`
-  follows the provider's acknowledgement of the interrupt, which the core
-  reads even while the SDK reads no events; the 30 s control reply bound
-  applies, and its expiry is a provider failure that drains the session. `set_mode` is accepted only between turns
+- `interrupt` requests cancellation of a running turn. Its `command_result`
+  follows the provider's acknowledgement. The turn outcome can still be `completed`
+  if the turn finished as the interrupt arrived. Before dispatch, an
+  interrupt rejects a pending send without turn boundaries. An idle
+  interrupt is accepted. The core reads the acknowledgement even while
+  the SDK reads no events. If it takes more than 30 s, the session drains
+  with a provider failure.
+- `set_mode` is accepted only between turns
   (`turn_active` otherwise) and reopens the provider on the same native
   session in the new mode; the new mode is reported once attested.
   A fresh Codex thread returns `unsupported_operation` for `set_mode` before
   its first turn. [Codex 0.175.0 creates the rollout on the first turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
+  Codex also returns `unsupported_operation` when its effective reasoning
+  effort is unset and cannot be carried across a reopen.
   `set_title` uses the provider's official path, else `unsupported_operation`.
 - Precedence when commands meet: `close` over `interrupt` over `send`.
   After `close` or `cancel` the session is draining and rejects every

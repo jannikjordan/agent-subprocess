@@ -17,7 +17,7 @@ use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
@@ -46,7 +46,7 @@ impl Claim {
 pub(crate) struct Store {
     provider: Provider,
     path: Option<PathBuf>,
-    binding: Option<Arc<Binding>>,
+    binding: Arc<OnceLock<Binding>>,
 }
 
 struct Binding {
@@ -59,18 +59,31 @@ impl Store {
         Self {
             provider,
             path,
-            binding: None,
+            binding: Arc::new(OnceLock::new()),
         }
     }
 
     /// Pin the launch path and the identity used to take every claim.
-    pub(crate) fn bind(&mut self, resume: bool) -> Result<&Path, Failure> {
-        let binding = self.resolve(resume)?;
-        Ok(&self.binding.insert(Arc::new(binding)).path)
+    pub(crate) fn bind(&self, resume: bool, allow_missing: bool) -> Result<(), Failure> {
+        if self.binding.get().is_none() {
+            let path = self.path.as_deref().ok_or_else(store_error)?;
+            match resolve_path(path) {
+                Ok(binding) => {
+                    self.binding.get_or_init(|| binding);
+                }
+                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(resolve_error(error, resume)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_path(&self) -> Option<&Path> {
+        self.binding.get().map(|binding| binding.path.as_path())
     }
 
     pub(crate) fn verify(&self) -> Result<(), Failure> {
-        if let Some(binding) = &self.binding
+        if let Some(binding) = self.binding.get()
             && Identity::of(&binding.path).ok().as_ref() != Some(&binding.identity)
         {
             return Err(Failure::new(
@@ -81,22 +94,27 @@ impl Store {
         Ok(())
     }
 
+    /// Compare the child's resolved home to the same identity used by the claim.
+    pub(crate) fn verify_reported(&self, reported: &Path) -> Result<(), Failure> {
+        self.bind(false, false)?;
+        self.verify()?;
+        let binding = self.binding.get().expect("the store is bound");
+        if !reported.is_absolute()
+            || resolve_path(reported)
+                .ok()
+                .is_none_or(|home| home.identity != binding.identity)
+        {
+            return Err(Failure::new(
+                "core_error",
+                "The Codex App Server reported a different session store.",
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve(&self, resume: bool) -> Result<Binding, Failure> {
         let path = self.path.as_deref().ok_or_else(store_error)?;
-        let resolved = platform::resolve(path).and_then(|path| {
-            let identity = Identity::of(&path)?;
-            Ok(Binding { path, identity })
-        });
-        resolved.map_err(|error| {
-            if resume && error.kind() == io::ErrorKind::NotFound {
-                Failure::new(
-                    "session_not_found",
-                    "The provider's session store does not exist.",
-                )
-            } else {
-                store_error()
-            }
-        })
+        resolve_path(path).map_err(|error| resolve_error(error, resume))
     }
 
     pub(crate) fn resume(&self, id: &str) -> Result<Claim, Failure> {
@@ -109,9 +127,8 @@ impl Store {
                 "The provider reported an invalid session ID.",
             ));
         }
-        self.verify()?;
         let resolved;
-        let binding = match &self.binding {
+        let binding = match self.binding.get() {
             Some(binding) => binding,
             None => {
                 resolved = self.resolve(resume)?;
@@ -146,6 +163,23 @@ impl Store {
             *claim = Some(self.acquire(id, false)?);
         }
         Ok(())
+    }
+}
+
+fn resolve_path(path: &Path) -> io::Result<Binding> {
+    let path = platform::resolve(path)?;
+    let identity = Identity::of(&path)?;
+    Ok(Binding { path, identity })
+}
+
+fn resolve_error(error: io::Error, resume: bool) -> Failure {
+    if resume && error.kind() == io::ErrorKind::NotFound {
+        Failure::new(
+            "session_not_found",
+            "The provider's session store does not exist.",
+        )
+    } else {
+        store_error()
     }
 }
 

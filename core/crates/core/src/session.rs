@@ -153,7 +153,7 @@ pub(crate) enum Control {
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
-    Ready(Value),
+    Ready(Value, Option<u64>),
     Event(u64, String, Value),
     Approval(approval::Request),
     Withdraw(approval::Key),
@@ -315,10 +315,6 @@ pub(crate) trait Adapter {
     /// The store used by this adapter's provider process.
     fn store(&self, provider: Provider, cwd: &Path) -> Store;
 
-    fn mode_changes_after(&self, _request: &OpenSession) -> Option<u64> {
-        None
-    }
-
     fn start(
         self: Box<Self>,
         request: &OpenSession,
@@ -423,7 +419,7 @@ pub(crate) async fn run(
                     return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
                 }
                 let command = close.borrow_and_update().clone().expect("priority close");
-                write_command_result(writer, &id, &command, writer.close_slot(), None);
+                settle_preparation_close(writer, &id, &mut frames, command).await?;
                 return Ok(None);
             }
         };
@@ -440,7 +436,6 @@ pub(crate) async fn run(
         Ok(Some((adapter, request, startup, store, claim))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
-            let mode_changes_after = adapter.mode_changes_after(&request);
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
@@ -464,7 +459,6 @@ pub(crate) async fn run(
                 stop,
                 (startup, store, claim),
             );
-            session.mode_changes_after = mode_changes_after;
             let outcome = session
                 .drive(
                     &mut frames,
@@ -554,6 +548,25 @@ fn write_command_result(
         "data":{"command_id":command, "outcome":if error.is_some() {"rejected"} else {"accepted"},
             "error":error.map(Failure::to_json)}
     }), SessionCapacity::Command(slot));
+}
+
+async fn settle_preparation_close(
+    writer: &Writer,
+    id: &RunIdentity,
+    frames: &mut mpsc::Receiver<Inbound>,
+    command: String,
+) -> Result<()> {
+    let mut admitted = HashSet::new();
+    admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
+    write_command_result(writer, id, &command, writer.close_slot(), None);
+    for _ in 0..frames.len() {
+        let (Some(Inbound::Command(command, _)), slot) = receive(frames, writer).await? else {
+            return Err(invalid());
+        };
+        admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
+        write_command_result(writer, id, &command, slot, Some(&session_closing()));
+    }
+    Ok(())
 }
 
 struct Turn {
@@ -1218,7 +1231,9 @@ impl<'a> Session<'a> {
                     self.startup_controls.remove(&id);
                 }
             }
-            ProviderEvent::Ready(report) if self.startup.is_some() || self.closing => {
+            ProviderEvent::Ready(report, mode_changes_after)
+                if self.startup.is_some() || self.closing =>
+            {
                 self.store
                     .ready(&mut self.claim, report["native_session_id"].as_str())?;
                 if self.closing {
@@ -1235,6 +1250,7 @@ impl<'a> Session<'a> {
                     ));
                 }
                 self.native_id = report["native_session_id"].clone();
+                self.mode_changes_after = mode_changes_after;
                 self.emit("session", None, report, SessionCapacity::Report);
                 if let Some((command, _)) = self.pending_mode.take() {
                     self.result(command, None);

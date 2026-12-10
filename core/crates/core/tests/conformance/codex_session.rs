@@ -128,14 +128,21 @@ fn script(steps: Vec<Value>) -> Value {
 }
 
 fn preflight(work: &Workspace, projects: Value) -> Vec<Value> {
-    vec![
+    let mut steps = vec![
         json!({"expect":{"id":1,"method":"initialize","params":{"clientInfo":{
             "name":"agent_subprocess","version":env!("CARGO_PKG_VERSION")
         }}},"exact":true}),
-        json!({"send":{"$template":"codex.initialize_response","id":1}}),
+        json!({"send":{"$template":"codex.initialize_response","id":1,"result":{"codexHome":work.home}}}),
         json!({"expect":{"method":"initialized"},"exact":true}),
-        json!({"expect":{"id":2,"method":"config/read","params":{"cwd":work.cwd,"includeLayers":false}},"exact":true}),
-        json!({"send":{"id":2,"result":{
+    ];
+    steps.extend(config_read(work, projects, 2));
+    steps
+}
+
+fn config_read(work: &Workspace, projects: Value, id: u64) -> [Value; 2] {
+    [
+        json!({"expect":{"id":id,"method":"config/read","params":{"cwd":work.cwd,"includeLayers":false}},"exact":true}),
+        json!({"send":{"id":id,"result":{
             "config":{"projects":projects,"approval_policy":"never","approvals_reviewer":"auto_review"},
             "origins":{}, "layers":[{"name":{"type":"user","file":work.home.join("config.toml")},"version":"1",
                 "config":{"projects":projects,"approval_policy":"never","approvals_reviewer":"auto_review"}}]
@@ -145,7 +152,7 @@ fn preflight(work: &Workspace, projects: Value) -> Vec<Value> {
 
 fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
     let mut params = json!({
-        "cwd":work.cwd, "approvalPolicy":"on-request", "approvalsReviewer":"user",
+        "approvalPolicy":"on-request", "approvalsReviewer":"user",
         "sandbox":if plan {"read-only"} else {"workspace-write"},
         "model":MODEL, "config":{"model_reasoning_effort":EFFORT},
     });
@@ -153,6 +160,7 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
         params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = json!(true);
     }
     if resume {
+        params["cwd"] = json!(work.cwd);
         params["threadId"] = json!(ID);
         params["excludeTurns"] = json!(true);
     }
@@ -207,37 +215,51 @@ fn command(core: &mut Core, frame: Value) {
 }
 
 #[test]
-fn codex_leaves_a_trust_change_after_preflight_to_the_native_server() {
+fn codex_refuses_prompts_when_trust_disappears_during_start() {
     if hooks_ignored() {
         return;
     }
     let work = Workspace::new();
     let mut steps = preflight(&work, work.trusted());
     let snapshot = steps.pop().unwrap();
-    let updated = format!(
-        "[projects.{}]\ntrust_level = \"untrusted\"\n",
+    let trusted = format!(
+        "[projects.{}]\ntrust_level = \"trusted\"\n",
         json!(work.cwd)
     );
+    fs::write(work.home.join("config.toml"), &trusted).unwrap();
     steps.extend([
         json!({"touch":"config-snapshot"}),
         json!({"wait_for_file":"trust-edited"}),
         snapshot,
         expect_thread(&work, false, false),
-        json!({"check_file":{"path":"codex-home/config.toml","contents":updated}}),
-        json!({"send":attested(&work, true)}),
+        json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG}}),
+        json!({"send":attested(&work, false)}),
     ]);
-    let core = work.start(true, &script(steps), json!({}));
+    steps.extend(config_read(&work, json!({}), 4));
+    let mut core = work.start(true, &script(steps), json!({}));
     work.wait("config-snapshot");
-    fs::write(work.home.join("config.toml"), &updated).unwrap();
+    fs::write(work.home.join("config.toml"), EMPTY_CONFIG).unwrap();
+    send(&mut core, "early", "Synthetic prompt");
     work.touch("trust-edited");
-    finished(core, "failed", Some("unsupported_setting"), None);
+    finished(
+        core,
+        "failed",
+        Some("unsupported_setting"),
+        Some("workspace_untrusted"),
+    );
     assert_eq!(
         fs::read_to_string(work.home.join("config.toml")).unwrap(),
-        updated
+        EMPTY_CONFIG
     );
     assert_eq!(
         work.methods(),
-        ["initialize", "initialized", "config/read", "thread/start"]
+        [
+            "initialize",
+            "initialized",
+            "config/read",
+            "thread/start",
+            "config/read"
+        ]
     );
 }
 
@@ -305,8 +327,12 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
             json!({(work.repo.to_str().unwrap()):{"trust_level":"untrusted"},
                 (work.cwd.to_str().unwrap()):{"trust_level":"trusted"}})
         };
-        let mut steps = preflight(&work, projects);
-        steps.push(expect_thread(&work, false, false));
+        let mut steps = preflight(&work, projects.clone());
+        let mut start = expect_thread(&work, false, false);
+        if undecided {
+            start["expect"]["params"]["cwd"] = json!(work.cwd);
+        }
+        steps.push(start);
         let trusted = format!(
             "{EMPTY_CONFIG}[projects.{}]\ntrust_level = \"trusted\"\n",
             json!(work.repo)
@@ -315,6 +341,9 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
             steps.push(json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG,"replace":trusted}}));
         }
         steps.push(json!({"send":attested(&work, false)}));
+        if !undecided {
+            steps.extend(config_read(&work, projects, 4));
+        }
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
         command(&mut core, json!({"type":"close","command_id":"close"}));
@@ -452,10 +481,17 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
     if hooks_ignored() {
         return;
     }
-    for stage in ["help", "trust-close", "trust-cancel", "trust-timeout"] {
+    for stage in [
+        "help",
+        "help-duplicate",
+        "trust-close",
+        "trust-cancel",
+        "trust-timeout",
+    ] {
         let mut work = Workspace::new();
         let mut scenario = script(preflight(&work, work.trusted()));
-        if stage == "help" {
+        let help = stage.starts_with("help");
+        if help {
             scenario["help"] = json!({"sleep_ms":60000});
         } else {
             work.env.push((
@@ -465,7 +501,7 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
         }
         let mut core = work.start(true, &scenario, json!({"startup_timeout_seconds":2}));
         let mut help_pid = None;
-        if stage == "help" {
+        if help {
             assert!(super::common::eventually(GIVE_UP, || {
                 help_pid = work
                     .records()
@@ -483,9 +519,24 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
             core.send(&json!({"type":"cancel"}));
             finished(core, "cancelled", Some("cancelled"), None);
         } else {
+            if help {
+                let id = if stage == "help-duplicate" {
+                    "close"
+                } else {
+                    "pending"
+                };
+                send(&mut core, id, "Queued during help");
+            }
             core.send(&json!({"type":"close","command_id":"close"}));
             result(&core, "close", None);
-            finished(core, "closed", None, None);
+            if stage == "help-duplicate" {
+                finished(core, "failed", Some("invalid_request"), None);
+            } else {
+                if help {
+                    result(&core, "pending", Some("session_closing"));
+                }
+                finished(core, "closed", None, None);
+            }
         }
         assert!(
             !work
@@ -498,6 +549,141 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
             assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
         }
     }
+}
+
+#[test]
+fn codex_refuses_a_child_reporting_another_home_before_thread_open() {
+    if hooks_ignored() {
+        return;
+    }
+    for resume in [false, true] {
+        let work = Workspace::new();
+        let other = work.root.path.join("other-home");
+        fs::create_dir(&other).unwrap();
+        let mut steps = preflight(&work, work.trusted());
+        steps.truncate(3);
+        steps[1]["send"]["result"]["codexHome"] = json!(other);
+        let extra = if resume {
+            json!({"resume_session_id":ID})
+        } else {
+            json!({})
+        };
+        let mut core = work.start(true, &script(steps), extra);
+        send(&mut core, "early", "Synthetic prompt");
+        finished(core, "failed", Some("core_error"), None);
+        assert_eq!(work.methods(), ["initialize", "initialized"]);
+    }
+}
+
+fn open_trusted(work: &Workspace, reply: Value) -> Vec<Value> {
+    let mut steps = preflight(work, work.trusted());
+    steps.extend([expect_thread(work, false, false), json!({"send":reply})]);
+    steps.extend(config_read(work, work.trusted(), 4));
+    steps
+}
+
+#[test]
+fn codex_binds_a_native_default_home_when_it_is_created() {
+    if hooks_ignored() {
+        return;
+    }
+    for resume in [false, true] {
+        let mut work = Workspace::new();
+        work.home = work.root.path.join("elsewhere/.codex");
+        fs::create_dir(work.home.parent().unwrap()).unwrap();
+        work.env.push(("CODEX_HOME".into(), "".into()));
+        let mut steps = open_trusted(&work, attested(&work, false));
+        steps.insert(1, json!({"mkdir":"elsewhere/.codex"}));
+        let extra = if resume {
+            json!({"resume_session_id":ID})
+        } else {
+            json!({})
+        };
+        let mut core = work.start(true, &script(steps), extra);
+        if resume {
+            finished(core, "failed", Some("session_not_found"), None);
+            assert!(!work.home.exists());
+        } else {
+            await_mode(&core, "ask");
+            assert!(work.home.is_dir());
+            assert!(
+                work.root
+                    .path
+                    .join("agent-subprocess/claims")
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .is_some()
+            );
+            core.send(&json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        }
+    }
+}
+
+#[test]
+fn codex_close_cuts_off_a_send_during_the_store_check() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.env.push((
+        hooks::EXIT_GATE.into(),
+        format!("store-send:{}", work.root.path.display()).into(),
+    ));
+    let mut core = work.start(
+        true,
+        &script(open_trusted(&work, attested(&work, false))),
+        json!({}),
+    );
+    await_mode(&core, "ask");
+    send(&mut core, "held", "Synthetic prompt");
+    work.wait("exited");
+    core.send(&json!({"type":"close","command_id":"close"}));
+    result(&core, "close", None);
+    read_until(&core, |frame| {
+        frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "interrupted"
+    });
+    finished(core, "closed", None, None);
+    assert!(!work.methods().iter().any(|name| name == "turn/start"));
+}
+
+#[test]
+fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut reply = attested(&work, false);
+    reply["result"]["reasoningEffort"] = Value::Null;
+    let mut steps = open_trusted(&work, reply);
+    steps[5]["expect"]["params"]["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("model_reasoning_effort");
+    for (id, text) in [(5, "First"), (6, "Still on the original child")] {
+        steps.extend([
+            turn_start(id, text),
+            json!({"send":{"$template":"codex.turn_response","id":id}}),
+            json!({"send":{"$template":"codex.turn_completed"}}),
+        ]);
+    }
+    let mut core = work.start(true, &script(steps), json!({"effort":null}));
+    await_mode(&core, "ask");
+    send(&mut core, "first", "First");
+    read_until(&core, |frame| frame["kind"] == "turn_finished");
+    fs::write(
+        work.home.join("config.toml"),
+        "model_reasoning_effort = \"high\"\n",
+    )
+    .unwrap();
+    core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+    result(&core, "mode", Some("unsupported_operation"));
+    send(&mut core, "next", "Still on the original child");
+    read_until(&core, |frame| frame["kind"] == "turn_finished");
+    core.send(&json!({"type":"close","command_id":"close"}));
+    finished(core, "closed", None, None);
+    assert!(!work.methods().iter().any(|name| name == "thread/resume"));
 }
 
 fn turn_start(id: u64, text: &str) -> Value {
@@ -521,6 +707,8 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
     if hooks_ignored() {
         return;
     }
+    let doc = include_str!("../../../../../docs/protocol.md");
+    assert!(doc.contains("The turn outcome can still be `completed`"));
     for case in ["model", "effort", "attestation", "identity"] {
         let mut work = Workspace::new();
         let alias = work.root.path.join("home-alias");
@@ -549,12 +737,12 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
             }
         }
         let mut steps = preflight(&work, work.trusted());
+        steps.extend([open, json!({"send":attested(&work, false)})]);
+        steps.extend(config_read(&work, work.trusted(), 4));
         steps.extend([
-            open,
-            json!({"send":attested(&work, false)}),
-            turn_start(4, "First"),
+            turn_start(5, "First"),
             json!({"send":{"$template":"codex.turn_completed"}}),
-            json!({"send":{"$template":"codex.turn_response","id":4}}),
+            json!({"send":{"$template":"codex.turn_response","id":5}}),
         ]);
         let mut core = work.start(true, &script(steps), extra);
         await_mode(&core, "ask");
