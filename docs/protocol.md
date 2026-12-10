@@ -229,10 +229,13 @@ known folder. The core takes an exclusive, non-blocking OS lock on the
 file. POSIX claim directories and files use modes 0700 and 0600. The core
 refuses symbolic links and writable ancestors outside the account's
 control. On macOS, extended ACLs may contain deny entries only. On
-Windows, the core checks ancestry from the volume root, rejects reparse
-points and requires an owner-only lock file DACL. The default Windows
-system directories may grant permission to add a subdirectory, which
-does not permit replacing a verified child. A store resolution or writer
+Windows, the claim directory under Local AppData must be on a directly
+mounted local fixed drive. A substituted or remote drive returns
+`core_error` before the claim directory is opened or created. The core
+checks ancestry from the volume root, rejects reparse points and requires
+an owner-only lock file DACL. The default Windows system directories may
+grant permission to add a subdirectory, which does not permit replacing
+a verified child. A store resolution or writer
 claim setup failure returns `core_error`.
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.

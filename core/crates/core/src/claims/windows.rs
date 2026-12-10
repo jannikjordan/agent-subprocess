@@ -5,7 +5,7 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{addr_of, null_mut};
 use windows_sys::Win32::Foundation::{
     GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
@@ -22,11 +22,12 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
-    READ_CONTROL,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+    GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Windows};
 
 #[repr(C)]
@@ -49,17 +50,58 @@ static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
     service: [956008885, 3418522649, 1831038044, 1853292631, 2271478464],
 };
 
-fn volume_root(path: &Path) -> Option<&Path> {
-    use std::path::{Component, Prefix};
-    match path.components().next()? {
-        Component::Prefix(prefix)
-            if path.is_absolute()
-                && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
-        {
-            path.ancestors().last()
+fn drive_letter(path: &Path) -> Option<u8> {
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) if path.is_absolute() => {
+            Some(letter.to_ascii_uppercase())
         }
         _ => None,
     }
+}
+
+fn volume_root(path: &Path) -> Option<&Path> {
+    drive_letter(path)?;
+    path.ancestors().last()
+}
+
+fn is_substituted_target(target: &[u16]) -> bool {
+    target.starts_with(&b"\\??\\".map(u16::from))
+}
+
+fn verified_volume_root(path: &Path) -> Option<&Path> {
+    let drive = drive_letter(path)?;
+    let device = [u16::from(drive), u16::from(b':'), 0];
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: device is NUL-terminated and the output buffer has the given length.
+    let count =
+        unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    // QueryDosDeviceW lists the active mapping first, before any old mappings.
+    if count == 0 || buffer[0] == 0 || is_substituted_target(&buffer[..count as usize]) {
+        return None;
+    }
+
+    let wide_path = platform::wide_path(path);
+    // SAFETY: the path is NUL-terminated and the output buffer has the given length.
+    if unsafe { GetVolumePathNameW(wide_path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+        == 0
+    {
+        return None;
+    }
+    // SAFETY: a successful volume lookup writes a NUL-terminated root path.
+    let mount = unsafe { platform::wide_string(buffer.as_ptr()) };
+    let mount = Path::new(&mount);
+    if drive_letter(mount) != Some(drive) || mount.parent().is_some() {
+        return None;
+    }
+    // SAFETY: the buffer still contains the NUL-terminated volume root.
+    if unsafe { GetDriveTypeW(buffer.as_ptr()) } != DRIVE_FIXED {
+        return None;
+    }
+    // Walk the original path so even same-volume reparse points are checked.
+    volume_root(path)
 }
 
 fn default_profile_container(path: &Path) -> bool {
@@ -81,7 +123,11 @@ pub(super) struct Namespace(Vec<usize>);
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
         let base = platform::known_folder(&FOLDERID_LocalAppData)?;
-        Some((volume_root(&base)?.to_path_buf(), base))
+        let relative = super::CLAIM_DIRECTORY_COMPONENTS
+            .into_iter()
+            .collect::<PathBuf>();
+        let claim_path = base.join(relative);
+        Some((verified_volume_root(&claim_path)?.to_path_buf(), base))
     }
 
     pub(super) fn new() -> io::Result<Self> {
@@ -279,6 +325,17 @@ impl Namespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_a_substituted_drive_from_the_active_target() {
+        let substituted =
+            |mapping: &str| is_substituted_target(&mapping.encode_utf16().collect::<Vec<_>>());
+        assert!(substituted(r"\??\C:\profile"));
+        assert!(!substituted(r"\Device\HarddiskVolume3"));
+        assert!(!substituted(
+            "\\Device\\HarddiskVolume3\0\\??\\C:\\profile\0"
+        ));
+    }
 
     #[test]
     fn default_system_ancestors_are_usable() {

@@ -18,6 +18,8 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, PathBuf};
 
+const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
+
 /// Keep the file open until the provider and its children have been cleaned up.
 pub(crate) struct Claim {
     file: File,
@@ -138,7 +140,7 @@ fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::
     let security = Namespace::new()?;
     security.verify_directory(&anchor, false)?;
     for part in relative.components().chain(
-        ["agent-subprocess", "claims"]
+        CLAIM_DIRECTORY_COMPONENTS
             .into_iter()
             .map(|name| Component::Normal(name.as_ref())),
     ) {
