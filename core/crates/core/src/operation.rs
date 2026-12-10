@@ -2,7 +2,7 @@
 
 use crate::auth::{Window, account_launch, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
-use crate::compat::Installation;
+use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
@@ -52,7 +52,7 @@ pub(crate) async fn find_installation<'a>(
         provider,
         platform,
         executable,
-        (launches, None),
+        (launches, HelpCache::default()),
         cwd,
         stop,
         deadline,
@@ -60,24 +60,16 @@ pub(crate) async fn find_installation<'a>(
     .await
 }
 
-// Inventory can reuse help it already read. The candidate order and capability
-// checks stay identical to an open with the same requirements.
 async fn select_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
-    (launches, mut cached): (&[&Launch], Option<Installation<'a>>),
+    (launches, help): (&[&Launch], HelpCache),
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let mut candidate = |argv| {
-        if cached.as_ref().is_some_and(|known| known.argv == argv) {
-            cached.take().unwrap()
-        } else {
-            Installation::new(provider, argv, cwd, stop, deadline)
-        }
-    };
+    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline, help.clone());
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -263,9 +255,7 @@ async fn execute(
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
         let store = Store::new(provider, provider.store(&child_environment(), &cwd));
-        state.claim = Some(
-            crate::process::before_stop(store.claim(id, true, deadline), stop, deadline).await??,
-        );
+        state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
@@ -454,24 +444,24 @@ async fn probe_provider(
     };
     let account = account_launch(info.provider, check.path())?;
     let provider = info.provider;
-    let mut installation = find_installation(
-        provider,
-        platform,
-        executable,
-        &[&account, &run],
-        check.path(),
-        stop,
-        deadline,
-    )
-    .await?;
-    info.executable = installation
-        .argv
-        .first()
-        .map(|path| platform::display_path(path));
-    info.compatible = installation.compatible();
-    let cached = claude_session::supported(provider).then(|| installation.clone());
+    let help = HelpCache::default();
     let (outcome, interactive) = tokio::join!(
         async {
+            let mut installation = select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&account, &run], help.clone()),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await?;
+            info.executable = installation
+                .argv
+                .first()
+                .map(|path| platform::display_path(path));
+            info.compatible = installation.compatible();
             let outcome = account_info(
                 info,
                 &mut installation,
@@ -481,17 +471,18 @@ async fn probe_provider(
                 deadline,
             )
             .await;
-            // Keep the version tied to the restricted-run installation.
             info.version = installation.read_version().await?;
             outcome
         },
         async {
-            let Some(cached) = cached else { return false };
+            if !claude_session::supported(provider) {
+                return false;
+            }
             select_installation(
                 provider,
                 platform,
                 executable,
-                (&[&claude_session::requirements()], Some(cached)),
+                (&[&claude_session::requirements()], help.clone()),
                 check.path(),
                 stop,
                 deadline,

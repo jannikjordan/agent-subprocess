@@ -1171,21 +1171,30 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
             "claude-store-spawn",
             "claude-store-attest",
             "session-writer-claim",
+            "session-claim-file-open",
             "claude-store-reopen",
         ] {
             let mut work = Workspace::new();
             work.gate(stage);
-            let live = matches!(stage, "claude-store-attest" | "session-writer-claim");
+            let live = matches!(
+                stage,
+                "claude-store-attest" | "session-writer-claim" | "session-claim-file-open"
+            );
             let resume = stage == "session-resume-claim";
             let mut steps = initialize(Some("default"));
-            steps.extend([user("hello", "default"), init("default")]);
-            if live && deadline {
+            steps.push(user("hello", "default"));
+            if live {
+                steps.push(tool(&json!({"file_path":"held.txt"})));
+            }
+            steps.push(init("default"));
+            if live {
+                steps.push(deny(TOOL));
                 steps.extend(interrupt(1));
                 steps.push(send(
                     json!({"type":"result","subtype":"error_during_execution","is_error":true,
                     "terminal_reason":"aborted_tools","session_id":ID}),
                 ));
-            } else if !live {
+            } else {
                 steps.push(result());
             }
             let timeout = if deadline { 1 } else { 10 };
@@ -1193,7 +1202,7 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 let control = if stage == "claude-store-attest" {
                     "claude-attestation"
                 } else {
-                    stage
+                    "session-writer-claim"
                 };
                 work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{control}:500"));
             }
@@ -1235,6 +1244,13 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 !super::common::lock_held(&lock),
                 "{stage}: provider survived shutdown"
             );
+            if live {
+                let records = work.records();
+                assert!(
+                    records.iter().any(|r| r["completed"] == true),
+                    "{stage}: fake did not receive its refusal and settle"
+                );
+            }
             work.touch("resume");
         }
     }
@@ -1526,6 +1542,193 @@ fn claude_reopen_refuses_a_retargeted_config_path() {
             .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
             .collect();
         assert_eq!(launches.len(), 1);
-        assert_eq!(launches[0]["env"]["CLAUDE_CONFIG_DIR"], json!(work.config));
+        let expected = if implicit {
+            Value::Null
+        } else {
+            json!(original)
+        };
+        assert_eq!(launches[0]["env"]["CLAUDE_CONFIG_DIR"], expected);
     }
+}
+
+#[test]
+fn claude_reopen_checks_the_config_path_used_after_preflight() {
+    if hooks_ignored() {
+        return;
+    }
+    for implicit in [false, true] {
+        let mut work = Workspace::new();
+        let original = work.root.path.join("original-config");
+        let replacement = work.root.path.join("replacement-config");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let alias = if implicit {
+            work.implicit_config(false);
+            work.root.path.join("home/.claude")
+        } else {
+            let alias = work.root.path.join("config-alias");
+            work.config = Some(alias.clone());
+            alias
+        };
+        super::executable::link_directory(&alias, &original);
+        work.gate("claude-reopen-config-checked");
+        let mut steps = initialize(Some("default"));
+        steps.extend([user("one", "default"), init("default"), result()]);
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        prompt(&mut core, "one", "first");
+        until(&core, |frame| frame["kind"] == "turn_finished");
+        work.wait_for_output(false);
+
+        let mut reopened = initialize(Some("plan"));
+        if !implicit {
+            reopened.extend([user("two", ID), init("plan"), result()]);
+        }
+        write_scenario(
+            &work.root.path.join("claude.scenario.json"),
+            &work.script(reopened, "plan", true),
+            "claude.observations.jsonl",
+        );
+        core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+        work.wait("exited");
+        fs::rename(&alias, work.root.path.join("old-config-alias")).unwrap();
+        super::executable::link_directory(&alias, &replacement);
+        work.touch("resume");
+        session(&core, "awaiting_attestation", "plan");
+        prompt(&mut core, "two", "second");
+        if implicit {
+            finish(core, Some("core_error"), "approval_request");
+        } else {
+            until(&core, |frame| frame["kind"] == "turn_finished");
+            work.close_after_output(&mut core, true);
+            finish(core, None, "approval_request");
+        }
+        let records = work.records();
+        let launch = records
+            .iter()
+            .rfind(|r| r["kind"] == "session" && r.get("argv").is_some())
+            .unwrap();
+        let expected = if implicit {
+            Value::Null
+        } else {
+            json!(original)
+        };
+        assert_eq!(launch["env"]["CLAUDE_CONFIG_DIR"], expected);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["received"]["type"] == "user")
+                .count(),
+            if implicit { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    let interactive = work.root.path.join("interactive");
+    let held = work.root.path.join("held");
+    for directory in [&interactive, &held] {
+        fs::create_dir(directory).unwrap();
+        super::executable::copy(super::common::fake_cli(), &directory.join(name)).unwrap();
+    }
+    let mut script = work.script(initialize(Some("default")), "manual", false);
+    script["help"]["omit"] = json!(["--strict-mcp-config"]);
+    write_scenario(
+        &interactive.join("claude.scenario.json"),
+        &script,
+        "records.jsonl",
+    );
+    write_scenario(
+        &held.join("claude.scenario.json"),
+        &json!({
+            "help":{"before":[{"touch":"waiting"},{"wait_for_file":"release"}]}
+        }),
+        "records.jsonl",
+    );
+    work.path = Some(
+        std::env::join_paths([&interactive, &held])
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    );
+
+    let mut core = work.core();
+    core.hello();
+    core.send(
+        &json!({"type":"list_providers","deadline_seconds":2,"include_usage":false,
+        "executables":{"codex":[work.root.path.join("absent.exe")]}}),
+    );
+    work.wait("held/waiting");
+    let result = until(&core, |frame| frame["type"] == "finished");
+    let entry = &result["providers"][1];
+    assert_eq!(entry["compatible"], false);
+    assert_eq!(entry["error"]["code"], "timeout");
+    assert_eq!(entry["features"], json!(["interactive"]));
+    assert!(core.wait_exit(GIVE_UP).unwrap().success());
+    let probes = observations(&interactive.join("records.jsonl")).unwrap();
+    assert_eq!(
+        probes
+            .iter()
+            .filter(|r| r["argv"] == json!(["--help"]))
+            .count(),
+        1
+    );
+
+    let mut core = work.open(&json!({}), json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    work.wait(&format!("interactive/{}", output_marker(false)));
+    close(&mut core);
+    finish(core, None, "approval_request");
+}
+
+#[test]
+fn claude_close_refuses_held_approval_while_fresh_claim_is_blocked() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.gate("session-claim-file-open");
+    let mut steps = initialize(Some("default"));
+    steps.extend([
+        user("hello", "default"),
+        tool(&json!({"file_path":"held.txt"})),
+        init("default"),
+        deny(TOOL),
+    ]);
+    steps.extend(interrupt(1));
+    steps.push(send(
+        json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "terminal_reason":"aborted_tools","session_id":ID}),
+    ));
+    let mut script = work.script(steps, "manual", false);
+    script["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
+    let mut core = work.open(&script, json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "hello", "send");
+    work.wait("exited");
+    let lock = work.root.path.join("provider-live");
+    assert!(super::common::lock_held(&lock));
+    close(&mut core);
+    status(&core, "close", true);
+    work.wait_for_output(false);
+    finish(core, None, "approval_request");
+    assert!(!super::common::lock_held(&lock));
+    let observed = work.records();
+    assert!(observed.iter().any(|r| r["completed"] == true));
+    assert!(
+        observed
+            .iter()
+            .any(|r| r["received"]["response"]["response"]["behavior"] == "deny")
+    );
+    work.touch("resume");
 }

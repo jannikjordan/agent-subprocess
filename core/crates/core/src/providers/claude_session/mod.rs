@@ -10,13 +10,15 @@ use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Transport, transport,
+    Replacement, Transport, transport,
 };
 use codec::Approval;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -195,7 +197,18 @@ impl Claude {
             } else {
                 "claude-store-reopen"
             };
-            tokio::select! {
+            let explicit = settings
+                .environment
+                .iter()
+                .rposition(|(key, _)| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(OsStr::new("CLAUDE_CONFIG_DIR"))
+                    } else {
+                        key == "CLAUDE_CONFIG_DIR"
+                    }
+                })
+                .filter(|&index| !settings.environment[index].1.is_empty());
+            let config = tokio::select! {
                 biased;
                 command = controls.recv() => {
                     if !matches!(command, Some(Control::Close) | None) {
@@ -205,7 +218,22 @@ impl Claude {
                     return Ok(());
                 }
                 () = stop.wait() => return Ok(()),
-                checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || store.verify_launch_path()) => checked?,
+                checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || {
+                    store.verify_launch_path()?;
+                    // Canonical explicit paths remove alias indirection on all hosts. Claude
+                    // resolves an implicit home itself, so recheck its identity before sending
+                    // input and on system/init without introducing an override.
+                    let config = explicit.and_then(|_| store.bound_path()).map(|path| path.as_os_str().to_owned());
+                    if stage == "claude-store-reopen" {
+                        crate::hooks::exit_gate("claude-reopen-config-checked");
+                    }
+                    Ok(config)
+                }) => checked?,
+            };
+            let mut env = settings.environment.clone();
+            let pinned = config.is_some();
+            if let Some((index, path)) = explicit.zip(config) {
+                env[index].1 = path;
             }
             let launch = launch(
                 &settings.mode,
@@ -217,8 +245,7 @@ impl Claude {
             argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
             let spec = Spec {
                 argv,
-                // The claim path is separate from Claude's implicit configuration.
-                env: settings.environment.clone(),
+                env,
                 cwd: PathBuf::from(&settings.cwd),
                 label: "session",
             };
@@ -228,7 +255,7 @@ impl Claude {
                 stop,
                 startup,
                 |stdin, stdout| {
-                    Connection::new(&settings, events, &self.store, stdin, stdout).exchange(
+                    Connection::new(&settings, events, &self.store, pinned, stdin, stdout).exchange(
                         controls,
                         startup,
                         &initialized,
@@ -278,10 +305,35 @@ struct Turn {
     outcome: Option<&'static str>,
 }
 
+type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+struct Prompt {
+    turn: u64,
+    text: String,
+    deadline: Instant,
+    check: Option<StoreCheck>,
+}
+
+async fn checked(check: Option<&mut StoreCheck>) -> Result<()> {
+    match check {
+        Some(check) => check.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn verify_child_store(store: &Store, pinned: bool) -> std::result::Result<(), Failure> {
+    if pinned {
+        store.verify()
+    } else {
+        store.verify_launch_path()
+    }
+}
+
 struct Connection<'a> {
     settings: &'a Settings,
     events: &'a Arc<ProviderEvents>,
     store: &'a Store,
+    pinned: bool,
     writer: transport::Writer,
     reader: transport::Reader<BufReader<ChildOutput>, Value>,
     native_id: Option<String>,
@@ -291,7 +343,10 @@ struct Connection<'a> {
     held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
+    verification: Option<StoreCheck>,
+    prompt: Option<Prompt>,
     attested: bool,
+    ready: bool,
     failed: bool,
 }
 
@@ -315,6 +370,7 @@ impl<'a> Connection<'a> {
         settings: &'a Settings,
         events: &'a Arc<ProviderEvents>,
         store: &'a Store,
+        pinned: bool,
         stdin: ChildInput,
         stdout: ChildOutput,
     ) -> Self {
@@ -322,6 +378,7 @@ impl<'a> Connection<'a> {
             settings,
             events,
             store,
+            pinned,
             writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
             reader: transport::Reader::new(BufReader::new(stdout)),
             native_id: settings.resume.clone(),
@@ -331,7 +388,10 @@ impl<'a> Connection<'a> {
             held: HashMap::new(),
             pending: HashMap::new(),
             attest_by: None,
+            verification: None,
+            prompt: None,
             attested: false,
+            ready: false,
             failed: false,
         }
     }
@@ -408,7 +468,7 @@ impl<'a> Connection<'a> {
                 }
                 Some("control_request") => self.approval(frame, false).await?,
                 Some("system") if frame["subtype"] == "init" => {
-                    self.attest(&frame, startup).await?
+                    self.observe_init(&frame, startup)?
                 }
                 _ => {}
             }
@@ -426,7 +486,7 @@ impl<'a> Connection<'a> {
         (self.attested && self.model.is_some() && self.effort.is_some()).then_some(0)
     }
 
-    async fn drive(mut self, controls: &mut mpsc::Receiver<Control>) -> Result<Next> {
+    async fn report_ready(&mut self) -> Result<()> {
         let state = if self.attested {
             "attested"
         } else {
@@ -435,6 +495,14 @@ impl<'a> Connection<'a> {
         self.events
             .send(ProviderEvent::Ready(self.report(state), self.can_reopen()))
             .await?;
+        self.ready = true;
+        Ok(())
+    }
+
+    async fn drive(mut self, controls: &mut mpsc::Receiver<Control>) -> Result<Next> {
+        if self.verification.is_none() {
+            self.report_ready().await?;
+        }
         let mut changed = self.events.approval_changes();
         let mut closing = false;
         loop {
@@ -443,24 +511,18 @@ impl<'a> Connection<'a> {
                 return Ok(Next::Close);
             }
             let attest_by = self.attest_by;
+            let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
+            let prompt_ready = self.verification.is_none()
+                && self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.check.is_none());
             tokio::select! {
+                biased;
                 error = self.writer.failure() => return Err(error.into()),
-                Ok(()) = changed.changed() => self.events.retain_live(self.settings.generation, &mut self.pending),
-                () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
-                    self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.")
-                        .into()).await?;
-                }
-                frame = self.reader.next() => {
-                    let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
-                    if let Err(error) = self.receive(frame, closing).await {
-                        self.fail(error).await?;
-                    }
-                }
                 command = controls.recv() => match command {
                     Some(Control::Send { turn, text }) if !self.failed && !closing && self.turn.is_none() => {
-                        if let Err(error) = self.start_turn(turn, text).await {
-                            self.fail(error).await?;
-                        }
+                        self.queue_prompt(turn, text);
                     }
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
@@ -476,50 +538,96 @@ impl<'a> Connection<'a> {
                         })?;
                     }
                     Some(Control::Close) | None => {
+                        self.verification = None;
+                        self.prompt = None;
                         self.refuse_held()?;
                         closing = true;
                     }
                     _ => return Err(codec::invalid().into()),
                 },
+                Ok(()) = changed.changed() => self.events.retain_live(self.settings.generation, &mut self.pending),
+                result = checked(self.verification.as_mut()) => {
+                    self.verification = None;
+                    if let Err(error) = result {
+                        self.fail(error).await?;
+                    } else {
+                        self.complete_attestation().await?;
+                        self.finish_turn().await?;
+                    }
+                }
+                result = checked(self.prompt.as_mut().and_then(|prompt| prompt.check.as_mut())) => {
+                    if let Err(error) = result {
+                        self.fail(error).await?;
+                    } else {
+                        self.prompt.as_mut().expect("checked prompt").check = None;
+                    }
+                }
+                () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
+                    self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
+                }
+                () = sleep_until(prompt_by.unwrap_or_else(Instant::now)), if prompt_by.is_some() => {
+                    self.fail(Failure::timeout().into()).await?;
+                }
+                frame = self.reader.next() => {
+                    let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
+                    if let Err(error) = self.receive(frame, closing).await {
+                        self.fail(error).await?;
+                    }
+                }
+                // A buffered early init takes precedence over prompt dispatch.
+                () = std::future::ready(()), if prompt_ready && !self.reader.has_partial() => {
+                    if !self.reader.has_partial() && let Err(error) = self.start_turn() {
+                        self.fail(error).await?;
+                    }
+                }
             }
         }
     }
 
-    async fn start_turn(&mut self, id: u64, text: String) -> Result<()> {
-        // Read frames already available before submitting a prompt, even if a
-        // queued SDK send became ready alongside an early system/init.
-        let until = control_deadline("claude-attestation");
-        loop {
-            process::check_deadline(until)?;
-            let frame = tokio::select! {
-                biased;
-                frame = self.read() => frame?,
-                () = std::future::ready(()) => {
-                    if !self.reader.has_partial() {
-                        break;
-                    }
-                    timeout_at(until, self.read()).await.map_err(|_| Failure::timeout())??
-                }
-            };
-            self.receive(frame, false).await?;
-        }
-        if !self.events.send_if_active(id, || {
+    fn queue_prompt(&mut self, turn: u64, text: String) {
+        let deadline = control_deadline("claude-attestation");
+        let store = self.store.clone();
+        let pinned = self.pinned;
+        let check = Box::pin(process::bounded_fs(
+            "claude-first-prompt-store",
+            deadline,
+            STORE_FAILURE,
+            move || verify_child_store(&store, pinned),
+        ));
+        self.prompt = Some(Prompt {
+            turn,
+            text,
+            deadline,
+            check: Some(check),
+        });
+    }
+
+    fn start_turn(&mut self) -> Result<()> {
+        let Prompt {
+            turn: id,
+            text,
+            deadline,
+            ..
+        } = self.prompt.take().expect("ready prompt");
+        process::check_deadline(deadline)?;
+        if self.events.send_if_active(id, || {
             self.send(codec::user(text, self.native_id.as_deref()))
         })? {
-            return Ok(());
+            self.turn = Some(Turn {
+                id,
+                interrupt: None,
+                interrupt_ack: false,
+                outcome: None,
+            });
         }
-        self.turn = Some(Turn {
-            id,
-            interrupt: None,
-            interrupt_ack: false,
-            outcome: None,
-        });
         Ok(())
     }
 
     async fn fail(&mut self, error: Error) -> Result<()> {
         self.events.stop_grants(u64::MAX);
         self.failed = true;
+        self.verification = None;
+        self.prompt = None;
         self.refuse_held()?;
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
@@ -528,6 +636,9 @@ impl<'a> Connection<'a> {
     }
 
     async fn interrupt(&mut self, id: u64) -> Result<()> {
+        if self.prompt.as_ref().is_some_and(|prompt| prompt.turn == id) {
+            self.prompt = None;
+        }
         self.refuse_held()?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             let request = format!("interrupt-{id}");
@@ -562,25 +673,10 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
-                let was_attested = self.attested;
-                self.attest(
-                    &frame,
-                    self.attest_by
-                        .unwrap_or_else(|| control_deadline("claude-attestation")),
-                )
-                .await?;
-                if !was_attested {
-                    self.events
-                        .send(ProviderEvent::Attested(
-                            self.report("attested"),
-                            self.can_reopen(),
-                        ))
-                        .await?;
-                    self.attest_by = None;
-                    for (id, approval) in std::mem::take(&mut self.held) {
-                        self.publish(id, approval).await?;
-                    }
-                }
+                let deadline = self
+                    .attest_by
+                    .unwrap_or_else(|| control_deadline("claude-attestation"));
+                self.observe_init(&frame, deadline)?;
             }
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
@@ -607,7 +703,11 @@ impl<'a> Connection<'a> {
                     return Err(codec::invalid().into());
                 }
                 let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
-                    (Some("success"), Some(false)) if self.attested => "completed",
+                    (Some("success"), Some(false))
+                        if self.attested || self.verification.is_some() =>
+                    {
+                        "completed"
+                    }
                     (Some(_), Some(true)) if frame["terminal_reason"] == "aborted_tools" => {
                         "interrupted"
                     }
@@ -621,8 +721,14 @@ impl<'a> Connection<'a> {
             }
             _ => {}
         }
+        self.finish_turn().await
+    }
+
+    async fn finish_turn(&mut self) -> Result<()> {
         if let Some(turn) = self.turn.as_ref().filter(|turn| {
-            turn.outcome.is_some() && (turn.interrupt.is_none() || turn.interrupt_ack)
+            turn.outcome.is_some()
+                && (turn.interrupt.is_none() || turn.interrupt_ack)
+                && (turn.outcome != Some("completed") || self.verification.is_none())
         }) {
             let outcome = turn.outcome.unwrap();
             let event = if turn.interrupt_ack {
@@ -646,7 +752,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn attest(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
+    fn observe_init(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
         check_mode(&self.settings.mode, &frame["permissionMode"])?;
         if frame["cwd"].as_str().is_none_or(|cwd| {
             crate::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
@@ -670,16 +776,55 @@ impl<'a> Connection<'a> {
             return Err(selection_mismatch().into());
         }
         self.observe_effort(&frame["effort"])?;
-        if !self.attested {
+        if self.verification.is_none() {
             let store = self.store.clone();
-            process::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
-                store.bind(false, false)?;
-                store.verify_launch_path()
-            })
-            .await?;
-            self.native_id = Some(id.to_owned());
-            self.model = model.map(str::to_owned);
-            self.attested = true;
+            let events = Arc::clone(self.events);
+            let id = id.to_owned();
+            let claim_id = id.clone();
+            let pinned = self.pinned;
+            self.verification = Some(Box::pin(async move {
+                let bind = store.clone();
+                process::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
+                    bind.bind(false, false)
+                })
+                .await?;
+                events.confirm_writer_claim(&claim_id, deadline).await?;
+                process::bounded_fs(
+                    "claude-store-confirmed",
+                    deadline,
+                    STORE_FAILURE,
+                    move || verify_child_store(&store, pinned),
+                )
+                .await?;
+                process::check_deadline(deadline)?;
+                Ok(())
+            }));
+            self.native_id = Some(id);
+            if !self.attested {
+                self.model = model.map(str::to_owned);
+            }
+            // The verification future now owns the timeout while approval input stays live.
+            self.attest_by = None;
+        }
+        Ok(())
+    }
+
+    async fn complete_attestation(&mut self) -> Result<()> {
+        let first = !self.attested;
+        self.attested = true;
+        if !self.ready {
+            self.report_ready().await?;
+        } else if first {
+            self.events
+                .send(ProviderEvent::Attested(
+                    self.report("attested"),
+                    self.can_reopen(),
+                ))
+                .await?;
+        }
+        self.attest_by = None;
+        for (id, approval) in std::mem::take(&mut self.held) {
+            self.publish(id, approval).await?;
         }
         Ok(())
     }
@@ -699,7 +844,8 @@ impl<'a> Connection<'a> {
 
     async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
-        self.events
+        let replacement = self
+            .events
             .replace_request(self.settings.generation, &id)
             .await?;
         self.held.remove(&id);
@@ -723,7 +869,12 @@ impl<'a> Connection<'a> {
             return Ok(());
         };
         let Some(turn) = self.turn.as_ref().filter(|turn| {
-            !self.failed && !closing && turn.outcome.is_none() && turn.interrupt.is_none()
+            // A committed reply on the same ID makes the replacement ambiguous.
+            replacement != Replacement::Delivered
+                && !self.failed
+                && !closing
+                && turn.outcome.is_none()
+                && turn.interrupt.is_none()
         }) else {
             return self.send(codec::deny(&id, None, false));
         };
@@ -736,12 +887,14 @@ impl<'a> Connection<'a> {
                 Err(error)
             },
         )?;
-        if self.attested {
+        if self.attested && self.verification.is_none() {
             self.publish(id, approval).await?;
         } else {
             self.held.insert(id, approval);
-            self.attest_by
-                .get_or_insert_with(|| control_deadline("claude-attestation"));
+            if self.verification.is_none() {
+                self.attest_by
+                    .get_or_insert_with(|| control_deadline("claude-attestation"));
+            }
         }
         Ok(())
     }

@@ -45,6 +45,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "before": {"$ref": "#/$defs/steps"},
         "omit": {
           "description": "Option names whose declaration lines are left out.",
           "type": "array",

@@ -89,7 +89,7 @@ fn main() {
     };
     let outcome = record_invocation(&context, &scenario, cli_args).and_then(|()| match kind {
         "version" => version(&scenario),
-        "help" => help(&scenario, cli_args),
+        "help" => help(&context, &scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -213,8 +213,13 @@ fn version(scenario: &Value) -> Outcome {
 
 /// Print the probed subcommand's synthetic help, as the scenario's `help`
 /// section changes it. An unknown subcommand fails like a real CLI.
-fn help(scenario: &Value, args: &[String]) -> Outcome {
+fn help(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
     let spec = section(scenario, "help");
+    if let Some(spec) = spec
+        && let Some(code) = run_before(context, spec)?
+    {
+        return Ok(code);
+    }
     if let Some(milliseconds) = spec.map_or(Ok(None), |spec| count(spec, "sleep_ms"))? {
         thread::sleep(Duration::from_millis(milliseconds));
     }

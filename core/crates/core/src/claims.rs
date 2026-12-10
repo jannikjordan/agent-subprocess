@@ -13,11 +13,13 @@ use windows::Namespace;
 
 use crate::failure::Failure;
 use crate::platform::{self, Identity};
+use crate::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use tokio::time::Instant;
 
 const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
@@ -149,34 +151,43 @@ impl Store {
         &self,
         id: &str,
         resume: bool,
-        deadline: tokio::time::Instant,
+        stop: &Stop,
+        deadline: Instant,
     ) -> crate::failure::Result<Claim> {
         let store = self.clone();
         let id = id.to_owned();
+        let worker_stop = stop.clone();
         let (worker, waiting) = tokio::sync::oneshot::channel::<()>();
         let stage = if resume {
             "session-resume-claim"
         } else {
             "session-writer-claim"
         };
-        let result = crate::process::bounded_fs(
+        let task = process::bounded_fs(
             stage,
             deadline,
             "The session writer claim lookup could not finish.",
             move || {
-                if worker.is_closed() {
-                    return Err(Failure::cancelled());
-                }
-                crate::process::check_deadline(deadline)?;
-                store.acquire(&id, resume)
+                let check = || check_claim(&worker_stop, worker.is_closed(), deadline);
+                check()?;
+                store.acquire(&id, resume, check)
             },
-        )
-        .await;
+        );
+        let claim = process::before_stop(task, stop, deadline).await??;
         drop(waiting);
-        result
+        if let Err(failure) = check_claim(stop, false, deadline) {
+            Claim::release(Some(claim))?;
+            return Err(failure.into());
+        }
+        Ok(claim)
     }
 
-    fn acquire(&self, id: &str, resume: bool) -> Result<Claim, Failure> {
+    fn acquire(
+        &self,
+        id: &str,
+        resume: bool,
+        check: impl Fn() -> Result<(), Failure>,
+    ) -> Result<Claim, Failure> {
         if !is_session_id(id) {
             return Err(Failure::protocol(
                 "The provider reported an invalid session ID.",
@@ -185,9 +196,7 @@ impl Store {
         let resolved;
         let binding = match self.binding.get() {
             Some(binding) => {
-                if self.provider == Provider::Claude {
-                    self.verify_launch_path()?;
-                }
+                self.verify()?;
                 binding
             }
             None => {
@@ -197,17 +206,44 @@ impl Store {
         };
         let key = claim_key(self.provider, &binding.identity, id);
         let file = open_claim(&key).map_err(|_| claim_error())?;
-        match file.try_lock() {
-            Ok(()) => Ok(Claim {
+        crate::hooks::exit_gate("session-claim-file-open");
+        lock_claim(file, id, check)
+    }
+}
+
+fn check_claim(stop: &Stop, abandoned: bool, deadline: Instant) -> Result<(), Failure> {
+    if abandoned || stop.is_set() {
+        return Err(Failure::cancelled());
+    }
+    process::check_deadline(deadline)
+}
+
+fn lock_claim(
+    file: File,
+    id: &str,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Claim, Failure> {
+    check()?;
+    match file.try_lock() {
+        Ok(()) => {
+            let claim = Claim {
                 file,
                 id: id.into(),
-            }),
-            Err(TryLockError::WouldBlock) => Err(Failure::new(
+            };
+            if let Err(failure) = check() {
+                Claim::release(Some(claim))?;
+                return Err(failure);
+            }
+            Ok(claim)
+        }
+        Err(TryLockError::WouldBlock) => {
+            check()?;
+            Err(Failure::new(
                 "session_busy",
                 "Another library operation is writing to this session.",
-            )),
-            Err(TryLockError::Error(_)) => Err(claim_error()),
+            ))
         }
+        Err(TryLockError::Error(_)) => Err(claim_error()),
     }
 }
 
@@ -360,5 +396,52 @@ mod tests {
             .try_lock()
             .unwrap();
         drop(claim);
+    }
+
+    #[test]
+    fn abandoned_claim_does_not_contend_with_retry() {
+        use std::{cell::Cell, sync::mpsc, thread, time::Duration};
+
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let path = directory.path().join("claim");
+        let wait = Duration::from_secs(5);
+        for (checkpoint, expire) in [(0, false), (0, true), (1, false), (1, true)] {
+            let (cancel, stop) = process::stop_channel();
+            let worker = fs::File::create(&path).unwrap();
+            let retry = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let (reached, at_checkpoint) = mpsc::channel();
+            let (resume, next) = mpsc::channel();
+            let task = thread::spawn(move || {
+                let count = Cell::new(0);
+                let deadline = Cell::new(Instant::now() + wait);
+                lock_claim(worker, "test", || {
+                    if count.replace(count.get() + 1) == checkpoint {
+                        reached.send(()).unwrap();
+                        if next.recv_timeout(wait).unwrap() {
+                            deadline.set(Instant::now());
+                        }
+                    }
+                    check_claim(&stop, false, deadline.get())
+                })
+            });
+            at_checkpoint.recv_timeout(wait).unwrap();
+            if !expire {
+                cancel.request(process::StopReason::Cancel);
+            }
+            let retry_result = retry.try_lock();
+            if retry_result.is_ok() {
+                retry.unlock().unwrap();
+            }
+            resume.send(expire).unwrap();
+            let failure = task.join().unwrap().err().expect("accepted a late claim");
+            if checkpoint == 0 {
+                retry_result.expect("the worker acquired the lock before checking");
+            } else {
+                assert!(matches!(retry_result, Err(TryLockError::WouldBlock)));
+            }
+            assert_eq!(failure.code, if expire { "timeout" } else { "cancelled" });
+            retry.try_lock().expect("the late claim was retained");
+            retry.unlock().unwrap();
+        }
     }
 }

@@ -773,7 +773,8 @@ impl<'a> Connection<'a> {
         turn: Option<&Turn>,
     ) -> Result<()> {
         let key = request_key(&id);
-        let old = self.withdraw(&key).await?;
+        let old = self.events.replace_request(self.generation, &key).await?;
+        self.pending.remove(&key);
         let turn = turn.filter(|turn| {
             params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
         });
@@ -794,7 +795,7 @@ impl<'a> Connection<'a> {
                 .map_err(write_failure)?;
             return self.unsupported(method, turn).await;
         }
-        if old {
+        if old != crate::session::Replacement::Vacant {
             // A duplicate RPC identity cannot safely refer to either action.
             return self
                 .writer

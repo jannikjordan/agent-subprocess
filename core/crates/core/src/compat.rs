@@ -10,7 +10,9 @@ use crate::providers::{Launch, Provider};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 const MAX_VERSION_BYTES: usize = 1024;
@@ -62,7 +64,6 @@ pub fn declared_options(provider: Provider, text: &str) -> BTreeSet<String> {
 }
 
 /// What a help text declares.
-#[derive(Clone)]
 struct Help {
     options: BTreeSet<String>,
     /// The words of the first `Usage:` line after the program name.
@@ -136,8 +137,26 @@ fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
     }
 }
 
-/// A candidate CLI. Each help text is read at most once per instance.
-#[derive(Clone)]
+type HelpKey = (Vec<OsString>, Vec<String>);
+type HelpProbe = Arc<OnceCell<Option<Help>>>;
+
+/// Scoped to one operation. Searches reuse successful help probes by argv and scope.
+#[derive(Clone, Default)]
+pub(crate) struct HelpCache(Arc<Mutex<HashMap<HelpKey, HelpProbe>>>);
+
+impl HelpCache {
+    fn probe(&self, argv: &[OsString], scope: &[String]) -> HelpProbe {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap()
+                .entry((argv.to_vec(), scope.to_vec()))
+                .or_default(),
+        )
+    }
+}
+
+/// A candidate CLI and its help-based capability checks.
 pub struct Installation<'a> {
     pub argv: Vec<OsString>,
     /// Why the candidate is unsupported, None when it is compatible.
@@ -146,7 +165,7 @@ pub struct Installation<'a> {
     cwd: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
-    help: HashMap<Vec<String>, Option<Help>>,
+    help: HelpCache,
 }
 
 impl<'a> Installation<'a> {
@@ -156,6 +175,7 @@ impl<'a> Installation<'a> {
         cwd: &'a Path,
         stop: &'a Stop,
         deadline: Instant,
+        help: HelpCache,
     ) -> Self {
         Self {
             argv,
@@ -165,7 +185,7 @@ impl<'a> Installation<'a> {
             cwd,
             stop,
             deadline,
-            help: HashMap::new(),
+            help,
         }
     }
 
@@ -184,11 +204,8 @@ impl<'a> Installation<'a> {
         let mut absent = BTreeSet::new();
         for required in launches.iter().flat_map(|launch| launch.required()) {
             let scope = required.scope;
-            if !self.help.contains_key(scope) {
-                let help = self.read_help(scope).await?;
-                self.help.insert(scope.to_vec(), help);
-            }
-            let Some(help) = &self.help[scope] else {
+            let probe = self.help.probe(&self.argv, scope);
+            let Some(help) = probe.get_or_try_init(|| self.read_help(scope)).await? else {
                 return Ok(Some("The CLI did not report readable help.".to_owned()));
             };
             if required
