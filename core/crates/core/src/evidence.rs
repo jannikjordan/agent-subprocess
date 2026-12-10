@@ -10,6 +10,28 @@ use crate::providers::Provider;
 
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
+pub(crate) const PERMISSION_MODES: [(&str, &str); 2] = [
+    ("auto_review", "interactive_auto_review"),
+    ("full_access", "interactive_full_access"),
+];
+
+pub(crate) fn permission_mode_feature(mode: &str) -> Option<&'static str> {
+    PERMISSION_MODES
+        .iter()
+        .find_map(|&(name, feature)| (name == mode).then_some(feature))
+}
+
+/// A candidate can substitute for missing evidence only for the selected mode.
+pub(crate) fn supports_permission_mode(provider: Provider, mode: &str, feature: &str) -> bool {
+    #[cfg(debug_assertions)]
+    let candidate = hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
+    #[cfg(not(debug_assertions))]
+    let candidate = {
+        let _ = mode;
+        false
+    };
+    supports_or_candidate(provider, feature, candidate)
+}
 
 /// The outcome of one live check.
 struct Row {
@@ -45,13 +67,20 @@ const ROWS: [Row; 3] = [
 /// Whether the evidence lets `provider` use `feature`. The debug-only
 /// `EVIDENCE_OFF` hook switches rows off to test the refusal.
 pub fn supports(provider: Provider, feature: &str) -> bool {
+    supports_or_candidate(provider, feature, false)
+}
+
+fn supports_or_candidate(provider: Provider, feature: &str, candidate: bool) -> bool {
     let mut rows = ROWS
         .iter()
         .filter(|row| row.provider == provider && row.feature == feature)
         .peekable();
-    rows.peek().is_some()
-        && rows.all(|row| row.passed && !row.evidence.is_empty())
-        && !hooks::evidence_off(provider.name(), feature)
+    !hooks::evidence_off(provider.name(), feature)
+        && if rows.peek().is_some() {
+            rows.all(|row| row.passed && !row.evidence.is_empty())
+        } else {
+            candidate
+        }
 }
 
 #[cfg(test)]

@@ -59,6 +59,8 @@ pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FILTER";
 /// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
+/// `<provider>:<mode>[,...]`: make those permission modes available without a live row.
+pub const PERMISSION_MODE_CANDIDATE: &str = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
 /// A provider whose unshipped interactive adapter is enabled in a debug run.
@@ -209,11 +211,15 @@ pub fn gate_delay(label: &str, argv: &[OsString]) -> Option<std::time::Duration>
 
 /// Whether the evidence row of `provider` and `feature` is switched off.
 pub fn evidence_off(provider: &str, feature: &str) -> bool {
-    get(EVIDENCE_OFF)
+    listed_pair(EVIDENCE_OFF, provider, feature)
+}
+
+pub(crate) fn listed_pair(hook: &str, provider: &str, setting: &str) -> bool {
+    get(hook)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| {
             value
                 .split(',')
-                .any(|row| row.split_once(':') == Some((provider, feature)))
+                .any(|row| row.split_once(':') == Some((provider, setting)))
         })
 }

@@ -6,6 +6,7 @@ mod scripted;
 pub(crate) mod transport;
 
 use crate::claims::{Claim, Store};
+use crate::evidence;
 use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
@@ -30,6 +31,7 @@ use tokio::time::{Instant, sleep_until};
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 1024 * 1024;
+const REVIEW_ID_PREFIX: &str = "review:";
 const COMMAND_LIMIT: usize = 16_384;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
 pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
@@ -71,14 +73,52 @@ fn identifier(value: &Value) -> Result<&str> {
     }
 }
 
-fn mode(value: &Value) -> Result<&str> {
-    match identifier(value)? {
-        mode @ ("ask" | "accept_edits" | "plan") => Ok(mode),
-        _ => Err(Failure::new(
-            "unsupported_setting",
-            "Unknown approval mode.",
-        )),
+fn mode_request(frame: &Map<String, Value>) -> Result<(&str, bool)> {
+    let mode = identifier(frame.get("approval_mode").ok_or_else(invalid)?)?;
+    let acknowledged = match frame.get("acknowledge_unrestricted") {
+        Some(value) => value.as_bool().ok_or_else(invalid)?,
+        None => false,
+    };
+    Ok((mode, acknowledged))
+}
+
+fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) -> Result<()> {
+    if matches!(mode, "ask" | "accept_edits" | "plan") {
+        return Ok(());
     }
+    if !evidence::permission_mode_feature(mode)
+        .is_some_and(|feature| evidence::supports_permission_mode(provider, mode, feature))
+    {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "The provider does not offer the requested approval mode.",
+        ));
+    }
+    if mode == "full_access" && !acknowledged {
+        return Err(Failure::new(
+            "permission_denied",
+            "Full access requires an explicit acknowledgement on this request.",
+        )
+        .with_reason("unrestricted_ack_required"));
+    }
+    Ok(())
+}
+
+fn require_mode_mapping(mode: &str, mapped: &[&str]) -> Result<()> {
+    if evidence::permission_mode_feature(mode).is_some() && !mapped.contains(&mode) {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "The adapter does not implement the requested approval mode.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_review_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "approval_review_started" | "approval_review_completed"
+    )
 }
 
 fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
@@ -94,7 +134,7 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 }
 
 impl OpenSession {
-    fn parse(frame: Map<String, Value>) -> Result<Self> {
+    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
         if frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
             || frame.get("workspace_trusted").and_then(Value::as_bool) != Some(true)
             || frame
@@ -103,6 +143,8 @@ impl OpenSession {
         {
             return Err(invalid());
         }
+        let (mode, acknowledged) = mode_request(&frame)?;
+        validate_mode(provider, mode, acknowledged)?;
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
@@ -130,7 +172,7 @@ impl OpenSession {
         Ok(Self {
             cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,
-            mode: mode(frame.get("approval_mode").ok_or_else(invalid)?)?.to_owned(),
+            mode: mode.to_owned(),
             selection,
             title,
             resume,
@@ -716,6 +758,11 @@ pub(crate) trait Adapter {
     /// The store used by this adapter's provider process.
     fn store(&self, provider: Provider, cwd: &Path) -> Store;
 
+    /// Modes beyond the legacy three that the adapter can launch and attest.
+    fn permission_modes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn start(
         self: Box<Self>,
         request: &OpenSession,
@@ -735,6 +782,7 @@ pub(crate) enum TitleControl {
 pub(crate) struct Transport {
     control: mpsc::Sender<Control>,
     title_control: TitleControl,
+    permission_modes: &'static [&'static str],
     tasks: Vec<JoinHandle<()>>,
     // The adapter retains its containment owner until the session asks it to settle.
     cleanup: Option<Pin<Box<dyn Future<Output = Result<()>>>>>,
@@ -768,6 +816,7 @@ impl Transport {
         Self {
             control,
             title_control,
+            permission_modes: &[],
             tasks: Vec::new(),
             // A managed adapter's worker contains its own process, so its
             // cleanup has no failure for the session to report.
@@ -835,12 +884,14 @@ pub(crate) async fn run(
     start: Instant,
 ) {
     let prepared = async {
-        let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
+        let request = OpenSession::parse(id.provider, frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        let (adapter, claim) = {
+        let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
             let prep = async {
                 let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
+                let modes = adapter.permission_modes();
+                require_mode_mapping(&request.mode, modes)?;
                 let store = adapter.store(id.provider, Path::new(&request.cwd));
                 let held = match request.resume.as_deref() {
                     Some(id) => Some(
@@ -851,7 +902,7 @@ pub(crate) async fn run(
                     ),
                     None => None,
                 };
-                Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held))))
+                Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held)), modes))
             };
             tokio::pin!(prep);
             let selected = tokio::select! {
@@ -875,14 +926,14 @@ pub(crate) async fn run(
                 return Ok(None);
             }
         };
-        Ok(Some((adapter, request, startup, claim)))
+        Ok(Some((adapter, request, startup, claim, modes)))
     }
     .await;
     let (outcome, native_id) = match prepared {
-        Ok(Some((adapter, request, startup, claim))) => {
+        Ok(Some((adapter, request, startup, claim, modes))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
-            let transport = adapter.start(
+            let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
                     claim: Arc::clone(&claim),
@@ -894,6 +945,7 @@ pub(crate) async fn run(
                 },
                 startup,
             );
+            transport.permission_modes = modes;
             #[cfg(debug_assertions)]
             if transport.trace_cleanup {
                 writer.observe_session_cleanup(false);
@@ -1011,13 +1063,18 @@ async fn settle_preparation_close(
     write_command_result(writer, id, &command, writer.close_slot().into(), None);
     for _ in 0..frames.len() {
         match frames.try_recv() {
-            Ok(Inbound::Command(command, _)) => {
+            Ok(Inbound::Command(command, frame)) => {
                 admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
                 let slot = writer
                     .command_slot()
                     .await
                     .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
-                write_command_result(writer, id, &command, slot.into(), Some(&session_closing()));
+                let error = if frame.is_empty() {
+                    invalid()
+                } else {
+                    session_closing()
+                };
+                write_command_result(writer, id, &command, slot.into(), Some(&error));
             }
             // The marker represents dropped commands, not a malformed frame.
             Ok(Inbound::SessionOverflow) => break,
@@ -1066,6 +1123,7 @@ struct Session<'a> {
     pending_mode: Option<(Option<Command>, String)>,
     pending_title: Option<(Command, Option<String>)>,
     title_control: TitleControl,
+    permission_modes: &'static [&'static str],
     mode_changes_after: Option<u64>,
     turn: Option<Turn>,
     turn_count: u64,
@@ -1217,6 +1275,7 @@ impl<'a> Session<'a> {
             pending_mode: None,
             pending_title: None,
             title_control: transport.title_control,
+            permission_modes: transport.permission_modes,
             mode_changes_after: None,
             turn: None,
             turn_count: 0,
@@ -1397,10 +1456,15 @@ impl<'a> Session<'a> {
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::Admitted)
         });
-        let kind = frame["type"].as_str().ok_or_else(invalid)?;
+        let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+            self.reset_idle();
+            self.result(command, Some(&invalid()));
+            return Ok(());
+        };
+        let mode = (kind == "set_mode").then(|| mode_request(&frame));
         let rejection = match kind {
             _ if self.closing => session_closing(),
-            "set_mode" if identifier(&frame["approval_mode"]).is_err() => invalid(),
+            "set_mode" if mode.as_ref().is_some_and(Result::is_err) => invalid(),
             "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => {
                 Failure::new("turn_active", "A turn is already running.")
             }
@@ -1423,7 +1487,11 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             "interrupt" => return self.interrupt(Some(command)),
-            "set_mode" => match mode(&frame["approval_mode"]) {
+            "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
+                validate_mode(self.id.provider, mode, acknowledged)?;
+                require_mode_mapping(mode, self.permission_modes)?;
+                Ok(mode)
+            }) {
                 Err(error) => error,
                 Ok(mode)
                     if self
@@ -1439,8 +1507,9 @@ impl<'a> Session<'a> {
                 }
                 Ok(_) => unsupported(),
             },
-            "set_title" => match frame["title"]
-                .as_str()
+            "set_title" => match frame
+                .get("title")
+                .and_then(Value::as_str)
                 .filter(|title| !title.trim().is_empty())
             {
                 None => invalid(),
@@ -1808,7 +1877,22 @@ impl<'a> Session<'a> {
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
             }
-            ProviderEvent::Event(turn, kind, data) if self.is_active_turn(turn) => {
+            ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
+                if is_review_event(&kind) {
+                    // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
+                    let Some(key) = data
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .filter(|key| !key.is_empty())
+                    else {
+                        return Ok(());
+                    };
+                    let id = format!("{REVIEW_ID_PREFIX}{key}");
+                    if !protocol::is_wire_id(&id) {
+                        return Ok(());
+                    }
+                    data["review_id"] = json!(id);
+                }
                 if self.closing && protocol::droppable_kind(&kind, &data) {
                     return Ok(());
                 }
@@ -1829,6 +1913,7 @@ impl<'a> Session<'a> {
                     self.interrupt(None)?;
                 }
             }
+            ProviderEvent::SessionEvent(kind, _) if is_review_event(kind) => {}
             ProviderEvent::SessionEvent("title", data) => {
                 self.emit("title", None, data, SessionCapacity::TitleUpdate);
             }
@@ -2282,6 +2367,7 @@ mod tests {
         let transport = Transport {
             control,
             title_control: TitleControl::Unsupported,
+            permission_modes: &[],
             tasks: Vec::new(),
             cleanup: None,
             trace_cleanup: false,
@@ -2349,6 +2435,59 @@ mod tests {
                 SessionCapacity::Event
             ));
         }
+    }
+
+    #[test]
+    fn emitted_review_id_cannot_answer_a_pending_approval() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let approval = session.writer.take_session_event().unwrap();
+                let request_id = &approval["data"]["request_id"];
+                let review_id = json!(format!("review:{}", request_id.as_str().unwrap()));
+                for (kind, data) in [
+                    ("approval_review_started", json!({"review_id":request_id})),
+                    ("approval_review_completed", json!({"review_id":request_id,"status":"approved"})),
+                ] {
+                    provider.send(ProviderEvent::Event(1, kind.into(), data)).await.unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let review = session.writer.take_session_event().unwrap();
+                    assert_eq!(review["kind"], kind);
+                    assert_eq!(review["data"]["review_id"], review_id);
+                    session.command(
+                        kind.into(),
+                        json!({"type":"approval_reply","request_id":review["data"]["review_id"],"decision":"allow"})
+                            .as_object().unwrap().clone(),
+                        session.writer.command_slots_for_test(),
+                    ).unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let refusal = session.writer.take_session_event().unwrap();
+                    assert_eq!(refusal["data"]["outcome"], "rejected");
+                    assert_eq!(refusal["data"]["error"]["reason"], "request_not_pending");
+                    assert!(matches!(controls.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                }
+                session.command(
+                    "grant".into(),
+                    json!({"type":"approval_reply","request_id":request_id,"decision":"allow"})
+                        .as_object().unwrap().clone(),
+                    session.writer.command_slots_for_test(),
+                ).unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                    panic!("approval did not reach the adapter");
+                };
+                provider.dispatch(dispatch, |reply| {
+                    assert_eq!(reply.key.request, "native");
+                    assert_eq!(reply.decision, "allow");
+                    Ok(())
+                }).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let result = session.writer.take_session_event().unwrap();
+                assert_eq!(result["data"]["outcome"], "accepted");
+            });
+        });
     }
 
     #[test]

@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/session-event.schema.json",
   "title": "session_event",
   "description": "Core to SDK, opt-in feature interactive. One update from an interactive session. Kinds and their data are listed in $defs; events of a turn carry its turn_id, others null.",
-  "x-droppable": [{"kind": "answer_delta"}, {"kind": "tool_call", "status": "updated"}],
+  "x-droppable": [{"kind": "answer_delta"}, {"kind": "tool_call", "status": "updated"}, {"kind": "approval_review_started"}],
   "x-tool-data": {
     "limit_bytes": 1048576,
     "fields": {
@@ -39,6 +39,8 @@
         "tool_call",
         "approval_request",
         "approval_resolved",
+        "approval_review_started",
+        "approval_review_completed",
         "plan",
         "usage",
         "title",
@@ -48,7 +50,7 @@
       ]
     },
     "turn_id": {
-      "description": "Core-assigned. Required on turn_started, turn_finished and the kinds that only occur inside a turn (answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved); null on session and command_result; plan, usage, title and notice carry the turn they belong to or null.",
+      "description": "Core-assigned. Required on turn_started, turn_finished, answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved, approval_review_started and approval_review_completed. Null on session and command_result. Plan, usage, title and notice carry the turn they belong to or null.",
       "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
     },
     "data": {"type": "object"}
@@ -61,6 +63,8 @@
     {"if": {"properties": {"kind": {"const": "tool_call"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/tool_call"}}}},
     {"if": {"properties": {"kind": {"const": "approval_request"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_request"}}}},
     {"if": {"properties": {"kind": {"const": "approval_resolved"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_resolved"}}}},
+    {"if": {"properties": {"kind": {"const": "approval_review_started"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_review"}}}},
+    {"if": {"properties": {"kind": {"const": "approval_review_completed"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/approval_review_completed"}}}},
     {"if": {"properties": {"kind": {"const": "plan"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/plan"}}}},
     {"if": {"properties": {"kind": {"const": "usage"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/usage"}}}},
     {"if": {"properties": {"kind": {"const": "title"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/title"}}}},
@@ -71,7 +75,7 @@
       "if": {
         "properties": {
           "kind": {
-            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved"]
+            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed"]
           }
         }
       },
@@ -143,16 +147,41 @@
         "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
+    "approval_review": {
+      "description": "A provider review in an auto_review session. Several reviews can refer to the same tool call. Review IDs cannot be used in approval_reply.",
+      "type": "object",
+      "required": ["review_id"],
+      "properties": {
+        "review_id": {
+          "description": "Opaque, core-issued ID in the reserved review: namespace.",
+          "type": "string",
+          "pattern": "^review:[A-Za-z0-9._:-]{1,121}$"
+        },
+        "call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]}
+      }
+    },
+    "approval_review_completed": {
+      "description": "A terminal review verdict. It can arrive without a start or a correlated tool call.",
+      "$ref": "#/$defs/approval_review",
+      "required": ["status"],
+      "properties": {
+        "status": {"enum": ["approved", "denied", "timed_out", "aborted"]}
+      }
+    },
     "approval_request": {
       "type": "object",
       "required": ["request_id"],
       "properties": {
         "request_id": {
           "description": "Opaque, core-assigned, bound to one provider request in one provider process.",
-          "$ref": "common.schema.json#/$defs/wire_id"
+          "$ref": "#/$defs/approval_request_id"
         }
       },
       "allOf": [{"$ref": "#/$defs/approval"}]
+    },
+    "approval_request_id": {
+      "$ref": "common.schema.json#/$defs/wire_id",
+      "not": {"pattern": "^review:"}
     },
     "approval": {
       "description": "An approval request without its request_id, with the per-kind rules; the seam adapter's approvals use it too.",
@@ -280,7 +309,7 @@
       "type": "object",
       "required": ["request_id", "reason", "decision"],
       "properties": {
-        "request_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "request_id": {"$ref": "#/$defs/approval_request_id"},
         "reason": {
           "description": "answered: the app's reply was forwarded. provider_withdrawn: the provider withdrew the request. timed_out: approval_timeout_seconds denied it. turn_ended: the turn ended (interrupt or plan exit) and the core denied it. draining: the session is closing and the core denied it. attestation_failed: the attestation failed and the core denied it.",
           "enum": ["answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed"]

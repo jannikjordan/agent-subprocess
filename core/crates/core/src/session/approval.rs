@@ -273,6 +273,9 @@ impl Request {
 }
 
 pub(super) fn reply_id(frame: &Map<String, Value>) -> Result<&str> {
+    if frame.contains_key("review_id") {
+        return Err(rejected("field_not_allowed"));
+    }
     frame
         .get("request_id")
         .and_then(Value::as_str)

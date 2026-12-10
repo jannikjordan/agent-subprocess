@@ -243,6 +243,7 @@ impl Adapter for Script {
         Transport {
             control,
             title_control: super::TitleControl::Unsupported,
+            permission_modes: &[],
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             trace_cleanup,

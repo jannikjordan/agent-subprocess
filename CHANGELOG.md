@@ -4,6 +4,7 @@
 
 ### Added
 
+- Protocol 1 defines opt-in approval modes `auto_review` and `full_access`, per-request full-access acknowledgement, and approval review events.
 - The debug core can drive the Codex App Server through the shared session
   loop. Fake server tests cover workspace trust, attestation before the
   first prompt and reopening a thread to change approval mode.

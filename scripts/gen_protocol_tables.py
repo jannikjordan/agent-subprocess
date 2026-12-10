@@ -33,6 +33,7 @@ ENUMS = (
     ("TOOL_CATEGORIES", "session-event", "/$defs/tool_call/properties/category"),
     ("TOOL_STATUSES", "session-event", "/$defs/tool_call/properties/status"),
     ("APPROVAL_KINDS", "session-event", "/$defs/approval/properties/kind"),
+    ("APPROVAL_REVIEW_STATUSES", "session-event", "/$defs/approval_review_completed/properties/status"),
     ("DECISIONS", "session-event", "/$defs/decision"),
     ("RESOLUTION_REASONS", "session-event", "/$defs/approval_resolved/properties/reason"),
     ("NETWORK_APPROVAL_PROTOCOLS", "session-event", "/$defs/approval_action/properties/network/oneOf/1/properties/protocol"),

@@ -19,9 +19,10 @@
       "type": "boolean"
     },
     "approval_mode": {
-      "description": "ask, accept_edits or plan. Any other identifier is forwarded and refused by the core with unsupported_setting.",
+      "description": "ask, accept_edits, plan, auto_review or full_access. Auto-review and full access require interactive_permission_modes in hello.features and provider support. The core refuses unavailable and unknown identifiers with unsupported_setting.",
       "$ref": "common.schema.json#/$defs/open_identifier"
     },
+    "acknowledge_unrestricted": {"$ref": "common.schema.json#/$defs/acknowledge_unrestricted"},
     "model": {"$ref": "common.schema.json#/$defs/optional_string"},
     "effort": {"$ref": "common.schema.json#/$defs/optional_string"},
     "resume_session_id": {

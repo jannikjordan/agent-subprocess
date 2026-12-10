@@ -160,6 +160,21 @@ fn protocol_doc_frames_match_the_schema() {
 }
 
 #[test]
+fn protocol_error_reference_lists_session_reasons() {
+    let markdown = fs::read_to_string(repository().join("docs/protocol.md")).unwrap();
+    let reference = markdown.split_once("## Error codes").unwrap().1;
+    let reference = reference.split_once("\n## ").unwrap().0;
+    let schema = read_json(&repository().join("protocol/schema/common.schema.json"));
+    for reason in schema["$defs"]["error_reason"]["enum"].as_array().unwrap() {
+        let reason = reason.as_str().unwrap();
+        assert!(
+            reference.contains(&format!("`{reason}`")),
+            "Undocumented reason: {reason}"
+        );
+    }
+}
+
+#[test]
 fn invalid_frames_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");
@@ -256,6 +271,9 @@ fn session_frames_follow_their_schemas() {
         ),
         // Command values are open identifiers: the core, not the schema, refuses them.
         open_session(json!({ "approval_mode": "bypassPermissions" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": true })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": false }),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "maybe" }),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "answer",
                 "answers": { "q1": "Yes" } }),
@@ -290,6 +308,26 @@ fn session_frames_follow_their_schemas() {
     }
     let invalid = [
         open_session(json!({ "permissions": "workspace_read" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": "true" })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": null }),
+        session_event(
+            "approval_review_started",
+            t1.clone(),
+            json!({ "request_id": "a1" }),
+        ),
+        session_event(
+            "approval_review_completed",
+            t1.clone(),
+            json!({ "review_id": "r1" }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": {
+                "code": "unsupported_setting", "message": "Refused.", "reason": "unrestricted_ack_required"
+            }}),
+        ),
         open_session(json!({ "workspace_trusted": null })),
         open_session(json!({ "env_passthrough": ["AWS_*"] })),
         open_session(

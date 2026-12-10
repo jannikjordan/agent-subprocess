@@ -41,9 +41,12 @@ def _encode(raw):
     if kind == "open_session":
         session_ref = frame.pop("session_ref")
         executable = frame.pop("executable", None)
+        wire_options = {
+            key: frame.pop(key) for key in ("acknowledge_unrestricted",) if key in frame
+        }
         if "env_passthrough" in frame:
             frame["env_passthrough"] = tuple(frame["env_passthrough"])
-        return encode_open_session(session_ref, SessionRequest(**frame), executable)
+        return encode_open_session(session_ref, SessionRequest(**frame), executable, **wire_options)
     command_id = frame.pop("command_id", None)
     return encode_command(kind, command_id, **frame)
 

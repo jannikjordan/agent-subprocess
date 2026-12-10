@@ -408,7 +408,14 @@ impl ProviderInfo {
             "error": self.error.as_ref().map(Failure::to_json),
         });
         if self.interactive {
-            entry["features"] = json!(["interactive"]);
+            let mut features = vec![crate::evidence::INTERACTIVE];
+            features.extend(
+                crate::evidence::PERMISSION_MODES
+                    .iter()
+                    .map(|&(_, feature)| feature)
+                    .filter(|feature| crate::evidence::supports(self.provider, feature)),
+            );
+            entry["features"] = json!(features);
         }
         entry
     }
