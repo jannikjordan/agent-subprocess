@@ -743,7 +743,13 @@ impl<'a> Connection<'a> {
                     self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
                 frame = self.reader.next() => {
-                    let frame = frame.map_err(read_failure)?.ok_or_else(connection_closed)?;
+                    let Some(frame) = frame.map_err(read_failure)? else {
+                        if self.failed {
+                            // Stdout EOF leaves stdin writable for queued refusals.
+                            self.writer.finish().await?;
+                        }
+                        return Err(connection_closed().into());
+                    };
                     if let Err(error) = self.receive(frame, closing).await {
                         self.fail(error).await?;
                     }
@@ -1305,4 +1311,64 @@ fn selection_mismatch() -> Failure {
         "unsupported_setting",
         "Claude changed the model or effort during reopen.",
     )
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn stdout_eof_drains_a_queued_startup_refusal() {
+    use tokio::io::AsyncReadExt;
+
+    let settings = Settings {
+        cwd: String::new(),
+        selection: ModelSelection {
+            model: None,
+            effort: None,
+        },
+        environment: Vec::new(),
+        mode: "ask".into(),
+        resume: None,
+        title: None,
+        generation: 1,
+    };
+    let approval = json!({"type":"control_request","request_id":"startup-tool",
+        "request":{"subtype":"can_use_tool","tool_name":"Write"}});
+    let mismatch = json!({"type":"system","subtype":"status","permissionMode":"auto"});
+    // Both frames and EOF are ready before the writer task can be polled.
+    let output = std::io::Cursor::new(format!("{approval}\n{mismatch}\n").into_bytes());
+    let (input, mut peer) = tokio::io::duplex(1024);
+    let (events, mut received) = ProviderEvents::for_test();
+    let store = Store::new(Provider::Claude, None);
+    let (_control, mut controls) = mpsc::channel(1);
+    let result = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        Box::new(input),
+        Box::new(output),
+    )
+    .exchange(
+        &mut controls,
+        Instant::now() + CONTROL_TIMEOUT,
+        &AtomicBool::new(false),
+    )
+    .await;
+    assert!(matches!(result, Err(error) if error.code() == Some("provider_error")));
+    assert!(
+        matches!(received.try_recv(), Ok(ProviderEvent::Failed(error)) if error.code == "unsupported_setting")
+    );
+
+    let mut wire = String::new();
+    peer.read_to_string(&mut wire).await.unwrap();
+    let frames: Vec<Value> = wire
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        frames,
+        [
+            codec::control("initialize", "initialize"),
+            codec::deny("startup-tool", None, false)
+        ]
+    );
 }

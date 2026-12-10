@@ -185,25 +185,27 @@ fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
         "permissionMode":"auto","session_id":ID});
     // Keep the refusal queued when the reader observes either mismatch.
     for rejected_report in [&response["send"], &drift] {
-        let work = Workspace::new();
-        let mut steps = steps.clone();
-        steps.extend([
-            json!({"stdout":format!("{approval}\n{rejected_report}\n")}),
-            deny(TOOL),
-            json!({"expect_eof":true}),
-        ]);
-        let mut core = work.open(&work.script(steps, "manual", false), request("ask", false));
-        prompt(&mut core, "must stay in core", "queued");
-        finish_with(core, Some("unsupported_setting"), |frame| {
-            assert_ne!(frame["kind"], "session", "{frame}");
-            assert_ne!(frame["kind"], "turn_started", "{frame}");
-        });
-        let records = work.records();
-        assert!(
-            records.iter().any(|entry| entry["completed"] == true),
-            "{records:?}"
-        );
-        assert!(user_frames(&work).is_empty());
+        for close_stdout in [false, true] {
+            let work = Workspace::new();
+            let mut steps = steps.clone();
+            steps.push(json!({"stdout":format!("{approval}\n{rejected_report}\n")}));
+            if close_stdout {
+                steps.push(json!({"close_stdout":true}));
+            }
+            steps.extend([deny(TOOL), json!({"expect_eof":true})]);
+            let mut core = work.open(&work.script(steps, "manual", false), request("ask", false));
+            prompt(&mut core, "must stay in core", "queued");
+            finish_with(core, Some("unsupported_setting"), |frame| {
+                assert_ne!(frame["kind"], "session", "{frame}");
+                assert_ne!(frame["kind"], "turn_started", "{frame}");
+            });
+            let records = work.records();
+            assert!(
+                records.iter().any(|entry| entry["completed"] == true),
+                "{records:?}"
+            );
+            assert!(user_frames(&work).is_empty());
+        }
     }
 }
 

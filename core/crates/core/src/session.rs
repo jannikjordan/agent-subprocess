@@ -1997,6 +1997,7 @@ impl<'a> Session<'a> {
                 // A native result may still arrive while the failed connection drains.
                 if stop.is_none()
                     && let Some(turn) = &mut self.turn
+                    && turn.end.is_none()
                 {
                     turn.provider_failure.get_or_insert_with(|| error.clone());
                 }
@@ -2832,6 +2833,68 @@ mod tests {
                 assert_eq!(resolution["data"]["decision"], "deny");
             });
         });
+    }
+
+    #[test]
+    fn driver_preserves_the_order_of_buffered_turn_completion_and_provider_failure() {
+        for completed_first in [true, false] {
+            with_turn(|mut session, _controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (_close, mut close) = watch::channel(None);
+                    let (arm, _) = watch::channel(None);
+                    let (_, mut alarms) = mpsc::channel(1);
+                    let failure = Failure::new("provider_error", "The provider connection closed.");
+                    let failed = ProviderEvent::Failed(failure.clone());
+                    let completed = ProviderEvent::Finished(1, "completed");
+                    // Queue both before the driver can publish a turn outcome.
+                    let ordered = if completed_first {
+                        [completed, failed]
+                    } else {
+                        [failed, completed]
+                    };
+                    for event in ordered {
+                        provider.send(event).await.unwrap();
+                    }
+                    let outcome = session
+                        .drive(
+                            &mut frames,
+                            &mut close,
+                            &mut events,
+                            &arm,
+                            &mut alarms,
+                            session.stop,
+                        )
+                        .await;
+                    assert_eq!(outcome.as_ref().unwrap_err(), &failure);
+                    assert!(session.writer.take_session_event().is_none());
+                    drop(provider);
+                    let error = session
+                        .drain(
+                            outcome,
+                            &mut frames,
+                            &close,
+                            &mut events,
+                            session.stop,
+                            Instant::now() + CLOSE_GRACE,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error, failure);
+                    let turn = session.writer.take_session_event().unwrap();
+                    assert_eq!(turn["kind"], "turn_finished");
+                    assert_eq!(
+                        turn["data"],
+                        if completed_first {
+                            json!({"outcome":"completed","error":null})
+                        } else {
+                            json!({"outcome":"failed","error":failure.to_json()})
+                        }
+                    );
+                    assert!(session.writer.take_session_event().is_none());
+                });
+            });
+        }
     }
 
     #[test]
