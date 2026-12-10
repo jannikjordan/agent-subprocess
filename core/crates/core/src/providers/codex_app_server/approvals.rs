@@ -2,6 +2,7 @@ use super::rpc::{Message, RequestId};
 use crate::session::approval;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::Path;
 
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILE: &str = "item/fileChange/requestApproval";
@@ -75,26 +76,15 @@ impl Kind {
         self,
         params: &Value,
         patch: Option<&Value>,
-        command_flags_reported_off: bool,
+        command_scope_visible: bool,
     ) -> Value {
         let local = params["environmentId"].is_null() || params["environmentId"] == "local";
         let reason = &params["reason"];
         let (kind, action, decisions, complete) = match self {
             Self::Command => {
-                // A fresh feature query cannot attest the session-static values:
-                // managed requirements can take precedence over the launch flags.
-                let offered = &params["availableDecisions"];
-                let can_cancel = command_flags_reported_off
-                    && (offered.is_null()
-                        || offered.as_array().is_some_and(|choices| {
-                            choices.iter().any(|choice| choice == "cancel")
-                        }));
-                let choices = if can_cancel {
-                    json!(["decline", "cancel"])
-                } else {
-                    json!(["decline"])
-                };
-                ("command", json!({}), choices, false)
+                let (action, decisions, complete) =
+                    command_preview(params, local && command_scope_visible);
+                ("command", action, decisions, complete)
             }
             Self::File => {
                 let root = &params["grantRoot"];
@@ -105,7 +95,7 @@ impl Kind {
                     patch.is_some()
                         && (root.is_null()
                             || root.as_str().is_some_and(|path| {
-                                nonempty(root) && std::path::Path::new(path).is_absolute()
+                                nonempty(root) && Path::new(path).is_absolute()
                             })),
                 )
             }
@@ -140,8 +130,7 @@ impl Kind {
 impl Pending {
     pub fn response(&self, reply: &approval::Reply) -> Value {
         match (self.kind, reply.decision.as_str()) {
-            (Kind::Command, "cancel") => json!({"decision":"cancel"}),
-            (Kind::File, decision) => DECISIONS
+            (Kind::Command | Kind::File, decision) => DECISIONS
                 .iter()
                 .find(|(_, wire)| *wire == decision)
                 .map_or_else(
@@ -168,6 +157,158 @@ impl Pending {
             _ => self.kind.refusal(),
         }
     }
+}
+
+fn command_preview(params: &Value, scope_visible: bool) -> (Value, Value, bool) {
+    let action = scope_visible.then(|| command_action(params)).flatten();
+    let offered = params.get("availableDecisions");
+    if let Some(action) = action {
+        let decisions = match offered {
+            // Legacy defaults after removing both kinds of persistent amendment.
+            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/approvals.rs#L366-L397
+            None | Some(Value::Null) if action["network"].is_object() => {
+                Some(json!(["accept", "accept_for_session", "cancel"]))
+            }
+            None | Some(Value::Null) => Some(json!(["accept", "cancel"])),
+            Some(Value::Array(choices)) if choices.iter().all(valid_command_decision) => {
+                Some(json!(
+                    choices
+                        .iter()
+                        .filter_map(|decision| {
+                            DECISIONS
+                                .iter()
+                                .find_map(|(native, wire)| (decision == *native).then_some(*wire))
+                        })
+                        .collect::<Vec<_>>()
+                ))
+            }
+            _ => None,
+        };
+        if let Some(decisions) = decisions {
+            return (action, decisions, true);
+        }
+    }
+
+    let choices = if offered
+        .and_then(Value::as_array)
+        .is_some_and(|choices| choices.iter().any(|choice| choice == "cancel"))
+    {
+        json!(["decline", "cancel"])
+    } else {
+        json!(["decline"])
+    };
+    (json!({}), choices, false)
+}
+
+fn valid_command_decision(decision: &Value) -> bool {
+    if let Some(decision) = decision.as_str() {
+        return DECISIONS.iter().any(|(native, _)| *native == decision);
+    }
+    // Validate the tagged variants before filtering unsupported choices.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L66-L87
+    decision.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && fields
+                .iter()
+                .all(|(variant, payload)| match variant.as_str() {
+                    "acceptWithExecpolicyAmendment" => {
+                        approval::array(&payload["execpolicy_amendment"], Value::is_string)
+                    }
+                    "applyNetworkPolicyAmendment" => {
+                        valid_network_amendment(&payload["network_policy_amendment"])
+                    }
+                    _ => false,
+                })
+    })
+}
+
+fn valid_network_amendment(value: &Value) -> bool {
+    value["host"].is_string() && matches!(value["action"].as_str(), Some("allow" | "deny"))
+}
+
+fn nullable_string(value: &Value) -> bool {
+    value.is_null() || value.is_string()
+}
+
+fn valid_parsed_command_action(value: &Value) -> bool {
+    if !value["command"].is_string() {
+        return false;
+    }
+    match value["type"].as_str() {
+        Some("read") => value["name"].is_string() && value["path"].is_string(),
+        Some("listFiles") => nullable_string(&value["path"]),
+        Some("search") => nullable_string(&value["path"]) && nullable_string(&value["query"]),
+        Some("unknown") => true,
+        _ => false,
+    }
+}
+
+fn command_action(params: &Value) -> Option<Value> {
+    // An unrecognized member may carry authority absent from the preview.
+    let known_members = params
+        .as_object()?
+        .iter()
+        .all(|(name, value)| match name.as_str() {
+            "kind"
+            | "threadId"
+            | "turnId"
+            | "itemId"
+            | "environmentId"
+            | "availableDecisions"
+            | "networkApprovalContext"
+            | "command"
+            | "cwd" => true,
+            "startedAtMs" => value.is_i64(),
+            "approvalId" => {
+                value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
+            }
+            "additionalPermissions" => value.is_null(),
+            "reason" => nullable_string(value),
+            "commandActions" => {
+                value.is_null() || approval::array(value, valid_parsed_command_action)
+            }
+            "proposedExecpolicyAmendment" => {
+                value.is_null() || approval::array(value, Value::is_string)
+            }
+            "proposedNetworkPolicyAmendments" => {
+                value.is_null() || approval::array(value, valid_network_amendment)
+            }
+            _ => false,
+        });
+    if !known_members {
+        return None;
+    }
+
+    let network = &params["networkApprovalContext"];
+    if !network.is_null() {
+        // Codex omits the command fields when a running command requests network access.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/bespoke_event_handling.rs#L737-L773
+        return (network.as_object().is_some_and(|fields| fields.len() == 2)
+            && approval::valid_network_action(network)
+            && [
+                "command",
+                "cwd",
+                "commandActions",
+                "proposedExecpolicyAmendment",
+            ]
+            .iter()
+            .all(|field| params[field].is_null()))
+        .then(|| json!({"network":network,"reason":params["reason"]}));
+    }
+
+    let cwd = &params["cwd"];
+    if !nonempty(&params["command"])
+        || !nonempty(cwd)
+        || !cwd.as_str().is_some_and(|cwd| Path::new(cwd).is_absolute())
+        || !params["proposedNetworkPolicyAmendments"].is_null()
+    {
+        return None;
+    }
+    let mut action = json!({"command":params["command"], "cwd":cwd, "reason":params["reason"]});
+    if !params["commandActions"].is_null() {
+        action["command_actions"] = params["commandActions"].clone();
+    }
+    Some(action)
 }
 
 fn permission_reply(permissions: Value) -> Value {
