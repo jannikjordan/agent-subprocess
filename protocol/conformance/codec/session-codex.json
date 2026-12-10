@@ -1,0 +1,30 @@
+{
+  "description": "Complete and refusal-only action shapes for Codex network approval previews.",
+  "context": {"operation": "session", "provider": "codex", "session_ref": "s1"},
+  "vectors": [
+    {
+      "name": "approval_request complete network preview",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\",\"accept_for_session\",\"cancel\"],\"preview_complete\":true,\"action\":{\"network\":{\"host\":\"example.invalid\",\"protocol\":\"https\"}}}}",
+      "expect": {"accept": true, "fields": {"data.action.network.host": "example.invalid", "data.action.network.protocol": "https"}}
+    },
+    {
+      "name": "approval_request mixed command and network preview",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\",\"network\":{\"host\":\"example.invalid\",\"protocol\":\"https\"}}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request network preview with unknown protocol",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"network\":{\"host\":\"example.invalid\",\"protocol\":\"unexpected\"}}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request network preview with an ambiguous host",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"network\":{\"host\":\"example.invalid other.invalid\",\"protocol\":\"https\"}}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    }
+  ]
+}

@@ -36,6 +36,7 @@ ENUMS = (
     ("APPROVAL_REVIEW_STATUSES", "session-event", "/$defs/approval_review_completed/properties/status"),
     ("DECISIONS", "session-event", "/$defs/decision"),
     ("RESOLUTION_REASONS", "session-event", "/$defs/approval_resolved/properties/reason"),
+    ("NETWORK_APPROVAL_PROTOCOLS", "session-event", "/$defs/approval_action/properties/network/oneOf/1/properties/protocol"),
     ("FILE_CHANGE_KINDS", "session-event", "/$defs/approval_action/properties/changes/items/properties/kind"),
     ("PLAN_STATUSES", "session-event", "/$defs/plan/properties/entries/items/properties/status"),
     ("NOTICE_REASONS", "session-event", "/$defs/notice/properties/reason"),
@@ -115,7 +116,7 @@ def tables() -> dict:
         and "items" in decisions and "kind" in rule["if"]["properties"]
     }
     result["APPROVAL_REQUIRED_ACTION"] = {
-        rule["if"]["properties"]["kind"]["const"]: rule["then"]["properties"]["action"]["required"]
+        rule["if"]["properties"]["kind"]["const"]: rule["then"]["properties"]["action"].get("required", [])
         for rule in approval_rules
         if rule["if"]["properties"].get("preview_complete") == {"const": True}
     }

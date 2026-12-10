@@ -234,7 +234,9 @@ _ACTION = {
     "reason": Field(_is_optional_str, required=False),
     "command_actions": Field(_is_list, required=False, inner=True),
     "network": Field(_is_optional_object, required=False, inner={
-        "host": Field(_is_str), "protocol": Field(_is_str),
+        "host": Field(lambda value: _is_nonempty_str(value)
+                      and not re.search(r"[\s\x00-\x20\x7f-\x9f]", value)),
+        "protocol": Field(_one_of(*tables.NETWORK_APPROVAL_PROTOCOLS)),
     }),
     "changes": Field(lambda value: isinstance(value, list) and bool(value), required=False, inner=(_CHANGE,)),
     "grant_root": Field(_is_optional_str, required=False),
@@ -363,6 +365,14 @@ def _validate_approval(data: dict[str, Any]) -> None:
         return
     if data.get("truncated") or not tables.APPROVAL_REQUIRED_ACTION[kind] <= action.keys():
         raise _bad_frame("The core sent an incomplete action marked as a complete preview.")
+    if kind == "command":
+        command = {"command", "cwd"}
+        valid = (
+            command <= action.keys() if action.get("network") is None
+            else not (command | {"command_actions"}) & action.keys()
+        )
+        if not valid:
+            raise _bad_frame("The core sent an incomplete or ambiguous command preview.")
     if kind == "file_change" and any(
         "diff" not in change
         or (change["kind"] == "update" and not change["diff"])
