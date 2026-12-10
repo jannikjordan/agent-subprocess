@@ -28,6 +28,8 @@ impl Namespace {
 
     pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let info = fs::symlink_metadata(path)?;
+        // On Linux the group mode bits include the POSIX ACL mask, which bounds
+        // write access for named users and groups as well as the owning group.
         let mode = info.mode() & 0o777;
         let allowed = if private {
             info.uid() == self.0 && mode == 0o700
@@ -37,6 +39,8 @@ impl Namespace {
         if !info.is_dir() || !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        #[cfg(target_os = "macos")]
+        darwin_acl::check_path(path)?;
         Ok(())
     }
 
@@ -57,6 +61,87 @@ impl Namespace {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        #[cfg(target_os = "macos")]
+        darwin_acl::check_file(&file)?;
         Ok(file)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_acl {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    // Darwin sys/acl.h. The libc crate does not expose these interfaces.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_DENY: c_int = 2;
+    type Acl = *mut c_void;
+    type Entry = *mut c_void;
+
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> Acl;
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> Acl;
+        fn acl_valid(acl: Acl) -> c_int;
+        fn acl_get_entry(acl: Acl, which: c_int, entry: *mut Entry) -> c_int;
+        fn acl_get_tag_type(entry: Entry, tag: *mut c_int) -> c_int;
+        fn acl_free(acl: Acl) -> c_int;
+    }
+
+    pub(super) fn check_path(path: &Path) -> io::Result<()> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: path is a NUL-terminated native path. The call does not follow its final link.
+        check(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
+    }
+
+    pub(super) fn check_file(file: &File) -> io::Result<()> {
+        // SAFETY: file owns the descriptor for this call.
+        check(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })
+    }
+
+    fn check(acl: Acl) -> io::Result<()> {
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOENT) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: the ACL was allocated by Darwin and stays live until acl_free.
+        unsafe {
+            let result = check_deny_entries(acl);
+            acl_free(acl);
+            result
+        }
+    }
+
+    unsafe fn check_deny_entries(acl: Acl) -> io::Result<()> {
+        // SAFETY: caller provides a live ACL. Check its validity before treating
+        // Darwin's EINVAL from the iterator as the end of the entry list.
+        unsafe {
+            if acl_valid(acl) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cursor = ACL_FIRST_ENTRY;
+            let mut entry = null_mut();
+            while acl_get_entry(acl, cursor, &mut entry) == 0 {
+                let mut tag = 0;
+                if acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                cursor = ACL_NEXT_ENTRY;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
+            Ok(())
+        }
     }
 }

@@ -307,15 +307,77 @@ fn permit_other_writers(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
     }
     #[cfg(windows)]
+    grant_everyone(path, "F");
+}
+
+#[cfg(windows)]
+fn grant_everyone(path: &Path, rights: &str) {
     assert!(
         std::process::Command::new("icacls")
             .arg(path)
-            .args(["/grant", "*S-1-1-0:(F)"])
+            .args(["/grant", &format!("*S-1-1-0:({rights})")])
             .output()
             .unwrap()
             .status
             .success()
     );
+}
+
+#[cfg(target_os = "macos")]
+fn chmod_acl(arguments: &[&str], path: &Path) {
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(arguments)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_grants_fail_before_locking_and_denies_are_allowed() {
+    for entry in ["ancestor", "directory", "file"] {
+        let fixture = Fixture::new();
+        fixture.dir("default-home/.claude");
+        let setup = fixture.run("setup", false, &[]);
+        assert_eq!(finish(&setup)["result"]["status"], "succeeded");
+        let lock = fixture.claim_file();
+        let path = match entry {
+            "ancestor" => &fixture.0.path,
+            "directory" => lock.parent().unwrap(),
+            _ => lock.as_path(),
+        };
+        let perm = if entry == "file" {
+            "delete"
+        } else {
+            "delete_child"
+        };
+        chmod_acl(&["+a", &format!("everyone allow {perm}")], path);
+        let run = fixture.run("with-grant", false, &[]);
+        let code = finish(&run)["result"]["error"]["code"].clone();
+        chmod_acl(&["-a#", "0"], path);
+        assert_eq!(code, "core_error", "{entry}");
+
+        chmod_acl(&["+a", &format!("everyone deny {perm}")], path);
+        let run = fixture.run("with-deny", false, &[]);
+        let status = finish(&run)["result"]["status"].clone();
+        chmod_acl(&["-a#", "0"], path);
+        assert_eq!(status, "succeeded", "{entry}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lock_file_refuses_a_read_grant_to_everyone() {
+    let fixture = Fixture::new();
+    fixture.dir("default-home/.claude");
+    let setup = fixture.run("setup", false, &[]);
+    assert_eq!(finish(&setup)["result"]["status"], "succeeded");
+    grant_everyone(&fixture.claim_file(), "GR");
+    let run = fixture.run("with-read-grant", false, &[]);
+    assert_eq!(finish(&run)["result"]["error"]["code"], "core_error");
 }
 
 #[test]

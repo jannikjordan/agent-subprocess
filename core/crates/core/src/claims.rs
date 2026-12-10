@@ -127,7 +127,11 @@ fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn open_claim(key: &str) -> io::Result<File> {
-    let (mut anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
+    let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
+    open_claim_in(anchor, &base, key)
+}
+
+fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::Result<File> {
     let relative = base
         .strip_prefix(&anchor)
         .map_err(|_| io::ErrorKind::PermissionDenied)?;
@@ -181,7 +185,8 @@ mod tests {
 
     #[test]
     fn production_namespace_ignores_environment() {
-        let probe = |home: &str| {
+        let fixture = platform::TemporaryDirectory::new().unwrap();
+        let probe = |home: &std::path::Path| {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -204,7 +209,12 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert!(probe("synthetic-one") == probe("synthetic-two"));
+        let homes = ["synthetic-one", "synthetic-two"].map(|name| fixture.path().join(name));
+        for home in &homes {
+            fs::create_dir(home).unwrap();
+            assert!(home.is_absolute());
+        }
+        assert!(probe(&homes[0]) == probe(&homes[1]));
     }
 
     #[test]

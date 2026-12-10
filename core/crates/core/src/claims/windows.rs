@@ -15,27 +15,73 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-    GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
-    WinLocalSystemSid,
+    GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, SID,
+    SID_IDENTIFIER_AUTHORITY, TOKEN_QUERY, TOKEN_USER, TokenUser, WinAuthenticatedUserSid,
+    WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, READ_CONTROL,
+    CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile};
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Windows};
+
+#[repr(C)]
+struct ServiceSid {
+    sid: SID,
+    service: [u32; 5],
+}
+
+// The Windows Modules Installer service SID, not a local account name.
+// https://learn.microsoft.com/en-us/archive/msdn-magazine/2008/november/access-control-understanding-windows-file-and-registry-permissions
+static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
+    sid: SID {
+        Revision: 1,
+        SubAuthorityCount: 6,
+        IdentifierAuthority: SID_IDENTIFIER_AUTHORITY {
+            Value: [0, 0, 0, 0, 0, 5],
+        },
+        SubAuthority: [80],
+    },
+    service: [956008885, 3418522649, 1831038044, 1853292631, 2271478464],
+};
+
+fn volume_root(path: &Path) -> Option<&Path> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix)
+            if path.is_absolute()
+                && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            path.ancestors().last()
+        }
+        _ => None,
+    }
+}
+
+fn default_profile_container(path: &Path) -> bool {
+    if path.ancestors().nth(2).is_some() {
+        return false;
+    }
+    platform::known_folder(&FOLDERID_Windows)
+        .as_deref()
+        .and_then(volume_root)
+        .is_some_and(|root| {
+            [root.to_path_buf(), root.join("Users")]
+                .iter()
+                .any(|container| path.as_os_str().eq_ignore_ascii_case(container.as_os_str()))
+        })
+}
 
 pub(super) struct Namespace(Vec<usize>);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
-        Some((
-            platform::known_folder(&FOLDERID_Profile)?,
-            platform::known_folder(&FOLDERID_LocalAppData)?,
-        ))
+        let base = platform::known_folder(&FOLDERID_LocalAppData)?;
+        Some((volume_root(&base)?.to_path_buf(), base))
     }
 
     pub(super) fn new() -> io::Result<Self> {
@@ -99,7 +145,7 @@ impl Namespace {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        self.verify(&file, true, private)
+        self.verify(&file, true, private, default_profile_container(path))
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
@@ -121,11 +167,17 @@ impl Namespace {
             return Err(io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_handle(handle) };
-        self.verify(&file, false, true)?;
+        self.verify(&file, false, true, false)?;
         Ok(file)
     }
 
-    fn verify(&self, file: &File, directory: bool, private: bool) -> io::Result<()> {
+    fn verify(
+        &self,
+        file: &File,
+        directory: bool,
+        private: bool,
+        default_container: bool,
+    ) -> io::Result<()> {
         let info = file.metadata()?;
         if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || if directory {
@@ -154,7 +206,9 @@ impl Namespace {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
         // SAFETY: the returned owner and ACL are valid until descriptor is freed.
-        let allowed = unsafe { self.trusted(owner, private) && self.safe_acl(acl, private) };
+        let allowed = unsafe {
+            self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
+        };
         unsafe { LocalFree(descriptor) };
         if !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -168,11 +222,12 @@ impl Namespace {
                 EqualSid(sid, self.user()) != 0
                     || !private
                         && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
+                            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                            || EqualSid(sid, addr_of!(TRUSTED_INSTALLER).cast_mut().cast()) != 0)
             }
     }
 
-    unsafe fn safe_acl(&self, acl: *const ACL, private: bool) -> bool {
+    unsafe fn safe_acl(&self, acl: *const ACL, private: bool, default_container: bool) -> bool {
         if acl.is_null() {
             return false;
         }
@@ -186,7 +241,7 @@ impl Namespace {
                     return false;
                 }
                 let header = &*raw.cast::<ACE_HEADER>();
-                if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
+                if !private && header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 {
                     return true;
                 }
                 match u32::from(header.AceType) {
@@ -195,14 +250,67 @@ impl Namespace {
                         if usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>() =>
                     {
                         let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
-                        let sid = addr_of!((*ace).SidStart).cast_mut().cast();
-                        (*ace).Mask & !READ_ONLY == 0
-                            || self.trusted(sid, private)
-                            || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+                        let sid = addr_of!((*ace).SidStart).cast::<u8>();
+                        let size = usize::from(header.AceSize)
+                            - std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                        if size < 8 || size < 8 + usize::from(*sid.add(1)) * 4 {
+                            return false;
+                        }
+                        let sid = sid.cast_mut().cast();
+                        let mask = (*ace).Mask & !READ_ONLY;
+                        // Default system containers can allow creating a new directory.
+                        // That grant cannot remove or replace an existing, verified child.
+                        self.trusted(sid, private)
+                            || !private
+                                && (mask == 0
+                                    || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+                                    || default_container
+                                        && mask == FILE_ADD_SUBDIRECTORY
+                                        && (IsWellKnownSid(sid, WinAuthenticatedUserSid) != 0
+                                            || IsWellKnownSid(sid, WinBuiltinUsersSid) != 0))
                     }
                     _ => false,
                 }
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_system_ancestors_are_usable() {
+        let windows = platform::known_folder(&FOLDERID_Windows).unwrap();
+        let root = volume_root(&windows).unwrap();
+        let security = Namespace::new().unwrap();
+        for path in [root.to_path_buf(), root.join("Users")] {
+            assert!(default_profile_container(&path));
+            security.verify_directory(&path, false).unwrap();
+        }
+        let (anchor, base) = Namespace::account_paths().unwrap();
+        assert_eq!(Some(anchor.as_path()), volume_root(&base));
+    }
+
+    #[test]
+    fn a_relocated_profile_cannot_hide_a_reparse_point() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let root = directory.path();
+        let target = root.join("actual");
+        let profile = target.join("profile");
+        let security = Namespace::new().unwrap();
+        security.create_directory(&target).unwrap();
+        security.create_directory(&profile).unwrap();
+        security.verify_directory(&profile, false).unwrap();
+        let redirected = root.join("redirected");
+        fake_cli::executable::link_directory(&redirected, &target);
+        let result = super::super::open_claim_in(
+            root.to_path_buf(),
+            &redirected.join("profile"),
+            "claim.lock",
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!profile.join("agent-subprocess").exists());
     }
 }

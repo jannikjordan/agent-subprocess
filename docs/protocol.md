@@ -228,9 +228,12 @@ home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
 known folder. The core takes an exclusive, non-blocking OS lock on the
 file. POSIX claim directories and files use modes 0700 and 0600. The core
 refuses symbolic links and writable ancestors outside the account's
-control. On Windows it rejects reparse points and verifies ownership
-and write permissions. A store resolution or writer claim setup failure
-returns `core_error`.
+control. On macOS, extended ACLs may contain deny entries only. On
+Windows, the core checks ancestry from the volume root, rejects reparse
+points and requires an owner-only lock file DACL. The default Windows
+system directories may grant permission to add a subdirectory, which
+does not permit replacing a verified child. A store resolution or writer
+claim setup failure returns `core_error`.
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 
@@ -1053,9 +1056,8 @@ included, is the [SDK runner contract](sdk-conformance.md).
   and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable,
   and a session or frames case is eligible when it also requires no
   `debug_only` feature of `protocol/conformance/core-features.json` (the
-  test seam). Windows Codex resume fixtures also require a debug core,
-  which directs them to a scratch profile instead of the OS account's
-  Codex store.
+  test seam). On Windows, Codex fixtures marked `setup.resume_store`
+  require a debug core to run against a scratch profile.
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets

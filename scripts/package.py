@@ -795,7 +795,9 @@ def feature_skips(sdk: str) -> set[str]:
         case = json.loads(file.read_text("utf-8"))
         setup = case.get("setup", {})
         request = case.get("request", {})
-        fake_profile = os.name == "nt" and request.get("provider") == "codex" and "resume_session_id" in request
+        fake_profile = (
+            HOST_TAGS["windows_only"] and request.get("provider") == "codex" and setup.get("resume_store") is True
+        )
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
         ) or bool(debug_only & set(case.get("requires", ()))) or fake_profile

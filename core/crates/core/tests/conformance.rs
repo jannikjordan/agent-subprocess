@@ -182,7 +182,7 @@ fn hooks_ignored() -> bool {
 /// names an absolute executable for each provider, so a release core never
 /// reaches an installed CLI. Discovery cases call the library in process
 /// and run on every build.
-fn needs_debug_core(case: &Value) -> bool {
+fn needs_debug_core(case: &Value, windows: bool) -> bool {
     let setup = &case["setup"];
     let sets_hook = setup["host_env"]
         .as_object()
@@ -194,9 +194,8 @@ fn needs_debug_core(case: &Value) -> bool {
         .flatten()
         .filter_map(Value::as_str)
         .any(|feature| debug_only.iter().any(|listed| listed == feature));
-    let needs_fake_profile = cfg!(windows)
-        && case["request"]["provider"] == "codex"
-        && case["request"].get("resume_session_id").is_some();
+    let needs_fake_profile =
+        windows && case["request"]["provider"] == "codex" && setup["resume_store"] == true;
     case["operation"] != "discover"
         && (setup.get("path_executables").is_some()
             || sets_hook
@@ -571,7 +570,9 @@ impl Case<'_> {
         }
         let request = &self.case["request"];
         let provider = request["provider"].as_str().unwrap();
-        if request.get("resume_session_id").is_some() {
+        if request.get("resume_session_id").is_some()
+            && (provider != "codex" || self.setup()["resume_store"] == true)
+        {
             fs::create_dir_all(
                 self.root
                     .path
@@ -2196,7 +2197,7 @@ fn expected_skip(case: &Value, release: bool) -> Option<String> {
     if !excluded.is_empty() {
         return Some(format!("not for this host ({})", excluded.join(", ")));
     }
-    if release && needs_debug_core(case) {
+    if release && needs_debug_core(case, cfg!(windows)) {
         return Some(NEEDS_DEBUG_CORE.to_owned());
     }
     let shipped = expected_features(release);
@@ -2335,11 +2336,30 @@ fn a_seam_case_needs_the_debug_core() {
         Some(NEEDS_DEBUG_CORE)
     );
     let production = json!({"operation": "session", "requires": ["no_such_production_feature"]});
-    assert!(!needs_debug_core(&production));
+    assert!(!needs_debug_core(&production, cfg!(windows)));
     assert_eq!(
         expected_skip(&production, true).as_deref(),
         Some("the build does not ship no_such_production_feature")
     );
+}
+
+#[test]
+fn windows_release_runs_rejected_resumes_without_a_scratch_profile() {
+    let path = repository().join("protocol/conformance/cases");
+    let case =
+        |name| -> Value { serde_json::from_slice(&fs::read(path.join(name)).unwrap()).unwrap() };
+    assert!(!needs_debug_core(
+        &case("errors/resume_id_not_canonical.json"),
+        true
+    ));
+    assert!(!needs_debug_core(
+        &case("errors/codex_resume_missing_cd.json"),
+        true
+    ));
+    assert!(needs_debug_core(
+        &case("argv/codex_resume_prompt_only.json"),
+        true
+    ));
 }
 
 #[test]
