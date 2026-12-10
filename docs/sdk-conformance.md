@@ -240,7 +240,14 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   adapter completion from one file barrier), and `release_reading`, with
   paths confined to the case directory. With `hold_reading` the runner
   reads nothing after `hello` until `release_reading` or the last step,
-  so the core's writes block and its event lane fills. The runner keeps
+  so the core's writes block and its event lane fills. A case with
+  `held_control_result` parks the writer after it flushes `turn_started`,
+  then queues the control results. The reader samples the unread pipe
+  and reads through `turn_started` before releasing the writer. Every
+  ordinary frame ahead of the named result must fit in the sampled
+  prefix. The interrupt case also requires a queued delta after the
+  close result to prove the writer resumed before the discard cutoff.
+  The runner keeps
   stdin open until the core's stdout ends, within one budget that also bounds every
   write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
   frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
@@ -295,3 +302,14 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   with `consumer_stalled`, closes the core's stdin and settles under the
   watchdog: on POSIX the SDK never kills the core; on Windows it kills the
   core at expiry.
+
+The Python session conformance tests exercise the private queue before the
+public interactive API ships. Unread turns exercise each reserve limit with
+decoded wire frames. The `close_without_consumer` fixture waits for event
+lane overflow before closing. Its wire reader resumes at the debug adapter's
+`cleanup-started` marker, after the discard cutoff. The Rust runner uses
+`held_terminal_max_bytes` to bound the wire bytes through `finished` above
+the sampled pipe prefix and the rest of one in-flight ordinary frame.
+The debug writer records whether adapter cleanup completed at publication.
+The Python test checks that record and the provider lock on receipt, then
+drains the public queue and checks the combined discard notice.

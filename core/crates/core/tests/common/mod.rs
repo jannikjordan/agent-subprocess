@@ -161,11 +161,11 @@ pub enum Line {
 
 /// Lets a test stall the core's stdout reader.
 #[derive(Clone, Default)]
-pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<OnceLock<Option<usize>>>);
 
 impl Gate {
     pub fn closed() -> Self {
-        Self(Arc::new((Mutex::new(true), Condvar::new())))
+        Self(Arc::new((Mutex::new(true), Condvar::new())), Arc::default())
     }
 
     pub fn open(&self) {
@@ -179,13 +179,18 @@ impl Gate {
             closed = self.0.1.wait(closed).unwrap();
         }
     }
+
+    /// Bytes in the pipe just before the held reader started reading again.
+    pub fn buffered(&self) -> Option<usize> {
+        self.1.get().copied().flatten()
+    }
 }
 
 /// A running core with its stdin, a frame channel and captured stderr.
 pub struct Core {
     pub child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<Line>,
+    lines: Receiver<(Line, usize)>,
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Asks the stdout reader to close its read handle.
     abandon: Arc<AtomicBool>,
@@ -213,27 +218,41 @@ fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
 }
 
 #[cfg(windows)]
-fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
+fn pipe_available(stdout: &ChildStdout) -> Option<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0u32;
+    // SAFETY: peeks at an open pipe handle without reading.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            stdout.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    (peeked != 0).then_some(available as usize)
+}
+
+#[cfg(unix)]
+fn pipe_available(stdout: &ChildStdout) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let mut available = 0;
+    // SAFETY: FIONREAD takes a pointer to an int and does not drain the pipe.
+    let result = unsafe { libc::ioctl(stdout.as_raw_fd(), libc::FIONREAD, &mut available) };
+    (result == 0).then_some(available as usize)
+}
+
+#[cfg(windows)]
+fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
     loop {
         if abandon.load(Ordering::SeqCst) {
             return false;
         }
-        let mut available = 0u32;
-        // SAFETY: peeks at an open pipe handle without reading.
-        let peeked = unsafe {
-            PeekNamedPipe(
-                stdout.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
         // A failed peek is a closed pipe, which the read reports.
-        if peeked == 0 || available > 0 {
+        if pipe_available(stdout) != Some(0) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -266,7 +285,7 @@ fn parse_line(line: &[u8]) -> Line {
 /// counted as they are read, before any buffering or parsing.
 fn read_lines(
     mut stdout: ChildStdout,
-    sender: &std::sync::mpsc::Sender<Line>,
+    sender: &std::sync::mpsc::Sender<(Line, usize)>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
     cap: Option<Cap>,
@@ -276,9 +295,11 @@ fn read_lines(
     let mut delivered = false;
     let mut lines = 0usize;
     let mut received = 0usize;
+    let send = |line, size| sender.send((line, size));
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
+            gate.1.get_or_init(|| pipe_available(&stdout));
         }
         if !wait_readable(&stdout, abandon) {
             return;
@@ -286,19 +307,19 @@ fn read_lines(
         let size = match stdout.read(&mut chunk) {
             Ok(0) | Err(_) => {
                 if !pending.is_empty() {
-                    let _ = sender.send(Line::Invalid("unterminated frame".to_owned()));
+                    let _ = send(Line::Invalid("unterminated frame".to_owned()), 0);
                 }
-                let _ = sender.send(Line::Eof);
+                let _ = send(Line::Eof, 0);
                 return;
             }
             Ok(size) => size,
         };
         received += size;
         if let Some(cap) = cap.filter(|cap| received > cap.bytes) {
-            let _ = sender.send(Line::Invalid(format!(
-                "more than {} bytes of output",
-                cap.bytes
-            )));
+            let _ = send(
+                Line::Invalid(format!("more than {} bytes of output", cap.bytes)),
+                0,
+            );
             return;
         }
         pending.extend_from_slice(&chunk[..size]);
@@ -307,19 +328,22 @@ fn read_lines(
             delivered = true;
             // The first line is hello, which the limit does not count.
             if let Some(cap) = cap.filter(|cap| lines > cap.frames) {
-                let _ = sender.send(Line::Invalid(format!(
-                    "more than {} frames after hello",
-                    cap.frames
-                )));
+                let _ = send(
+                    Line::Invalid(format!("more than {} frames after hello", cap.frames)),
+                    0,
+                );
                 return;
             }
             lines += 1;
-            if sender.send(parse_line(&line)).is_err() {
+            if send(parse_line(&line), line.len()).is_err() {
                 return;
             }
         }
         if pending.len() >= MAX_CORE_FRAME {
-            let _ = sender.send(Line::Invalid("oversized or unterminated frame".to_owned()));
+            let _ = send(
+                Line::Invalid("oversized or unterminated frame".to_owned()),
+                0,
+            );
             return;
         }
     }
@@ -464,10 +488,15 @@ impl Core {
 
     /// The next line, or `None` when `limit` passes first.
     pub fn next_line(&self, limit: Duration) -> Option<Line> {
+        self.next_line_with_size(limit).map(|(line, _)| line)
+    }
+
+    /// Include the original wire size, including the newline.
+    pub fn next_line_with_size(&self, limit: Duration) -> Option<(Line, usize)> {
         match self.lines.recv_timeout(limit) {
             Ok(line) => Some(line),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(Line::Eof),
+            Err(RecvTimeoutError::Disconnected) => Some((Line::Eof, 0)),
         }
     }
 

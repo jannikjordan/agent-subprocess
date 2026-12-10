@@ -5,6 +5,7 @@ use super::{
     approval,
 };
 use crate::failure::Failure;
+use crate::hooks;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -24,6 +25,7 @@ pub(super) struct Script {
     stop_reading: bool,
     environment: Vec<(OsString, OsString)>,
     contain_fake_process: bool,
+    mark_cleanup: bool,
     replies: Vec<Value>,
     interrupted: bool,
 }
@@ -144,6 +146,7 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         stop_reading: false,
         environment: crate::platform::environment().into_iter().collect(),
         contain_fake_process,
+        mark_cleanup: script.get("mark_cleanup").and_then(Value::as_bool) == Some(true),
         replies: Vec::new(),
         interrupted: false,
     })
@@ -187,7 +190,7 @@ impl Adapter for Script {
         });
         let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
         let admission_dir = self.directory.clone();
-        let cleanup = self.contain_fake_process.then(|| {
+        let process_cleanup = self.contain_fake_process.then(|| {
             let (signal, stop) = crate::process::stop_channel();
             let argv = request.executable.clone().unwrap_or_default();
             let cwd = PathBuf::from(&request.cwd);
@@ -212,6 +215,21 @@ impl Adapter for Script {
                 let _ = task.await;
             }
         });
+        let cleanup = (self.mark_cleanup || process_cleanup.is_some()).then(|| {
+            let marker = self.mark_cleanup.then(|| self.path("cleanup-started"));
+            async move {
+                // Release the wire reader after drain, before waiting for the
+                // process tree. A post-cleanup marker could hide early settlement.
+                let marked = marker.map_or(Ok(()), |path| {
+                    hooks::touch(&path?).map_err(|_| bad_script())
+                });
+                if let Some(cleanup) = process_cleanup {
+                    cleanup.await;
+                }
+                marked
+            }
+        });
+        let trace_cleanup = self.mark_cleanup;
         let reader = tokio::spawn(async move {
             if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
                 let _ = events.send(ProviderEvent::Failed(failure)).await;
@@ -221,6 +239,7 @@ impl Adapter for Script {
             control,
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
+            trace_cleanup,
             observations,
             admission_dir,
         }
@@ -467,11 +486,7 @@ impl Script {
                 }
                 "touch" => {
                     let path = self.path(data.as_str().ok_or_else(bad_script)?)?;
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .map_err(|_| bad_script())?;
+                    hooks::touch(&path).map_err(|_| bad_script())?;
                     continue;
                 }
                 "wait_for_file" => {

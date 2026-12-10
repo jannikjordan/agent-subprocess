@@ -131,6 +131,10 @@
           "description": "A fake CLI to hold OS resources until the session fallback settles its process tree.",
           "$ref": "fake-cli-scenario.schema.json"
         },
+        "mark_cleanup": {
+          "description": "Create cleanup-started exclusively before awaiting process-tree cleanup and expose its completion state when finished is published.",
+          "const": true
+        },
         "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
         "turns": {
           "description": "Actions per accepted send, in order; a turn without an entry completes at once.",
@@ -351,6 +355,15 @@
           "type": "boolean"
         },
         "timing": {"$ref": "#/$defs/settlement_timing"},
+        "cleanup_before_finished": {
+          "description": "The debug writer must observe completed adapter cleanup when it publishes finished.",
+          "const": true
+        },
+        "held_terminal_max_bytes": {
+          "description": "Maximum wire bytes through finished beyond the sampled pipe prefix and the rest of one in-flight ordinary frame.",
+          "type": "integer",
+          "minimum": 1
+        },
         "commands": {
           "description": "The command_result of each named command.",
           "type": "object",
@@ -386,6 +399,10 @@
       "properties": {
         "hold_reading": {
           "description": "The runner stops reading core output after hello, so the core's writes block and its event lane fills, until a release_reading step or the last step.",
+          "const": true
+        },
+        "hold_writer_after_turn_started": {
+          "description": "The debug writer creates writer-paused after flushing the first turn_started frame, then waits for resume before selecting another frame.",
           "const": true
         },
         "frames": {
@@ -485,10 +502,9 @@
         },
         "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
         "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
-        "result_prefix_max_bytes": {
-          "description": "Maximum re-encoded JSON-lines bytes after hello and before each named command result.",
-          "type": "object",
-          "additionalProperties": {"type": "integer", "minimum": 1}
+        "held_control_result": {
+          "description": "With a held reader and a writer parked after turn_started, reject ordinary frames after the sampled pipe prefix through this command result.",
+          "$ref": "#/$defs/alias"
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
         "timing": {"$ref": "#/$defs/settlement_timing"},

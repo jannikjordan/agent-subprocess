@@ -521,6 +521,8 @@ struct Queue {
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
     finished: Option<Value>,
+    #[cfg(debug_assertions)]
+    session_cleanup_complete: Option<bool>,
     truncated: bool,
     /// No `finished` will come; stop after the queued frames.
     closed: bool,
@@ -754,8 +756,24 @@ impl Writer {
 
     pub(crate) fn finish_session(&self, result: Value) {
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "session": result }));
+            let frame = json!({ "type": "finished", "session": result });
+            #[cfg(debug_assertions)]
+            let frame = if let Some(complete) = queue.session_cleanup_complete {
+                // Snapshot at publication. The held reader may see the frame
+                // only after cleanup has completed.
+                let mut frame = frame;
+                frame["x_test_cleanup_complete"] = json!(complete);
+                frame
+            } else {
+                frame
+            };
+            queue.finished = Some(frame);
         });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn observe_session_cleanup(&self, complete: bool) {
+        self.with_queue(|queue| queue.session_cleanup_complete = Some(complete));
     }
 
     /// Stop after the queued frames without a `finished` frame.
@@ -785,6 +803,8 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut sequence = 0u64;
+    #[cfg(debug_assertions)]
+    let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
         let (frame, last) = {
             let mut queue = lock
@@ -861,6 +881,13 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
             return;
         }
         drop(reservation);
+        #[cfg(debug_assertions)]
+        if value["kind"] == "turn_started"
+            && let Some(directory) = frame_gate.take()
+            && crate::hooks::writer_gate(&directory).is_err()
+        {
+            return;
+        }
         if value.get("type").and_then(Value::as_str) == Some("finished") {
             return;
         }
