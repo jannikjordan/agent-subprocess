@@ -1,6 +1,6 @@
 //! Interactive session lifecycle shared by provider adapters.
 
-mod approval;
+pub(crate) mod approval;
 #[cfg(debug_assertions)]
 mod scripted;
 
@@ -9,8 +9,8 @@ use crate::failure::Failure;
 use crate::operation::deadline_after;
 use crate::process::{Stop, StopReason};
 use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
-use crate::providers::{is_session_id, validate_model_effort};
-use crate::user_cli::NONESSENTIAL_ENV;
+use crate::providers::{Provider, codex_app_server, is_session_id, validate_model_effort};
+use crate::user_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -23,25 +23,24 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 1024 * 1024;
 const COMMAND_LIMIT: usize = 16_384;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
-#[cfg(debug_assertions)]
-const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
+pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
 type Result<T> = std::result::Result<T, Failure>;
 
-// The scripted adapter is the only consumer of adapter-facing fields in I1a.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-struct OpenSession {
-    cwd: String,
-    #[cfg(debug_assertions)]
-    executable: Option<Vec<String>>,
-    mode: String,
-    selection: ModelSelection,
+pub(crate) struct OpenSession {
+    pub(crate) cwd: String,
+    pub(crate) executable: Option<Vec<String>>,
+    pub(crate) mode: String,
+    pub(crate) selection: ModelSelection,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     title: Option<String>,
-    resume: Option<String>,
+    pub(crate) resume: Option<String>,
+    pub(crate) trust_workspace: bool,
+    pub(crate) environment: Vec<(OsString, OsString)>,
     startup: f64,
     turn: Option<f64>,
     idle: Option<f64>,
@@ -110,11 +109,11 @@ impl OpenSession {
             return Err(invalid());
         }
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
-        #[cfg(not(debug_assertions))]
-        let _ = executable;
-        if let Some(names) = frame.get("env_passthrough") {
-            validate_env(names)?;
-        }
+        let names = match frame.get("env_passthrough") {
+            Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
+            None => Vec::new(),
+        };
+        let environment = user_cli::launch_environment(&crate::platform::environment(), &names)?;
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
         validate_model_effort(selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
@@ -126,13 +125,14 @@ impl OpenSession {
                 Failure::new("invalid_request", "Choose an existing working directory.")
             })?;
         Ok(Self {
-            cwd: cwd.to_string_lossy().into_owned(),
-            #[cfg(debug_assertions)]
+            cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,
             mode: mode(frame.get("approval_mode").ok_or_else(invalid)?)?.to_owned(),
             selection,
             title,
             resume,
+            trust_workspace: frame.get("trust_workspace") == Some(&Value::Bool(true)),
+            environment,
             startup: seconds(&frame, "startup_timeout_seconds")?.unwrap_or(120.0),
             turn: seconds(&frame, "turn_deadline_seconds")?,
             idle: seconds(&frame, "idle_close_seconds")?,
@@ -141,45 +141,17 @@ impl OpenSession {
     }
 }
 
-fn validate_env(value: &Value) -> Result<()> {
-    let names = value
-        .as_array()
-        .filter(|names| names.len() <= 64)
-        .ok_or_else(invalid)?;
-    let mut seen = HashSet::new();
-    for name in names {
-        let name = name.as_str().ok_or_else(invalid)?;
-        let mut bytes = name.bytes();
-        if name.len() > 128
-            || !bytes
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || NONESSENTIAL_ENV
-                .iter()
-                .any(|(key, _)| name == *key || (cfg!(windows) && name.eq_ignore_ascii_case(key)))
-            || !seen.insert(if cfg!(windows) {
-                name.to_ascii_uppercase()
-            } else {
-                name.to_owned()
-            })
-        {
-            return Err(invalid());
-        }
-    }
-    Ok(())
-}
-
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
-enum Control {
+pub(crate) enum Control {
     Send { turn: u64, text: String },
     Interrupt(u64),
+    SetMode { mode: String, deadline: Instant },
     Approval(approval::Dispatch),
     Close,
 }
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
-enum ProviderEvent {
+pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value),
     Event(u64, String, Value),
@@ -215,7 +187,7 @@ impl Default for ProviderState {
     }
 }
 
-struct ProviderEvents {
+pub(crate) struct ProviderEvents {
     events: mpsc::Sender<ProviderEvent>,
     gate: Arc<Mutex<ProviderState>>,
     approvals: Arc<Semaphore>,
@@ -225,7 +197,7 @@ struct ProviderEvents {
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 impl ProviderEvents {
-    async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+    pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let mut state = self.gate.lock().unwrap();
         match &mut event {
@@ -309,7 +281,7 @@ impl ProviderEvents {
 
     // Keep input writable if a newly published instance still needs a refusal.
     // Once this succeeds, a later stdout request cannot reopen provider stdin.
-    async fn close_input(&self, cutoff: impl FnOnce()) -> Result<bool> {
+    pub(crate) async fn close_input(&self, cutoff: impl FnOnce()) -> Result<bool> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         let mut state = self.gate.lock().unwrap();
         if !state.live.is_empty() {
@@ -339,14 +311,23 @@ impl Drop for ProviderEvents {
     }
 }
 
-trait Adapter {
+pub(crate) trait Adapter {
     /// The environment this adapter will pass to its provider.
     fn environment(&self) -> &[(OsString, OsString)];
 
-    fn start(self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport;
+    fn supports_mode_changes(&self) -> bool {
+        false
+    }
+
+    fn start(
+        self: Box<Self>,
+        request: &OpenSession,
+        events: ProviderEvents,
+        startup: Instant,
+    ) -> Transport;
 }
 
-struct Transport {
+pub(crate) struct Transport {
     control: mpsc::Sender<Control>,
     tasks: Vec<JoinHandle<()>>,
     // The adapter retains its containment owner until the session asks it to settle.
@@ -354,20 +335,55 @@ struct Transport {
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     #[cfg(debug_assertions)]
-    admission_dir: std::path::PathBuf,
+    admission_dir: Option<std::path::PathBuf>,
 }
 
-async fn adapter(startup: Instant) -> Result<Box<dyn Adapter>> {
+impl Transport {
+    pub(crate) fn managed(
+        control: mpsc::Sender<Control>,
+        cleanup: impl Future<Output = ()> + 'static,
+    ) -> Self {
+        Self {
+            control,
+            tasks: Vec::new(),
+            cleanup: Some(Box::pin(cleanup)),
+            #[cfg(debug_assertions)]
+            observations: watch::channel(scripted::Observations::default()).0,
+            #[cfg(debug_assertions)]
+            admission_dir: None,
+        }
+    }
+}
+
+async fn adapter(
+    provider: Provider,
+    request: &OpenSession,
+    stop: &Stop,
+    startup: Instant,
+) -> Result<Box<dyn Adapter>> {
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
         let load = tokio::task::spawn_blocking(move || scripted::load(Path::new(&path)));
-        let script = tokio::time::timeout_at(startup, load)
+        let script = crate::process::before_stop(load, stop, startup)
             .await
-            .map_err(|_| startup_timeout())?
+            .map_err(|error| {
+                if error.code == "timeout" {
+                    startup_timeout()
+                } else {
+                    error
+                }
+            })?
             .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
         return Ok(Box::new(script));
     }
-    let _ = startup;
+    if crate::hooks::get(crate::hooks::INTERACTIVE_PROVIDERS).as_deref()
+        == Some(std::ffi::OsStr::new(provider.name()))
+        && provider == Provider::Codex
+    {
+        return Ok(Box::new(
+            codex_app_server::prepare(request, stop, startup).await?,
+        ));
+    }
     Err(Failure::new(
         "unsupported_setting",
         "The provider does not support interactive sessions.",
@@ -386,10 +402,11 @@ pub(crate) async fn run(
     let prepared = async {
         let request = OpenSession::parse(frame.ok_or_else(invalid)?)?;
         let startup = deadline_after(request.startup, start);
-        let adapter = tokio::select! {
-            adapter = adapter(startup) => adapter?,
-            () = stop.wait() => return Err(input_stop(stop, &mut frames, &close, &HashSet::new())),
-        };
+        let adapter = adapter(id.provider, &request, stop, startup).await;
+        if stop.is_set() {
+            return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
+        }
+        let adapter = adapter?;
         let path = id
             .provider
             .store(adapter.environment(), Path::new(&request.cwd));
@@ -406,6 +423,7 @@ pub(crate) async fn run(
         Ok((adapter, request, startup, store, claim)) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState::default()));
+            let mode_changes = adapter.supports_mode_changes();
             let transport = adapter.start(
                 &request,
                 ProviderEvents {
@@ -415,6 +433,7 @@ pub(crate) async fn run(
                     stop: stop.clone(),
                     close: close.clone(),
                 },
+                startup,
             );
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
@@ -428,6 +447,7 @@ pub(crate) async fn run(
                 stop,
                 (startup, store, claim),
             );
+            session.mode_changes = mode_changes;
             let outcome = session
                 .drive(
                     &mut frames,
@@ -479,10 +499,9 @@ pub(crate) async fn run(
                 outcome
             };
             #[cfg(debug_assertions)]
-            let outcome = outcome.and(scripted::record_admitted(
-                &transport.admission_dir,
-                &session.commands,
-            ));
+            let outcome = outcome.and(transport.admission_dir.as_deref().map_or(Ok(()), |dir| {
+                scripted::record_admitted(dir, &session.commands)
+            }));
             (outcome, session.native_id)
         }
         Err(error) => (Err(error), Value::Null),
@@ -539,6 +558,8 @@ struct Session<'a> {
     claim: Option<Claim>,
     commands: HashSet<String>,
     pending_send: Option<(Command, String)>,
+    pending_mode: Option<(Command, String)>,
+    mode_changes: bool,
     turn: Option<Turn>,
     turn_count: u64,
     interrupt: Option<Interrupt>,
@@ -686,6 +707,8 @@ impl<'a> Session<'a> {
             observations: transport.observations.clone(),
             commands: HashSet::new(),
             pending_send: None,
+            pending_mode: None,
+            mode_changes: false,
             turn: None,
             turn_count: 0,
             interrupt: None,
@@ -862,9 +885,19 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             "interrupt" => return self.interrupt(Some(command)),
-            "set_mode" => mode(&frame["approval_mode"])
-                .err()
-                .unwrap_or_else(unsupported),
+            "set_mode" => match mode(&frame["approval_mode"]) {
+                Err(error) => error,
+                Ok(mode)
+                    if self.mode_changes
+                        && self.startup.is_none()
+                        && self.pending_mode.is_none() =>
+                {
+                    self.pending_mode = Some((command, mode.to_owned()));
+                    self.idle = None;
+                    return Ok(());
+                }
+                Ok(_) => unsupported(),
+            },
             "set_title"
                 if frame
                     .get("title")
@@ -978,6 +1011,12 @@ impl<'a> Session<'a> {
         let mut accept_commands = self.closing && !stop.is_set();
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
+        if let Some((command, _)) = self.pending_mode.take() {
+            self.result(
+                command,
+                Some(outcome.as_ref().err().unwrap_or(&session_closing())),
+            );
+        }
         self.deny("draining", |_| true);
         let control = self.control.clone();
         loop {
@@ -1025,7 +1064,17 @@ impl<'a> Session<'a> {
                 .interrupt
                 .as_ref()
                 .is_some_and(|interrupt| !interrupt.sent)
-            || !self.closing && self.startup.is_none() && self.pending_send.is_some()
+            || self.pending_user_control()
+    }
+
+    fn pending_user_control(&self) -> bool {
+        !self.closing
+            && self.startup.is_none()
+            && if self.pending_mode.is_some() {
+                self.approvals.is_empty()
+            } else {
+                self.pending_send.is_some()
+            }
     }
 
     fn pump(
@@ -1077,13 +1126,18 @@ impl<'a> Session<'a> {
             {
                 permit.send(Control::Close);
                 self.input_closing = true;
-            } else if !self.closing
-                && self.startup.is_none()
-                && self.pending_send.is_some()
-                && !self.stop.is_set()
-                && close.borrow().is_none()
+            } else if self.pending_user_control() && !self.stop.is_set() && close.borrow().is_none()
             {
-                self.begin_turn(permit);
+                if let Some((_, mode)) = &self.pending_mode {
+                    let deadline = deadline_after(self.request.startup, Instant::now());
+                    self.startup = Some(deadline);
+                    permit.send(Control::SetMode {
+                        mode: mode.clone(),
+                        deadline,
+                    });
+                } else {
+                    self.begin_turn(permit);
+                }
             }
         }
         outcome
@@ -1132,14 +1186,17 @@ impl<'a> Session<'a> {
                     self.startup_controls.remove(&id);
                 }
             }
-            ProviderEvent::Ready(report) => {
+            ProviderEvent::Ready(report) if self.startup.is_some() || self.closing => {
                 self.store
                     .ready(&mut self.claim, report["native_session_id"].as_str())?;
                 if self.closing {
                     return Ok(());
                 }
-                if report["approval_mode"] != self.request.mode || report["cwd"] != self.request.cwd
-                {
+                let expected = self
+                    .pending_mode
+                    .as_ref()
+                    .map_or(&self.request.mode, |(_, mode)| mode);
+                if report["approval_mode"] != *expected || report["cwd"] != self.request.cwd {
                     return Err(Failure::new(
                         "unsupported_setting",
                         "The provider reported different session settings.",
@@ -1147,6 +1204,9 @@ impl<'a> Session<'a> {
                 }
                 self.native_id = report["native_session_id"].clone();
                 self.emit("session", None, report, SessionCapacity::Report);
+                if let Some((command, _)) = self.pending_mode.take() {
+                    self.result(command, None);
+                }
                 self.startup = None;
                 self.startup_controls.clear();
                 self.reset_idle();
@@ -1260,7 +1320,11 @@ impl<'a> Session<'a> {
             in_flight: false,
             request,
         };
-        if self.closing || self.interrupt.is_some() || !self.is_active_turn(turn) {
+        if self.closing
+            || self.startup.is_some()
+            || self.interrupt.is_some()
+            || !self.is_active_turn(turn)
+        {
             pending.terminal = Some(if self.closing {
                 "draining"
             } else {
@@ -1544,6 +1608,8 @@ mod tests {
             },
             title: None,
             resume: None,
+            trust_workspace: false,
+            environment: Vec::new(),
             startup: 120.0,
             turn: None,
             approval_timeout: None,

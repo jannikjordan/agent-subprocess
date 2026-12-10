@@ -4,6 +4,9 @@
 
 ### Added
 
+- The debug core can drive the Codex App Server through the shared session
+  loop. Fake server tests cover workspace trust, attestation before the
+  first prompt and reopening a thread to change approval mode.
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
   A competing library operation receives `session_busy`. Cleanup releases

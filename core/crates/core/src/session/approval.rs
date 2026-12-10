@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Key {
+pub(crate) struct Key {
     pub instance: u64,
     pub generation: u64,
     pub turn: u64,
@@ -22,14 +22,14 @@ impl Key {
 }
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub(super) struct Request {
+pub(crate) struct Request {
     pub key: Key,
     // The adapter provides structured action data and marks missing evidence.
     pub preview: Value,
     pub credit: Option<OwnedSemaphorePermit>,
 }
 
-pub(super) struct Reply {
+pub(crate) struct Reply {
     pub key: Key,
     pub decision: String,
     #[cfg(debug_assertions)]
@@ -37,14 +37,14 @@ pub(super) struct Reply {
     pub credit: Option<OwnedSemaphorePermit>,
 }
 
-pub(super) struct Dispatch {
+pub(crate) struct Dispatch {
     pub reply: Reply,
     pub reason: &'static str,
     pub refusal: &'static str,
     pub deadline: Option<tokio::time::Instant>,
 }
 
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     Applied(&'static str, String),
     Gone,
     Replaced,

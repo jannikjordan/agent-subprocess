@@ -30,7 +30,7 @@ pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     start + budget.min(LONGEST_DEADLINE)
 }
 
-fn check_platform() -> std::result::Result<Platform, Failure> {
+pub(crate) fn check_platform() -> std::result::Result<Platform, Failure> {
     platform::current().ok_or_else(|| {
         Failure::new(
             "unsupported_setting",
@@ -39,7 +39,7 @@ fn check_platform() -> std::result::Result<Platform, Failure> {
     })
 }
 
-async fn find_installation<'a>(
+pub(crate) async fn find_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -120,7 +120,7 @@ fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDir
 }
 
 /// Validate an executable override from the SDK: an absolute path without NUL.
-fn check_executable(executable: Option<&[String]>) -> std::result::Result<(), Failure> {
+pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Result<(), Failure> {
     let valid = executable.is_none_or(|argv| {
         Path::new(&argv[0]).is_absolute() && argv.iter().all(|arg| !arg.contains('\0'))
     });

@@ -12,10 +12,6 @@ use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-#[allow(
-    dead_code,
-    reason = "The session adapter will wire this client into an operation."
-)]
 pub(crate) mod codex_app_server;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

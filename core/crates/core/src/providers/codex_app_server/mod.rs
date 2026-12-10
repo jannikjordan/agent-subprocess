@@ -1,4 +1,4 @@
-//! Standalone Codex App Server transport and session opening checks.
+//! Codex App Server transport and interactive session adapter.
 
 use super::{CODEX_TELEMETRY_CONFIG, Launch, codex_app_server_stdio, config_path};
 use crate::failure::Failure;
@@ -6,8 +6,14 @@ use crate::platform;
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod adapter;
+#[allow(
+    dead_code,
+    reason = "The transport retains wire fields and reply methods for approval handlers."
+)]
 pub(crate) mod rpc;
 pub(crate) mod trust;
+pub(crate) use adapter::prepare;
 
 const APPROVAL_POLICY: &str = "on-request";
 const APPROVALS_REVIEWER: &str = "user";

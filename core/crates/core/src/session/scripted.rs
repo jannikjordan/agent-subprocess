@@ -154,7 +154,12 @@ impl Adapter for Script {
         &self.environment
     }
 
-    fn start(mut self: Box<Self>, request: &OpenSession, events: ProviderEvents) -> Transport {
+    fn start(
+        mut self: Box<Self>,
+        request: &OpenSession,
+        events: ProviderEvents,
+        _startup: Instant,
+    ) -> Transport {
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
@@ -222,7 +227,7 @@ impl Adapter for Script {
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             observations,
-            admission_dir,
+            admission_dir: Some(admission_dir),
         }
     }
 }
@@ -262,6 +267,7 @@ impl Script {
                     self.record()?;
                     publish(events, ProviderEvent::Interrupted(turn)).await?
                 }
+                Control::SetMode { .. } => return Err(bad_script()),
                 Control::Approval(dispatch) => {
                     events
                         .dispatch(dispatch, |reply| self.record_reply(reply))

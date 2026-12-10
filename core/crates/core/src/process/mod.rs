@@ -153,8 +153,8 @@ pub struct Spec {
     pub label: &'static str,
 }
 
-type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
-type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
+pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
+pub(crate) type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
 
 /// A started provider process with its pipes and its contained tree.
 pub struct Child {
@@ -285,33 +285,70 @@ pub async fn run_child(
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
-    if stop.is_set() {
-        return Err(Failure::cancelled().into());
-    }
-    if Instant::now() >= deadline {
-        return Err(Failure::timeout().into());
-    }
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),
         env: crate::providers::child_environment(),
         label: invocation.label,
     };
-    let mut child = spawn_contained(spec, stop, deadline).await?;
-    let outcome = async {
-        // Start-up can hang in the child, so it yields to a stop request
-        // and the deadline like the rest of the invocation.
-        before_stop(child.tree.start(), stop, deadline).await??;
-        if stop.is_set() {
-            return Err(Failure::cancelled().into());
-        }
-        if let Some(started) = on_started {
-            started();
-        }
-        interact(&mut child, invocation, on_record, stop, deadline).await
+    let mut child = start_child(spec, stop, deadline).await?;
+    if let Some(started) = on_started {
+        started();
     }
-    .await;
+    let outcome = interact(&mut child, invocation, on_record, stop, deadline).await;
     cleanup(&mut child).await;
+    outcome
+}
+
+async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
+    if stop.is_set() {
+        return Err(Failure::cancelled().into());
+    }
+    check_deadline(deadline)?;
+    let mut child = spawn_contained(spec, stop, deadline).await?;
+    let started = before_stop(child.tree.start(), stop, deadline)
+        .await
+        .map_err(Error::from)
+        .and_then(|started| started);
+    if let Err(error) = started {
+        cleanup(&mut child).await;
+        return Err(error);
+    }
+    if stop.is_set() {
+        cleanup(&mut child).await;
+        return Err(Failure::cancelled().into());
+    }
+    Ok(child)
+}
+
+/// Lend the managed child pipes to an adapter until it closes or is stopped.
+pub(crate) async fn with_session_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut child = start_child(spec, stop, startup).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let mut stderr = child.stderr.take().expect("the spawner supplies stderr");
+    let drain = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = stop.wait() => Err(Failure::cancelled().into()),
+        result = exchange(input, output) => result,
+    };
+    // EOF gives a native session a chance to release its writer cleanly.
+    child.tree.wait_settled(GRACE).await;
+    cleanup(&mut child).await;
+    drain.abort();
+    let _ = drain.await;
     outcome
 }
 
@@ -334,13 +371,8 @@ async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<C
 
 #[cfg(debug_assertions)]
 pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = spawn_contained(spec, stop, deadline).await {
-        if before_stop(child.tree.start(), stop, deadline)
-            .await
-            .is_ok_and(|start| start.is_ok())
-        {
-            stop.wait().await;
-        }
+    if let Ok(mut child) = start_child(spec, stop, deadline).await {
+        stop.wait().await;
         cleanup(&mut child).await;
     }
 }

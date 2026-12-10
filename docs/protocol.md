@@ -470,22 +470,16 @@ Workspace trust. `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
 never overrides a provider's own trust decision:
 
-- Codex: the core decides before any provider process starts. It reads
-  the Codex configuration itself (the user's `config.toml` and the
-  project entries, with Codex's own precedence: the `cwd` entry before the
-  git root entry) and takes the effective trust decision for the actual
-  `cwd` from it. A workspace that is not explicitly trusted is refused
-  with `unsupported_setting` and reason `workspace_untrusted` before
-  spawn, in every mode, unless `trust_workspace` is true. With
-  `trust_workspace` an undecided workspace starts, and Codex records trust
-  as its own CLI does, by writing a trust entry into the user's Codex
-  configuration (at the scope Codex chooses). That write is persistent and
-  visible outside the app, so the app should ask its user before it sets
-  `trust_workspace`. An explicit `untrusted` decision is refused even with
-  `trust_workspace`. The library never passes a trust override. Residual,
-  documented: an edit of the user's own Codex configuration between the
-  core's read and the thread start is applied by Codex as the user's
-  current decision.
+- Codex starts the App Server and checks the projects map returned by
+  `config/read` before opening the thread. It checks the exact `cwd` entry
+  first, then the Git repository root. An explicit `untrusted` entry is
+  refused with `unsupported_setting` and reason `workspace_untrusted`.
+  An undecided workspace gets the same error unless `trust_workspace` is
+  true. With that opt-in, Codex may persist trust in the user's
+  `config.toml` at the scope Codex chooses. The app should ask its user
+  before setting the opt-in. The core leaves trust settings to Codex, so
+  configuration changes between the preflight and thread open take effect
+  according to the native App Server rules.
 - Claude: print mode shows no trust dialog and runs the project's hooks
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.

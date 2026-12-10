@@ -21,6 +21,8 @@
 //! an opt-in value only for a request that opted in. `frames` cases write
 //! raw frames, for the wire rules no SDK can produce through its public API.
 
+#[path = "conformance/codex_session.rs"]
+mod codex_session;
 mod common;
 
 use agent_subprocess_core::discovery::{self, Host};
