@@ -227,20 +227,18 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
 
         def fail_write(transport, frame):
             loop = asyncio.get_running_loop()
-            completion = loop.create_future()
-            completion.set_exception(BrokenPipeError())
-            transport._stdin._write_fut = completion
-            # Mirror the already-failed completion before the pipe reports
-            # connection_lost or reports any bytes in its write buffer.
-
-            def finish_io(future):
-                future.exception()
+            # An immediate Proactor failure is delivered on the loop even
+            # though the buffer reports zero bytes as soon as write returns.
+            def finish_io():
+                transport._stdin.close()
                 loop.call_soon(observed.set)
 
-            completion.add_done_callback(finish_io)
+            loop.call_soon(finish_io)
 
         async with asyncio.timeout(_BUDGET):
-            with patch.object(_core.CoreTransport, "_write", fail_write):
+            with patch.object(_core, "_DEFER_SESSION_OPEN_FLUSH", True), patch.object(
+                _core.CoreTransport, "_write", fail_write,
+            ):
                 opening = asyncio.create_task(self.open(script))
                 try:
                     await observed.wait()
