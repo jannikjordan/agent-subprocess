@@ -34,7 +34,7 @@ from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
-from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
+from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
@@ -68,6 +68,11 @@ RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
+# The Rust driver sends the malformed identifier to the core. The public
+# SDK validates it before writing, so this one wire expectation differs.
+SDK_COMMANDS = {
+    "session/mode_identifier_validation": {"malformed": {"outcome": "local_error", "code": "invalid_request"}},
+}
 
 
 def load_cases() -> list[tuple[str, str, dict]]:
@@ -649,6 +654,26 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         declared = json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8"))
         self.assertEqual(_case_outcomes.SUPPORTED_FEATURES, frozenset(declared))
 
+    def test_python_declares_both_interactive_features(self):
+        self.assertLessEqual({"interactive", "interactive_permission_modes"}, _case_outcomes.SUPPORTED_FEATURES)
+
+    def test_session_command_checker_requires_the_expected_kind_of_receipt(self):
+        error = SessionFailure("invalid_request", "Synthetic error.")
+        rejected = CommandResult(
+            session_ref="session", provider="claude", sequence=1, turn_id=None,
+            command_id="mode", outcome="rejected", error=error,
+        )
+        for result, events, expected in (
+            (SessionError(error), [], {"mode": {"outcome": "rejected", "code": "invalid_request"}}),
+            (rejected, [rejected], {}),
+        ):
+            with self.subTest(result=type(result)):
+                script = SessionScript(self, {"expect": {}})
+                script.commands["mode"] = result
+                script.events = events
+                with self.assertRaises(AssertionError):
+                    script.check_commands(expected)
+
     def test_a_hook_case_is_release_skipped_before_its_features_count(self):
         hook = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
         seam = {"operation": "session", "requires": ["session", *CORE_FEATURES["debug_only"]]}
@@ -877,6 +902,10 @@ def tearDownModule():
 
 
 def _case_test(name: str, path: str, case: dict):
+    if local_commands := SDK_COMMANDS.get(path):
+        expect = case["expect"]
+        case = {**case, "expect": {**expect, "commands": {**expect["commands"], **local_commands}}}
+
     async def test(self):
         if missing := unsupported_features(case):
             OUTCOMES.skip(FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}")

@@ -62,9 +62,10 @@ default and is not sent, so it works with such a core.
 Use `await client.open_session(SessionRequest(...))` for a conversation with
 more than one turn. Pass the provider, workspace and optional model and
 effort as you would for a run. Check `ProviderInfo.features` for
-`interactive`. Claude supports it on verified combinations. A core or
-provider without interactive support returns a failed `SessionFinished`
-with `unsupported_setting`.
+`interactive`. Claude supports it on verified combinations. The current
+release configuration refuses a valid Codex open before launching the CLI.
+The failed `SessionFinished` carries `unsupported_setting`, the same code
+an older core without interactive support returns.
 
 ```python
 from agent_subprocess import (
@@ -131,16 +132,20 @@ mode, missing consent for `full_access` gives `permission_denied` with
 reason `unrestricted_ack_required`. The refusal appears in the terminal
 result for an open and in the command result for a switch.
 
-Claude checks the mode in the `initialize` response when it reports one,
-and checks the workspace and effective mode again on the first turn.
-For legacy modes on a fresh session without an early report, the first
-prompt can reach Claude and hooks can run before that second check. A
-resume, mode reopen or elevated mode requires an early mode report. A
-mismatch ends the session and denies pending approvals. Call
+The core checks `current_permission_mode` in Claude's `initialize` response
+before the first prompt. A matching report is required on resume, reopen,
+or in an elevated mode. A fresh session in a legacy mode may proceed
+without that report. The core checks the workspace, mode, and native
+session ID against Claude's `system/init`. When Claude reports it during the
+first turn, the prompt and hooks can run before that check even when
+the early mode matched. The core holds approvals until attestation and
+denies pending requests if attestation fails. Call
 `set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
 turns. A successful switch reopens the CLI on the same native ID, ends
-process-scoped grants and repeats attestation. An unavailable mode or
-missing acknowledgement leaves the current provider in place.
+process-scoped grants and repeats attestation. If the reopened session
+becomes ready before the `system/init` check, its state is
+`awaiting_attestation`. An unavailable mode or missing acknowledgement
+leaves the current provider in place.
 
 ### Turns and approvals
 

@@ -230,21 +230,13 @@ class SessionScript:
         results = [event for event in self.events if isinstance(event, CommandResult)]
         for name, result in self.commands.items():
             if isinstance(result, SessionError):
-                # Malformed identifiers are rejected by the SDK before the wire.
-                expected = expect[name]
-                outcome = "local_error" if expected["outcome"] == "local_error" else "rejected"
-                if outcome == "rejected":
-                    test.assertEqual(result.code, "invalid_request", name)
                 test.assertFalse(any(event.command_id == name for event in results), name)
-                actual = {"outcome": outcome, "code": result.code, "reason": result.reason}
+                actual = {"outcome": "local_error", "code": result.code, "reason": result.reason}
             else:
                 test.assertEqual([event for event in results if event.command_id == name], [result], name)
                 self.aliases[name] = result.command_id
                 actual = {"outcome": result.outcome}
                 if result.error:
                     actual.update(code=result.error.code, reason=result.error.reason)
-                elif name not in expect:
-                    test.assertEqual(result.outcome, "accepted", name)
-            if name in expect:
-                self.check_pattern(actual, expect[name])
+            self.check_pattern(actual, expect.get(name, {"outcome": "accepted"}))
         test.assertFalse(expect.keys() - self.commands.keys(), "missing command results")

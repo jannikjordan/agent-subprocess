@@ -5,11 +5,13 @@ renamed test file would pass unnoticed.
 """
 
 import argparse
+import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 EXAMPLES = Path("examples/python")
@@ -45,19 +47,23 @@ def main() -> int:
     parser = ArgumentParser(prog="check_examples.py")
     parser.add_argument("--verbose", action="store_true", help="name every test")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as temporary:
-        # Examples use their script directory as the workspace. Keep it
-        # outside checkout ancestors that might have project CLI config.
-        root = Path(temporary)
+    # TMPDIR or TEMP can point into the caller's checkout or home. Stage
+    # in the system temp area so neither becomes a workspace ancestor.
+    system_temp = Path(os.environ["SystemRoot"]) / "Temp" if os.name == "nt" else Path("/tmp")
+    with tempfile.TemporaryDirectory(dir=system_temp) as temporary:
+        root = Path(temporary).resolve()
         examples = root / EXAMPLES
         shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPOSITORY / FAKE_HELP, root / FAKE_HELP)
-        try:
-            suite = load(examples)
-        except ValueError as error:
-            print(error, file=sys.stderr)
-            return 1
-        result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
+        environment = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP"), str(root))
+        environment.update(CODEX_HOME=str(root / ".codex"), CLAUDE_CONFIG_DIR=str(root / ".claude"))
+        with patch.dict(os.environ, environment):
+            try:
+                suite = load(examples)
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                return 1
+            result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
     return 0 if result.wasSuccessful() else 1
 
 

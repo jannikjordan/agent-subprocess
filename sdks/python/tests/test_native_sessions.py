@@ -10,13 +10,14 @@ from _binaries import needs_debug_core
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
 from _session_cases import BOUND
 from agent_subprocess import (
-    AnswerSnapshot, ApprovalRequest, Client, SessionFailure, SessionFinished, SessionRequest,
+    AnswerSnapshot, ApprovalRequest, ApprovalResolved, Client, SessionFailure, SessionFinished, SessionRequest,
     SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 MODE_HOOK = HOOK_PREFIX + "PERMISSION_MODE_CANDIDATE"
 PROVIDER_HOOK = HOOK_PREFIX + "INTERACTIVE_PROVIDERS"
+CONTROL_TIMEOUT_HOOK = HOOK_PREFIX + "SESSION_CONTROL_TIMEOUT"
 CLAUDE_ID = "00000000-0000-4000-8000-000000000c1a"
 CODEX_ID = "00000000-0000-7000-8000-00000000c0de"
 CODEX_TURN = "00000000-0000-7000-8000-0000000000a1"
@@ -26,6 +27,7 @@ QUESTION = {
 }
 MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}
 TITLE = "Synthetic session"
+DENIAL = {"behavior": "deny", "message": "Tool use was denied by the host."}
 
 
 def expected(frame, *, exact=False):
@@ -42,6 +44,11 @@ def claude_input(text, thread="default"):
 
 def claude_control(subtype, request_id):
     return expected({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype}})
+
+
+def claude_interrupt(turn):
+    request_id = f"interrupt-{turn}"
+    return [claude_control("interrupt", request_id), native("claude.control_success", response={"request_id": request_id})]
 
 
 def claude_response(request_id, payload):
@@ -166,13 +173,9 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         """Wait for the provider's final write before asking the core to close."""
         self.assertTrue(await wait_for_path(self.root / path, BOUND), path)
 
-    def recorded_sessions(self, provider):
-        """Require every launched native fake session to complete its script."""
-        records = observations(self.root, provider)
-        starts = [item["argv"] for item in records if item["kind"] == "session" and "argv" in item]
-        completions = [item for item in records if item["kind"] == "session" and item.get("completed")]
-        self.assertEqual(len(completions), len(starts))
-        return starts
+    def session_launches(self, provider):
+        """Check fake assertions and return argv without depending on an EOF receipt."""
+        return [item["argv"] for item in launches(self.root, provider) if item["kind"] == "session"]
 
     async def terminal(self, events, status, **fields):
         """Require exactly one terminal event with the specified result fields."""
@@ -190,13 +193,12 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         first = claude_scenario(self.workspace, "manual",
             claude_input("First"), native("claude.system_init"),
             *claude_approval("write-allow", "Write", allow, behavior="allow", updatedInput=allow),
-            *claude_approval("write-deny", "Write", deny, behavior="deny", message="Tool use was denied by the host."),
+            *claude_approval("write-deny", "Write", deny, **DENIAL),
             *claude_approval("bash-allow", "Bash", bash, behavior="allow", updatedInput=bash),
             native("claude.assistant", message={"content": [{"type": "text", "text": "First answer"}]}),
             native("claude.result"),
             claude_input("Second", CLAUDE_ID), {"touch": "second-received"},
-            claude_control("interrupt", "interrupt-2"),
-            native("claude.control_success", response={"request_id": "interrupt-2"}),
+            *claude_interrupt(2),
             native("claude.result_interrupted"),
             claude_input(f"/rename {TITLE}", CLAUDE_ID),
             native("claude.session_title_changed", title=TITLE),
@@ -211,6 +213,11 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 request_ids = []
                 for tool, action, decision in (("Write", allow, "allow"), ("Write", deny, "deny"), ("Bash", bash, "allow")):
                     approval = await self.until(events, ApprovalRequest, preview_complete=True)
+                    if not request_ids:
+                        self.assertEqual((await session.send("Too early")).error.code, "turn_active")
+                        self.assertEqual((await session.set_approval_mode("plan")).error.code, "turn_active")
+                        wrong = await session.reply(approval.request_id, "accept")
+                        self.assertEqual(wrong.error.reason, "wrong_kind")
                     self.assertEqual(approval.action["tool"], tool)
                     self.assertEqual(approval.action["input"], action)
                     self.assertNotIn(approval.request_id, request_ids)
@@ -227,7 +234,8 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.written("rename-written")
                 self.stage_claude("plan", "mode-reopened")
                 await self.accepted(session.set_approval_mode("plan"))
-                await self.until(events, SessionState, approval_mode="plan", native_session_id=CLAUDE_ID)
+                await self.until(events, SessionState, state="awaiting_attestation",
+                                 approval_mode="plan", native_session_id=CLAUDE_ID)
                 stale = await session.reply(request_ids[0], "allow")
                 self.assertEqual(stale.error.reason, "request_not_pending")
                 await self.written("mode-reopened")
@@ -236,12 +244,14 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             self.stage_claude("plan", "resumed", with_turn=True)
             async with await self.open(client, "claude", approval_mode="plan", resume_session_id=closed.native_session_id) as resumed:
                 events = resumed.events()
+                await self.until(events, SessionState, state="awaiting_attestation")
                 await self.accepted(resumed.send("Resumed"))
+                await self.until(events, SessionState, state="attested", cwd=str(self.workspace))
                 await self.until(events, TurnFinished, outcome="completed")
                 await self.written("resumed")
                 await self.accepted(resumed.close())
                 await self.terminal(events, "closed", native_session_id=CLAUDE_ID, error=None)
-        first, switched, resumed = self.recorded_sessions("claude")
+        first, switched, resumed = self.session_launches("claude")
         self.assertEqual(first[first.index("--model") + 1], MODELS["claude"])
         for launch in (switched, resumed):
             self.assertEqual(launch[launch.index("--resume") + 1], CLAUDE_ID)
@@ -285,9 +295,153 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.written("plan-reopened")
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", native_session_id=CLAUDE_ID, error=None)
-        first, second = self.recorded_sessions("claude")
+        first, second = self.session_launches("claude")
         self.assertNotIn("--resume", first)
         self.assertEqual(second[second.index("--resume") + 1], CLAUDE_ID)
+
+    async def test_native_close_denies_the_pending_approval_before_cleanup(self):
+        approval, refusal = claude_approval("pending", "Write", {"file_path": "note.txt"}, **DENIAL)
+        scenario = claude_scenario(
+            self.workspace, "manual", claude_input("Write a note"), native("claude.system_init"),
+            approval, {"touch": "approval-written"}, refusal, *claude_interrupt(1),
+            {"touch": "close-validated"}, native("claude.result_interrupted"),
+            # Keep the fake from recording completion after EOF. The proof
+            # must survive the core's forced-cleanup path.
+            {"expect_eof": True}, {"wait_for_file": "allow-fake-exit"},
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude") as session:
+                await self.accepted(session.send("Write a note"))
+                events = session.events()
+                pending = await self.until(events, ApprovalRequest, approval_kind="tool")
+                await self.written("approval-written")
+                await self.accepted(session.close())
+                await self.until(events, ApprovalResolved, request_id=pending.request_id, reason="draining", decision="deny")
+                await self.until(events, TurnFinished, outcome="interrupted")
+                await self.terminal(events, "closed", error=None)
+        records = observations(self.root, "claude")
+        self.assertTrue((self.root / "close-validated").is_file(), "native refusal and interrupt were not verified")
+        self.assertFalse(any(record.get("completed") for record in records))
+        self.assertEqual(len(self.session_launches("claude")), 1)
+
+    async def test_native_send_waits_for_readiness_or_can_be_interrupted(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                await self.check_startup_pending_send(interrupted)
+
+    async def check_startup_pending_send(self, interrupted):
+        """Hold native initialize while the core queues or interrupts the send."""
+        label = "interrupted" if interrupted else "dispatched"
+        reading, ready, verified = (f"{label}-{stage}" for stage in ("reading", "ready", "verified"))
+        turn = [] if interrupted else [claude_input("Queued"), native("claude.system_init"), native("claude.result")]
+        scenario = claude_scenario(self.workspace, "manual", *turn, {"touch": verified})
+        scenario["session"]["script"][1:1] = [{"touch": reading}, {"wait_for_file": ready}]
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude") as session, asyncio.TaskGroup() as tasks:
+                await self.written(reading)
+                pending = tasks.create_task(session.send("Queued"))
+                # This command runs behind the send and proves its admission.
+                mode = tasks.create_task(session.set_approval_mode("plan"))
+                self.assertEqual((await mode).error.code, "turn_active")
+                self.assertFalse(pending.done())
+                if interrupted:
+                    await self.accepted(session.interrupt())
+                    self.assertEqual((await pending).error.code, "cancelled")
+                (self.root / ready).touch()
+                events = session.events()
+                if not interrupted:
+                    await self.accepted(pending)
+                    await self.until(events, TurnFinished, outcome="completed")
+                await self.written(verified)
+                await self.accepted(session.close())
+                if interrupted:
+                    tail = [event async for event in events]
+                    self.assertFalse({"turn_started", "turn_finished"} & {event.kind for event in tail})
+                    self.assertIsInstance(tail[-1], SessionFinished)
+                    self.assertEqual(tail[-1].result.status, "closed")
+                else:
+                    await self.terminal(events, "closed", error=None)
+        self.session_launches("claude")
+
+    async def test_native_turn_deadline_interrupts_then_idle_timeout_closes(self):
+        scenario = claude_scenario(
+            self.workspace, "manual", claude_input("Wait"), native("claude.system_init"),
+            *claude_interrupt(1), {"touch": "deadline-validated"}, native("claude.result_interrupted"),
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude", turn_deadline_seconds=1, idle_close_seconds=3) as session:
+                await self.accepted(session.send("Wait"))
+                events = session.events()
+                await self.until(events, TurnFinished, outcome="interrupted")
+                await self.written("deadline-validated")
+                await self.terminal(events, "closed", error=None)
+        self.assertEqual(len(self.session_launches("claude")), 1)
+
+    async def test_native_approval_timeout_refuses_and_the_turn_completes(self):
+        scenario = claude_scenario(
+            self.workspace, "manual", claude_input("Write a note"), native("claude.system_init"),
+            *claude_approval("expired", "Write", {"file_path": "note.txt"}, **DENIAL),
+            native("claude.result"), {"touch": "timeout-validated"},
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude", approval_timeout_seconds=0.2) as session:
+                await self.accepted(session.send("Write a note"))
+                events = session.events()
+                pending = await self.until(events, ApprovalRequest)
+                await self.until(events, ApprovalResolved, request_id=pending.request_id, reason="timed_out", decision="deny")
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("timeout-validated")
+                await self.accepted(session.close())
+                await self.terminal(events, "closed", error=None)
+        self.assertEqual(len(self.session_launches("claude")), 1)
+
+    async def test_native_close_stops_an_idle_provider_that_does_not_read(self):
+        scenario = claude_scenario(
+            self.workspace, "manual", {"stop_reading": True}, {"touch": "not-reading"},
+            {"wait_for_file": "allow-fake-exit"},
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude") as session:
+                await self.written("not-reading")
+                await self.accepted(session.interrupt())
+                await self.accepted(session.close())
+                await self.terminal(session.events(), "closed", error=None)
+        self.assertEqual(len(self.session_launches("claude")), 1)
+
+    @needs_debug_core
+    async def test_native_startup_and_initialize_deadlines_have_distinct_errors(self):
+        for control_expires in (False, True):
+            with self.subTest(control_expires=control_expires):
+                marker = f"initialize-read-{control_expires}"
+                scenario = claude_scenario(self.workspace, "manual")
+                scenario["session"]["script"][1:] = [{"touch": marker}, {"wait_for_file": "release-initialize"}]
+                bound = 20 if control_expires else 6
+                millis = 1000 if control_expires else 20000
+                async with self.client("claude", scenario, **{CONTROL_TIMEOUT_HOOK: f"claude-initialize:{millis}"}) as client:
+                    async with await self.open(client, "claude", startup_timeout_seconds=bound) as session:
+                        await self.written(marker)
+                        result = await self.terminal(session.events(), "failed" if control_expires else "timed_out")
+                        self.assertEqual(result.error.code, "provider_error" if control_expires else "timeout")
+        self.assertEqual(len(self.session_launches("claude")), 2)
+
+    async def test_claude_resume_checks_workspace_after_matching_early_mode(self):
+        approval, refusal = claude_approval("held", "Write", {"file_path": "note.txt"}, **DENIAL)
+        scenario = claude_scenario(
+            self.workspace, "manual", claude_input("Verify workspace", CLAUDE_ID),
+            approval, native("claude.system_init", cwd=str(self.root)), refusal, *claude_interrupt(1),
+            {"touch": "mismatch-validated"}, native("claude.result_interrupted"),
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude", resume_session_id=CLAUDE_ID) as session:
+                events = session.events()
+                await self.until(events, SessionState, state="awaiting_attestation")
+                await self.accepted(session.send("Verify workspace"))
+                tail = [event async for event in events]
+                self.assertFalse(any(isinstance(event, ApprovalRequest) for event in tail))
+                self.assertIsInstance(tail[-1], SessionFinished)
+                self.assertEqual((tail[-1].result.status, tail[-1].result.error.code), ("failed", "unsupported_setting"))
+        self.assertTrue((self.root / "mismatch-validated").is_file())
+        self.assertEqual(len(self.session_launches("claude")), 1)
 
     @needs_debug_core
     async def test_native_full_access_requires_fresh_acknowledgement_on_open_and_switch(self):
@@ -316,7 +470,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.written("after-written")
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
-        self.assertEqual(len(self.recorded_sessions("claude")), 1)
+        self.assertEqual(len(self.session_launches("claude")), 1)
 
     def assert_ack_error(self, error):
         """Check the typed acknowledgement refusal on both outcomes."""
@@ -360,4 +514,4 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         await self.written("codex-written")
         await self.accepted(session.close())
         await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
-        self.assertEqual(len(self.recorded_sessions("codex")), 1)
+        self.assertEqual(len(self.session_launches("codex")), 1)

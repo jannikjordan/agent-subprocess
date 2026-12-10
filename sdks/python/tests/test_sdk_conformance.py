@@ -943,6 +943,36 @@ class PublicWorker:
 class _PublicCase(_CoreCase):
     """Runs one public operation through `Client`, with fake-core as the deployment's core."""
 
+    async def check_session_handshake(self, case: dict) -> None:
+        """The public SDK refuses a missing feature before writing the open frame."""
+        control, expect = case.get("control", {}), case["expect"]
+        binary = self.install_scenario(case["core"]["scenario"])
+        fake = case.get("fake", {})
+        executables = {provider: install_fake(self.root, provider, spec) for provider, spec in fake.items()}
+        executables.update({provider: self.root / "absent.exe" for provider in PROVIDERS if provider not in executables})
+        trace = RunnerTrace(self.root, control)
+
+        def start(core, operation, sink, **options):
+            return self.start(core, operation, sink, trace=trace, **options)
+
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+            _session_api, "CoreTransport", start,
+        ):
+            async with asyncio.timeout(REAP_BOUND):
+                session = await Client(executables=executables).open_session(
+                    SessionRequest(cwd=self.root, workspace_trusted=True, **case["request"]),
+                )
+                terminal, = [event async for event in session.events()]
+        if release := control.get("touch_after_result"):
+            (self.root / release).touch()
+        self.assertIsInstance(terminal, SessionFinished)
+        self.assertTrue(subset(dataclasses.asdict(terminal.result), expect["result"], {}), terminal.result)
+        self.assert_core(expect.get("core", {}), trace, self.observed())
+        self.assert_first_write(expect.get("sdk_first_write"), trace)
+        if expect.get("provider_launched") is False:
+            for provider in fake:
+                self.assertEqual(launches(self.root, provider), [], provider)
+
     async def run_public(
         self,
         request: RunRequest,
@@ -1019,35 +1049,6 @@ class PublicConformanceTest(_PublicCase):
         if "truncation" in expect:
             self.assert_truncation(expect["truncation"], events)
 
-    async def check_session_handshake(self, case: dict) -> None:
-        """The public SDK refuses a missing feature before writing the open frame."""
-        control, expect = case.get("control", {}), case["expect"]
-        binary = self.install_scenario(case["core"]["scenario"])
-        executables = {provider: install_fake(self.root, provider, spec) for provider, spec in case["fake"].items()}
-        executables.update({provider: self.root / "absent.exe" for provider in PROVIDERS if provider not in executables})
-        trace = RunnerTrace(self.root, control)
-
-        def start(core, operation, sink, **options):
-            return self.start(core, operation, sink, trace=trace, **options)
-
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-            _session_api, "CoreTransport", start,
-        ):
-            async with asyncio.timeout(REAP_BOUND):
-                session = await Client(executables=executables).open_session(
-                    SessionRequest(cwd=self.root, workspace_trusted=True, **case["request"]),
-                )
-                terminal, = [event async for event in session.events()]
-        if release := control.get("touch_after_result"):
-            (self.root / release).touch()
-        self.assertIsInstance(terminal, SessionFinished)
-        self.assertTrue(subset(dataclasses.asdict(terminal.result), expect["result"], {}), terminal.result)
-        self.assert_core(expect.get("core", {}), trace, self.observed())
-        self.assert_first_write(expect.get("sdk_first_write"), trace)
-        if expect.get("provider_launched") is False:
-            for provider in case["fake"]:
-                self.assertEqual(launches(self.root, provider), [], provider)
-
     def assert_truncation(self, expect: dict, events: list[RunEvent]) -> None:
         """One `stream_truncated`, right before `finished`, after the retained live events."""
         markers = [index for index, event in enumerate(events) if event.activity == "stream_truncated"]
@@ -1081,6 +1082,14 @@ class PublicFixtureTest(_PublicCase):
         self.assertLess(elapsed, bound + SLACK, "the bound did not cover the context exit")
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(self.worker.core_alive(), "the core ended before the teardown")
+
+    async def test_session_handshake_without_a_provider_fixture(self):
+        _, _, original = next(entry for entry in CASES["public"] if entry[2]["operation"] == "session")
+        case = {key: value for key, value in original.items() if key != "fake"}
+        case["expect"] = {key: value for key, value in original["expect"].items() if key != "provider_launched"}
+        [problems] = schema_problems([case])
+        self.assertEqual(admission_problems(case, problems), [])
+        await self.check_session_handshake(case)
 
     async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
         # The regression: the transport settles, the session never publishes.
