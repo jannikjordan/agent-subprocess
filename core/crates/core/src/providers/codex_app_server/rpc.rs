@@ -548,12 +548,21 @@ pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
     mut reader: Reader<R>,
     mut writer: Writer,
     startup_deadline: Instant,
+    experimental_api: bool,
     mut on_event: impl FnMut(Received),
 ) -> Result<(Reader<R>, Writer, InitializeResult), ExchangeError> {
     let deadline = startup_deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
     let result = tokio::time::timeout_at(deadline, async {
         let init_id = writer
-            .request_with(initialize_request)
+            .request_with(|id| {
+                let mut request = initialize_request(id);
+                if experimental_api {
+                    // This exposes command permission scope without enabling
+                    // the separate managed human checkpoint capability.
+                    request["params"]["capabilities"] = json!({"experimentalApi":true});
+                }
+                request
+            })
             .map_err(ExchangeError::Write)?;
         let result = loop {
             match receive(&mut reader, &mut writer, &[]).await? {

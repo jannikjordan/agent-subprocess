@@ -277,8 +277,8 @@ fn saturated_event_lane_delivers_confirmed_and_provider_titles_with_one_result()
         )
     }));
     body.extend([
-        expect_rename(8, "Confirmed"),
-        json!({"send":{"id":8,"result":{}}}),
+        expect_rename(7, "Confirmed"),
+        json!({"send":{"id":7,"result":{}}}),
         name_update(ID, json!("Confirmed")),
         name_update(ID, json!("Provider draft")),
         name_update(ID, json!("Provider latest")),
@@ -288,8 +288,8 @@ fn saturated_event_lane_delivers_confirmed_and_provider_titles_with_one_result()
             "item/completed",
             json!({"completedAtMs":4,"item":{"id":"msg","type":"agentMessage","text":"Snapshot"}}),
         ),
-        expect(json!({"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}})),
-        json!({"send":{"id":9,"result":{}}}),
+        expect(json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}})),
+        json!({"send":{"id":8,"result":{}}}),
         note(
             "turn/completed",
             json!({"turn":{"id":TURN_ID,"items":[],"status":"interrupted"}}),

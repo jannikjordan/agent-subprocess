@@ -253,8 +253,7 @@ struct Connection<'a> {
     generation: u64,
     pending: HashMap<String, Pending>,
     rename: Option<Rename>,
-    feature_request: Option<RequestId>,
-    command_flags_reported_off: bool,
+    command_requirements_allow: bool,
 }
 
 struct Rename {
@@ -275,21 +274,22 @@ impl<'a> Connection<'a> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
-        let (reader, writer, initialize) = rpc::initialize(reader, writer, startup, |event| {
-            if let Received::UnsupportedRequest { method } = event
-                && unsupported.len() < CONTROL_QUEUE
-            {
-                unsupported.push(method);
-            }
-        })
-        .await
-        .map_err(|error| {
-            if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
-                control_timeout()
-            } else {
-                exchange_failure(error)
-            }
-        })?;
+        let (reader, writer, initialize) =
+            rpc::initialize(reader, writer, startup, true, |event| {
+                if let Received::UnsupportedRequest { method } = event
+                    && unsupported.len() < CONTROL_QUEUE
+                {
+                    unsupported.push(method);
+                }
+            })
+            .await
+            .map_err(|error| {
+                if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
+                    control_timeout()
+                } else {
+                    exchange_failure(error)
+                }
+            })?;
         let mut connection = Self {
             reader,
             writer,
@@ -302,8 +302,7 @@ impl<'a> Connection<'a> {
             generation: request.generation,
             pending: HashMap::new(),
             rename: None,
-            feature_request: None,
-            command_flags_reported_off: false,
+            command_requirements_allow: false,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -312,6 +311,7 @@ impl<'a> Connection<'a> {
         let requirements = connection
             .call("configRequirements/read", Value::Null, startup, None)
             .await?;
+        connection.command_requirements_allow = command_requirements_allow(&requirements);
         let sqlite_home = connection.check_trust(request, server, startup).await?;
         let launch_home = server
             .store
@@ -396,10 +396,6 @@ impl<'a> Connection<'a> {
             connection.title = json!(title.trim());
             connection.title_set = true;
         }
-        connection.feature_request = Some(connection.request(
-            "experimentalFeature/list",
-            json!({"threadId": connection.thread}),
-        )?);
         Ok(connection)
     }
 
@@ -702,15 +698,6 @@ impl<'a> Connection<'a> {
                 self.server_request(id, &method, params.unwrap_or(Value::Null), turn.as_deref())
                     .await
             }
-            Message::Response { id, result } if self.feature_request.as_ref() == Some(&id) => {
-                self.feature_request = None;
-                self.command_flags_reported_off = command_flags_reported_off(&result);
-                Ok(())
-            }
-            Message::Error { id, .. } if self.feature_request.as_ref() == Some(&id) => {
-                self.feature_request = None;
-                Ok(())
-            }
             Message::Response { id, result }
                 if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
             {
@@ -849,7 +836,7 @@ impl<'a> Connection<'a> {
         let preview = kind.preview(
             &params,
             turn.patches.get(item),
-            self.command_flags_reported_off,
+            self.command_requirements_allow,
         );
         let item = item.to_owned();
         let mut request = approval::Request {
@@ -1027,21 +1014,29 @@ fn request_key(id: &RequestId) -> String {
     id.to_json().to_string()
 }
 
-fn command_flags_reported_off(result: &Value) -> bool {
-    let Some(data) = result["data"].as_array() else {
+fn command_requirements_allow(result: &Value) -> bool {
+    // Managed requirements can override either flag pinned by launch().
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L205
+    // This RPC loads fresh config, so the request itself must also expose
+    // its scope even when the requirements here appear safe.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/config_manager_service.rs#L203-L215
+    let Some(requirements) = result.get("requirements") else {
         return false;
     };
-    // Codex can attach both inline requests and preapproved turn grants.
-    result["nextCursor"].is_null()
-        && ["exec_permission_approvals", "request_permissions_tool"]
-            .iter()
-            .all(|name| {
-                let mut matching = data.iter().filter(|feature| feature["name"] == *name);
-                matching
-                    .next()
-                    .is_some_and(|feature| feature["enabled"] == false)
-                    && matching.next().is_none()
-            })
+    if requirements.is_null() {
+        return true;
+    }
+    match requirements.get("featureRequirements") {
+        Some(Value::Null) => true,
+        Some(Value::Object(features)) => features.iter().all(|(feature, enabled)| {
+            enabled.is_boolean()
+                && !(matches!(
+                    feature.as_str(),
+                    "exec_permission_approvals" | "request_permissions_tool"
+                ) && *enabled == true)
+        }),
+        _ => false,
+    }
 }
 
 fn name_ack(result: &Value) -> Result<()> {

@@ -2,6 +2,7 @@ use super::rpc::{Message, RequestId};
 use crate::session::approval;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::Path;
 
 const COMMAND: &str = "item/commandExecution/requestApproval";
 const FILE: &str = "item/fileChange/requestApproval";
@@ -75,26 +76,15 @@ impl Kind {
         self,
         params: &Value,
         patch: Option<&Value>,
-        command_flags_reported_off: bool,
+        command_requirements_allow: bool,
     ) -> Value {
         let local = params["environmentId"].is_null() || params["environmentId"] == "local";
         let reason = &params["reason"];
         let (kind, action, decisions, complete) = match self {
             Self::Command => {
-                // A fresh feature query cannot attest the session-static values:
-                // managed requirements can take precedence over the launch flags.
-                let offered = &params["availableDecisions"];
-                let can_cancel = command_flags_reported_off
-                    && (offered.is_null()
-                        || offered.as_array().is_some_and(|choices| {
-                            choices.iter().any(|choice| choice == "cancel")
-                        }));
-                let choices = if can_cancel {
-                    json!(["decline", "cancel"])
-                } else {
-                    json!(["decline"])
-                };
-                ("command", json!({}), choices, false)
+                let (action, decisions, complete) =
+                    command_preview(params, local && command_requirements_allow);
+                ("command", action, decisions, complete)
             }
             Self::File => {
                 let root = &params["grantRoot"];
@@ -105,7 +95,7 @@ impl Kind {
                     patch.is_some()
                         && (root.is_null()
                             || root.as_str().is_some_and(|path| {
-                                nonempty(root) && std::path::Path::new(path).is_absolute()
+                                nonempty(root) && Path::new(path).is_absolute()
                             })),
                 )
             }
@@ -140,8 +130,7 @@ impl Kind {
 impl Pending {
     pub fn response(&self, reply: &approval::Reply) -> Value {
         match (self.kind, reply.decision.as_str()) {
-            (Kind::Command, "cancel") => json!({"decision":"cancel"}),
-            (Kind::File, decision) => DECISIONS
+            (Kind::Command | Kind::File, decision) => DECISIONS
                 .iter()
                 .find(|(_, wire)| *wire == decision)
                 .map_or_else(
@@ -168,6 +157,73 @@ impl Pending {
             _ => self.kind.refusal(),
         }
     }
+}
+
+fn command_preview(params: &Value, scope_allowed: bool) -> (Value, Value, bool) {
+    // The tagged server always includes availableDecisions, then strips it
+    // along with additionalPermissions if the connection did not opt in.
+    // Its presence on this request proves the scope survived that filter.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/bespoke_event_handling.rs#L753-L773
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1657-L1682
+    let Some(offered) = params["availableDecisions"].as_array() else {
+        return (json!({}), json!(["decline"]), false);
+    };
+    let complete = scope_allowed && plain_command(params);
+    if !complete {
+        let choices = if offered.iter().any(|choice| choice == "cancel") {
+            json!(["decline", "cancel"])
+        } else {
+            json!(["decline"])
+        };
+        return (json!({}), choices, false);
+    }
+
+    let mut action =
+        json!({"command":params["command"], "cwd":params["cwd"], "reason":params["reason"]});
+    if !params["commandActions"].is_null() {
+        action["command_actions"] = params["commandActions"].clone();
+    }
+    let decisions = offered
+        .iter()
+        .filter_map(|decision| {
+            DECISIONS
+                .iter()
+                .find_map(|(native, wire)| (decision == *native).then_some(*wire))
+        })
+        .collect::<Vec<_>>();
+    (action, json!(decisions), true)
+}
+
+fn plain_command(params: &Value) -> bool {
+    // An unrecognized member may carry authority absent from the preview.
+    params.as_object().is_some_and(|fields| {
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "kind"
+            | "threadId"
+            | "turnId"
+            | "itemId"
+            | "environmentId"
+            | "availableDecisions"
+            | "startedAtMs"
+            | "proposedExecpolicyAmendment" => true,
+            "approvalId"
+            | "additionalPermissions"
+            | "networkApprovalContext"
+            | "proposedNetworkPolicyAmendments" => value.is_null(),
+            "command" => nonempty(value),
+            "cwd" => {
+                nonempty(value)
+                    && value
+                        .as_str()
+                        .is_some_and(|cwd| Path::new(cwd).is_absolute())
+            }
+            "reason" => value.is_null() || value.is_string(),
+            "commandActions" => value.is_null() || value.is_array(),
+            _ => false,
+        })
+    }) && params["kind"] == "command"
+        && params.get("command").is_some()
+        && params.get("cwd").is_some()
 }
 
 fn permission_reply(permissions: Value) -> Value {
