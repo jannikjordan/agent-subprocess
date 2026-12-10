@@ -16,7 +16,9 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::mpsc as sync_mpsc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::AsyncWrite;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -31,6 +33,8 @@ pub use unix::{install_panic_cleanup, lead_own_group};
 mod windows;
 #[cfg(windows)]
 use windows as sys;
+#[cfg(all(test, windows))]
+pub(crate) use windows::stdin_pipe_for_test;
 #[cfg(windows)]
 pub use windows::{install_panic_cleanup, lead_own_group};
 
@@ -153,7 +157,10 @@ pub struct Spec {
     pub label: &'static str,
 }
 
+#[cfg(unix)]
 pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
+#[cfg(windows)]
+pub(crate) type ChildInput = tokio::net::windows::named_pipe::NamedPipeServer;
 pub(crate) type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
 
 /// A started provider process with its pipes and its contained tree.

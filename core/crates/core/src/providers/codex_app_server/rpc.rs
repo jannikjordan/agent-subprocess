@@ -3,7 +3,7 @@
 use super::approvals::Pending;
 use crate::failure::Failure;
 use crate::providers::{Shape, parse_object};
-use crate::session::{ProviderEvents, approval};
+use crate::session::{ApprovalWrite, ProviderEvents, approval};
 use serde_json::{Map, Value, json};
 use std::io;
 use std::pin::Pin;
@@ -182,9 +182,38 @@ pub(crate) struct Writer {
     next_id: Option<i64>,
 }
 
+pub(super) trait Input: AsyncWrite + Unpin + Send + 'static {
+    #[cfg(windows)]
+    fn cancel_write(&mut self) {}
+
+    #[cfg(windows)]
+    fn abandon_write(&self) {}
+}
+
+#[cfg(unix)]
+impl<W: AsyncWrite + Unpin + Send + 'static> Input for W {}
+
+#[cfg(windows)]
+impl Input for crate::process::ChildInput {
+    fn cancel_write(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: this is the live outbound server handle. Only this writer
+        // submits writes, and Mio owns the overlapped state until completion.
+        // ERROR_NOT_FOUND can mean the write already completed.
+        unsafe { CancelIoEx(self.as_raw_handle(), std::ptr::null()) };
+    }
+
+    fn abandon_write(&self) {
+        // Dropping a Mio pipe permits pending writes to continue. Disconnect
+        // cancels them and closes the peer even if it never reads the prefix.
+        let _ = self.disconnect();
+    }
+}
+
 impl Writer {
     /// Start writing queued frames independently of provider stdout.
-    pub(crate) fn new<W: AsyncWrite + Unpin + Send + 'static>(mut output: W) -> Self {
+    pub(super) fn new(mut output: impl Input) -> Self {
         let (queue, mut pending) = mpsc::channel::<Outbound>(WRITE_QUEUE_CAPACITY);
         let worker = tokio::spawn(async move {
             while let Some(frame) = pending.recv().await {
@@ -303,7 +332,7 @@ fn encode(message: Value) -> io::Result<Vec<u8>> {
 }
 
 async fn write_approval(
-    output: &mut (impl AsyncWrite + Unpin),
+    output: &mut impl Input,
     events: &ProviderEvents,
     dispatch: approval::Dispatch,
     pending: Option<&Pending>,
@@ -317,6 +346,9 @@ async fn write_approval(
     let mut decision = String::new();
     let mut line = Vec::new();
     let mut offset = 0;
+    let mut end = 0;
+    #[cfg(windows)]
+    let mut cancelled = false;
     let failed = || {
         Failure::new(
             "provider_error",
@@ -324,13 +356,35 @@ async fn write_approval(
         )
     };
     events
-        .dispatch_when_written(dispatch, |cx, reply| {
-            let Some(reply) = reply else {
-                // Mio reports a Windows pipe write's eventual error on the
-                // next write. A zero-byte probe waits for that result.
-                #[cfg(windows)]
-                ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
-                return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
+        .dispatch_when_written(dispatch, |cx, step| {
+            let reply = match step {
+                ApprovalWrite::Reply(reply) => reply,
+                ApprovalWrite::Complete { cancel } => {
+                    #[cfg(windows)]
+                    {
+                        if cancel && !cancelled {
+                            output.cancel_write();
+                            cancelled = true;
+                        }
+                        // Mio reports the completion status on the next write.
+                        // A zero-byte probe observes it after CancelIoEx as well.
+                        ready!(Pin::new(&mut *output).poll_write(cx, &[])).map_err(|_| failed())?;
+                    }
+                    #[cfg(unix)]
+                    if cancel {
+                        return Poll::Ready(Err(Failure::timeout()));
+                    }
+                    return Pin::new(&mut *output).poll_flush(cx).map_err(|_| failed());
+                }
+                ApprovalWrite::Abandon => {
+                    return Poll::Ready(if offset == 0 {
+                        Ok(())
+                    } else {
+                        #[cfg(windows)]
+                        output.abandon_write();
+                        Err(failed())
+                    });
+                }
             };
             if decision != reply.decision {
                 if offset != 0 {
@@ -339,14 +393,17 @@ async fn write_approval(
                 let pending = pending.ok_or_else(failed)?;
                 line = encode(json!({"id":pending.id.to_json(),"result":pending.response(reply)}))
                     .map_err(|_| failed())?;
+                // On Windows make the closing brace a one-byte write. A
+                // cancelled short write must leave invalid JSON even at EOF.
+                end = line.len() - usize::from(cfg!(windows));
                 decision.clone_from(&reply.decision);
             }
-            while offset < line.len() {
+            while offset < end {
                 // Leave the closing brace out of a partial frame. On Windows
                 // the pipe also waits for the prefix write before taking this tail.
                 let tail = line.len() - 2;
-                let end = if offset < tail { tail } else { line.len() };
-                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..end]))
+                let chunk = if offset < tail { tail } else { end };
+                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..chunk]))
                     .map_err(|_| failed())?;
                 if bytes == 0 {
                     return Poll::Ready(Err(failed()));
@@ -357,10 +414,11 @@ async fn write_approval(
         })
         .await
         .map_err(|_| writer_closed())?;
-    // A withdrawn request may have left an incomplete frame. Further writes
-    // would append a different request to that frame, so close the pipe.
-    if offset != 0 && offset != line.len() {
-        return Err(writer_closed());
+    #[cfg(windows)]
+    if offset != 0 {
+        // Codex reads a final unterminated line at EOF. Delimit the committed
+        // object before sending another frame on this byte stream.
+        output.write_all(&line[end..]).await?;
     }
     Ok(())
 }

@@ -4,6 +4,13 @@ use tokio::time::{advance, timeout};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(windows)]
+impl Input for DuplexStream {}
+#[cfg(windows)]
+impl Input for tokio::io::WriteHalf<DuplexStream> {}
+#[cfg(windows)]
+impl Input for BlockedPipe<DuplexStream> {}
+
 fn outgoing(capacity: usize) -> (Writer, BufReader<DuplexStream>) {
     let (output, peer) = duplex(capacity);
     (Writer::new(output), BufReader::new(peer))
@@ -402,19 +409,36 @@ async fn reads_progress_while_a_method_not_found_reply_is_blocked() {
     assert_eq!(frames(&mut peer, 1).await[0]["error"]["code"], -32601);
 }
 
-struct BlockedPipe {
-    pipe: DuplexStream,
+struct BlockedPipe<W> {
+    pipe: W,
     blocked: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    watch: fn(&[u8]) -> bool,
+    #[cfg(windows)]
+    hold_completion: bool,
 }
 
-impl AsyncWrite for BlockedPipe {
+impl<W: AsyncWrite + Unpin> AsyncWrite for BlockedPipe<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.pipe).poll_write(cx, bytes);
-        if result.is_pending()
+        #[cfg(windows)]
+        let hold = self.hold_completion && bytes.is_empty();
+        #[cfg(unix)]
+        let hold = false;
+        let result = if hold {
+            Poll::Pending
+        } else {
+            Pin::new(&mut self.pipe).poll_write(cx, bytes)
+        };
+        #[cfg(windows)]
+        let watched = (self.watch)(bytes);
+        #[cfg(unix)]
+        let watched = true;
+        if watched
+            && result.is_pending()
             && let Some(blocked) = self.blocked.take()
         {
             let _ = blocked.send(());
@@ -437,58 +461,79 @@ impl AsyncWrite for BlockedPipe {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal() {
+async fn queue_file_approval(
+    writer: &Writer,
+    id: RequestId,
+    deadline: Option<Instant>,
+) -> (
+    Arc<ProviderEvents>,
+    mpsc::Receiver<crate::session::ProviderEvent>,
+    u64,
+) {
     use crate::providers::codex_app_server::approvals::Kind;
     use crate::session::ProviderEvent;
 
-    for expires in [true, false] {
-        let (events, mut rx) = ProviderEvents::for_test();
-        events
-            .send(ProviderEvent::Approval(approval::Request {
-                key: approval::Key {
-                    instance: 0,
-                    generation: 1,
-                    turn: 1,
-                    request: "native".into(),
-                    item: None,
+    let (events, mut rx) = ProviderEvents::for_test();
+    events
+        .send(ProviderEvent::Approval(approval::Request {
+            key: approval::Key {
+                instance: 0,
+                generation: 1,
+                turn: 1,
+                request: "native".into(),
+                item: None,
+            },
+            preview: json!({"kind":"file_change"}),
+            credit: None,
+        }))
+        .await
+        .unwrap();
+    let Some(ProviderEvent::Approval(request)) = rx.recv().await else {
+        panic!("expected a live approval");
+    };
+    let instance = request.key.instance;
+    writer
+        .approval(
+            Arc::clone(&events),
+            approval::Dispatch {
+                reply: approval::Reply {
+                    key: request.key,
+                    decision: "accept".into(),
+                    fields: Default::default(),
+                    credit: request.credit,
                 },
-                preview: json!({"kind":"file_change"}),
-                credit: None,
-            }))
-            .await
-            .unwrap();
-        let Some(ProviderEvent::Approval(request)) = rx.recv().await else {
-            panic!("expected a live approval");
-        };
-        let instance = request.key.instance;
+                reason: "answered",
+                refusal: "decline",
+                deadline,
+            },
+            Some(Pending {
+                id,
+                kind: Kind::File,
+                item: "item-1".into(),
+            }),
+        )
+        .unwrap();
+    (events, rx, instance)
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal() {
+    use crate::session::ProviderEvent;
+
+    for expires in [true, false] {
         let (pipe, mut peer) = duplex(1);
         let (blocked, wait_for_blocked) = oneshot::channel();
         let mut writer = Writer::new(BlockedPipe {
             pipe,
             blocked: Some(blocked),
+            #[cfg(windows)]
+            watch: |_| true,
+            #[cfg(windows)]
+            hold_completion: false,
         });
-        writer
-            .approval(
-                Arc::clone(&events),
-                approval::Dispatch {
-                    reply: approval::Reply {
-                        key: request.key,
-                        decision: "accept".into(),
-                        fields: Default::default(),
-                        credit: request.credit,
-                    },
-                    reason: "answered",
-                    refusal: "decline",
-                    deadline: expires.then(|| Instant::now() + TEST_TIMEOUT * 2),
-                },
-                Some(Pending {
-                    id: RequestId::Number(1),
-                    kind: Kind::File,
-                    item: "item-1".into(),
-                }),
-            )
-            .unwrap();
+        let until = expires.then(|| Instant::now() + TEST_TIMEOUT * 2);
+        let (events, mut rx, instance) =
+            queue_file_approval(&writer, RequestId::Number(1), until).await;
         timeout(TEST_TIMEOUT, wait_for_blocked)
             .await
             .unwrap()
@@ -530,5 +575,129 @@ async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal()
             .unwrap()
             .unwrap();
         assert_eq!(partial, b"{");
+    }
+}
+
+#[cfg(windows)]
+impl Input for BlockedPipe<crate::process::ChildInput> {
+    fn cancel_write(&mut self) {
+        self.pipe.cancel_write();
+        self.hold_completion = false;
+    }
+
+    fn abandon_write(&self) {
+        self.pipe.abandon_write();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
+    use crate::session::ProviderEvent;
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
+    use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
+
+    for (submitted_brace, completed_brace) in [(true, false), (false, false), (true, true)] {
+        let (pipe, mut peer) = crate::process::stdin_pipe_for_test().unwrap();
+        let quota = pipe.info().unwrap().out_buffer_size as usize;
+        // Check the peer immediately after the receipt, without letting a
+        // blocking read drain the write or hide a missing disconnect.
+        // SAFETY: the synchronous peer is open and PIPE_NOWAIT lives for the call.
+        assert_ne!(
+            unsafe {
+                SetNamedPipeHandleState(
+                    peer.as_raw_handle(),
+                    &PIPE_NOWAIT,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+
+        let (blocked, wait_for_blocked) = oneshot::channel();
+        let mut writer = Writer::new(BlockedPipe {
+            pipe,
+            blocked: Some(blocked),
+            watch: if submitted_brace {
+                <[u8]>::is_empty
+            } else {
+                |bytes| bytes == b"}"
+            },
+            hold_completion: completed_brace,
+        });
+        // A prefix that fills the quota leaves the brace in flight. A prefix
+        // twice as large is itself still pending when the reply is withdrawn.
+        let empty = encode(json!({"id":"","result":{"decision":"accept"}})).unwrap();
+        let padding = if completed_brace {
+            0
+        } else {
+            quota * if submitted_brace { 1 } else { 2 } - (empty.len() - 2)
+        };
+        let id = RequestId::Text("p".repeat(padding));
+        let until = Instant::now() + TEST_TIMEOUT * 10;
+        let (events, mut rx, instance) =
+            queue_file_approval(&writer, id, submitted_brace.then_some(until)).await;
+        timeout(TEST_TIMEOUT, wait_for_blocked)
+            .await
+            .unwrap()
+            .unwrap();
+
+        if completed_brace {
+            // The peer proves the write reached the kernel before expiry.
+            // The writer is still holding its completion observation.
+            let mut committed = vec![0; empty.len() - 1];
+            peer.read_exact(&mut committed).unwrap();
+            assert_eq!(committed, empty[..empty.len() - 1]);
+        }
+        if submitted_brace {
+            tokio::time::pause();
+            advance(until.saturating_duration_since(Instant::now())).await;
+            tokio::time::resume();
+        } else {
+            events
+                .withdraw_requests(1, |id| id == "native")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(ProviderEvent::Withdraw(_))));
+        }
+        let Some(ProviderEvent::ApprovalDispatched(id, outcome)) =
+            timeout(TEST_TIMEOUT, rx.recv()).await.unwrap()
+        else {
+            panic!("expected a receipt before any peer reads");
+        };
+        assert_eq!(id, instance);
+        if completed_brace {
+            assert!(matches!(outcome,
+                approval::Outcome::Applied("answered", decision) if decision == "accept"
+            ));
+            writer.finish().await.unwrap();
+            let mut delimiter = [0];
+            peer.read_exact(&mut delimiter).unwrap();
+            assert_eq!(&delimiter, b"\n");
+            continue;
+        }
+        assert!(if submitted_brace {
+            matches!(outcome, approval::Outcome::Unwritable(_))
+        } else {
+            matches!(outcome, approval::Outcome::Gone)
+        });
+        match peer.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    code as u32 == ERROR_PIPE_NOT_CONNECTED || code as u32 == ERROR_BROKEN_PIPE
+                }) => {}
+            other => panic!("stdin remained readable or open after the receipt: {other:?}"),
+        }
+        assert_eq!(
+            timeout(TEST_TIMEOUT, writer.failure())
+                .await
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

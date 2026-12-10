@@ -167,6 +167,12 @@ pub(crate) enum ProviderEvent {
     Failed(Failure),
 }
 
+pub(crate) enum ApprovalWrite<'a> {
+    Reply(&'a approval::Reply),
+    Complete { cancel: bool },
+    Abandon,
+}
+
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Key>,
@@ -285,10 +291,11 @@ impl ProviderEvents {
         apply: impl FnOnce(&approval::Reply) -> Result<()>,
     ) -> Result<()> {
         let mut apply = Some(apply);
-        self.dispatch_when_written(dispatch, |_, reply| {
-            Poll::Ready(reply.map_or(Ok(()), |reply| {
-                apply.take().expect("dispatch applies once")(reply)
-            }))
+        self.dispatch_when_written(dispatch, |_, step| {
+            Poll::Ready(match step {
+                ApprovalWrite::Reply(reply) => apply.take().expect("dispatch applies once")(reply),
+                _ => Ok(()),
+            })
         })
         .await
     }
@@ -297,7 +304,7 @@ impl ProviderEvents {
     pub(crate) async fn dispatch_when_written(
         &self,
         dispatch: approval::Dispatch,
-        mut write: impl FnMut(&mut std::task::Context<'_>, Option<&approval::Reply>) -> Poll<Result<()>>,
+        mut write: impl FnMut(&mut std::task::Context<'_>, ApprovalWrite<'_>) -> Poll<Result<()>>,
     ) -> Result<()> {
         use approval::Outcome;
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
@@ -344,7 +351,7 @@ impl ProviderEvents {
                                 };
                                 &refusal
                             };
-                            let written = match write(cx, Some(reply)) {
+                            let written = match write(cx, ApprovalWrite::Reply(reply)) {
                                 // An expired request cannot keep the whole stream blocked.
                                 Poll::Pending if expired => Err(Failure::timeout()),
                                 Poll::Pending => return Poll::Pending,
@@ -379,12 +386,22 @@ impl ProviderEvents {
         if let Outcome::Applied(reason, _) = outcome {
             // The complete frame has reached the native write call. On Windows,
             // the pipe may still be completing that write in the kernel.
-            result = tokio::select! {
+            let completed = tokio::select! {
                 biased;
-                result = std::future::poll_fn(|cx| write(cx, None)) => result,
-                () = sleep_until(dispatch.deadline.unwrap_or_else(Instant::now)), if dispatch.deadline.is_some() => Err(Failure::timeout()),
+                result = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: false })) => Some(result),
+                () = sleep_until(dispatch.deadline.unwrap_or_else(Instant::now)), if dispatch.deadline.is_some() => None,
+            };
+            result = match completed {
+                Some(result) => result,
+                // Cancellation can lose to completion. The native write result
+                // still decides which receipt the SDK sees.
+                None => {
+                    std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: true }))
+                        .await
+                }
             };
             if result.is_err() {
+                let _ = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
                 outcome = Outcome::Unwritable(reason);
             }
             let mut state = self.gate.lock().unwrap();
@@ -393,6 +410,8 @@ impl ProviderEvents {
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
             state.approvals_changed.send_replace(());
         } else {
+            let closed = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
+            result = result.and(closed);
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
         }
         result
@@ -2036,8 +2055,8 @@ mod tests {
                         let (mut output, input) = tokio::io::duplex(16);
                         drop(input);
                         let error = provider
-                            .dispatch_when_written(dispatch, |cx, reply| {
-                                if let Some(reply) = reply {
+                            .dispatch_when_written(dispatch, |cx, step| {
+                                if let ApprovalWrite::Reply(reply) = step {
                                     assert_eq!(reply.decision, "allow");
                                     if trigger == "write_completion" {
                                         return Poll::Ready(Ok(()));
