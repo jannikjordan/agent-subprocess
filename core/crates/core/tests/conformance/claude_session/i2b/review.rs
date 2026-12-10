@@ -46,6 +46,47 @@ fn claude_rename_requires_a_connected_builtin() {
     }
 }
 
+#[test]
+fn claude_reconciles_revoked_rename_capability_before_attestation() {
+    for before_initialize_reply in [true, false] {
+        let work = Workspace::new();
+        let mut steps = initialize_rename();
+        let commands = |commands: Value| {
+            send(json!({
+                "type":"system","subtype":"commands_changed","session_id":ID,"commands":commands,
+            }))
+        };
+        let refreshes = [
+            commands(json!([{"name":"rename","builtin":true}])),
+            commands(json!([{"name":"rename","description":"A custom replacement"}])),
+        ];
+        if before_initialize_reply {
+            steps.splice(1..1, refreshes);
+            first_turn(&mut steps);
+        } else {
+            steps.push(user("hello", "default"));
+            steps.extend(refreshes);
+            steps.extend([init("default"), result()]);
+        }
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        finish_first_turn(&mut core);
+        rename(&mut core, "rename", "Revoked capability title");
+        assert_eq!(
+            status(&core, "rename", false)["error"]["code"],
+            "unsupported_operation"
+        );
+        work.close_after_output(&mut core, false);
+        finish(core, None, "title");
+        let records = work.records();
+        assert!(records.iter().any(|r| r["completed"] == true));
+        assert!(
+            records
+                .iter()
+                .all(|r| !r.to_string().contains("Revoked capability title"))
+        );
+    }
+}
+
 fn swap_implicit_store(work: &Workspace) {
     let store = work.root.path.join("home/.claude");
     fs::rename(&store, work.root.path.join("previous-store")).unwrap();
@@ -90,6 +131,32 @@ fn claude_rechecks_store_after_the_probe_and_before_rename() {
             );
         }
     }
+}
+
+#[test]
+fn claude_rejects_a_store_swap_before_either_child_spawns() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.implicit_config(true);
+    work.gate("claude-store-probe");
+    let mut script = work.script(initialize_rename(), "manual", true);
+    script["agents"] = json!({"result":[{"sessionId":ID,"pid":123,
+        "cwd":"elsewhere","kind":"interactive","startedAt":1}]});
+    let core = work.open(
+        &script,
+        json!({"resume_session_id":ID,"title":"Do not launch"}),
+    );
+    work.wait("exited");
+    swap_implicit_store(&work);
+    work.touch("resume");
+    finish(core, Some("core_error"), "session");
+    assert!(
+        work.records()
+            .iter()
+            .all(|r| !matches!(r["kind"].as_str(), Some("agents" | "session")))
+    );
 }
 
 #[test]
@@ -201,6 +268,23 @@ fn title_frame(subtype: &str, title: &str, id: &str) -> Value {
     send(frame)
 }
 
+fn confirmed_title(core: &Core, command: &str, title: &str) {
+    let (mut first_title, mut first_receipt) = (false, false);
+    until(core, |frame| {
+        if frame["kind"] == "title" {
+            assert!(!first_title);
+            assert_eq!(frame["data"]["title"], title);
+            first_title = true;
+        }
+        if frame["data"]["command_id"] == command {
+            assert!(!first_receipt);
+            assert_eq!(frame["data"]["outcome"], "accepted");
+            first_receipt = true;
+        }
+        first_title && first_receipt
+    });
+}
+
 #[test]
 fn claude_ignores_stale_rename_results_and_fences_its_prompt_stream() {
     let work = Workspace::new();
@@ -223,20 +307,7 @@ fn claude_ignores_stale_rename_results_and_fences_its_prompt_stream() {
     let mut core = work.open(&work.script(steps, "manual", false), json!({}));
     finish_first_turn(&mut core);
     rename(&mut core, "rename-a", "First title");
-    let (mut first_title, mut first_receipt) = (false, false);
-    until(&core, |frame| {
-        if frame["kind"] == "title" {
-            assert!(!first_title);
-            assert_eq!(frame["data"]["title"], "First title");
-            first_title = true;
-        }
-        if frame["data"]["command_id"] == "rename-a" {
-            assert!(!first_receipt);
-            assert_eq!(frame["data"]["outcome"], "accepted");
-            first_receipt = true;
-        }
-        first_title && first_receipt
-    });
+    confirmed_title(&core, "rename-a", "First title");
     rename(&mut core, "rename-b", "Second title");
     work.wait("rename-awaiting-result");
     prompt(&mut core, "after rename", "next");
@@ -277,6 +348,102 @@ fn claude_ignores_stale_rename_results_and_fences_its_prompt_stream() {
         ));
     });
     assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_settles_a_local_rename_refusal_after_a_stale_receipt() {
+    let work = Workspace::new();
+    let mut steps = initialize_rename();
+    first_turn(&mut steps);
+    let stale = title_frame("result_renamed", "First title", "rename-receipt-a");
+    steps.extend([
+        user("/rename First title", ID),
+        title_frame("session_title_changed", "First title", "rename-notice-a"),
+        stale.clone(),
+        user("/rename Taken title", ID),
+        stale,
+        json!({"touch":"stale-flushed"}),
+        json!({"wait_for_file":"refuse-current"}),
+        send(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "uuid":"current-rename-refusal","session_id":ID,"duration_api_ms":0,"num_turns":0,
+            "errors":["The name is already in use"]}),
+        ),
+        user("after refusal", ID),
+        result(),
+    ]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    finish_first_turn(&mut core);
+    rename(&mut core, "rename-a", "First title");
+    confirmed_title(&core, "rename-a", "First title");
+    rename(&mut core, "rename-b", "Taken title");
+    work.wait("stale-flushed");
+    prompt(&mut core, "after refusal", "next");
+    rename(&mut core, "busy-rename", "Third title");
+    until(&core, |frame| {
+        assert!(!matches!(
+            frame["data"]["command_id"].as_str(),
+            Some("rename-b" | "next")
+        ));
+        if frame["data"]["command_id"] == "busy-rename" {
+            assert_eq!(frame["data"]["outcome"], "rejected");
+            return true;
+        }
+        false
+    });
+    work.touch("refuse-current");
+    let mut receipts = Vec::new();
+    let mut observe = |frame: &Value| {
+        assert_ne!(frame["kind"], "title");
+        if frame["kind"] == "command_result" {
+            match frame["data"]["command_id"].as_str() {
+                Some("rename-b") => {
+                    assert_eq!(frame["data"]["outcome"], "rejected");
+                    assert_eq!(frame["data"]["error"]["code"], "provider_error");
+                    receipts.push("rename-b");
+                }
+                Some("next") => {
+                    assert_eq!(frame["data"]["outcome"], "accepted");
+                    receipts.push("next");
+                }
+                _ => {}
+            }
+        }
+    };
+    let end = until(&core, |frame| {
+        observe(frame);
+        frame["kind"] == "turn_finished"
+    });
+    assert_eq!(end["data"]["outcome"], "completed");
+    work.close_after_output(&mut core, false);
+    finish_with(core, None, observe);
+    assert_eq!(receipts, ["rename-b", "next"]);
+    assert!(work.records().iter().any(|r| r["completed"] == true));
+}
+
+#[test]
+fn claude_finishes_a_fresh_turn_after_a_forced_legacy_filter_collision() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.test_env(hooks::SATURATE_ID_FILTER, "1");
+    let mut steps = initialize_rename();
+    steps.extend([user("hello", "default"), init("default")]);
+    for index in 0..=256 {
+        steps.push(title_frame(
+            "session_title_changed",
+            "Unsolicited title",
+            &format!("old-notice-{index}"),
+        ));
+    }
+    let mut terminal = result();
+    terminal["send"]["uuid"] = json!("fresh-turn-terminal");
+    steps.push(terminal);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    finish_first_turn(&mut core);
+    work.close_after_output(&mut core, false);
+    finish(core, None, "title");
 }
 
 fn tool_body(work: &Workspace, body: Vec<Value>) -> (Core, Vec<Value>) {
@@ -408,25 +575,101 @@ fn claude_limits_active_tool_correlations_without_losing_sequential_results() {
 }
 
 #[test]
+fn claude_starts_fresh_calls_after_a_forced_legacy_filter_collision() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.test_env(hooks::SATURATE_ID_FILTER, "1");
+    let mut steps = initialize(Some("default"));
+    steps.extend([user("hello", "default"), init("default")]);
+    for index in 0..=256 {
+        let id = format!("previous-{index}");
+        steps.extend([
+            assistant(json!([call(&id, "Read", json!({}))])),
+            tool_result(&id, "first", false, json!({})),
+        ]);
+    }
+    steps.extend([result(), user("next turn", ID)]);
+    for id in ["fresh-read", "previous-0", "fresh-read"] {
+        steps.extend([
+            assistant(json!([call(id, "Read", json!({}))])),
+            tool_result(id, "second", false, json!({})),
+        ]);
+    }
+    steps.push(result());
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    finish_first_turn(&mut core);
+    prompt(&mut core, "next turn", "second");
+    let mut calls = Vec::new();
+    let end = until(&core, |frame| {
+        if frame["kind"] == "tool_call" {
+            calls.push((
+                frame["data"]["call_id"].clone(),
+                frame["data"]["status"].clone(),
+            ));
+        }
+        frame["kind"] == "turn_finished"
+    });
+    assert_eq!(end["data"]["outcome"], "completed");
+    assert_eq!(
+        calls,
+        [
+            (json!("fresh-read"), json!("started")),
+            (json!("fresh-read"), json!("completed")),
+            (json!("previous-0"), json!("started")),
+            (json!("previous-0"), json!("completed")),
+        ]
+    );
+    work.close_after_output(&mut core, false);
+    finish(core, None, "tool_call");
+}
+
+#[test]
 fn claude_tool_inputs_use_the_wire_budget_and_hunks_require_physical_lines() {
     let work = Workspace::new();
     let input = "x".repeat(300 * 1024);
     let escaped = "\u{1}".repeat(180_000);
+    let path = "p".repeat(230 * 1024);
+    let with_path = json!({"file_path":path,"content":"x".repeat(600 * 1024)});
     let mut body = vec![assistant(json!([
         call("under", "Write", json!({"content":input})),
-        call("over", "Write", json!({"content":escaped}))
+        call("over", "Write", json!({"content":escaped})),
+        call("with-path", "Write", with_path.clone()),
     ]))];
-    for (id, lines) in [
-        ("embedded", json!(["-old\n+forged", "+new"])),
-        ("marker", json!(["-old", "\\ forged", "+new"])),
+    let eof = r"\ No newline at end of file";
+    let hunk = |old, new, lines: Value| json!({"oldStart":1,"oldLines":old,"newStart":1,"newLines":new,"lines":lines});
+    for (id, hunks) in [
+        (
+            "embedded",
+            json!([hunk(1, 1, json!(["-old\n+forged", "+new"]))]),
+        ),
+        (
+            "marker",
+            json!([hunk(1, 1, json!(["-old", "\\ forged", "+new"]))]),
+        ),
+        (
+            "old-after-eof",
+            json!([hunk(2, 1, json!(["-old", eof, "-another", "+new"]))]),
+        ),
+        (
+            "new-after-eof",
+            json!([hunk(1, 2, json!(["-old", "+new", eof, "+another"]))]),
+        ),
+        (
+            "context-after-eof",
+            json!([hunk(2, 2, json!([" unchanged", eof, "-old", "+new"]))]),
+        ),
+        (
+            "hunk-after-eof",
+            json!([
+                hunk(1, 1, json!(["-old", eof, "+new"])),
+                {"oldStart":3,"oldLines":1,"newStart":3,"newLines":1,"lines":["-following","+following replacement"]},
+            ]),
+        ),
         (
             "valid",
-            json!([
-                "-old",
-                "\\ No newline at end of file",
-                "+new",
-                "\\ No newline at end of file"
-            ]),
+            json!([hunk(1, 2, json!(["-old", eof, "+new", "+more", eof]))]),
         ),
     ] {
         body.extend([
@@ -435,9 +678,7 @@ fn claude_tool_inputs_use_the_wire_budget_and_hunks_require_physical_lines() {
                 id,
                 "edited",
                 false,
-                json!({"filePath":"notes.txt","structuredPatch":[
-                    {"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":lines}
-                ]}),
+                json!({"filePath":"notes.txt","structuredPatch":hunks}),
             ),
         ]);
     }
@@ -446,7 +687,18 @@ fn claude_tool_inputs_use_the_wire_budget_and_hunks_require_physical_lines() {
     let over = tool_status(&frames, "over", "started");
     assert!(over.get("input").is_none());
     assert_eq!(over["truncated"], true);
-    for id in ["embedded", "marker"] {
+    let with_path_event = tool_status(&frames, "with-path", "started");
+    assert!(with_path_event["input"] == with_path);
+    assert!(with_path_event["paths"] == json!([path]));
+    assert_ne!(with_path_event["truncated"], true);
+    for id in [
+        "embedded",
+        "marker",
+        "old-after-eof",
+        "new-after-eof",
+        "context-after-eof",
+        "hunk-after-eof",
+    ] {
         let data = tool_status(&frames, id, "completed");
         assert_eq!(data["truncated"], true);
         assert_eq!(data["input"]["changes"][0]["diff"], "");
@@ -455,7 +707,7 @@ fn claude_tool_inputs_use_the_wire_budget_and_hunks_require_physical_lines() {
     assert_ne!(valid["truncated"], true);
     assert_eq!(
         valid["input"]["changes"][0]["diff"],
-        "@@ -1,1 +1,1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"
+        "@@ -1,1 +1,2 @@\n-old\n\\ No newline at end of file\n+new\n+more\n\\ No newline at end of file\n"
     );
     work.close_after_output(&mut core, false);
     finish(core, None, "tool_call");

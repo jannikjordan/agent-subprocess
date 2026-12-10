@@ -55,6 +55,8 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 /// A case directory for parking the writer after the first flushed turn start.
 pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
+/// Saturate the legacy output history filter as soon as it is allocated.
+pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FILTER";
 /// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The S14 adapter handoff file for an interactive conformance case.

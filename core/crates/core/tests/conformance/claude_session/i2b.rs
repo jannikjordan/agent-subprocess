@@ -294,10 +294,12 @@ fn claude_withdrawn_plan_acceptance_never_reopens() {
 
 #[test]
 fn claude_handoff_matches_across_workspaces_and_bounds_the_advisory_listing() {
-    let peer = json!({"sessionId":ID,"pid":123,"cwd":"unrelated-workspace","name":SECRET});
+    let peer = json!({"sessionId":ID,"pid":123,"cwd":"unrelated-workspace","kind":"interactive","startedAt":1,"name":SECRET});
     for (agents, busy, unavailable) in [
         (json!({"result":[peer]}), true, false),
         (json!({"result":[]}), false, false),
+        (json!({"result":[{}]}), false, true),
+        (json!({"result":[{"sessionId":ID,"pid":123}]}), false, true),
         (
             json!({"result":[{"kind":"background","cwd":"elsewhere","startedAt":1,"state":"blocked"}]}),
             false,

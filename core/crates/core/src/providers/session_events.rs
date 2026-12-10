@@ -262,8 +262,16 @@ pub(super) struct IdFilter {
 
 impl IdFilter {
     pub(super) fn new() -> Self {
+        #[cfg(debug_assertions)]
+        let word = if crate::hooks::enabled(crate::hooks::SATURATE_ID_FILTER) {
+            u64::MAX
+        } else {
+            0
+        };
+        #[cfg(not(debug_assertions))]
+        let word = 0;
         Self {
-            words: Box::new([0; HISTORY_WORDS]),
+            words: Box::new([word; HISTORY_WORDS]),
             hash: RandomState::new(),
         }
     }

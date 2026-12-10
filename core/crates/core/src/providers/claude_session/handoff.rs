@@ -16,41 +16,44 @@ const LIST_TIME: Duration = Duration::from_secs(2);
 /// The native CLI lists active sessions across workspaces. Treat incomplete
 /// output as unavailable and keep the raw listing out of session events.
 pub(super) struct Probe {
+    begin: oneshot::Sender<Instant>,
     result: oneshot::Receiver<Option<bool>>,
-    deadline: Instant,
 }
 
 impl Probe {
-    pub(super) async fn active(self) -> Option<bool> {
-        timeout_at(self.deadline, self.result).await.ok()?.ok()?
+    pub(super) async fn active(self, startup: Instant) -> Option<bool> {
+        let now = Instant::now();
+        let deadline = now + LIST_TIME.min(startup.saturating_duration_since(now) / 2);
+        self.begin.send(deadline).ok()?;
+        timeout_at(deadline, self.result).await.ok()?.ok()?
     }
 }
 
-/// Keep cleanup owned by the session even when the advisory answer times out.
-pub(super) fn start(
+/// Prepare the advisory worker. Only the verified session can start its child.
+pub(super) fn prepare(
     executable: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     id: String,
-    startup: Instant,
 ) -> (Probe, impl Future<Output = ()> + 'static) {
-    let now = Instant::now();
-    let deadline = now + LIST_TIME.min(startup.saturating_duration_since(now) / 2);
+    let (begin, start) = oneshot::channel();
     let (publish, result) = oneshot::channel();
     let (shutdown, stop) = process::stop_channel();
     let task = tokio::spawn(async move {
-        active(
-            &executable,
-            &cwd,
-            environment,
-            &id,
-            &stop,
-            deadline,
-            publish,
-        )
-        .await;
+        if let Ok(deadline) = start.await {
+            active(
+                &executable,
+                &cwd,
+                environment,
+                &id,
+                &stop,
+                deadline,
+                publish,
+            )
+            .await;
+        }
     });
-    (Probe { result, deadline }, async move {
+    (Probe { begin, result }, async move {
         shutdown.request(process::StopReason::Cancel);
         let _ = task.await;
     })
@@ -109,21 +112,27 @@ fn parse_list(output: &[u8], id: &str) -> Option<bool> {
         &Shape::Array(&Shape::Unique),
     )?;
     let entries = entries.as_array()?;
-    let live_pid = |pid: &Value| pid.as_u64().is_some_and(|pid| pid > 0);
-    if entries.iter().any(|entry| {
-        live_pid(&entry["pid"])
+    let mut valid = true;
+    for entry in entries {
+        if !valid_entry(entry) {
+            valid = false;
+        } else if entry["pid"].is_u64()
             && entry["sessionId"]
                 .as_str()
                 .is_some_and(|listed| listed.eq_ignore_ascii_case(id))
-    }) {
-        return Some(true);
+        {
+            return Some(true);
+        }
     }
-    entries
-        .iter()
-        .all(|entry| {
-            entry.is_object()
-                && (entry["pid"].is_null() || live_pid(&entry["pid"]))
-                && (entry["sessionId"].is_null() || entry["sessionId"].is_string())
-        })
-        .then_some(false)
+    valid.then_some(false)
+}
+
+fn valid_entry(entry: &Value) -> bool {
+    entry["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty())
+        && matches!(entry["kind"].as_str(), Some("interactive" | "background"))
+        && entry["startedAt"].is_u64()
+        && entry
+            .get("pid")
+            .is_none_or(|pid| pid.as_u64().is_some_and(|pid| pid > 0))
+        && entry.get("sessionId").is_none_or(Value::is_string)
 }

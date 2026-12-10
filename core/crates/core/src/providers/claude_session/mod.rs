@@ -4,7 +4,6 @@ mod codec;
 mod events;
 mod handoff;
 
-use super::session_events::IdHistory;
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
@@ -17,7 +16,7 @@ use crate::session::{
 };
 use codec::Approval;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -198,12 +197,11 @@ impl Adapter for Claude {
             generation: 1,
         };
         let (probe, cleanup) = settings.resume.as_ref().map_or((None, None), |id| {
-            let (probe, cleanup) = handoff::start(
+            let (probe, cleanup) = handoff::prepare(
                 self.executable.clone(),
                 PathBuf::from(&settings.cwd),
                 self.launch_environment(&settings.environment).0,
                 id.clone(),
-                startup,
             );
             (Some(probe), Some(cleanup))
         });
@@ -258,37 +256,14 @@ impl Claude {
         controls: &mut mpsc::Receiver<Control>,
         events: &Arc<ProviderEvents>,
         stop: &Stop,
-        probe: Option<handoff::Probe>,
+        mut probe: Option<handoff::Probe>,
     ) -> Result<()> {
-        if let Some(probe) = probe {
-            let active = tokio::select! {
-                biased;
-                command = controls.recv() => return closed_before_spawn(command, events).await,
-                () = stop.wait() => return Ok(()),
-                active = probe.active() => active,
-            };
-            match active {
-                Some(true) => {
-                    return Err(Failure::new(
-                        "session_busy",
-                        "Claude listed an active writer for the session.",
-                    )
-                    .into());
-                }
-                Some(false) => {}
-                None => {
-                    events
-                        .send(ProviderEvent::SessionEvent(
-                            "notice",
-                            json!({"reason":"claim_check_unavailable"}),
-                        ))
-                        .await?
-                }
-            }
-        }
+        let mut advisory_busy = false;
         loop {
             let store = self.store.clone();
-            let stage = if settings.generation == 1 {
+            let stage = if probe.is_some() {
+                "claude-store-probe"
+            } else if settings.generation == 1 {
                 "claude-store-spawn"
             } else {
                 "claude-store-reopen"
@@ -304,6 +279,31 @@ impl Claude {
                     }
                     Ok(())
                 }) => checked?,
+            }
+            if let Some(probe) = probe.take() {
+                let active = tokio::select! {
+                    biased;
+                    command = controls.recv() => return closed_before_spawn(command, events).await,
+                    () = stop.wait() => return Ok(()),
+                    active = probe.active(startup) => active,
+                };
+                advisory_busy = active == Some(true);
+                if active.is_none() {
+                    events
+                        .send(ProviderEvent::SessionEvent(
+                            "notice",
+                            json!({"reason":"claim_check_unavailable"}),
+                        ))
+                        .await?;
+                }
+                continue;
+            }
+            if advisory_busy {
+                return Err(Failure::new(
+                    "session_busy",
+                    "Claude listed an active writer for the session.",
+                )
+                .into());
             }
             let launch = launch(
                 &settings.mode,
@@ -393,7 +393,7 @@ struct Turn {
 struct Rename {
     title: String,
     deadline: Instant,
-    notified: bool,
+    notice_id: Option<String>,
 }
 
 fn valid_title(title: &str) -> bool {
@@ -457,7 +457,10 @@ struct Connection<'a> {
     title: Option<String>,
     rename: Option<Rename>,
     rename_builtin: bool,
-    rename_history: IdHistory,
+    pending_commands: Option<(Option<String>, bool)>,
+    // Each admitted command can retire one terminal result and one title notice.
+    result_ids: HashSet<String>,
+    rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
     output: events::Events,
@@ -507,7 +510,9 @@ impl<'a> Connection<'a> {
             title: settings.title.clone(),
             rename: None,
             rename_builtin: false,
-            rename_history: IdHistory::default(),
+            pending_commands: None,
+            result_ids: HashSet::new(),
+            rename_notice_ids: HashSet::new(),
             effort: settings.selection.effort.clone(),
             turn: None,
             output: events::Events::default(),
@@ -594,6 +599,9 @@ impl<'a> Connection<'a> {
                     return Ok(());
                 }
                 Some("control_request") => self.approval(frame, false).await?,
+                Some("system") if frame["subtype"] == "commands_changed" => {
+                    self.observe_commands(&frame)
+                }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?
                 }
@@ -798,27 +806,33 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn observe_commands(&mut self, frame: &Value) {
+        let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
+        let builtin = codec::supports_rename(&frame["commands"]);
+        if self.attested {
+            if id.is_some() && id == self.native_id.as_deref() {
+                self.rename_builtin = builtin;
+            }
+        } else {
+            // Keep the latest full list until we can bind it to this session.
+            self.pending_commands = Some((id.map(str::to_owned), builtin));
+        }
+    }
+
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
         match frame["type"].as_str() {
-            Some("system")
-                if frame["subtype"] == "commands_changed"
-                    && self.native_id.is_some()
-                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
-            {
-                self.rename_builtin = codec::supports_rename(&frame["commands"]);
+            Some("system") if frame["subtype"] == "commands_changed" => {
+                self.observe_commands(&frame)
             }
             Some("system")
                 if frame["subtype"] == "session_title_changed"
-                    && self.native_id.is_some()
                     && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
-                if let Ok(id) = codec::id(&frame["uuid"])
-                    && !self.rename_history.may_contain(id)
+                if let Some(rename) = &mut self.rename
+                    && let Ok(id) = codec::id(&frame["uuid"])
+                    && !self.rename_notice_ids.contains(id)
                 {
-                    self.rename_history.remember(id);
-                    if let Some(rename) = &mut self.rename {
-                        rename.notified = frame["title"] == rename.title;
-                    }
+                    rename.notice_id = (frame["title"] == rename.title).then(|| id.to_owned());
                 }
             }
             Some("control_request") => self.approval(frame, closing).await?,
@@ -855,10 +869,15 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("result")
-                if codec::id(&frame["uuid"])
-                    .is_ok_and(|id| self.rename_history.may_contain(id)) => {}
+                if frame["session_id"].as_str() == self.native_id.as_deref()
+                    && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
-            Some("result") if self.turn.is_some() => {
+            Some("result")
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.outcome.is_none()) =>
+            {
                 self.refuse_held()?;
                 if self
                     .native_id
@@ -880,6 +899,9 @@ impl<'a> Connection<'a> {
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
+                if let Ok(id) = codec::id(&frame["uuid"]) {
+                    self.result_ids.insert(id.to_owned());
+                }
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
@@ -945,37 +967,56 @@ impl<'a> Connection<'a> {
             self.rename = Some(Rename {
                 title,
                 deadline,
-                notified: false,
+                notice_id: None,
             });
         }
         Ok(())
     }
 
     async fn finish_rename(&mut self, frame: &Value) -> Result<()> {
-        let rename = self.rename.as_ref().expect("pending rename");
-        if !rename.notified
-            || frame["session_id"].as_str() != self.native_id.as_deref()
-            || frame["result"]
-                .as_str()
-                .and_then(|text| text.strip_prefix("Session renamed to: "))
-                != Some(&rename.title)
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return Ok(());
+        };
+        if frame["session_id"].as_str() != self.native_id.as_deref()
+            || frame
+                .get("local_command")
+                .is_some_and(|name| !matches!(name.as_str(), Some("rename" | "/rename")))
         {
             return Ok(());
         }
-        let id = codec::id(&frame["uuid"])?;
-        if frame["duration_api_ms"].as_u64() != Some(0)
-            || frame["num_turns"].as_u64() != Some(0)
-            || frame["subtype"] != "success"
-            || frame["is_error"] != false
-        {
+        // Rename owns the prompt stream until a new local terminal result settles it.
+        if frame["duration_api_ms"].as_u64() != Some(0) || frame["num_turns"].as_u64() != Some(0) {
             return Err(codec::invalid().into());
         }
-        self.rename_history.remember(id);
-        let title = self.rename.take().expect("confirmed rename").title;
-        let data = json!({"title":title,"title_source":"set"});
-        self.title = Some(title);
+        let success = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
+            (Some("success"), Some(is_error)) => !is_error,
+            (Some(subtype), Some(true)) if subtype.starts_with("error_") => false,
+            _ => return Err(codec::invalid().into()),
+        };
+        let rename = self.rename.take().expect("pending rename");
+        self.result_ids.insert(id.to_owned());
+        let notified = rename.notice_id.is_some();
+        if let Some(notice) = rename.notice_id {
+            self.rename_notice_ids.insert(notice);
+        }
+        let outcome = if notified
+            && success
+            && frame["result"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Session renamed to: "))
+                == Some(&rename.title)
+        {
+            let data = json!({"title":rename.title,"title_source":"set"});
+            self.title = Some(rename.title);
+            Ok(data)
+        } else {
+            Err(Failure::new(
+                "provider_error",
+                "Claude did not confirm the title change.",
+            ))
+        };
         self.events
-            .send(ProviderEvent::TitleResult(Ok(data)))
+            .send(ProviderEvent::TitleResult(outcome))
             .await?;
         Ok(())
     }
@@ -1072,6 +1113,9 @@ impl<'a> Connection<'a> {
 
     async fn complete_attestation(&mut self) -> Result<()> {
         let first = !self.attested;
+        if let Some((id, builtin)) = self.pending_commands.take() {
+            self.rename_builtin = id.is_some() && id == self.native_id && builtin;
+        }
         self.attested = true;
         if !self.ready {
             self.report_ready().await?;

@@ -1,20 +1,20 @@
 use super::codec;
 use crate::failure::Result;
 use crate::providers::session_events::{
-    DATA, IdHistory, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text,
-    tool_value,
+    DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };
 use crate::session::ProviderEvents;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const CALLS: usize = 128;
+const TURN_CALL_IDS: usize = 4096;
 const TASKS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Events {
     calls: HashMap<String, Call>,
-    seen_calls: IdHistory,
+    seen_calls: HashSet<String>,
     tasks: BTreeMap<String, (String, &'static str)>,
     task_snapshot_complete: bool,
 }
@@ -50,6 +50,7 @@ impl Call {
 impl Events {
     pub(super) fn start_turn(&mut self) {
         self.calls.clear();
+        self.seen_calls.clear();
     }
 
     pub(super) async fn receive(
@@ -128,21 +129,26 @@ impl Events {
         let (Ok(id), Ok(name)) = (codec::id(&block["id"]), codec::id(&block["name"])) else {
             return Ok(());
         };
-        if self.seen_calls.may_contain(id) {
+        if self.seen_calls.contains(id) {
             // Different calls with the same ID cannot safely share one result.
             self.calls.remove(id);
             return Ok(());
         }
-        self.seen_calls.remember(id);
         let call = Call {
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
         let mut data = call.event(id, "started");
-        if self.calls.len() < CALLS {
-            self.calls.insert(id.to_owned(), call);
-        } else {
+        // Once the exact history is full, an untracked call cannot own a result.
+        if self.seen_calls.len() == TURN_CALL_IDS {
             data["truncated"] = json!(true);
+        } else {
+            self.seen_calls.insert(id.to_owned());
+            if self.calls.len() < CALLS {
+                self.calls.insert(id.to_owned(), call);
+            } else {
+                data["truncated"] = json!(true);
+            }
         }
         let input = &block["input"];
         let mut budget = DATA;
@@ -387,6 +393,7 @@ fn file_result(data: &mut Value, budget: &mut usize, result: &Value, name: &str)
 
 fn structured_patch(value: &Value) -> Option<TextPrefix> {
     let mut output = TextPrefix::default();
+    let (mut old_ended, mut new_ended) = (false, false);
     for hunk in value.as_array()? {
         let (old_start, old_lines) = (hunk["oldStart"].as_u64()?, hunk["oldLines"].as_u64()?);
         let (new_start, new_lines) = (hunk["newStart"].as_u64()?, hunk["newLines"].as_u64()?);
@@ -394,7 +401,7 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
             "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
         ));
         let (mut old, mut new) = (0, 0);
-        let mut continuation = false;
+        let mut previous = None;
         for line in hunk["lines"].as_array()? {
             let line = line.as_str()?;
             if line
@@ -404,18 +411,24 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
             {
                 return None;
             }
-            let marker = line == r"\ No newline at end of file";
-            match line.as_bytes().first()? {
-                b' ' => {
-                    old += 1;
-                    new += 1;
+            if line == r"\ No newline at end of file" {
+                let (old_side, new_side) = previous.take()?;
+                old_ended |= old_side;
+                new_ended |= new_side;
+            } else {
+                let (old_side, new_side) = match line.as_bytes().first()? {
+                    b' ' => (true, true),
+                    b'-' => (true, false),
+                    b'+' => (false, true),
+                    _ => return None,
+                };
+                if (old_side && old_ended) || (new_side && new_ended) {
+                    return None;
                 }
-                b'-' => old += 1,
-                b'+' => new += 1,
-                b'\\' if marker && continuation => {}
-                _ => return None,
+                old += u64::from(old_side);
+                new += u64::from(new_side);
+                previous = Some((old_side, new_side));
             }
-            continuation = !marker;
             output.append(line);
             output.append("\n");
         }
