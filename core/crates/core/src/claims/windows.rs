@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{addr_of, null_mut};
 use windows_sys::Win32::Foundation::{
@@ -26,7 +26,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Windows};
 
@@ -122,7 +121,7 @@ pub(super) struct Namespace(Vec<usize>);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
-        let base = platform::known_folder(&FOLDERID_LocalAppData)?;
+        let base = platform::account_known_folder(&FOLDERID_LocalAppData)?;
         let relative = super::CLAIM_DIRECTORY_COMPONENTS
             .into_iter()
             .collect::<PathBuf>();
@@ -131,12 +130,7 @@ impl Namespace {
     }
 
     pub(super) fn new() -> io::Result<Self> {
-        let mut token = null_mut();
-        // SAFETY: the out pointer is valid and success returns an owned token.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let token = platform::process_token(TOKEN_QUERY)?;
         // Aligned storage for TOKEN_USER and the SID it points into.
         let mut data = vec![0usize; 32];
         let mut needed = 0;
