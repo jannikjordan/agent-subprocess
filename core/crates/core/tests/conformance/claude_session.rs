@@ -504,6 +504,19 @@ fn claude_tool_question_and_withdrawal_use_exact_native_responses() {
         json!({"tool":"Write","input":input,"paths":["notes.txt"]})
     );
     assert_eq!(tool["decisions"], json!(["allow", "deny", "cancel"]));
+    core.send(
+        &json!({"type":"approval_reply","command_id":"mixed","request_id":tool["request_id"],
+        "review_id":"r1","decision":"allow"}),
+    );
+    assert_eq!(
+        status(&core, "mixed", false)["error"]["reason"],
+        "field_not_allowed"
+    );
+    core.send(&json!({"type":"approval_reply","command_id":"review","request_id":"r1","decision":"allow"}));
+    assert_eq!(
+        status(&core, "review", false)["error"]["reason"],
+        "request_not_pending"
+    );
     core.send(&json!({"type":"approval_reply","command_id":"sticky","request_id":tool["request_id"],"decision":"allow_for_session"}));
     assert_eq!(
         status(&core, "sticky", false)["error"]["reason"],
@@ -815,6 +828,193 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
         "session",
     );
     assert_eq!(work.records(), before);
+}
+
+#[test]
+fn unverified_permission_modes_never_probe_a_provider() {
+    let mut work = Workspace::new();
+    if hooks_ignored() {
+        work.test_env(
+            hooks::PERMISSION_MODE_CANDIDATE,
+            "claude:full_access,claude:auto_review,codex:full_access,codex:auto_review",
+        );
+    }
+    let script = work.script(initialize(Some("default")), "manual", false);
+    for provider in ["claude", "codex"] {
+        for mode in ["auto_review", "full_access"] {
+            let extra =
+                json!({"provider":provider,"approval_mode":mode,"acknowledge_unrestricted":true});
+            finish(
+                work.open(&script, extra),
+                Some("unsupported_setting"),
+                "session",
+            );
+            assert!(
+                work.records().is_empty(),
+                "{provider} {mode} reached the fake"
+            );
+        }
+    }
+}
+
+#[test]
+fn permission_mode_candidate_requires_fresh_acknowledgement_and_workspace_trust() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
+    let mut script = work.script(initialize(Some("default")), "manual", false);
+    signed_in(&mut script);
+    let executable = fake_override(&work.root.path, "claude", &script);
+    assert_eq!(
+        inventory(&work, json!(executable))["features"],
+        json!(["interactive"])
+    );
+    let before = work.records();
+    let open_full_access = |mut extra: Value| {
+        extra
+            .as_object_mut()
+            .unwrap()
+            .entry("approval_mode")
+            .or_insert(json!("full_access"));
+        work.open(&script, extra)
+    };
+    for (extra, code) in [
+        (
+            json!({"approval_mode":"auto_review"}),
+            "unsupported_setting",
+        ),
+        (
+            json!({"provider":"codex","acknowledge_unrestricted":true}),
+            "unsupported_setting",
+        ),
+        (json!({}), "permission_denied"),
+        (
+            json!({"acknowledge_unrestricted":false}),
+            "permission_denied",
+        ),
+        (
+            json!({"acknowledge_unrestricted":"true"}),
+            "invalid_request",
+        ),
+        (json!({"acknowledge_unrestricted":null}), "invalid_request"),
+        (
+            json!({"acknowledge_unrestricted":true,"workspace_trusted":false}),
+            "invalid_request",
+        ),
+    ] {
+        let error = finish(open_full_access(extra), Some(code), "session");
+        let reason = (code == "permission_denied").then_some("unrestricted_ack_required");
+        assert_eq!(error["reason"], json!(reason));
+        assert_eq!(work.records(), before);
+    }
+
+    let error = finish(
+        open_full_access(json!({"acknowledge_unrestricted":true})),
+        Some("unsupported_setting"),
+        "session",
+    );
+    assert_eq!(
+        error["message"],
+        "The adapter does not implement the requested approval mode."
+    );
+    let after = work.records();
+    assert!(
+        after[before.len()..]
+            .iter()
+            .any(|entry| entry["argv"] == json!(["--help"])),
+        "candidate must reach the real adapter's discovery"
+    );
+    assert!(
+        after[before.len()..]
+            .iter()
+            .all(|entry| entry["kind"] != "session")
+    );
+
+    let error = finish(
+        open_full_access(json!({"resume_session_id":ID})),
+        Some("permission_denied"),
+        "session",
+    );
+    assert_eq!(error["reason"], "unrestricted_ack_required");
+    assert_eq!(work.records(), after);
+}
+
+#[test]
+fn rejected_permission_switches_leave_the_original_provider_usable() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
+    let mut steps = initialize(Some("default"));
+    steps.extend([
+        user("one", "default"),
+        init("default"),
+        result(),
+        json!({"touch":"first-turn-written"}),
+        user("two", ID),
+        result(),
+    ]);
+    let mut core = work.open(
+        &work.script(steps, "manual", false),
+        json!({"acknowledge_unrestricted":true}),
+    );
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "one", "first");
+    let first = until(&core, |frame| frame["kind"] == "turn_finished");
+    assert_eq!(first["data"]["outcome"], "completed", "{first}");
+    work.wait("first-turn-written");
+    let provider_frames = || {
+        work.records()
+            .into_iter()
+            .filter(|entry| entry.get("argv").is_some() || entry.get("received").is_some())
+            .collect::<Vec<_>>()
+    };
+    let before = provider_frames();
+    for (command, ack, code) in [
+        ("candidate", Some(json!(true)), "unsupported_setting"),
+        ("stale", None, "permission_denied"),
+        ("false", Some(json!(false)), "permission_denied"),
+        ("malformed", Some(json!("true")), "invalid_request"),
+        ("unverified", None, "unsupported_setting"),
+    ] {
+        let mode = if command == "unverified" {
+            "auto_review"
+        } else {
+            "full_access"
+        };
+        let mut frame = json!({"type":"set_mode","command_id":command,"approval_mode":mode});
+        if let Some(ack) = ack {
+            frame["acknowledge_unrestricted"] = ack;
+        }
+        core.send(&frame);
+        let error = &status(&core, command, false)["error"];
+        assert_eq!(error["code"], code, "{error}");
+        let reason = (code == "permission_denied").then_some("unrestricted_ack_required");
+        assert_eq!(error["reason"], json!(reason), "{error}");
+        assert_eq!(provider_frames(), before);
+    }
+    core.send_raw(b"{\"type\":\"set_mode\",\"command_id\":\"duplicate\",\"approval_mode\":\"full_access\",\"acknowledge_unrestricted\":false,\"acknowledge_unrestricted\":true}\n").unwrap();
+    assert_eq!(
+        status(&core, "duplicate", false)["error"]["code"],
+        "invalid_request"
+    );
+    assert_eq!(provider_frames(), before);
+
+    prompt(&mut core, "two", "second");
+    assert_eq!(
+        until(&core, |frame| frame["kind"] == "turn_finished")["data"]["outcome"],
+        "completed"
+    );
+    work.close_after_output(&mut core, false);
+    finish(core, None, "approval_request");
+    assert!(
+        work.records()
+            .iter()
+            .any(|entry| entry["completed"] == true)
+    );
 }
 
 fn signed_in(script: &mut Value) {

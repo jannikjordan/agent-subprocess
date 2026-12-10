@@ -23,7 +23,7 @@
     },
     {
       "title": "approval_reply",
-      "description": "Answers one approval_request with one of its offered decisions.",
+      "description": "Answers one approval_request with one of its offered decisions. The core rejects review_id in a reply.",
       "type": "object",
       "required": ["type", "command_id", "request_id", "decision"],
       "properties": {
@@ -41,7 +41,8 @@
           "description": "For accept of a plan_exit: one of the request's next_modes (ask or accept_edits). Any other value, plan included, is rejected with invalid_request and reason decision_not_offered.",
           "$ref": "common.schema.json#/$defs/open_identifier"
         }
-      }
+      },
+      "not": {"required": ["review_id"]}
     },
     {
       "title": "interrupt",
@@ -52,13 +53,14 @@
     },
     {
       "title": "set_mode",
-      "description": "Changes the approval mode between turns by reopening the provider on the same native session.",
+      "description": "Changes the approval mode between turns by reopening the provider on the same native session. An unavailable mode or missing full-access acknowledgement is rejected before reopen.",
       "type": "object",
       "required": ["type", "command_id", "approval_mode"],
       "properties": {
         "type": {"const": "set_mode"},
         "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "approval_mode": {"$ref": "common.schema.json#/$defs/open_identifier"}
+        "approval_mode": {"$ref": "common.schema.json#/$defs/open_identifier"},
+        "acknowledge_unrestricted": {"$ref": "common.schema.json#/$defs/acknowledge_unrestricted"}
       }
     },
     {

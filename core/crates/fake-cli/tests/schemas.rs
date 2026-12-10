@@ -256,6 +256,9 @@ fn session_frames_follow_their_schemas() {
         ),
         // Command values are open identifiers: the core, not the schema, refuses them.
         open_session(json!({ "approval_mode": "bypassPermissions" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": true })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": false }),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "maybe" }),
         json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "answer",
                 "answers": { "q1": "Yes" } }),
@@ -290,6 +293,26 @@ fn session_frames_follow_their_schemas() {
     }
     let invalid = [
         open_session(json!({ "permissions": "workspace_read" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": "true" })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": null }),
+        session_event(
+            "approval_review_started",
+            t1.clone(),
+            json!({ "request_id": "a1" }),
+        ),
+        session_event(
+            "approval_review_completed",
+            t1.clone(),
+            json!({ "review_id": "r1" }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": {
+                "code": "unsupported_setting", "message": "Refused.", "reason": "unrestricted_ack_required"
+            }}),
+        ),
         open_session(json!({ "workspace_trusted": null })),
         open_session(json!({ "env_passthrough": ["AWS_*"] })),
         open_session(

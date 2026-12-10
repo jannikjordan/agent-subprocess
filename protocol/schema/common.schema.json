@@ -136,6 +136,10 @@
           "then": {"properties": {"code": {"const": "cancelled"}}}
         },
         {
+          "if": {"properties": {"reason": {"const": "unrestricted_ack_required"}}, "required": ["reason"]},
+          "then": {"properties": {"code": {"const": "permission_denied"}}}
+        },
+        {
           "if": {
             "properties": {"reason": {"enum": ["request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered"]}},
             "required": ["reason"]
@@ -318,6 +322,12 @@
         "compatible": {
           "type": "boolean"
         },
+        "features": {
+          "description": "Provider capabilities include interactive, interactive_auto_review and interactive_full_access when verified.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        },
         "auth_status": {
           "enum": [
             "signed_in",
@@ -358,19 +368,20 @@
       "const": "stream_truncated"
     },
     "wire_id": {
-      "description": "An identifier on the wire: run, session, command, turn and approval request IDs.",
+      "description": "An opaque wire identifier for a run, session, command, turn, approval request or approval review.",
       "type": "string",
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting; event_backlog_full refines cancelled on a turn the core ended because the SDK stopped reading its events; the others refine an invalid_request rejection of an approval_reply.",
+      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. The other reasons refine invalid_request on approval replies.",
       "enum": [
         "workspace_untrusted",
         "request_not_pending",
         "wrong_kind",
         "decision_not_offered",
         "field_not_allowed",
-        "event_backlog_full"
+        "event_backlog_full",
+        "unrestricted_ack_required"
       ]
     },
     "sdk_error_code": {
@@ -382,8 +393,14 @@
       "enum": [
         "ask",
         "accept_edits",
-        "plan"
+        "plan",
+        "auto_review",
+        "full_access"
       ]
+    },
+    "acknowledge_unrestricted": {
+      "description": "Each open_session or set_mode that selects an available full_access mode requires its own true value. Omission or false returns permission_denied with reason unrestricted_ack_required.",
+      "type": "boolean"
     },
     "session_status": {
       "enum": [

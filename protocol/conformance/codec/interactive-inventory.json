@@ -10,6 +10,12 @@
       "expect": {"accept": true}
     },
     {
+      "name": "inventory can advertise verified permission modes per provider",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\",\"interactive_auto_review\",\"interactive_full_access\"]},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\"]}]}",
+      "expect": {"accept": true}
+    },
+    {
       "name": "inventory error code session_busy",
       "direction": "inbound",
       "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":{\"code\":\"session_busy\",\"message\":\"x\"}},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null}]}",

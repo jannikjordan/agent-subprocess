@@ -22,7 +22,7 @@
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$"
     },
     "features": {
-      "description": "The opt-in request features this core implements on the wire (output_schema, session, reports, interactive). The core always sends it; an SDK reads a missing list (an older core) as empty, sends an opt-in request field or operation only when the core lists its feature, and ignores names it does not know.",
+      "description": "The opt-in request features this core implements on the wire (output_schema, session, reports, interactive, interactive_permission_modes). The core always sends the list. An SDK reads a missing list as empty, sends an opt-in field or operation only when the core lists its feature, and ignores unknown names.",
       "type": "array",
       "uniqueItems": true,
       "items": {

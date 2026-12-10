@@ -75,8 +75,7 @@ rows guard against SDK defects and protect the provider processes.
   in the changelog, and an SDK only ever meets the values of its pinned core.
 - `hello.core_version` is the core's release version.
 - New request features are opt-in. The core lists the request features it
-  implements on the wire in `hello.features` (`output_schema`, `session`,
-  `reports`; the core lists `session`). The SDK sends an opt-in request field only when the
+  implements on the wire in `hello.features`. The SDK sends an opt-in request field only when the
   core listed its feature (`resume_session_id` belongs to `session`), and
   the core sends an opt-in value only for a request that carried its field:
   the `report` event kind and the `report` member on any event (`reports`),
@@ -95,6 +94,11 @@ rows guard against SDK defects and protect the provider processes.
   apart: a run or an inventory error uses `error_code` without `reason`,
   and a session uses `session_error`. See
   [interactive sessions](#interactive-sessions).
+- An SDK requires `interactive_permission_modes` in `hello.features` before
+  requesting `auto_review` or `full_access`. Without it, the SDK returns
+  `unsupported_setting` locally and sends no frame. Provider inventory lists
+  `interactive_auto_review` and `interactive_full_access` only for verified
+  provider modes. No provider has either mode enabled in this bundle.
 
 ## Handshake
 
@@ -419,7 +423,7 @@ unchanged.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace` |
+| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 | SDK to core | commands | [session-command](../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
 | core to SDK | `session_event` | [session-event](../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
@@ -457,14 +461,20 @@ The core validates `open_session` before it starts any provider and
 answers a refused setting with a failed `finished`: `workspace_trusted`
 not true, a `resume_session_id` that is no lowercase canonical UUID, a
 missing working directory or a name in `env_passthrough` the core sets
-itself are `invalid_request`; an `approval_mode` other than `ask`,
-`accept_edits` or `plan` (for example `bypassPermissions`,
-`danger-full-access` or a flag spelling such as
-`--dangerously-skip-permissions`), a provider without interactive support,
-or an untrusted workspace are `unsupported_setting`. Another library
-writer on the same native session is `session_busy`.
+itself are `invalid_request`. Unknown or unavailable approval modes, a
+provider without interactive support, and an untrusted workspace return
+`unsupported_setting`. Another library writer on the same native session
+returns `session_busy`.
 `startup_timeout_seconds` (default 120) bounds the start until the session
 is ready; expiry finishes `timed_out` with `timeout`.
+
+The approval modes are `ask`, `accept_edits`, `plan`, `auto_review` and
+`full_access`. Each open, resume or switch to an available `full_access`
+mode requires `acknowledge_unrestricted: true` on that frame. Omission or
+`false` returns `permission_denied` with reason
+`unrestricted_ack_required`. A malformed acknowledgement returns
+`invalid_request`. Selecting `auto_review` is its opt-in. The SDK omits
+the acknowledgement for legacy modes.
 
 Workspace trust. `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
@@ -549,6 +559,8 @@ to a run or an inventory.
 - `set_mode` is accepted only between turns
   (`turn_active` otherwise) and reopens the provider on the same native
   session in the new mode; the new mode is reported once attested.
+  The core checks mode availability and acknowledgement before closing the
+  current provider. A rejected switch leaves the current session usable.
   A fresh Codex thread returns `unsupported_operation` for `set_mode` before
   its first turn. [Codex 0.175.0 creates the rollout on the first turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
   Codex also returns `unsupported_operation` when its effective reasoning
@@ -568,7 +580,8 @@ frames the core wrote. Every kind has its `data` schema; tool data, actions
 and titles appear only here, never in diagnostics. `turn_id` is required
 on `turn_started`, `turn_finished` and the kinds that only occur in a turn
 (`answer_delta`, `answer_snapshot`, `tool_call`, `approval_request`,
-`approval_resolved`), null on `session` and `command_result`; `plan`,
+`approval_resolved`, `approval_review_started`, `approval_review_completed`),
+null on `session` and `command_result`; `plan`,
 `usage`, `title` and `notice` carry their turn or null.
 
 Caps: 256 KiB per text field and 1 MiB of tool data per frame. The kinds
@@ -593,6 +606,8 @@ it carries `truncated: true`.
 | `tool_call` | `updated` only | `call_id`, `tool`, `category`, `status`, input, paths, command, output, `exit_code`, diff, `parent_call_id`; a completed or failed call carries the full capped output |
 | `approval_request` | no | see approvals |
 | `approval_resolved` | no | `request_id`, `reason`, `decision` sent |
+| `approval_review_started` | yes | Opaque `review_id`, optional target `call_id` |
+| `approval_review_completed` | no | Opaque `review_id`, optional target `call_id`, `status` of `approved`, `denied`, `timed_out` or `aborted` |
 | `plan` | no | entries with `pending`, `in_progress` or `completed` |
 | `usage` | no | token counts |
 | `title` | no | title and `title_source` |
@@ -602,6 +617,11 @@ it carries `truncated: true`.
 
 The droppable set is the schema annotation `x-droppable`; each SDK
 generates its table from it with `scripts/gen_protocol_tables.py`.
+
+Review events report provider verdicts in an `auto_review` session.
+A completion can arrive without a start or a correlated tool call.
+Several reviews can refer to the same call. The core rejects review IDs
+in `approval_reply`.
 
 ### Approvals
 

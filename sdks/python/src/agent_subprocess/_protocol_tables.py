@@ -12,20 +12,21 @@ SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_activ
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
 ERROR_REASONS = frozenset({"decision_not_offered", "event_backlog_full", "field_not_allowed",
-    "request_not_pending", "workspace_untrusted", "wrong_kind"})
-APPROVAL_MODES = frozenset({"accept_edits", "ask", "plan"})
+    "request_not_pending", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
+APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
 TITLE_SOURCES = frozenset({"provider", "set", "unknown"})
 SESSION_EVENT_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "command_result", "notice", "plan", "session", "title", "tool_call",
-    "turn_finished", "turn_started", "usage"})
+    "approval_resolved", "approval_review_completed", "approval_review_started", "command_result",
+    "notice", "plan", "session", "title", "tool_call", "turn_finished", "turn_started", "usage"})
 SESSION_STATES = frozenset({"attested", "awaiting_attestation"})
 TOOL_CATEGORIES = frozenset({"command", "delete", "edit", "mcp", "move", "other", "read", "search",
     "switch_mode", "task", "think", "web", "write"})
 TOOL_STATUSES = frozenset({"completed", "declined", "failed", "started", "updated"})
 APPROVAL_KINDS = frozenset({"command", "file_change", "permissions", "plan_exit", "question",
     "tool"})
+APPROVAL_REVIEW_STATUSES = frozenset({"aborted", "approved", "denied", "timed_out"})
 DECISIONS = frozenset({"accept", "accept_for_session", "allow", "allow_for_session", "answer",
     "cancel", "decline", "deny", "grant"})
 RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "provider_withdrawn",
@@ -55,7 +56,8 @@ APPROVAL_REQUIRED_ACTION = {
 }
 INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
 REQUIRED_TURN_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "tool_call", "turn_finished", "turn_started"})
+    "approval_resolved", "approval_review_completed", "approval_review_started", "tool_call",
+    "turn_finished", "turn_started"})
 NULL_TURN_KINDS = frozenset({"command_result", "session"})
 TOOL_DATA_BYTES = 1048576
 TOOL_DATA_FIELDS = {
@@ -65,10 +67,11 @@ TOOL_DATA_FIELDS = {
 ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
     "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending", "wrong_kind"}),
+    "permission_denied": frozenset({"unrestricted_ack_required"}),
     "unsupported_setting": frozenset({"workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
 # (kind, tool_call status or None): the frames a queue may drop.
-DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated")})
+DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})

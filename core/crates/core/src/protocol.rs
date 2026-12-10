@@ -20,6 +20,7 @@ pub const PROTOCOL: u32 = 1;
 pub const FEATURES: &[&str] = &[
     "session",
     "interactive",
+    "interactive_permission_modes",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -263,7 +264,17 @@ impl<'de> Visitor<'de> for Members {
                     members.insert(key, Value::Object(value));
                 }
                 Some(_) => {
-                    members.insert(key, access.next_value()?);
+                    let value = access.next_value()?;
+                    // Ambiguous permission requests must fail validation even if the last value is valid.
+                    let value =
+                        if matches!(key.as_str(), "approval_mode" | "acknowledge_unrestricted")
+                            && members.contains_key(&key)
+                        {
+                            Value::Null
+                        } else {
+                            value
+                        };
+                    members.insert(key, value);
                 }
                 None => {
                     access.next_value::<IgnoredAny>()?;
@@ -290,6 +301,7 @@ const OPEN_SESSION: &[Field] = &[
     plain("permissions"),
     plain("workspace_trusted"),
     plain("approval_mode"),
+    plain("acknowledge_unrestricted"),
     plain("model"),
     plain("effort"),
     plain("resume_session_id"),
@@ -305,11 +317,16 @@ const OPEN_SESSION: &[Field] = &[
 const COMMAND_HEADER: &[Field] = &[plain("command_id")];
 const TYPE_HEADER: &[Field] = &[plain("type")];
 const SEND: &[Field] = &[plain("command_id"), plain("text")];
-const SET_MODE: &[Field] = &[plain("command_id"), plain("approval_mode")];
+const SET_MODE: &[Field] = &[
+    plain("command_id"),
+    plain("approval_mode"),
+    plain("acknowledge_unrestricted"),
+];
 const SET_TITLE: &[Field] = &[plain("command_id"), plain("title")];
 const APPROVAL_REPLY: &[Field] = &[
     plain("command_id"),
     plain("request_id"),
+    plain("review_id"),
     plain("decision"),
     plain("message"),
     plain("answers"),
@@ -613,7 +630,8 @@ fn droppable(frame: &Value) -> bool {
 }
 
 pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
-    kind == "answer_delta" || (kind == "tool_call" && data["status"] == "updated")
+    matches!(kind, "answer_delta" | "approval_review_started")
+        || (kind == "tool_call" && data["status"] == "updated")
 }
 
 /// Run identity echoed in every event frame.

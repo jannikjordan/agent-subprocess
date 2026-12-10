@@ -243,6 +243,7 @@ impl Adapter for Script {
         Transport {
             control,
             supports_title: false,
+            permission_modes: &[],
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
             trace_cleanup,

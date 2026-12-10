@@ -46,9 +46,13 @@ _ID = _matches(_RUN_ID)
 _IDENTIFIER = _matches(re.compile(r"-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}"))
 _ENV_NAME = _matches(re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}"))
 _NATIVE_ID = _matches(re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
+_OMITTED = object()
 
 
-def encode_open_session(session_ref: str, request: SessionRequest, executable: object = None) -> bytes:
+def encode_open_session(
+    session_ref: str, request: SessionRequest, executable: object = None, *,
+    acknowledge_unrestricted: object = _OMITTED,
+) -> bytes:
     """Encode the session request, leaving provider settings to the core."""
     if not _ID(session_ref):
         raise _bad_request("The session reference must be 1 to 128 safe characters.")
@@ -98,6 +102,10 @@ def encode_open_session(session_ref: str, request: SessionRequest, executable: o
         frame["env_passthrough"] = list(names)
     if request.trust_workspace is not None:
         frame["trust_workspace"] = request.trust_workspace
+    if acknowledge_unrestricted is not _OMITTED:
+        if not _is_bool(acknowledge_unrestricted):
+            raise _bad_request("The full-access acknowledgement must be true or false.")
+        frame["acknowledge_unrestricted"] = acknowledge_unrestricted
     return _encode(frame)
 
 
@@ -114,6 +122,7 @@ _COMMANDS = {
     "send": {"text": Field(_send_text)},
     "approval_reply": {
         "request_id": Field(_ID),
+        "review_id": _FORBIDDEN,
         "decision": Field(_IDENTIFIER),
         "message": Field(_is_str, required=False),
         "answers": Field(
@@ -125,7 +134,10 @@ _COMMANDS = {
         "next_mode": Field(_IDENTIFIER, required=False),
     },
     "interrupt": {},
-    "set_mode": {"approval_mode": Field(_IDENTIFIER)},
+    "set_mode": {
+        "approval_mode": Field(_IDENTIFIER),
+        "acknowledge_unrestricted": Field(_is_bool, required=False),
+    },
     "set_title": {"title": Field(_is_nonempty_str)},
     "close": {},
 }
@@ -186,6 +198,7 @@ _NULLABLE_CONTENT = Field(
 )
 _USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
 _DECISION = _one_of(*tables.DECISIONS)
+_REVIEW = {"review_id": Field(_ID), "call_id": _OPTIONAL_ID}
 
 _QUESTION = {
     "id": Field(_is_str),
@@ -265,6 +278,10 @@ _DATA = {
         "request_id": Field(_ID),
         "reason": Field(_one_of(*tables.RESOLUTION_REASONS)),
         "decision": Field(lambda value: value is None or _DECISION(value)),
+    },
+    "approval_review_started": _REVIEW,
+    "approval_review_completed": {
+        **_REVIEW, "status": Field(_one_of(*tables.APPROVAL_REVIEW_STATUSES)),
     },
     "plan": {
         "entries": Field(_is_list, inner=({
