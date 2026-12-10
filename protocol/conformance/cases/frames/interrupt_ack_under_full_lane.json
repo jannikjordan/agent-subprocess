@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "The reader stays held through the interrupt acknowledgement and the close discard cutoff. Only the bytes already in the pipe and one in-flight frame can precede control.",
+  "description": "Release the held reader once the interrupt and close results are both queued. Deltas still queued after the close result prove the writer chose control before the discard cutoff.",
   "operation": "frames",
   "requires": ["x_test_interactive", "x_test_interactive_control"],
   "request": {"hold_reading": true, "frames": [
@@ -10,10 +10,10 @@
     {"type":"interrupt","command_id":"c2"},
     {"wait_for_file":{"path":"result-queued"}},
     {"type":"close","command_id":"c3"},
-    {"wait_for_file":{"path":"cleanup-started"}},
+    {"wait_for_file":{"path":"close-result-queued"}},
     {"release_reading":true}
   ]},
-  "adapter": {"mark_cleanup":true,"start":[{"report":{}}],"turns":[[
+  "adapter": {"start":[{"report":{}}],"turns":[[
     {"updates":{"count":600,"text_bytes":16384}},
     {"touch":"filled"},
     {"await_interrupt_request":{}},
@@ -22,17 +22,17 @@
     {"await_core":{"command_result":"c2"}},
     {"touch":"result-queued"},
     {"await_core":{"command_result":"c3"}},
-    {"stop_reading":{}}
+    {"touch":"close-result-queued"}
   ]]},
   "expect": {
-    "held_terminal_max_bytes":2048,
+    "held_control_result":"c3",
     "commands":{"c1":{"outcome":"accepted"},"c2":{"outcome":"accepted"},"c3":{"outcome":"accepted"}},
-    "counts":{"turn_started":1,"turn_finished":1,"notice":2},
+    "counts":{"turn_started":1,"turn_finished":1},
     "frames":[
       {"kind":"command_result","data":{"command_id":"c2"}},
       {"kind":"command_result","data":{"command_id":"c3"}},
+      {"kind":"answer_delta"},
       {"kind":"turn_finished","data":{"outcome":"interrupted"}},
-      {"kind":"notice","data":{"reason":"events_discarded"}},
       {"kind":"notice","data":{"reason":"updates_dropped"}}
     ],
     "finished":{"type":"finished","session":{"status":"closed","error":null}}

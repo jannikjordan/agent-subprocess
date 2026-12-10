@@ -29,6 +29,8 @@
     {"await_command":"close"}
   ],
   "expect":{
+    "cleanup_before_finished":true,
+    "held_terminal_max_bytes":2048,
     "result":{"status":"closed","error":null},
     "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
     "timing":{"from_command":"close","seconds":5},

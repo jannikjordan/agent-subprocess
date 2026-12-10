@@ -132,7 +132,7 @@
           "$ref": "fake-cli-scenario.schema.json"
         },
         "mark_cleanup": {
-          "description": "Touch cleanup-started after draining and before awaiting process-tree cleanup.",
+          "description": "Create cleanup-started exclusively before awaiting process-tree cleanup and expose its completion state when finished is published.",
           "const": true
         },
         "start": {"type": "array", "items": {"$ref": "#/$defs/adapter_action"}},
@@ -355,6 +355,15 @@
           "type": "boolean"
         },
         "timing": {"$ref": "#/$defs/settlement_timing"},
+        "cleanup_before_finished": {
+          "description": "The debug writer must observe completed adapter cleanup when it publishes finished.",
+          "const": true
+        },
+        "held_terminal_max_bytes": {
+          "description": "Maximum wire bytes through finished beyond the sampled pipe prefix and the rest of one in-flight ordinary frame.",
+          "type": "integer",
+          "minimum": 1
+        },
         "commands": {
           "description": "The command_result of each named command.",
           "type": "object",
@@ -489,10 +498,9 @@
         },
         "adapter": {"$ref": "#/$defs/session_expect/properties/adapter"},
         "released_locks": {"$ref": "conformance-case.schema.json#/$defs/strings"},
-        "held_terminal_max_bytes": {
-          "description": "With hold_reading, maximum additional JSON-lines bytes through finished above the pipe bytes sampled at release and the remainder of one in-flight ordinary frame. Further ordinary frames may not pass either control or finished.",
-          "type": "integer",
-          "minimum": 1
+        "held_control_result": {
+          "description": "With hold_reading, check the wire through this result for ordinary frames beyond the sampled pipe prefix and one in-flight ordinary frame.",
+          "$ref": "#/$defs/alias"
         },
         "exit_status": {"type": "integer", "description": "The core's exit status, 0 when omitted."},
         "timing": {"$ref": "#/$defs/settlement_timing"},

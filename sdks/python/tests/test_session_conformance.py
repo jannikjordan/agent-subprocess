@@ -3,12 +3,13 @@
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 from _binaries import debug_core, needs_debug_core
-from _process_fixture import lock_held
+from _process_fixture import RELEASE_BOUND, eventually, lock_held
 from _repository import REPOSITORY
 from _scenarios import install_fake, wait_for_path
 from test_conformance import confined_environment
@@ -97,37 +98,45 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
     async def test_close_without_consumer_discards_exactly_once(self):
         path = REPOSITORY / "protocol/conformance/cases/session/close_without_consumer.json"
         case = json.loads(path.read_text("utf-8"))
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            workspace = root / "workspace"
-            workspace.mkdir()
-            (root / "elsewhere" / ".codex").mkdir(parents=True)
-            adapter = case["adapter"]
-            executable = install_fake(root, _PROVIDER, adapter["contain_fake_process"])
-            handoff = root / "adapter.json"
-            handoff.write_text(json.dumps({"adapter": adapter, "case_dir": str(root)}), "utf-8")
-            environment = confined_environment(dict(os.environ), {}, root, "")
-            environment["AGENT_SUBPROCESS_CORE_TEST_ADAPTER"] = str(handoff)
-            core = await asyncio.create_subprocess_exec(
-                debug_core(), env=environment, cwd=root,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                limit=65536,
-            )
-            try:
-                async with asyncio.timeout(_BUDGET):
-                    await self.check_close(core, case, root, workspace, executable)
-            finally:
-                # Let the fixture exit even if a cleanup regression left it alive.
-                (root / "release-provider").touch()
-                if core.returncode is None:
-                    # Resume the pipe before reaping so a failed assertion
-                    # with pending output cannot hold the transport open.
-                    core._transport.get_pipe_transport(1).resume_reading()
-                    try:
-                        core.kill()
-                    except ProcessLookupError:
-                        pass
-                    await asyncio.wait_for(core.communicate(), _BUDGET)
+        root = Path(tempfile.mkdtemp())
+        self.addAsyncCleanup(self.remove_fixture, root)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        (root / "elsewhere" / ".codex").mkdir(parents=True)
+        adapter = case["adapter"]
+        executable = install_fake(root, _PROVIDER, adapter["contain_fake_process"])
+        handoff = root / "adapter.json"
+        handoff.write_text(json.dumps({"adapter": adapter, "case_dir": str(root)}), "utf-8")
+        environment = confined_environment(dict(os.environ), {}, root, "")
+        environment["AGENT_SUBPROCESS_CORE_TEST_ADAPTER"] = str(handoff)
+        core = await asyncio.create_subprocess_exec(
+            debug_core(), env=environment, cwd=root,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            limit=65536,
+        )
+        try:
+            async with asyncio.timeout(_BUDGET):
+                await self.check_close(core, case, root, workspace, executable)
+        finally:
+            # Let the fixture exit even if a cleanup regression left it alive.
+            (root / "release-provider").touch()
+            if core.returncode is None:
+                # Resume the pipe before reaping so a failed assertion
+                # with pending output cannot hold the transport open.
+                core._transport.get_pipe_transport(1).resume_reading()
+                try:
+                    core.kill()
+                except ProcessLookupError:
+                    pass
+                await asyncio.wait_for(core.communicate(), _BUDGET)
+
+    async def remove_fixture(self, root):
+        lock = root / "provider.lock"
+        # The provider must have seen the release marker and exited before
+        # teardown removes it. Keep the fixture if that wait fails.
+        released = await asyncio.to_thread(eventually, lambda: not lock_held(lock), RELEASE_BOUND)
+        self.assertTrue(released, f"provider still holds its lock in {root}")
+        shutil.rmtree(root)
 
     async def check_close(self, core, case, root, workspace, executable):
         async def read():
@@ -175,6 +184,10 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
             if frame["type"] == "finished":
                 self.assertTrue(close_seen, "finished preceded the close result")
                 self.assertTrue(notices, "finished preceded the core discard notice")
+                self.assertIs(
+                    frame.get("x_test_cleanup_complete"), True,
+                    "finished was published before adapter cleanup completed",
+                )
                 self.assertFalse(lock_held(lock), "provider still alive at finished")
                 self.assertEqual(frame["session"]["status"], "closed")
                 queue.finish()

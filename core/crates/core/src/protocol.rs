@@ -521,6 +521,8 @@ struct Queue {
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
     finished: Option<Value>,
+    #[cfg(debug_assertions)]
+    session_cleanup_complete: Option<bool>,
     truncated: bool,
     /// No `finished` will come; stop after the queued frames.
     closed: bool,
@@ -754,8 +756,24 @@ impl Writer {
 
     pub(crate) fn finish_session(&self, result: Value) {
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "session": result }));
+            let frame = json!({ "type": "finished", "session": result });
+            #[cfg(debug_assertions)]
+            let frame = if let Some(complete) = queue.session_cleanup_complete {
+                // Snapshot at publication. The held reader may see the frame
+                // only after cleanup has completed.
+                let mut frame = frame;
+                frame["x_test_cleanup_complete"] = json!(complete);
+                frame
+            } else {
+                frame
+            };
+            queue.finished = Some(frame);
         });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn observe_session_cleanup(&self, complete: bool) {
+        self.with_queue(|queue| queue.session_cleanup_complete = Some(complete));
     }
 
     /// Stop after the queued frames without a `finished` frame.

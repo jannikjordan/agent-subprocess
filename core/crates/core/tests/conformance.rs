@@ -891,6 +891,12 @@ impl Case<'_> {
                     check_solicited(&frame, &opted)?;
                     check_reply_sent(&frame, sent)?;
                     if frame["type"] == "finished" {
+                        if self.expect()["cleanup_before_finished"] == true {
+                            ensure!(
+                                frame["x_test_cleanup_complete"] == true,
+                                "finished was published before adapter cleanup completed"
+                            );
+                        }
                         self.released()?;
                     }
                     wire_sizes.push(size);
@@ -997,13 +1003,15 @@ impl Case<'_> {
         }
         hold.0.open();
         while read(&core, &mut written, &sent)? {}
-        if let Some(max) = self.expect()["held_terminal_max_bytes"].as_u64() {
+        let held_result = self.expect()["held_control_result"].as_str();
+        let terminal_bytes = self.expect()["held_terminal_max_bytes"].as_u64();
+        if held_result.is_some() || terminal_bytes.is_some() {
             let buffered = hold
                 .0
                 .buffered()
                 .filter(|&bytes| bytes > 0)
                 .ok_or("no buffered bytes at the held reader boundary")?;
-            check_held_wire(&written, &wire_sizes, buffered, max as usize)?;
+            check_held_wire(&written, &wire_sizes, buffered, held_result, terminal_bytes)?;
         }
         let settled = Instant::now();
         core.close_stdin();
@@ -1739,6 +1747,44 @@ fn session_handoff_rejects_a_fifo_within_the_startup_budget() {
     );
 }
 
+fn check_cleanup_marker_rejection(prepare: impl FnOnce(&Path) -> PathBuf) {
+    if hooks_ignored() {
+        return;
+    }
+    let root = TempDir::new("occupied-cleanup-marker");
+    let target = prepare(&root.path.join("cleanup-started"));
+    let contents = b"existing fixture contents";
+    fs::write(&target, contents).unwrap();
+    let case = Case {
+        case: &json!({
+            "operation":"session",
+            "request":{"provider":"codex","approval_mode":"ask"},
+            "adapter":{"mark_cleanup":true,"start":[{"report":{}}]},
+            "script":[{"await_event":{"kind":"session"}},{"close":{},"as":"close"}],
+            "expect":{"result":{"status":"failed","error":{"code":"core_error"}}}
+        }),
+        root,
+    };
+    let result = case.session();
+    assert_eq!(fs::read(target).unwrap(), contents);
+    result.unwrap();
+}
+
+#[test]
+fn cleanup_rejects_an_existing_marker() {
+    check_cleanup_marker_rejection(Path::to_path_buf);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_rejects_a_marker_symlink_without_writing_its_target() {
+    check_cleanup_marker_rejection(|marker| {
+        let target = marker.with_file_name("preserved");
+        std::os::unix::fs::symlink(&target, marker).unwrap();
+        target
+    });
+}
+
 #[test]
 fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     if hooks_ignored() {
@@ -2040,19 +2086,28 @@ fn check_held_wire(
     written: &[Value],
     sizes: &[usize],
     buffered: usize,
-    terminal_bytes: usize,
+    through_result: Option<&str>,
+    terminal_bytes: Option<u64>,
 ) -> Outcome {
     let mut offset = 0;
     let mut prefix = buffered;
     for (frame, size) in written.iter().zip(sizes) {
         let start = offset;
         offset += size;
+        if frame["kind"] == "command_result"
+            && through_result.is_some_and(|id| frame["data"]["command_id"] == id)
+        {
+            return Ok(());
+        }
         if frame["type"] == "finished" {
-            ensure!(
-                offset <= prefix + terminal_bytes,
-                "finished ended at wire byte {offset}, bound {}",
-                prefix + terminal_bytes
-            );
+            if let Some(max) = terminal_bytes {
+                let extra = offset.saturating_sub(prefix) as u64;
+                ensure!(
+                    extra <= max,
+                    "finished took {extra} wire bytes beyond the held prefix, bound {max}"
+                );
+            }
+            break;
         } else if !matches!(
             frame["kind"].as_str(),
             Some("command_result" | "turn_started" | "turn_finished" | "notice"),
@@ -2067,6 +2122,10 @@ fn check_held_wire(
             prefix = prefix.max(offset);
         }
     }
+    ensure!(
+        through_result.is_none(),
+        "no held command result for {through_result:?}"
+    );
     Ok(())
 }
 

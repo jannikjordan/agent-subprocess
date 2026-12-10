@@ -241,10 +241,11 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   paths confined to the case directory. With `hold_reading` the runner
   reads nothing after `hello` until `release_reading` or the last step,
   so the core's writes block and its event lane fills. A case with
-  `held_terminal_max_bytes` samples the unread pipe at release and
-  measures the original JSON-lines bytes through `finished`. Only one
-  ordinary write may extend beyond the sampled pipe prefix. The remaining
-  control and terminal bytes must fit the case's bound. The runner keeps
+  `held_control_result` samples the unread pipe at release and checks the
+  original JSON-lines bytes through the named result. Only one ordinary
+  write may extend beyond the sampled pipe prefix. The interrupt case
+  also requires a queued delta after the close result to prove the writer
+  resumed before the discard cutoff. The runner keeps
   stdin open until the core's stdout ends, within one budget that also bounds every
   write, fails on a write error, and stops reading past `MAX_RAW_FRAMES`
   frames or `MAX_RAW_BYTES` bytes, so a flood during a barrier stays
@@ -304,6 +305,9 @@ The Python session conformance tests exercise the private queue before the
 public interactive API ships. Unread turns exercise each reserve limit with
 decoded wire frames. The `close_without_consumer` fixture waits for event
 lane overflow before closing. Its wire reader resumes at the debug adapter's
-`cleanup-started` marker, before the core awaits provider cleanup. The Python
-test holds public consumption until `finished`, checks the provider lock at
-receipt, and accounts for every offered snapshot in the combined discard notice.
+`cleanup-started` marker, after the discard cutoff. The Rust runner uses
+`held_terminal_max_bytes` to bound the wire bytes through `finished` above
+the sampled pipe prefix and the rest of one in-flight ordinary frame.
+The debug writer records whether adapter cleanup completed at publication.
+The Python test checks that record and the provider lock on receipt, then
+drains the public queue and checks the combined discard notice.

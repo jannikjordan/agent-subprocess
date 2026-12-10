@@ -215,20 +215,18 @@ impl Adapter for Script {
             }
         });
         let cleanup = (self.mark_cleanup || process_cleanup.is_some()).then(|| {
-            let marker = self
-                .mark_cleanup
-                .then(|| self.directory.join("cleanup-started"));
+            let marker = self.mark_cleanup.then(|| self.path("cleanup-started"));
             async move {
                 // Release the wire reader after drain, before waiting for the
                 // process tree. A post-cleanup marker could hide early settlement.
-                if let Some(marker) = marker {
-                    let _ = fs::write(marker, []);
-                }
+                let marked = marker.map_or(Ok(()), |path| touch(&path?));
                 if let Some(cleanup) = process_cleanup {
                     cleanup.await;
                 }
+                marked
             }
         });
+        let trace_cleanup = self.mark_cleanup;
         let reader = tokio::spawn(async move {
             if let Err(failure) = self.run(&events, &mut controls, &mut observed).await {
                 let _ = events.send(ProviderEvent::Failed(failure)).await;
@@ -238,6 +236,7 @@ impl Adapter for Script {
             control,
             tasks: vec![reader],
             cleanup: cleanup.map(|cleanup| Box::pin(cleanup) as _),
+            trace_cleanup,
             observations,
             admission_dir,
         }
@@ -484,11 +483,7 @@ impl Script {
                 }
                 "touch" => {
                     let path = self.path(data.as_str().ok_or_else(bad_script)?)?;
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .map_err(|_| bad_script())?;
+                    touch(&path)?;
                     continue;
                 }
                 "wait_for_file" => {
@@ -575,6 +570,15 @@ impl Script {
         }
         Ok(())
     }
+}
+
+fn touch(path: &Path) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+        .map_err(|_| bad_script())
 }
 
 async fn publish(events: &ProviderEvents, event: ProviderEvent) -> Result<()> {

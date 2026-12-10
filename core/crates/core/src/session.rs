@@ -350,7 +350,9 @@ struct Transport {
     control: mpsc::Sender<Control>,
     tasks: Vec<JoinHandle<()>>,
     // The adapter retains its containment owner until the session asks it to settle.
-    cleanup: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    cleanup: Option<Pin<Box<dyn Future<Output = Result<()>>>>>,
+    #[cfg(debug_assertions)]
+    trace_cleanup: bool,
     #[cfg(debug_assertions)]
     observations: watch::Sender<scripted::Observations>,
     #[cfg(debug_assertions)]
@@ -416,6 +418,10 @@ pub(crate) async fn run(
                     close: close.clone(),
                 },
             );
+            #[cfg(debug_assertions)]
+            if transport.trace_cleanup {
+                writer.observe_session_cleanup(false);
+            }
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
@@ -468,9 +474,16 @@ pub(crate) async fn run(
                 "interrupted"
             };
             session.end_turn(turn_outcome, Some(&pending_error));
-            if let Some(cleanup) = transport.cleanup {
-                cleanup.await;
-            }
+            let outcome = if let Some(cleanup) = transport.cleanup {
+                let cleaned = cleanup.await;
+                #[cfg(debug_assertions)]
+                if transport.trace_cleanup {
+                    writer.observe_session_cleanup(true);
+                }
+                outcome.and(cleaned)
+            } else {
+                outcome
+            };
             crate::process::settle_orphans().await;
             let outcome = outcome.and(Claim::release(session.claim.take()));
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
@@ -1554,6 +1567,7 @@ mod tests {
             control,
             tasks: Vec::new(),
             cleanup: None,
+            trace_cleanup: false,
             observations: watch::channel(scripted::Observations::default()).0,
             admission_dir: Default::default(),
         };
