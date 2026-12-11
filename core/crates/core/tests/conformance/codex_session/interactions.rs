@@ -697,10 +697,10 @@ fn codex_session_command_approval_ends_on_mode_reopen() {
         expect_thread(&work, true, true),
         json!({"send":attested(&work, true)}),
     ]);
-    steps.extend(transport_probe(5));
+    steps.extend(resume_checks(&work));
     steps.extend([
-        turn_start(6, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
         command_request(&work, approval_id.clone(), offered),
         response(approval_id, json!({"decision":"decline"})),
         completed(),
@@ -1126,10 +1126,10 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
         json!({"wait_for_file":"attested"}),
         json!({"send":attested(&work, true)}),
     ]);
-    steps.extend(transport_probe(5));
+    steps.extend(resume_checks(&work));
     steps.extend([
-        turn_start(6, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
         json!({"send":{"$template":"codex.file_change_started"}}),
         request(json!(1), FILE, json!({})),
         response(json!(1), json!({"decision":"accept"})),

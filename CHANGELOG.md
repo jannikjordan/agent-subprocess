@@ -13,9 +13,11 @@
 - Claude session candidates map `auto_review` and `full_access`. Release
   builds withhold both modes pending live verification. Every Claude
   session resume now requires a matching mode report before the first prompt.
-- The debug core can drive the Codex App Server through the shared session
-  loop. Fake server tests cover workspace trust, attestation before the
-  first prompt and reopening a thread to change approval mode.
+- The Codex interactive candidate uses Python's shared `Client.open_session`
+  API and appears in candidate provider inventory. It attests local
+  workspace roots and legacy permissions before the first turn,
+  drains on settings drift, and offers plain command acceptance for
+  complete previews. Packaged Codex support remains gated on live evidence.
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
   A competing library operation receives `session_busy`. Cleanup releases

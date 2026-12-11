@@ -878,10 +878,7 @@ async fn adapter(
             .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
         return Ok(Box::new(script));
     }
-    if crate::hooks::get(crate::hooks::INTERACTIVE_PROVIDERS).as_deref()
-        == Some(std::ffi::OsStr::new(provider.name()))
-        && provider == Provider::Codex
-    {
+    if provider == Provider::Codex && evidence::supports(provider, evidence::INTERACTIVE) {
         return Ok(Box::new(
             codex_app_server::prepare(request, stop, startup).await?,
         ));

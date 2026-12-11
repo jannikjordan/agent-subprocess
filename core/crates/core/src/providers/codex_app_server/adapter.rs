@@ -1,4 +1,7 @@
-use super::{Sandbox, ThreadSettings, approvals, events, launch, rpc, trust};
+use super::{
+    AttestationRefusal, SETTINGS_UPDATED, Sandbox, ThreadSettings, approvals, attest_requirements,
+    events, launch, matches_cwd, rpc, trust,
+};
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
@@ -212,6 +215,8 @@ struct Connection<'a> {
     writer: rpc::Writer,
     home: PathBuf,
     thread: String,
+    settings: ThreadSettings,
+    drifted: bool,
     model: Value,
     title: Value,
     title_set: bool,
@@ -238,6 +243,12 @@ impl<'a> Connection<'a> {
         events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
+        let sandbox = if request.mode == "plan" {
+            Sandbox::ReadOnly
+        } else {
+            Sandbox::WorkspaceWrite
+        };
+        let settings = ThreadSettings::new(&request.cwd, sandbox, request.resume.as_deref())?;
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
@@ -262,6 +273,8 @@ impl<'a> Connection<'a> {
             writer,
             home: initialize.codex_home.into(),
             thread: String::new(),
+            settings,
+            drifted: false,
             model: Value::Null,
             title: Value::Null,
             title_set: false,
@@ -279,6 +292,7 @@ impl<'a> Connection<'a> {
         let requirements = connection
             .call("configRequirements/read", Value::Null, startup, None)
             .await?;
+        attest_requirements(&requirements).map_err(AttestationRefusal::failure)?;
         let command_requirements_allow = command_requirements_allow(&requirements);
         let sqlite_home = connection.check_trust(request, server, startup).await?;
         let launch_home = server
@@ -299,13 +313,7 @@ impl<'a> Connection<'a> {
         })
         .await?;
 
-        let sandbox = if request.mode == "plan" {
-            Sandbox::ReadOnly
-        } else {
-            Sandbox::WorkspaceWrite
-        };
-        let settings = ThreadSettings::new(&request.cwd, sandbox, request.resume.as_deref())?;
-        let (method, mut params) = settings.request(
+        let (method, mut params) = connection.settings.request(
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
         );
@@ -320,13 +328,10 @@ impl<'a> Connection<'a> {
         let opened = connection
             .call(method, params, startup, request.resume.as_deref())
             .await?;
-        settings
+        connection
+            .settings
             .attest(&opened)
-            .map_err(super::AttestationRefusal::failure)?;
-        if guarded_start {
-            connection.check_trust(request, server, startup).await?;
-        }
-        process::check_deadline(startup)?;
+            .map_err(AttestationRefusal::failure)?;
         let thread = opened["thread"]["id"]
             .as_str()
             .filter(|id| {
@@ -334,6 +339,16 @@ impl<'a> Connection<'a> {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         connection.thread = thread.to_owned();
+        let environments = &opened["thread"]["environments"];
+        if !environments.is_null() {
+            connection
+                .settings
+                .attest_locality(environments)
+                .map_err(AttestationRefusal::failure)?;
+        }
+        // The native decision can change while the provider opens the thread.
+        connection.check_trust(request, server, startup).await?;
+        process::check_deadline(startup)?;
         let effective = ModelSelection {
             model: opened["model"].as_str().map(str::to_owned),
             effort: opened["reasoningEffort"].as_str().map(str::to_owned),
@@ -353,6 +368,11 @@ impl<'a> Connection<'a> {
         connection.title = string_value(&opened["thread"]["name"]);
         let experimental = connection.probe_experimental_transport(startup).await?;
         connection.command_scope_visible = command_requirements_allow && experimental;
+        if request.resume.is_some() || environments.is_null() {
+            connection
+                .attest_loaded_thread(&request.cwd, startup)
+                .await?;
+        }
         if let Some(title) = request.title.take() {
             let result = connection
                 .call(
@@ -367,6 +387,26 @@ impl<'a> Connection<'a> {
             connection.title_set = true;
         }
         Ok(connection)
+    }
+
+    async fn attest_loaded_thread(&mut self, cwd: &Path, startup: Instant) -> Result<()> {
+        // A cold resume can return stored metadata without an environment selection.
+        // Read the loaded thread on this connection before accepting any prompt.
+        let loaded = self
+            .call(
+                "thread/read",
+                json!({"threadId": self.thread, "includeTurns": false}),
+                startup,
+                None,
+            )
+            .await?;
+        let thread = &loaded["thread"];
+        if thread["id"] != self.thread || !matches_cwd(&thread["cwd"], cwd) {
+            return Err(AttestationRefusal::Locality.failure().into());
+        }
+        self.settings
+            .attest_locality(&thread["environments"])
+            .map_err(|error| error.failure().into())
     }
 
     async fn verify_store(
@@ -459,7 +499,13 @@ impl<'a> Connection<'a> {
                     control_timeout()
                 }
             })??
-            .map_err(|error| remote_failure(&error, resume).into())
+            .map_err(|error| {
+                if method == "thread/read" {
+                    AttestationRefusal::Locality.failure().into()
+                } else {
+                    remote_failure(&error, resume).into()
+                }
+            })
     }
 
     async fn wait_for_response(
@@ -467,7 +513,11 @@ impl<'a> Connection<'a> {
         pending: &RequestId,
     ) -> Result<std::result::Result<Value, RemoteError>> {
         loop {
-            match self.receive().await? {
+            let message = self.receive().await?;
+            if let Some(error) = self.settings_failure(&message) {
+                return Err(error.into());
+            }
+            match message {
                 Message::Response { id, result } if &id == pending => return Ok(Ok(result)),
                 Message::Error { id, error } if &id == pending => return Ok(Err(error)),
                 Message::Request { id, method, params } => {
@@ -522,6 +572,24 @@ impl<'a> Connection<'a> {
         }
     }
 
+    fn settings_failure(&self, message: &Message) -> Option<Failure> {
+        if let Message::Notification {
+            method,
+            params: Some(params),
+        } = message
+            && method == SETTINGS_UPDATED
+            && !self.thread.is_empty()
+            && params["threadId"] == self.thread
+        {
+            return self
+                .settings
+                .attest_update(&params["threadSettings"])
+                .err()
+                .map(AttestationRefusal::failure);
+        }
+        None
+    }
+
     async fn drive(
         mut self,
         controls: &mut mpsc::Receiver<Control>,
@@ -555,16 +623,20 @@ impl<'a> Connection<'a> {
                     return Err(control_timeout().into());
                 }
                 control = controls.recv() => match control {
+                    Some(Control::Send { .. } | Control::SetMode { .. } | Control::SetTitle(_))
+                        if self.drifted => {}
                     Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
                         self.writer.finish().await.map_err(write_failure)?;
                         return Ok(Next::Reopen { mode, deadline, thread: self.thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
                         let home = self.home.clone();
-                        let checked = Self::verify_store(&home, store, "store-send", Instant::now() + CONTROL_TIMEOUT);
+                        let deadline = Instant::now() + CONTROL_TIMEOUT;
+                        let checked = Self::verify_store(&home, store, "store-send", deadline);
                         tokio::pin!(checked);
                         let mut title = None;
                         let send = loop {
+                            process::check_deadline(deadline)?;
                             tokio::select! {
                                 biased;
                                 control = controls.recv() => match control {
@@ -578,6 +650,10 @@ impl<'a> Connection<'a> {
                                     }
                                     Some(Control::SetTitle(name)) => title = Some(name),
                                     _ => return Err(unexpected_control().into()),
+                                },
+                                incoming = self.receive() => {
+                                    self.handle(incoming?, None).await?;
+                                    if self.drifted { break false; }
                                 },
                                 result = &mut checked => {
                                     result?;
@@ -595,10 +671,14 @@ impl<'a> Connection<'a> {
                                 ..Turn::default()
                             });
                         }
-                        if let Some(title) = title.filter(|_| !closing) { self.rename(title)?; }
+                        if let Some(title) = title.filter(|_| !closing && !self.drifted) { self.rename(title)?; }
                     }
                     Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
                         turn.as_mut().unwrap().interrupt = true;
+                    }
+                    Some(Control::Interrupt(id)) if self.drifted && turn.is_none() => {
+                        // Drift can stop a send before there is a native turn to interrupt.
+                        self.events.send(ProviderEvent::Interrupted(id)).await?;
                     }
                     Some(Control::Interrupt(_)) => {}
                     Some(Control::SetTitle(title)) => self.rename(title)?,
@@ -654,6 +734,16 @@ impl<'a> Connection<'a> {
     }
 
     async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+        if !self.drifted
+            && let Some(error) = self.settings_failure(&message)
+        {
+            self.drifted = true;
+            // Revoke queued grants at the writer before asking the driver to
+            // interrupt and drain the connection with provider stdin still open.
+            self.events.stop_grants(u64::MAX);
+            self.events.send(ProviderEvent::Failed(error)).await?;
+            return Ok(());
+        }
         if let Some(turn) = turn.as_deref_mut().filter(|turn| turn.start.is_some()) {
             let early = match &message {
                 Message::Request {
@@ -666,7 +756,9 @@ impl<'a> Connection<'a> {
                 Message::Notification {
                     method,
                     params: Some(params),
-                } if params["threadId"] == self.thread && method != "thread/name/updated" => {
+                } if params["threadId"] == self.thread
+                    && !matches!(method.as_str(), "thread/name/updated" | SETTINGS_UPDATED) =>
+                {
                     Some(params.to_string().len() + method.len())
                 }
                 _ => None,
@@ -724,6 +816,7 @@ impl<'a> Connection<'a> {
                 params: Some(params),
             } if params["threadId"] == self.thread => {
                 match method.as_str() {
+                    SETTINGS_UPDATED => {}
                     "serverRequest/resolved" => {
                         if let Some(id) = RequestId::decode(params["requestId"].clone()) {
                             self.withdraw(&request_key(&id)).await?;
@@ -777,7 +870,7 @@ impl<'a> Connection<'a> {
                 });
                 self.events.stop_grants(turn.id);
             }
-        } else if turn.matches(&params) && !turn.ended() {
+        } else if !self.drifted && turn.matches(&params) && !turn.ended() {
             self.patch_notification(turn, method, &params).await?;
             turn.events
                 .notification(turn.id, method, &params, self.events)
@@ -823,7 +916,7 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         }
-        let turn = turn.filter(|turn| !turn.interrupt);
+        let turn = turn.filter(|turn| !self.drifted && !turn.interrupt);
         let item = params["itemId"]
             .as_str()
             .filter(|id| crate::protocol::is_wire_id(id));

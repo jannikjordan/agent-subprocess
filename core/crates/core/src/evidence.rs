@@ -1,5 +1,5 @@
 //! Live evidence per provider and feature on the active transports (Claude
-//! print mode with stream-json, `codex exec --json`).
+//! print mode with stream-json, Codex exec and App Server).
 //!
 //! A run may use an opt-in feature with a provider only when every row for
 //! that pair passed. A provider without a passing row gets
@@ -21,10 +21,11 @@ pub(crate) fn permission_mode_feature(mode: &str) -> Option<&'static str> {
         .find_map(|&(name, feature)| (name == mode).then_some(feature))
 }
 
-/// A candidate can substitute for missing evidence only for the selected mode.
+/// A candidate can substitute for missing evidence only for an implemented mode.
 pub(crate) fn supports_permission_mode(provider: Provider, mode: &str, feature: &str) -> bool {
     #[cfg(debug_assertions)]
-    let candidate = hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
+    let candidate = provider == Provider::Claude
+        && hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
     #[cfg(not(debug_assertions))]
     let candidate = {
         let _ = mode;
@@ -67,7 +68,12 @@ const ROWS: [Row; 3] = [
 /// Whether the evidence lets `provider` use `feature`. The debug-only
 /// `EVIDENCE_OFF` hook switches rows off to test the refusal.
 pub fn supports(provider: Provider, feature: &str) -> bool {
-    supports_or_candidate(provider, feature, false)
+    // The debug hook lets the live harness exercise the adapter before its
+    // mandatory evidence is complete. Inventory and open share this decision.
+    let candidate = provider == Provider::Codex
+        && feature == INTERACTIVE
+        && hooks::get(hooks::INTERACTIVE_PROVIDERS).is_some_and(|value| value == provider.name());
+    supports_or_candidate(provider, feature, candidate)
 }
 
 fn supports_or_candidate(provider: Provider, feature: &str, candidate: bool) -> bool {

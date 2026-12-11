@@ -16,6 +16,8 @@ fn thread_result(sandbox: Value) -> Value {
         "approvalPolicy": "on-request",
         "approvalsReviewer": "user",
         "cwd": cwd,
+        "runtimeWorkspaceRoots": [cwd],
+        "activePermissionProfile": null,
         "sandbox": sandbox,
         "model": "model",
         "modelProvider": "openai",
@@ -123,6 +125,7 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
         params,
         json!({
             "cwd": workspace(),
+            "runtimeWorkspaceRoots": [workspace()],
             "sandbox": "workspace-write",
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
@@ -141,6 +144,7 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
         params,
         json!({
             "cwd": workspace(),
+            "runtimeWorkspaceRoots": [workspace()],
             "sandbox": "read-only",
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
@@ -203,6 +207,18 @@ fn attestation_refuses_each_mismatched_or_missing_field() {
             "/thread/cwd",
             json!(other),
             AttestationRefusal::EffectiveCwd,
+            "unsupported_setting",
+        ),
+        (
+            "/runtimeWorkspaceRoots",
+            json!([workspace(), other]),
+            AttestationRefusal::Roots,
+            "unsupported_setting",
+        ),
+        (
+            "/activePermissionProfile",
+            json!({"id":"synthetic-profile"}),
+            AttestationRefusal::Profile,
             "unsupported_setting",
         ),
     ] {
