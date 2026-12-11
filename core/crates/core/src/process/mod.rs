@@ -525,7 +525,14 @@ async fn interact(
                 hooks::exit_gate(invocation.label);
                 (
                     code,
-                    drain_after_exit(&mut child.tree, pipes, stop, deadline).await?,
+                    drain_after_exit(
+                        &mut child.tree,
+                        pipes,
+                        stop,
+                        deadline,
+                        hooks::drain_grace(invocation.label),
+                    )
+                    .await?,
                 )
             }
             None => {
@@ -554,18 +561,25 @@ async fn drain_after_exit(
     mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
     stop: &Stop,
     deadline: Instant,
+    test_grace: Option<Duration>,
 ) -> Result<Output> {
+    let grace = test_grace.unwrap_or(GRACE);
     for force in [false, true] {
         tree.stop(force).await;
         tokio::select! {
             biased;
-            drained = timeout(GRACE, &mut pipes) => {
+            drained = timeout(grace, &mut pipes) => {
                 if let Ok(result) = drained {
                     return Ok(if result? { Output::CutOff } else { Output::Complete });
                 }
             }
             () = stop.wait() => return Err(Failure::cancelled().into()),
-            () = sleep_until(deadline) => return Ok(Output::CutOff),
+            () = sleep_until(deadline) => {
+                if test_grace.is_some() {
+                    eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
+                }
+                return Ok(Output::CutOff);
+            }
         }
     }
     // A grace period that ran out with the deadline ends at the deadline.

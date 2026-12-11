@@ -1291,6 +1291,11 @@ feeds with `read_stdin {lines: 2}` and then ends, so it releases only after
 the frame reached its own stdin, whatever the SDK does with stdin
 afterwards.
 
+With `deadline_after_started`, the runner starts a new deadline when it
+receives the fake core's `started` event after the request read. The
+optional `touch_on_deadline` file releases a scenario waiting for the
+SDK to observe the deadline.
+
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,
 not an object, unterminated, with an invalid byte inside an otherwise

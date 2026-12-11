@@ -171,6 +171,20 @@
           "exclusiveMinimum": 0,
           "maximum": 30
         },
+        "deadline_after_started": {
+          "description": "The transport runner sets a new deadline after it receives the started event that acknowledges the request.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seconds"],
+          "properties": {
+            "seconds": {"type": "number", "exclusiveMinimum": 0},
+            "touch_on_deadline": {
+              "description": "The runner creates this file beside the scenario when the SDK observes the new deadline.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
         "touch_on_sdk_write": {
           "description": "The runner creates a file when it observes the SDK's first write attempt. It is for the case that tests that attempt; delivery of a later frame is observed by fake-core itself (read_stdin lines).",
