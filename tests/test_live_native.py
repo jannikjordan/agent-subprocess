@@ -142,6 +142,29 @@ class NativeInventoryTest(unittest.TestCase):
         check_change(plan.managed, Path.mkdir)
         check_change(plan.credential, lambda path: path.chmod(0o400))
 
+    def test_codex_rule_layers_are_guarded_and_refuse_allow_or_unknown_policy(self):
+        codex = replace(self.plan, provider="codex")
+        for root in (codex.store, codex.managed, self.run / ".codex", self.run / "ws" / ".codex"):
+            rules = root / "rules"
+            rules.mkdir(parents=True)
+            rule = rules / "default.rules"
+            rule.write_text('prefix_rule(pattern=["fixture"], decision="allow")')
+            with self.assertRaisesRegex(native.Unestablished, "allow rule is present"):
+                codex.rule_snapshot()
+            rule.unlink()
+            self.assertIn(rules, codex.inventory(()).config)
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.rule_snapshot = codex.rule_snapshot
+        with self.assertRaisesRegex(native.RuleGate, "rule layers changed"), guard:
+            rule.write_text('prefix_rule(pattern=["fixture"], decision="prompt")')
+        rule.write_text('load("fixture.rules", "decision")')
+        with self.assertRaisesRegex(native.Unestablished, "layers could not be inventoried"):
+            codex.rule_snapshot()
+        rule.unlink()
+        (codex.store / "config.toml").write_text('rule_files = ["elsewhere.rules"]')
+        with self.assertRaisesRegex(native.Unestablished, "rule reference is unverified"):
+            codex.rule_snapshot()
+
     def test_backend_distinguishes_keychain_file_missing_and_codex_auto(self):
         with patch.object(native, "keychain_item", return_value=True) as lookup:
             self.assertEqual(self.plan.backend(), "keychain")

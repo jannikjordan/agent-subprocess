@@ -1,5 +1,6 @@
 """Plan the native half of a row without making login or store changes."""
 
+import ast
 import ctypes
 import hashlib
 import json
@@ -13,6 +14,7 @@ import sys
 import threading
 import tomllib
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,6 +75,10 @@ ACCOUNT_SECONDS = 6
 
 class Unestablished(boundary.BoundaryError):
     """The available native controls cannot establish a row."""
+
+
+class RuleGate(Unestablished):
+    """A fixed diagnostic from the executable rule guard."""
 
 
 def missing(path):
@@ -379,6 +385,75 @@ class NativePlan:
                 raise Unestablished("The existing Codex installation ID is invalid.") from None
         return path
 
+    def rule_dirs(self):
+        """Include rules beside every possible file-backed config layer."""
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/state.rs#L210-L222
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/loader/mod.rs#L1850-L1875
+        folders = (path.parent for path in self.config_paths() if path != self.run / "ws" / "config.toml")
+        return tuple(path / "rules" for path in dict.fromkeys((*folders, self.run / "home" / ".codex")))
+
+    def rule_snapshot(self):
+        """Digest only independently readable, literal rules with no allow decisions."""
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/core/src/exec_policy.rs#L715-L771
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/core/src/exec_policy.rs#L1172-L1209
+        # Managed requirements cannot supply allow decisions:
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/requirements_exec_policy.rs#L106-L115
+        def read(path):
+            boundary.plain(path)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as file:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+                data = file.read(CONFIG_LIMIT + 1)
+            if len(data) > CONFIG_LIMIT:
+                raise ValueError
+            return data
+
+        def references_rules(value):
+            if isinstance(value, dict):
+                return any(references_rules(v) for v in value.values())
+            if isinstance(value, list):
+                return any(map(references_rules, value))
+            return isinstance(value, str) and value.strip().endswith(".rules")
+
+        try:
+            for path in self.config_paths():
+                # The pinned loader derives paths from config folders. Refuse an unverified explicit reference.
+                if not missing(path) and references_rules(tomllib.loads(read(path).decode("utf-8"))):
+                    raise RuleGate("A Codex executable rule reference is unverified.")
+            digests = []
+            for folder in self.rule_dirs():
+                boundary.plain(folder)
+                try:
+                    paths = sorted(p for p in folder.iterdir() if p.suffix == ".rules")
+                except FileNotFoundError:
+                    continue
+                digests.append(folder)
+                for path in paths:
+                    data = read(path)
+                    with warnings.catch_warnings(action="error"):
+                        statements = ast.parse(data.decode("utf-8")).body
+                    for statement in statements:
+                        call = statement.value if isinstance(statement, ast.Expr) else None
+                        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                and call.func.id == "prefix_rule" and not call.args):
+                            raise ValueError
+                        args = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+                        if len(args) != len(call.keywords) or None in args:
+                            raise ValueError
+                        decision = args.get("decision")
+                        if decision == "allow":
+                            raise RuleGate("A Codex executable allow rule is present.")
+                        if decision not in ("prompt", "forbidden"):
+                            raise ValueError
+                    digests.append((path, hashlib.sha256(data).digest()))
+            return tuple(digests)
+        except RuleGate:
+            raise
+        except (OSError, ValueError, SyntaxError, RuntimeError, Warning, boundary.BoundaryError):
+            raise RuleGate("Codex executable rule layers could not be inventoried.") from None
+
     def guarded_paths(self):
         """Include the ID in digest checks without treating it as read-only config."""
         paths = self.config_paths()
@@ -521,6 +596,8 @@ class NativePlan:
             "/private/var/Keychains", "/private/var/db/mds",
         ))
         config = self.config_paths()
+        if self.provider == "codex":
+            config += self.rule_dirs()
         login_config = self.home / ".claude.json" if self.provider == "claude" else self.store / "config.toml"
         reads = (login_config,) if signed_in and not missing(login_config) else ()
         dirs = files = ()
