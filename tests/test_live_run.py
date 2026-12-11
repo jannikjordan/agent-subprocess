@@ -491,6 +491,7 @@ class StatusTest(ScratchTest):
         copy = self.root / "scripts"
         copy.mkdir()
         shutil.copy(SCRIPT, copy / "live-run")
+        shutil.copy(SCRIPT.parent / "live_boundary.py", copy / "live_boundary.py")
         shutil.copy(SCRIPT.parent / "package.py", copy / "package.py")
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
@@ -502,7 +503,10 @@ class StatusTest(ScratchTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Would read the lock", result.stdout)
         self.assertFalse(self.calls.exists())
-        self.assertEqual(sorted(path.name for path in copy.iterdir()), ["live-run", "package.py"])
+        self.assertEqual(
+            sorted(path.name for path in copy.iterdir()),
+            ["live-run", "live_boundary.py", "package.py"],
+        )
 
     def test_status_reports_the_holder_and_budget_use(self):
         self.harness("start", "--holder", "session-a", "--launches", "7", "--minutes", "30")

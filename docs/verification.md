@@ -180,6 +180,23 @@ other path.
   `start`. Claude test transcripts stay in the user's history under the
   scratch project folder and age out by Claude's retention.
 
+#### Stopped launch interlock
+
+The harness keeps the elevated launch record in
+`~/.agent-subprocess-live/elevated-lease`. A guard failure, an unfinished
+lease, or a late settlement leaves the record in place. It survives a
+supervisor restart and blocks launches, status auth probes, and archive
+helpers. `status` still reports the run's counters before reporting the
+stop. Preserve the control record and scratch directory for diagnosis.
+
+The native supervisor must confirm credential and proxy revocation, every
+tracked process exit, and a passing comparison of the guarded configuration.
+Keep the record if any of that evidence is missing. Once recovery is
+verified, the authorized maintainer may clear the record while holding the
+live-cli and exclusive launch locks. The harness has no automatic reset.
+These probes use a synthetic broker and fixture processes. Signed-in
+elevated launches require separately verified host controls.
+
 A check driver loads the script as a module for the parts that run inside
 its own process:
 
