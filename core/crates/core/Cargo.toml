@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.4.0"
+version = "0.5.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
