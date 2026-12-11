@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Diagnose a credential-free Claude help or version probe on a macOS host."""
+
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from contextlib import suppress
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import live_boundary as boundary
+import live_native as native
+import live_probe as probe
+from package import ArgumentParser
+
+SYSTEM_TARGETS = frozenset({
+    "/System/Cryptexes/OS", "/System/Cryptexes/Rosetta",
+    "/dev/dtracehelper", "/dev/tty", "/private/var/select/sh",
+})
+
+
+def run_probe(command, cwd, env):
+    """Use the watchdog's startup shim and retain only the stdout byte count."""
+    read, write = os.pipe()
+    try:
+        with subprocess.Popen(
+            command, cwd=cwd, env={**env, "LIVE_START_FD": str(write)}, pass_fds=(write,),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as child:
+            try:
+                # Count the help or version output without displaying or saving it.
+                output, _ = child.communicate(timeout=16)
+                return child.pid, child.returncode, len(output)
+            except subprocess.TimeoutExpired as error:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                return child.pid, 126, len(error.output or b"")
+    finally:
+        os.close(write)
+        os.close(read)
+
+
+def display_target(target):
+    """Keep known diagnostic paths without consulting the filesystem."""
+    if target in SYSTEM_TARGETS or re.fullmatch(r"/usr/share/icu/icudt[A-Za-z0-9_.-]*\.dat", target):
+        return target
+    return "<redacted>"
+
+
+def show_denials(window, pid):
+    """Print operations and permitted paths from this probe's kernel denials."""
+    window.emit("end")
+    start_marker, end_marker = f"{window.marker}:start", f"{window.marker}:end"
+    predicate = (
+        f'eventMessage == "{start_marker}" OR eventMessage == "{end_marker}" OR '
+        '(processID == 0 AND sender == "Sandbox" '
+        f'AND eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid})" '
+        'AND eventMessage CONTAINS "deny(")'
+    )
+    end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    deadline = time.monotonic() + 3
+    pattern = re.compile(
+        rf"Sandbox: [^()\r\n]+\({pid}\) (?:System Policy: )?deny\(\d+\)"
+        r" ([a-z][a-z0-9-]{0,63})(?: ([^\r\n]*))?"
+    )
+    while time.monotonic() < deadline:
+        events = probe.log_events(window.start, end, "--predicate", predicate, deadline=deadline)
+        messages = [event.get("eventMessage") for event in events]
+        if start_marker in messages and end_marker in messages:
+            for event in events[messages.index(start_marker) + 1:messages.index(end_marker)]:
+                sender = event.get("senderImagePath")
+                if (
+                    event.get("processID") != 0 or not isinstance(sender, str)
+                    or sender.rsplit("/", 1)[-1] != "Sandbox"
+                ):
+                    continue
+                message = event.get("eventMessage")
+                if isinstance(message, str) and (denial := pattern.fullmatch(message.partition("\n")[0])):
+                    operation, target = denial.groups()
+                    print(operation if target is None else f"{operation} {display_target(target)}")
+            return
+        time.sleep(0.1)
+    raise ValueError("Incomplete diagnostic window")
+
+
+def diagnose(kind, mode):
+    """Run one comparison with a fresh HOME, a proxy, and the same startup shim."""
+    with tempfile.TemporaryDirectory(prefix="live-claude-probe-") as directory:
+        root = Path(directory).resolve()
+        run = root / "run"
+        for name in ("home", "tmp", "ws"):
+            (run / name).mkdir(parents=True)
+        plan = native.NativePlan("claude", run, run / "home", native.native_binary("claude"))
+        proxy = boundary.ConnectProxy(())
+        try:
+            argv = plan.argv([f"--{kind}"], kind)
+            command = boundary.wrapped_command(
+                root / "profile.sb", argv, plan.inventory(()), port=proxy.port, startup=True,
+            )
+            env = plan.environment(proxy.port)
+            if mode == "bare-env":
+                env = {name: env[name] for name in ("HOME", "PATH", "TMPDIR")}
+            window = native.begin_ipc()
+            pid, code, size = run_probe(command, run / "ws", env)
+        finally:
+            proxy.close()
+        print(f"exit code={code}", flush=True)
+        print(f"stdout bytes={size}", flush=True)
+        show_denials(window, pid)
+    return int(code != 0)
+
+
+def main():
+    """Compare child environments under the same Seatbelt profile."""
+    parser = ArgumentParser()
+    parser.summary = __doc__
+    parser.add_argument("probe", choices=("help", "version"))
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--bare-env", dest="mode", action="store_const", const="bare-env",
+                       help="pass only HOME, PATH, and TMPDIR to Claude")
+    modes.add_argument("--all", dest="mode", action="store_const", const="all",
+                       help="run both sandboxed environments")
+    parser.set_defaults(mode="baseline")
+    args = parser.parse_args()
+    comparisons = ("baseline", "bare-env") if args.mode == "all" else (args.mode,)
+    results = []
+    for comparison in comparisons:
+        if args.mode == "all":
+            print(f"mode={comparison}", flush=True)
+        try:
+            results.append(diagnose(args.probe, comparison))
+        except (OSError, ValueError, boundary.BoundaryError, subprocess.SubprocessError):
+            results.append(125)
+    return 125 if 125 in results else int(any(results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
