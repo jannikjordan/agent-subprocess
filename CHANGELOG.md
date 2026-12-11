@@ -1,6 +1,57 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+### Release scope
+
+- **Claude Code.** Python supports persistent one-shot runs and resume, plus
+  interactive chat in `ask`, `accept_edits` and `plan`. Native terminal
+  handoff is not verified live. Claude does not offer `allow_for_session` in
+  this release. Plan updates from TodoWrite and task tools have fake CLI
+  coverage only, and live Bash approval was not established.
+- **Codex.** Python supports persistent one-shot runs and resume, plus
+  interactive chat in `ask`, `accept_edits` and `plan`. Two-way handoff with
+  the native terminal UI passed the live check on Codex CLI 0.175.0. The
+  check on 0.177.0 verified handoff via `codex exec resume`, and the terminal
+  UI rerun was inconclusive. Interactive chat streams answer deltas.
+  Restricted runs still use `codex exec` and emit complete answer messages.
+  Interactive plan notifications have fake CLI coverage only. Standalone
+  permission requests, file approvals with a non-null `grant_root`, and
+  network escalation were not verified live.
+- Both providers exclude `auto_review` and `full_access` from release
+  inventory and refuse them with `unsupported_setting`. Fake CLI tests cover
+  all four provider/mode pairs. Live checks remain unverified because the
+  test host lacked authorized controls for per-process credential isolation
+  and confirmation of descendant exit.
+- Final JSON Schema output and opt-in task reports remain paused until after
+  0.5.0 for both providers, including reports on Codex resume.
+  Interactive input is text only. Resume does not restore the transcript,
+  and follow-up messages must wait for the active turn to finish. The SDK
+  has no API to list native sessions.
+
+### Integration changes
+
+- Update the Python SDK and any separately deployed core together. On older
+  cores, persistent runs fail with `core_error` and interactive opens fail
+  with `unsupported_setting`. Remove any arguments from custom core launchers.
+- Pickled `RunRequest` and `ProviderInfo` objects from 0.4.0 are incompatible
+  with 0.5.0. Rebuild queued requests from saved fields and refresh cached
+  inventory when upgrading.
+- Bind each saved session ID to its user, provider, account and workspace.
+  Handle `session_not_found` and `session_busy` on resume. For a fresh Codex
+  chat, wait for a completed turn before offering Resume. Restricted Codex
+  resume was verified for library-created sessions. It remains unverified
+  whether reapplying restrictions overrides a wider sandbox saved by another
+  client.
+- Check `ProviderInfo.features` for `interactive` before offering chat.
+  Have the user approve the workspace before setting `workspace_trusted=True`.
+  Interactive `user_cli` sessions load the provider's user configuration and
+  applicable workspace configuration, including hooks and MCP servers.
+  Restricted runs use launch settings that suppress inherited hooks and MCP
+  servers. Get consent before enabling `trust_workspace` for an undecided
+  Codex workspace, since a write-capable session can record trust in Codex's
+  configuration. Present only the decisions offered on each approval request.
+  [Python session contract](docs/session-contract.md)
 
 ### Added
 
@@ -9,26 +60,21 @@
   interruption, titles, approval modes, close and resume. See the
   [Python session contract](docs/session-contract.md#interactive-sessions).
 
-- Both adapters implement `auto_review` and `full_access` with fake CLI
-  coverage. Version 0.5.0 release cores omit both modes from provider
-  inventory and refuse them with `unsupported_setting`. The live test host
-  lacked authorized controls for per-process credential isolation and
-  confirmation of descendant exit. Protocol 1 defines both modes,
-  per-request full-access acknowledgement, and approval review events.
-- Every Claude session resume requires a matching mode report before the
-  first prompt.
-- Packaged cores support Codex interactive sessions through Python's
-  `Client.open_session`. Codex attests local workspace roots and legacy
-  permissions before the first turn, drains on settings drift, and offers
-  single-use command acceptance for complete previews. The live `ask`
-  cold-resume check passed on Codex CLI 0.177.0.
+- Protocol 1 defines `auto_review` and `full_access`, per-request
+  full-access acknowledgement, and approval review events.
+- Every Claude interactive session resume requires a matching mode report
+  before the first prompt.
+- Codex attests local workspace roots and legacy permissions before the
+  first turn, drains on settings drift, and offers single-use command
+  acceptance for complete previews. The live `ask` cold-resume check
+  passed on Codex CLI 0.177.0.
 - The [console chat example](examples/python/assistant_sidebar/README.md)
   streams answers and tool activity, shows approval scope, and resumes by ID.
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
   A competing library operation receives `session_busy`. Cleanup releases
   the claim before `finished`.
-- The debug interactive core validates approval replies and denies
+- The interactive core validates approval replies and denies
   outstanding requests during shutdown. Command results take priority
   over queued events, and the core holds one unwritten turn completion
   at a time. Conformance cases cover these rules under backpressure.
@@ -61,14 +107,15 @@
   features each core build must advertise, so a core cannot skip a
   shipped feature's cases by no longer listing it; its test seam features
   put a case in the release skip set, as test hooks do.
-- Protocol 1 gains opt-in feature gating: the core lists the request
-  features it implements in `hello.features`, the Python SDK fails a
-  request that opts into a feature the core does not list with
-  `core_error` before it writes the request, and rejects unsolicited opt-in
-  values (`report` events, `structured_output`, the `output_invalid` and
-  `session_not_found` codes) as `core_error`. Conformance cases can declare
-  `requires`; the Python runner skips and names the cases whose features it
-  does not support yet. `sdks/python/tests/make_api_snapshot.py`
+- The core lists the request features it implements in `hello.features`.
+  The Python SDK returns `core_error` before writing a `run` request that
+  opts into an unadvertised feature. A valid interactive open returns
+  `unsupported_setting` if the core does not advertise `interactive`.
+  The SDK also rejects unsolicited run opt-in values (`report` events,
+  `structured_output`, the `output_invalid` and `session_not_found` codes)
+  as `core_error`. Conformance cases can declare `requires`. The Python
+  runner skips cases with unsupported features and lists them by name.
+  `sdks/python/tests/make_api_snapshot.py`
   regenerates the public API snapshot, and its test names added, removed and
   changed members separately.
 - The core implements the opt-in `session` feature and lists it in
