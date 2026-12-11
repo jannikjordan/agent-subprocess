@@ -115,12 +115,21 @@ def overlaps(path: Path, other: Path) -> bool:
 
 @dataclass(frozen=True)
 class PathInventory:
-    """Canonical scratch, guarded config and exact run-local state files."""
+    """Canonical scratch, guarded config, and provider-specific grants."""
 
     run: Path
     config: tuple[Path, ...]
     protected: tuple[Path, ...] = ()
     state: tuple[Path, ...] = ()
+    config_reads: tuple[Path, ...] = ()
+    auth: tuple[Path, ...] = ()
+    runtime: tuple[Path, ...] = ()
+    state_roots: tuple[Path, ...] = ()
+    state_store: Path | None = None
+    keychains: tuple[Path, ...] = ()
+    shared_state: tuple[Path, ...] = ()
+    state_files: tuple[Path, ...] = ()
+    mach: tuple[str, ...] = ()
 
     def protects(self, path: Path) -> bool:
         """Check overlaps in either direction before admitting a read or write grant."""
@@ -141,6 +150,26 @@ class PathInventory:
             ):
                 raise BoundaryError("State grants require exact files in run-local state")
             plain(path)
+        if not set(self.config_reads).issubset(self.config):
+            raise BoundaryError("A configuration read is outside the guard")
+        for path in (*self.config_reads, *self.auth):
+            plain(path)
+            if not path.is_file() or any(overlaps(path, root) for root in self.keychains):
+                raise BoundaryError("A read grant is not an allowed regular file")
+        for path in self.runtime:
+            if not path.is_absolute() or path.resolve() != path or not path.is_file() or self.protects(path):
+                raise BoundaryError("A runtime read is not a canonical system file")
+        if any(not re.fullmatch(r"[a-zA-Z0-9._-]+", name) for name in self.mach):
+            raise BoundaryError("Invalid Mach service name")
+        for root in (*self.state_roots, *self.shared_state, *self.state_files):
+            plain(root, tree=root in self.state_roots)
+            if (
+                self.state_store is None or self.state_store not in root.parents
+                or (root.exists() and root.is_dir() == (root in self.state_files)) or any(
+                    overlaps(root, path) for path in (self.run, *self.config, *self.auth, *self.keychains)
+                )
+            ):
+                raise BoundaryError("A state root is outside the claimed store or overlaps protected data")
 
 
 def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=None, startup=False) -> list[str]:
@@ -175,13 +204,15 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     def rule(operations, path, kind="literal"):
         rules.append(f"({operations} {selector(path, kind)})")
 
-    for path in (executable, *reads):
+    exact_reads = (*reads, *inventory.runtime, *inventory.config_reads, *inventory.auth)
+    for path in (executable, *exact_reads):
         rule("allow file-read*", path)
     for path in runtime:
         rule("allow file-read*", path, "subpath")
     ancestors = {
         parent
-        for path in (executable, run, *reads, *inventory.config, *runtime)
+        for path in (executable, run, *exact_reads, *inventory.config, *runtime,
+                     *inventory.state_roots, *inventory.shared_state, *inventory.state_files)
         for parent in path.parents
     }
     for path in sorted(ancestors):
@@ -190,8 +221,18 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     rule("deny file-write*", run / "state", "subpath")
     for path in inventory.state:
         rule("allow file-write*", path)
-    for path in (*inventory.config, run / "ws" / ".claude", run / "ws" / ".codex", run / "ws" / ".git"):
+    for root in (*inventory.state_roots, *inventory.shared_state):
+        rule("allow file-read* file-write*", root, "subpath")
+        rule("deny file-write-unlink", root)
+    for path in inventory.state_files:
+        rule("allow file-read* file-write*", path)
+    for path in (*inventory.config, *inventory.auth, run / "ws" / ".claude",
+                 run / "ws" / ".codex", run / "ws" / ".git"):
         rule("deny file-write*", path, "subpath")
+    for path in inventory.keychains:
+        rule("deny file-read* file-write*", path, "subpath")
+    for service in inventory.mach:
+        rules.append(f'(allow mach-lookup (global-name "{service}"))')
     config_parents = {
         parent for path in inventory.config for parent in path.parents
         if parent.is_relative_to(run)
@@ -301,7 +342,8 @@ except OSError:
     provider = None
 os.close(write)
 with os.fdopen(read, "rb") as ready:
-    os.write(status, b"+\\n" if ready.read(1) == b"+" else b"!\\n")
+    token = b"+" if ready.read(1) == b"+" else b"!"
+    os.write(status, token + b"%d\\n" % (provider.pid if provider else 0))
 with open(os.devnull, "rb+") as null:
     for fd in (0, 1, 2):
         os.dup2(null.fileno(), fd)
@@ -317,6 +359,7 @@ class ProviderGroup:
 
     def __init__(self, argv, streams, cwd, env, *, capture=False):
         self.startup = "interrupted"
+        self.provider_pid = None
         with ExitStack() as retained, ExitStack() as inherited:
             gate, self.gate = os.pipe()
             inherited.callback(os.close, gate)
@@ -343,8 +386,9 @@ class ProviderGroup:
     def _read_status(self, data):
         code = None
         for record in data.splitlines():
-            if record in (b"+", b"!"):
-                self.startup = "acknowledged" if record == b"+" else "rejected"
+            if record[:1] in (b"+", b"!"):
+                self.startup = "acknowledged" if record[:1] == b"+" else "rejected"
+                self.provider_pid = int(record[1:]) or None
             else:
                 code = int(record)
         return code
@@ -361,7 +405,7 @@ class ProviderGroup:
             destinations = [flow.destination for flow in flows if flow.pending]
             ready, writable, _ = select.select(sources, destinations, [], 0.1)
             if self.status in ready:
-                data = os.read(self.status, 16)
+                data = os.read(self.status, 64)
                 if not data:
                     raise BoundaryError("Provider group exited without reporting status")
                 code = self._read_status(data)
@@ -385,7 +429,7 @@ class ProviderGroup:
             with suppress(ProcessLookupError):
                 os.killpg(self.leader.pid, signal.SIGKILL)
             self.leader.wait(timeout=5)
-            while data := os.read(self.status, 16):
+            while data := os.read(self.status, 64):
                 self._read_status(data)
         finally:
             self._pipes.close()
@@ -574,7 +618,18 @@ class ConnectProxy:
 
     def __init__(self, hosts: tuple[str, ...]):
         self._routes = {f"{host}:443".encode(): public_route(host) for host in hosts}
+        self._counts = {"tunnels": 0, "rejected": 0}
+        self._count_lock = threading.Lock()
         self._server = LocalServer((LOOPBACK, 0), self._tunnel)
+
+    def counts(self):
+        """Return aggregate CONNECT activity without destinations or payloads."""
+        with self._count_lock:
+            return self._counts.copy()
+
+    def _count(self, field):
+        with self._count_lock:
+            self._counts[field] += 1
 
     @property
     def port(self):
@@ -600,6 +655,7 @@ class ConnectProxy:
         target = CONNECT.fullmatch(header.split(b"\r\n", 1)[0])
         route = self._routes.get(target[1]) if target else None
         if route is None:
+            self._count("rejected")
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             return
         family, address = route
@@ -610,6 +666,7 @@ class ConnectProxy:
                 server.attach(upstream)
                 upstream.settimeout(3)
                 upstream.connect(address)
+                self._count("tunnels")
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 peers = {client: upstream, upstream: client}
                 while True:

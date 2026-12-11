@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 import test_live_run as base
 
 import live_boundary as boundary
+import live_native as native_plan
 from test_live_modes import require_seatbelt, require_socket
 
 harness = base.live_run
@@ -95,6 +96,11 @@ else:
     with open(f"mode-{mode}-{os.getpgrp()}", "w") as marker:
         marker.write(str(os.getpgrp()))
     if sys.argv[1] == "hold":
+        assert not {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "NO_PROXY", "ALL_PROXY",
+                    "https_proxy", "all_proxy", "NODE_EXTRA_CA_CERTS"} & os.environ.keys()
+        assert {os.environ[name] for name in ("TMPDIR", "TMP", "TEMP")} == {
+            os.path.join(os.path.dirname(cwd), "tmp")
+        }
         signal.alarm(25)
         child = os.fork()
         if not child:
@@ -276,6 +282,57 @@ class CampaignTest(base.ScratchTest):
             with patch.object(boundary, "ConnectProxy") as proxy:
                 self.assertEqual(self.forward(g, [], b"", cwd=root / "outside"), (126, None))
             proxy.assert_not_called()
+
+    def test_native_refresh_rejection_is_counted_and_blocks_the_next_generation(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("claude", root, self.home, PYTHON)
+            watcher.hosts = native_plan.HOSTS["claude"]
+            proxy = Mock(port=12345)
+            proxy.counts.return_value = {"tunnels": 0, "rejected": 1}
+            proxy.join.return_value = True
+            command = [
+                *native_plan.CLAUDE_SDK_ARGS, "--permission-mode", "auto", "--model", "haiku",
+            ]
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy) as connect,
+                patch.object(boundary, "wrapped_command", return_value=fixture_exec("pass")),
+                patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False)),
+            ):
+                code, _ = self.forward(watcher, command, b"")
+                self.assertEqual(code, 125)
+                self.assertEqual(self.forward(watcher, command, b""), (126, None))
+                connect.assert_called_once_with(native_plan.HOSTS["claude"])
+            receipt, = run.state()["generations"]
+            self.assertEqual((receipt["status"], receipt["rejected"], receipt["tunnels"]), ("settled", 1, 0))
+
+    def test_native_archive_accepts_only_the_thread_created_by_the_row(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            watcher.row = "X-F"
+            request = {"method": "thread/start", "id": 8}
+            response = {"id": 8, "result": {"thread": {"id": THREAD}}}
+            watcher._observe_thread(1, "send", request)
+            watcher._observe_thread(2, "receive", response)
+            command = ["--no-daemon", "archive", THREAD]
+            with patch.object(boundary, "ConnectProxy") as proxy:
+                self.assertEqual(self.forward(watcher, command, b""), (126, None))
+                proxy.assert_not_called()
+            watcher._observe_thread(1, "receive", response)
+            proxy = Mock(port=12345)
+            proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
+            proxy.join.return_value = True
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy) as connect,
+                patch.object(boundary, "wrapped_command", return_value=fixture_exec("pass")),
+                patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False)),
+            ):
+                self.assertEqual(self.forward(watcher, command, b""), (0, None))
+                connect.assert_called_once_with(())
+            self.assertTrue(run.state()["codex_threads"][0]["archived"])
 
     def test_failed_registration_never_opens_exec_gate(self):
         run = self.begin()
@@ -495,9 +552,12 @@ class CampaignTest(base.ScratchTest):
                 data["deadline"] = time.monotonic() + 8
         with socket.create_server(("127.0.0.1", 0)) as upstream:
             upstream.settimeout(12)
-            driver = subprocess.Popen(
-                [str(PYTHON), "-B", str(HERE), "_fixture_driver", str(provider), str(upstream.getsockname()[1])],
-                env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            driver = subprocess.Popen(  # The driver imports the SDK from the active venv.
+                [sys.executable, "-B", str(HERE), "_fixture_driver", str(provider), str(upstream.getsockname()[1])],
+                env=self.env | {"ANTHROPIC_API_KEY": "fixture", "OPENAI_API_KEY": "fixture",
+                                "NO_PROXY": "*", "https_proxy": "http://127.0.0.1:1",
+                                "NODE_EXTRA_CA_CERTS": "/fixture-missing"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             try:
                 with upstream.accept()[0] as tunnel:

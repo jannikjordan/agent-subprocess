@@ -492,6 +492,7 @@ class StatusTest(ScratchTest):
         copy.mkdir()
         shutil.copy(SCRIPT, copy / "live-run")
         shutil.copy(SCRIPT.parent / "live_boundary.py", copy / "live_boundary.py")
+        shutil.copy(SCRIPT.parent / "live_native.py", copy / "live_native.py")
         shutil.copy(SCRIPT.parent / "package.py", copy / "package.py")
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
@@ -505,7 +506,7 @@ class StatusTest(ScratchTest):
         self.assertFalse(self.calls.exists())
         self.assertEqual(
             sorted(path.name for path in copy.iterdir()),
-            ["live-run", "live_boundary.py", "package.py"],
+            ["live-run", "live_boundary.py", "live_native.py", "package.py"],
         )
 
     def test_status_reports_the_holder_and_budget_use(self):
