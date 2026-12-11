@@ -136,16 +136,20 @@ The core checks `current_permission_mode` in Claude's `initialize` response
 before the first prompt. A matching report is required on resume, reopen,
 or in an elevated mode. A fresh session in a legacy mode may proceed
 without that report. The core checks the workspace, mode, and native
-session ID against Claude's `system/init`. When Claude reports it during the
+session ID against Claude's `system/init`. If Claude reports an effort that
+conflicts with the caller's explicit choice, the session fails attestation
+with `unsupported_setting`. When Claude sends `system/init` during the
 first turn, the prompt and hooks can run before that check even when
 the early mode matched. The core holds approvals until attestation and
 denies pending requests if attestation fails. Call
 `set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
 turns. A successful switch reopens the CLI on the same native ID, ends
-process-scoped grants and repeats attestation. If the reopened session
-becomes ready before the `system/init` check, its state is
-`awaiting_attestation`. An unavailable mode or missing acknowledgement
-leaves the current provider in place.
+process-scoped grants and repeats attestation. The core carries the resolved
+model and any explicit or reported effort to the new process. If the caller
+omits `effort` and Claude reports no value, the new process also lets Claude
+select its default. If the reopened session becomes ready before the
+`system/init` check, its state is `awaiting_attestation`. An unavailable mode
+or missing acknowledgement leaves the current provider in place.
 
 ### Turns and approvals
 

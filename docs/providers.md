@@ -119,6 +119,10 @@ check the OS-specific startup, pipes and process cleanup.
   `haiku` alias.
 - Stream-json output can contain `keep_alive` lines, which both decoders
   ignore.
+- In interactive sessions, Claude ends an interrupted turn with
+  `aborted_streaming` during text generation or `aborted_tools` during tool
+  execution. Both map to `interrupted`.
+  [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
 - Sessions: an ephemeral run passes `--no-session-persistence`; a persistent
   run omits it and adds `--system-prompt-snapshot off`, so each turn uses
   the system prompt of its own launch. A resume adds `--resume <id>` with
