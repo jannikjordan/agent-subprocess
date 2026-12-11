@@ -182,8 +182,7 @@ def _array(check, *, nonempty=False, unique=False, required=True) -> Field:
     )
 
 
-def _content_text(value: object) -> bool:
-    limit = 256 * 1024
+def _content_text(value: object, *, limit: int = 256 * 1024) -> bool:
     return isinstance(value, str) and len(value) <= limit and len(value.encode("utf-8")) <= limit
 
 
@@ -305,6 +304,7 @@ _DATA = {
         "reason": Field(_one_of(*tables.NOTICE_REASONS)),
         "count": Field(_whole(1), required=False),
         "method": Field(_is_str, required=False),
+        "message": Field(lambda value: _content_text(value, limit=4096), required=False),
     },
     "command_result": {
         "command_id": Field(_ID), "outcome": Field(_one_of(*tables.COMMAND_OUTCOMES)), "error": _ERROR,
@@ -417,6 +417,8 @@ def _validate_event(frame: dict[str, Any]) -> None:
             raise _bad_frame("The core sent an accounting notice without a count.")
         if reason == "unsupported_request" and "method" not in data:
             raise _bad_frame("The core sent an unsupported request notice without a method.")
+        if reason == "guardian_warning" and "message" not in data:
+            raise _bad_frame("The core sent a guardian warning without a message.")
         if "count" in data:
             data["count"] = int(data["count"])
     elif kind == "usage" and data["usage"] is not None:

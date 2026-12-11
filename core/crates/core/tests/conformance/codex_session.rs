@@ -889,6 +889,17 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
 }
 
 #[test]
+fn codex_docs_record_warning_cap_and_packaged_modes() {
+    let protocol = include_str!("../../../../../docs/protocol.md").replace("\r\n", "\n");
+    let providers = include_str!("../../../../../docs/providers.md").replace("\r\n", "\n");
+    assert!(protocol.contains("`guardian_warning` notice's `message` at 4096 UTF-8 bytes."));
+    assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
+        && line.contains("`message` for `guardian_warning`")));
+    assert!(providers.contains("Interactive sessions use Codex App Server over private\n  stdio"));
+    assert!(providers.contains("`auto_review` and `full_access` mappings have fake-CLI coverage.\n  Packaged cores refuse those two modes with `unsupported_setting`"));
+}
+
+#[test]
 fn codex_start_revocation_and_partial_write_interrupt() {
     if hooks_ignored() {
         return;
@@ -1244,6 +1255,12 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
             work.env
                 .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
         }
+        if hooks_ignored() {
+            work.env.push((
+                hooks::PERMISSION_MODE_CANDIDATE.into(),
+                "codex:auto_review,codex:full_access".into(),
+            ));
+        }
         let fake = json!({
             "version":"codex-cli 0.177.0",
             "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
@@ -1293,5 +1310,55 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
                 ]
             );
         }
+        if hooks_ignored() {
+            release_codex_elevated_modes_are_refused(&work);
+        }
     }
+}
+
+fn release_codex_elevated_modes_are_refused(work: &Workspace) {
+    let modes = ["auto_review", "full_access"];
+    let before = work.records();
+    for mode in modes {
+        finished(
+            work.start(
+                &script(vec![]),
+                json!({
+                    "approval_mode":mode, "acknowledge_unrestricted":mode == "full_access"
+                }),
+            ),
+            "failed",
+            Some("unsupported_setting"),
+            None,
+        );
+    }
+    assert_eq!(work.records(), before);
+
+    let mut steps = preflight(work, work.trusted());
+    steps.insert(4, json!({"touch":"release-preflight"}));
+    steps.insert(5, json!({"wait_for_file":"release-config-response"}));
+    let mut core = work.start(&script(steps), json!({}));
+    // Exercise release validation on a live connection before a writer claim
+    // would require access to the OS account's production claim directory.
+    work.wait("release-preflight");
+    command(
+        &mut core,
+        json!({"type":"set_mode","command_id":"plan","approval_mode":"plan"}),
+    );
+    result(&core, "plan", Some("unsupported_operation"));
+    for mode in modes {
+        command(
+            &mut core,
+            json!({"type":"set_mode","command_id":mode,"approval_mode":mode,
+            "acknowledge_unrestricted":mode == "full_access"}),
+        );
+        result(&core, mode, Some("unsupported_setting"));
+    }
+    command(&mut core, json!({"type":"close","command_id":"close"}));
+    finished(core, "closed", None, None);
+    assert!(
+        work.methods()
+            .iter()
+            .all(|method| !method.starts_with("thread/"))
+    );
 }

@@ -205,6 +205,7 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
+    DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
     Approval(approval::Request),
@@ -1937,8 +1938,17 @@ impl<'a> Session<'a> {
                         SessionCapacity::Event
                     },
                 ) {
-                    self.backlog = true;
-                    self.interrupt(None)?;
+                    self.fail_turn_for_backlog()?;
+                }
+            }
+            ProviderEvent::DroppedRequiredEvent(turn, kind, cutoff)
+                if self.is_active_turn(turn) =>
+            {
+                self.writer
+                    .count_session_discard(&self.event_frame(kind, Some(turn), json!({})));
+                self.fail_turn_for_backlog()?;
+                if cutoff {
+                    return Err(event_backlog());
                 }
             }
             ProviderEvent::SessionEvent(kind, _) if is_review_event(kind) => {}
@@ -1947,8 +1957,7 @@ impl<'a> Session<'a> {
             }
             ProviderEvent::SessionEvent(kind, data) => {
                 if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
-                    self.backlog = true;
-                    self.interrupt(None)?;
+                    self.fail_turn_for_backlog()?;
                 }
             }
             ProviderEvent::TitleResult(outcome) => {
@@ -2044,6 +2053,11 @@ impl<'a> Session<'a> {
             .is_some_and(|turn| turn.id == id && turn.end.is_none())
     }
 
+    fn fail_turn_for_backlog(&mut self) -> Result<()> {
+        self.backlog = true;
+        self.interrupt(None)
+    }
+
     fn approval(&mut self, request: approval::Request) -> Result<()> {
         if let Some(index) = self
             .approvals
@@ -2102,8 +2116,7 @@ impl<'a> Session<'a> {
         if pending.visible.is_none() {
             pending.terminal = Some("turn_ended");
             self.approvals.push(pending);
-            self.backlog = true;
-            return self.interrupt(None);
+            return self.fail_turn_for_backlog();
         }
         self.approvals.push(pending);
         Ok(())

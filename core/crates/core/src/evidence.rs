@@ -24,8 +24,7 @@ pub(crate) fn permission_mode_feature(mode: &str) -> Option<&'static str> {
 /// A candidate can substitute for missing evidence only for an implemented mode.
 pub(crate) fn supports_permission_mode(provider: Provider, mode: &str, feature: &str) -> bool {
     #[cfg(debug_assertions)]
-    let candidate = provider == Provider::Claude
-        && hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
+    let candidate = hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
     #[cfg(not(debug_assertions))]
     let candidate = {
         let _ = mode;

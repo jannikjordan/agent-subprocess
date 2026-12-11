@@ -17,6 +17,9 @@
   `Client.open_session`. Codex attests local workspace roots and legacy
   permissions before the first turn, drains on settings drift, and offers
   single-use command acceptance for complete previews.
+- Codex session candidates attest `auto_review` and `full_access` on start,
+  resume and mode changes. Python receives typed auto-review verdicts and
+  warnings. Packaged cores refuse both modes pending live verification.
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
   A competing library operation receives `session_busy`. Cleanup releases

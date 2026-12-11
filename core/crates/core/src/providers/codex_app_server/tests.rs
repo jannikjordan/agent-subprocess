@@ -77,7 +77,7 @@ fn app_server_argv_uses_stdio_and_shared_restricting_overrides() {
 fn workspace_write_requests_exclude_inherited_tmpdir_on_start_and_resume() {
     for (resume, expected_method) in [(None, "thread/start"), (Some(TEST_THREAD), "thread/resume")]
     {
-        let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, resume).unwrap();
+        let settings = ThreadSettings::new(workspace(), PermissionMode::Ask, resume).unwrap();
         let (method, params) = settings.request(None, Some("low"));
         assert_eq!(method, expected_method);
         assert_eq!(
@@ -92,7 +92,7 @@ fn workspace_write_requests_exclude_inherited_tmpdir_on_start_and_resume() {
 
 #[test]
 fn workspace_write_attestation_requires_tmpdir_exclusion() {
-    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let settings = ThreadSettings::new(workspace(), PermissionMode::Ask, None).unwrap();
     let inherited_tmpdir = workspace().with_file_name("external-temp");
     for policy in [
         json!({"type": "workspaceWrite", "writableRoots": []}),
@@ -118,7 +118,7 @@ fn workspace_write_attestation_requires_tmpdir_exclusion() {
 
 #[test]
 fn opening_params_pin_policy_and_resume_excludes_turn_history() {
-    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let settings = ThreadSettings::new(workspace(), PermissionMode::Ask, None).unwrap();
     let (method, params) = settings.request(Some("model"), Some("low"));
     assert_eq!(method, "thread/start");
     assert_eq!(
@@ -137,7 +137,8 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
         })
     );
 
-    let settings = ThreadSettings::new(workspace(), Sandbox::ReadOnly, Some(TEST_THREAD)).unwrap();
+    let settings =
+        ThreadSettings::new(workspace(), PermissionMode::Plan, Some(TEST_THREAD)).unwrap();
     let (method, params) = settings.request(None, None);
     assert_eq!(method, "thread/resume");
     assert_eq!(
@@ -158,11 +159,11 @@ fn opening_params_pin_policy_and_resume_excludes_turn_history() {
 fn attestation_accepts_both_requested_sandbox_shapes() {
     for (sandbox, policy) in [
         (
-            Sandbox::WorkspaceWrite,
+            PermissionMode::Ask,
             json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": false, "writableRoots": []}),
         ),
         (
-            Sandbox::ReadOnly,
+            PermissionMode::Plan,
             json!({"type": "readOnly", "networkAccess": false}),
         ),
     ] {
@@ -173,7 +174,7 @@ fn attestation_accepts_both_requested_sandbox_shapes() {
 
 #[test]
 fn attestation_refuses_each_mismatched_or_missing_field() {
-    let settings = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
+    let settings = ThreadSettings::new(workspace(), PermissionMode::Ask, None).unwrap();
     let good = thread_result(
         json!({"type": "workspaceWrite", "excludeTmpdirEnvVar": true, "networkAccess": false, "writableRoots": []}),
     );
@@ -243,9 +244,8 @@ fn start_and_resume_use_their_own_workspace_failure_codes() {
     let foreign = json!(workspace().join("foreign"));
     result["cwd"] = foreign.clone();
     result["thread"]["cwd"] = foreign;
-    let start = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
-    let resume =
-        ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, Some(TEST_THREAD)).unwrap();
+    let start = ThreadSettings::new(workspace(), PermissionMode::Ask, None).unwrap();
+    let resume = ThreadSettings::new(workspace(), PermissionMode::Ask, Some(TEST_THREAD)).unwrap();
     assert_eq!(
         start.attest(&result).unwrap_err().failure().code,
         "unsupported_setting"
@@ -259,8 +259,8 @@ fn start_and_resume_use_their_own_workspace_failure_codes() {
 
 #[test]
 fn sandbox_attestation_checks_effective_write_and_network_scope() {
-    let write = ThreadSettings::new(workspace(), Sandbox::WorkspaceWrite, None).unwrap();
-    let read = ThreadSettings::new(workspace(), Sandbox::ReadOnly, None).unwrap();
+    let write = ThreadSettings::new(workspace(), PermissionMode::Ask, None).unwrap();
+    let read = ThreadSettings::new(workspace(), PermissionMode::Plan, None).unwrap();
     for (settings, policy) in [
         (
             &write,

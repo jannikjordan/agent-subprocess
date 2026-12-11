@@ -96,9 +96,13 @@ check the OS-specific startup, pipes and process cleanup.
   with `no rollout found for thread id` and no stdout. Denied commands emit
   no `command_execution` event in `exec --json`, so the stream cannot show
   a sandbox denial.
-- `exec --json` emits structured work events and completed messages. To
-  support live answer deltas or richer turn controls, evaluate Codex App
-  Server over stdio as a separate transport behind the same adapter contract.
+- `exec --json` emits structured work events and completed messages for
+  one-shot runs. Interactive sessions use Codex App Server over private
+  stdio for answer deltas and turn controls. Packaged cores advertise
+  `interactive` and accept the base modes `ask`, `accept_edits` and `plan`.
+  The Codex `auto_review` and `full_access` mappings have fake-CLI coverage.
+  Packaged cores refuse those two modes with `unsupported_setting` pending
+  live verification. [Interactive session contract](session-contract.md#interactive-sessions)
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
