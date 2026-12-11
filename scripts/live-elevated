@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Verify the four elevated provider rows through the public Python SDK."""
+
+import asyncio
+import importlib.machinery
+import importlib.util
+import io
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "sdks" / "python" / "src"))
+loader = importlib.machinery.SourceFileLoader("live_run", str(HERE / "live-run"))
+harness = importlib.util.module_from_spec(importlib.util.spec_from_loader("live_run", loader))
+loader.exec_module(harness)
+
+from agent_subprocess import SessionError  # noqa: E402
+from live_boundary import BoundaryError  # noqa: E402
+from live_elevated import CLASSIFIER_GATE, SANDBOX_GATE, Drive, Gate, require  # noqa: E402
+from live_elevated_fixture import FixtureLaunch  # noqa: E402
+from live_native import Unestablished  # noqa: E402
+from package import ArgumentParser  # noqa: E402
+
+CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
+CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
+VERSION = re.compile(rb"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?")
+
+
+@contextmanager
+def fixture_home(enabled, deadline):
+    """Keep dry-run state and Git trust in a disposable synthetic home."""
+    if not enabled:
+        yield
+        return
+    temp = Path(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(dir="/var/tmp" if harness.overlaps(temp, harness.SHARED_TEMP) else temp) as base:
+        base = Path(base).resolve()
+        home, tmp = base / "home", base / "tmp"
+        home.mkdir()
+        tmp.mkdir()
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        saved = dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update({"HOME": str(home), "TMPDIR": str(tmp), "PATH": os.defpath, CORE_PATH: saved[CORE_PATH],
+                               CANDIDATE: saved[CANDIDATE], "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(base)})
+            ws = harness.codex_workspace()
+            ws.mkdir(mode=0o700, parents=True)
+            (ws / harness.MARKER).write_text(harness.MARKER_TEXT)
+            harness.seed_workspace(ws, deadline=deadline)
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def version(launch):
+    """Allow only the version token through the runner's output boundary."""
+    probe = launch.invoke(["--version"], read_stdout=True)
+    match = VERSION.fullmatch(probe.stdout.strip()) if probe.returncode == 0 else None
+    return match[1].decode("ascii") if match else "unavailable"
+
+
+class Termination:
+    """Cancel the SDK turn on SIGTERM and leave settlement to the context owners."""
+
+    requested = False
+    task = None
+
+    def stop(self, *_):
+        self.requested = True
+        if self.task:
+            self.task.get_loop().call_soon_threadsafe(self.task.cancel)
+
+    def check(self, deadline):
+        require(not self.requested, "campaign interrupted")
+        require(time.monotonic() < deadline, "campaign deadline")
+
+    async def drive(self, driver, row, deadline):
+        self.task = asyncio.current_task()
+        try:
+            self.check(deadline)
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                await driver.run(row)
+        except asyncio.CancelledError:
+            raise Gate("campaign interrupted") from None
+        finally:
+            self.task = None
+
+
+def run_row(run, row, deadline, dry_run, termination):
+    provider, mode = harness.ELEVATED_ROWS[row]
+    launch = driver = None
+    cli_version = "unavailable"
+    try:
+        termination.check(deadline)
+        budget = run.state()
+        require(budget["max_launches"] - budget["launches"] >= (4 if dry_run else 1), "campaign launch budget")
+        require(row != "C-A" or dry_run, CLASSIFIER_GATE)
+        with run.elevated_workspace(provider, deadline=deadline) as scratch:
+            ws = scratch / "ws"
+            context = FixtureLaunch(scratch, row, deadline) if dry_run else run.launch(ws, os.environ, row=row, native=True, capture=True)
+            with context as launch:
+                termination.check(deadline)
+                cli_version = version(launch)
+                require(cli_version != "unavailable", "CLI version")
+                driver = Drive(harness, launch, provider, ws, mode)
+                asyncio.run(termination.drive(driver, row, deadline))
+            driver.check_native_receipts()
+            require(row == "C-F", CLASSIFIER_GATE if provider == "claude" else SANDBOX_GATE)
+        outcome = "pass"
+    except Gate as error:
+        outcome = f"{error.outcome} ({error})"
+    except (Unestablished, harness.WatchdogStartupError) as error:
+        # These messages originate in the trusted native gates, outside parsed provider streams.
+        outcome = f"unestablished ({error})"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        outcome = "unestablished (campaign deadline)"
+    except SessionError:
+        outcome = "unestablished (public SDK session or candidate core)"
+    except harness.HarnessError as error:
+        message = str(error)
+        if message.startswith("Seatbelt unavailable:"):
+            outcome = "unestablished (Seatbelt preflight)"
+        elif "watchdog" in message:
+            outcome = "unestablished (watchdog startup or settlement)"
+        else:
+            outcome = "unestablished (wrapped launch or native capture)"
+    except (BoundaryError, OSError, subprocess.SubprocessError):
+        outcome = "unestablished (launch or settlement)"
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        outcome = "unestablished (native evidence format)"
+    if dry_run and launch is not None:
+        with run._update() as state:
+            for record in launch.frames():
+                if record["direction"] != "spawn":
+                    continue
+                state["launches"] += 1
+                state["generations"].append({"row": row, "generation": state["launches"]})
+    return outcome, cli_version, 0, driver.approvals if driver is not None else 0
+
+
+def campaign(holder, dry_run):
+    """Keep the per-campaign launch ceiling and one shared wall-clock deadline."""
+    deadline = time.monotonic() + harness.MAX_ELEVATED_MINUTES * 60
+    rows = {}
+    termination = Termination()
+    previous = signal.signal(signal.SIGTERM, termination.stop)
+    run = None
+    try:
+        with fixture_home(dry_run, deadline):
+            try:
+                termination.check(deadline)
+                with harness.file_lock(harness.control_dir(create=True) / harness.ACTIVE_LOCK,
+                                       harness.fcntl.LOCK_EX | harness.fcntl.LOCK_NB):
+                    run = harness.start(holder, harness.MAX_LAUNCHES, harness.MAX_ELEVATED_MINUTES, False,
+                                        elevated=True, deadline=deadline)
+                for row in harness.ELEVATED_ROWS:
+                    rows[row] = run_row(run, row, deadline, dry_run, termination)
+            except (Gate, harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError) as error:
+                reason = str(error) if isinstance(error, Gate) else "campaign lock or scratch"
+                if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                    reason = "campaign deadline"
+                for row in harness.ELEVATED_ROWS:
+                    rows.setdefault(row, (f"unestablished ({reason})", "unavailable", 0, 0))
+            finally:
+                if run:
+                    cleanup = False
+                    try:
+                        totals = harness.finish(holder, False, deadline=deadline)
+                    except (harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError):
+                        cleanup = True
+                        totals = run.state()
+                    for row, (outcome, version, _, approvals) in rows.items():
+                        if cleanup:
+                            outcome = "unestablished (campaign cleanup)" if outcome == "pass" else f"{outcome} (campaign cleanup)"
+                        count = sum(entry["row"] == row for entry in totals["generations"])
+                        rows[row] = outcome, version, count, approvals
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return rows
+
+
+def main():
+    parser = ArgumentParser(prog="live-elevated")
+    parser.summary = __doc__
+    parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
+    parser.add_argument("--dry-run", action="store_true", help="exercise all four rows with credential-free fake CLIs")
+    args = parser.parse_args()
+    core = Path(os.environ.get(CORE_PATH, ROOT / "core" / "target" / "debug" / "agent-subprocess-core")).resolve()
+    rows = {}
+    if core.is_file() and os.access(core, os.X_OK) and harness.fcntl is not None:
+        os.environ[CORE_PATH] = str(core)
+        os.environ[CANDIDATE] = ",".join(f"{provider}:{mode}" for provider, mode in harness.ELEVATED_ROWS.values())
+        try:
+            with redirect_stdout(io.StringIO()):
+                rows = campaign(args.holder, args.dry_run)
+        except (harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError):
+            pass
+    for row in harness.ELEVATED_ROWS:
+        outcome, cli_version, generations, approvals = rows.get(
+            row, ("unestablished (debug candidate core or campaign setup)", "unavailable", 0, 0),
+        )
+        fixture = "fixture " if args.dry_run else ""
+        print(f"{row}: {fixture}{outcome} | version {cli_version} | launches {generations} | approvals {approvals}")
+    return int(any(rows.get(row, (None,))[0] != "pass" for row in harness.ELEVATED_ROWS))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

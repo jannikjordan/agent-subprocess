@@ -61,13 +61,13 @@ def seatbelt_error(code: int | None, stderr: bytes) -> str:
     return ""
 
 
-def preflight() -> str | None:
+def preflight(*, timeout=5) -> str | None:
     """Return a safe reason when a native supervisor cannot apply Seatbelt."""
     if sys.platform != "darwin" or not os.access(SEATBELT, os.X_OK):
         return "macOS sandbox-exec is unavailable"
     result = subprocess.run(
         [SEATBELT, "-p", PREFLIGHT, "/usr/bin/true"], env={},
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
     )
     if result.returncode == 0:
         return None
@@ -486,6 +486,11 @@ class ProviderGroup:
                 os.killpg(self.leader.pid, 0)
             except ProcessLookupError:
                 return True
+            except PermissionError as error:
+                # XNU can return EPERM for a group with only zombies. It can
+                # also deny signaling a live group, so require ESRCH either way.
+                if sys.platform != "darwin" or error.errno != errno.EPERM:
+                    raise
             time.sleep(0.02)
         return False
 
