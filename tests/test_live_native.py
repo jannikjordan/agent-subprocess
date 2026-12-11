@@ -1,0 +1,715 @@
+"""Regression tests for the native elevated launch interlock."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import uuid
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_live_run as base
+
+import live_boundary as boundary
+import live_native as native
+import live_probe as probe
+
+harness = base.live_run
+
+
+def require_unified_log(test):
+    """Check that the host can read a marker from a fresh unified log window."""
+    if sys.platform != "darwin":
+        test.skipTest("macOS unified log is unavailable on this platform")
+    marker = f"agent-subprocess-log-canary-{uuid.uuid4()}"
+    start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        subprocess.run(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live", marker],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        test.skipTest("macOS logger could not write the test marker")
+    end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        for _ in range(3):
+            query = subprocess.run(
+                ["/usr/bin/log", "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+                 "--style", "ndjson", "--predicate", f'eventMessage == "{marker}"'],
+                env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=True, timeout=3,
+            )
+            events = map(json.loads, query.stdout.splitlines())
+            if any(isinstance(event, dict) and event.get("eventMessage") == marker for event in events):
+                return
+            time.sleep(0.1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        test.skipTest("macOS unified log query is unavailable")
+    test.skipTest("macOS unified log did not deliver the test marker within its window")
+
+
+class SyntheticPlan(native.NativePlan):
+    """Use a disposable home and managed settings directory."""
+
+    @property
+    def managed(self):
+        return self.home / "managed"
+
+    def config_dirs(self):
+        return (self.managed,), (self.home / "managed.plist",)
+
+
+@unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
+class NativeInventoryTest(unittest.TestCase):
+    def setUp(self):
+        root = base.scratch_root(self)
+        self.root = root
+        self.run = root / "run"
+        self.home = root / "home"
+        for path in (self.run / "ws", self.run / "tmp", self.run / "home",
+                     self.home / ".claude" / "projects", self.home / ".codex"):
+            path.mkdir(parents=True)
+        self.executable = Path(sys.executable).resolve()
+        self.plan = SyntheticPlan("claude", self.run, self.home, self.executable)
+        self.plan.credential.write_bytes(b"synthetic credential")
+        self.plan.credential.chmod(0o600)
+
+    def test_inventory_allows_exact_auth_and_config_and_only_reserved_state(self):
+        config = self.home / ".claude.json"
+        config.write_bytes(b"{}")
+        state = self.plan.state()
+        self.addCleanup(state.close, cleanup=True)
+        state.allocate()
+        inventory = self.plan.inventory(
+            (self.plan.store,), state.paths, (self.plan.credential,), signed_in=True,
+        )
+        self.assertEqual(inventory.config_reads, (config,))
+        self.assertEqual(inventory.auth, (self.plan.credential,))
+        self.assertEqual(inventory.state_roots, (self.plan.store / "projects" / state.paths[0].name,))
+        profile = self.root / "profile.sb"
+        argv = boundary.wrapped_command(
+            profile, [str(self.executable), "-I"], inventory, port=49152, startup=True,
+        )
+        definitions = dict(arg.split("=", 1) for arg in argv[4:] if arg.startswith("PATH"))
+        lines = profile.read_text().splitlines()
+
+        def grants(path):
+            params = {name for name, value in definitions.items() if value == str(path)}
+            return [line for line in lines if any(f'"{name}"' in line for name in params)]
+
+        for path in (config, self.plan.credential):
+            self.assertTrue(any("allow file-read* (literal" in line for line in grants(path)))
+            self.assertTrue(any("deny file-write*" in line for line in grants(path)))
+            self.assertFalse(any("allow" in line and "file-write" in line for line in grants(path)))
+        store_grants = grants(self.plan.store)
+        self.assertEqual(len(store_grants), 1)
+        self.assertIn("file-read-metadata", store_grants[0])
+        self.assertTrue(any("allow file-read* file-write* (subpath" in line
+                            for line in grants(state.paths[0])))
+        self.assertTrue(all(any("deny file-read* file-write*" in line for line in grants(path))
+                            for path in inventory.keychains))
+        self.assertFalse(any("mach-lookup" in line for line in lines))
+        with self.assertRaisesRegex(boundary.BoundaryError, "outside the claimed store"):
+            replace(inventory, state_store=self.home / ".codex").validate()
+
+    def test_config_guard_covers_new_config_layers_and_never_opens_auth(self):
+        plan = self.plan
+
+        def check_change(path, change):
+            guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+            guard.paths = plan.config_paths()
+            guard.extra_snapshot = plan.snapshot
+            real_open = os.open
+
+            def check_open(name, *args, **kwargs):
+                self.assertNotEqual(name, plan.credential)
+                return real_open(name, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=check_open), guard:
+                change(path)
+            self.assertFalse(guard.unchanged)
+
+        settings = self.run / "ws" / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        check_change(settings, lambda path: path.write_text("{}"))
+        check_change(plan.managed, Path.mkdir)
+        check_change(plan.credential, lambda path: path.chmod(0o400))
+
+    def test_backend_distinguishes_keychain_file_missing_and_codex_auto(self):
+        with patch.object(native, "keychain_item", return_value=True) as lookup:
+            self.assertEqual(self.plan.backend(), "keychain")
+            lookup.assert_called_once_with(b"Claude Code-credentials")
+        with patch.object(native, "keychain_item", return_value=False):
+            self.assertEqual(self.plan.backend(), "file")
+            self.plan.credential.unlink()
+            self.assertEqual(self.plan.backend(), "missing")
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.write_bytes(b"synthetic credential")
+        codex.credential.chmod(0o600)
+        config = codex.store / "config.toml"
+        for mode, backend, item in (("auto", "unknown", False), ("keyring", "keychain", True),
+                                    ("auto", "keychain", True), ("file", "file", False)):
+            config.write_text(f'cli_auth_credentials_store = "{mode}"\n')
+            with patch.object(native, "keychain_item", return_value=item) as lookup:
+                self.assertEqual(codex.backend(), backend)
+                if mode != "file":
+                    service, account = lookup.call_args.args
+                    self.assertEqual(service, b"Codex Auth")
+                    self.assertRegex(account, rb"^cli\|[a-f0-9]{16}$")
+                else:
+                    lookup.assert_not_called()
+        self.assertIsNone(codex.state())
+        self.assertEqual({entry.name for entry in codex.store.iterdir()}, {"config.toml", "auth.json"})
+
+    def test_codex_guard_refuses_config_created_in_working_directory(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        config = self.run / "ws" / "config.toml"
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.paths = codex.config_paths()
+        guard.extra_snapshot = codex.snapshot
+        with guard:
+            config.write_text('model_provider = "unexpected"\n')
+        self.assertFalse(guard.unchanged)
+        profile = self.root / "cwd-config.sb"
+        args = boundary.wrapped_command(
+            profile, [str(self.executable)], codex.inventory((codex.store,)), port=49152,
+        )
+        selectors = [arg.split("=")[0] for arg in args if arg.startswith("PATH") and arg.endswith(f"={config}")]
+        self.assertTrue(any(f'(deny file-write* (subpath (param "{param}")))' in profile.read_text()
+                            for param in selectors))
+
+    def test_codex_installation_id_must_exist_and_match_its_digest(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        path = codex.store / "installation_id"
+        with self.assertRaisesRegex(native.Unestablished, "installation ID is unavailable"):
+            codex.guarded_paths()
+        with self.assertRaisesRegex(native.Unestablished, "installation ID is unavailable"):
+            codex.inventory((codex.store,), signed_in=True)
+        self.assertFalse(path.exists())
+        self.assertIsNone(codex.inventory((codex.store,)).installation_id)
+
+        value = b"12345678-1234-1234-1234-123456789abc"
+        path.write_bytes(value)
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.paths = codex.guarded_paths()
+        guard.extra_snapshot = codex.snapshot
+        with guard:
+            path.write_bytes(value)
+            self.assertTrue(guard.matches())
+            original = path.stat()
+            path.write_bytes(value[:-1] + b"d")
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertFalse(guard.matches())
+        self.assertFalse(guard.unchanged)
+
+    def test_codex_refuses_invalid_installation_id_before_granting_writes(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        path = codex.store / "installation_id"
+        for value in (b"", b"invalid\n", b"\xff", b"12345678-1234-1234-1234-123456789abc" + b" " * 100):
+            path.write_bytes(value)
+            with self.assertRaisesRegex(native.Unestablished, "installation ID is invalid"):
+                codex.guarded_paths()
+            with self.assertRaises(native.Unestablished):
+                codex.inventory((codex.store,), signed_in=True)
+            self.assertEqual(path.read_bytes(), value)
+
+    def test_codex_shared_state_refuses_nested_hard_links(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+        external = self.root / "external"
+        external.write_bytes(b"outside the store")
+        inventory = codex.inventory((codex.store,), signed_in=True)
+        for directory in ("sessions", "archived_sessions"):
+            nested = codex.store / directory / "nested"
+            nested.mkdir(parents=True)
+            link = nested / "alias"
+            link.hardlink_to(external)
+            with self.assertRaises(boundary.BoundaryError):
+                inventory.validate()
+            self.assertEqual(external.read_bytes(), b"outside the store")
+            link.unlink()
+
+    def assert_installation_id_grants(self, text, argv, path):
+        params = {arg.split("=", 1)[0] for arg in argv if arg.startswith("PATH") and arg.endswith(f"={path}")}
+        lines = {line for line in text.splitlines() if any(f'"{param}"' in line for param in params)}
+        self.assertEqual({line.split(' (literal ')[0] for line in lines}, {
+            "(allow file-read*", "(allow file-write-data", "(deny file-write-create file-write-unlink",
+        })
+
+    def test_codex_profile_confines_shared_state_and_leaves_auth_config_read_only(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        config = codex.store / "config.toml"
+        config.touch()
+        codex.credential.touch()
+        installation_id = codex.store / "installation_id"
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
+        for name in ("state_99.sqlite", "logs_2.sqlite", "goals_99.sqlite", "memories_v2_1.sqlite", "thread_history_1.sqlite"):
+            (codex.store / name).touch()
+        ipc = ("com.apple.securityd", "com.apple.trustd.agent")
+        for auth in ((), (codex.credential,)):
+            inventory = codex.inventory((codex.store,), auth=auth, signed_in=True, ipc=ipc)
+            self.assertEqual(inventory.config_reads, (config,))
+            self.assertEqual(set(inventory.shared_state), {codex.store / name for name in native.CODEX_DIRS})
+            required = ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite")
+            self.assertEqual({path.name for path in inventory.state_files}, {
+                "session_index.jsonl", *(f"{name}{suffix}" for name in required for suffix in ("", "-wal", "-shm", "-journal")),
+            })
+            profile = self.root / ("file.sb" if auth else "keychain.sb")
+            args = boundary.wrapped_command(
+                profile, [str(self.executable)], inventory, port=49152, startup=True,
+            )
+            text = profile.read_text()
+            self.assert_installation_id_grants(text, args, installation_id)
+            self.assertEqual(text.count("(allow mach-lookup"), len(ipc))
+            for name in ipc:
+                self.assertIn(f'(allow mach-lookup (global-name "{name}"))', text)
+            for path in (codex.store, config, codex.credential):
+                keys = [arg.split("=")[0] for arg in args if arg.startswith("PATH") and arg.endswith(f"={path}")]
+                self.assertFalse(any("allow file-read* file-write*" in line and any(
+                    f'"{key}"' in line for key in keys
+                ) for line in text.splitlines()))
+
+    def test_keychain_probe_does_not_request_password_data(self):
+        sec, cf = Mock(), Mock()
+        sec.SecKeychainGetUserInteractionAllowed.return_value = 0
+        sec.SecKeychainSetUserInteractionAllowed.return_value = 0
+        sec.SecKeychainFindGenericPassword.return_value = -25300
+        with patch.object(native.ctypes, "CDLL", side_effect=(sec, cf)):
+            self.assertFalse(native.keychain_item(b"fixture"))
+        args = sec.SecKeychainFindGenericPassword.call_args.args
+        self.assertEqual(args[2], b"fixture")
+        self.assertEqual(args[5:7], (None, None))
+        self.assertEqual(sec.SecKeychainSetUserInteractionAllowed.call_args_list[0].args, (0,))
+
+    def test_ipc_measurement_requires_exact_pid_and_service(self):
+        events = [{"eventMessage": message} for message in (
+            "fixture:start",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.securityd",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.trustd.agent",
+            "Sandbox: cli(1123) deny(1) mach-lookup com.apple.SecurityServer",
+            "fixture:end",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.SecurityServer",
+        )]
+        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, False),
+                         (["com.apple.securityd", "com.apple.trustd.agent"], False))
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events(events[:4], "fixture", 123, False)
+
+    def test_ipc_query_collects_provider_refresh_and_kernel_denial(self):
+        source = """
+import json, sys
+start = sys.argv[sys.argv.index("--start") + 1]
+end = sys.argv[sys.argv.index("--end") + 1]
+assert (start, end) == ("2026-12-11 13:01:00", "2026-12-11 13:02:00")
+assert "--loss" in sys.argv
+if "--process" in sys.argv:
+    pid = int(sys.argv[sys.argv.index("--process") + 1])
+    assert pid == 456
+    print(json.dumps({"processID": pid, "eventMessage": "Refreshing token"}))
+else:
+    predicate = sys.argv[sys.argv.index("--predicate") + 1]
+    assert "(456) deny(" in predicate and 'process IN {' in predicate
+    for message in ("fixture:start", "Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd",
+                    "fixture:end"):
+        print(json.dumps({"eventMessage": message}))
+"""
+        start, end = "2026-12-11 13:01:00", "2026-12-11 13:02:00"
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], True))
+        refused = source.replace("assert pid == 456", "sys.exit(1)")
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", refused)):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                probe.ipc(start, end, "fixture", 456, True)
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                             (["com.apple.securityd"], False))
+        empty = source.replace('print(json.dumps({"processID": pid, "eventMessage": "Refreshing token"}))', "pass")
+        for log in (empty, source.replace("Refreshing token", "thread/start completed"),
+                    source.replace("Refreshing token", "log text quotes 'account/read'")):
+            with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", log)):
+                with self.assertRaisesRegex(ValueError, "auth diagnostic channel"):
+                    probe.ipc(start, end, "fixture", 456, True)
+                self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                                 (["com.apple.securityd"], False))
+        healthy = source.replace("Refreshing token", "authentication status")
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", healthy)):
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], False))
+
+    def test_account_probe_grants_no_diagnostic_writes(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.touch()
+        installation_id = codex.store / "installation_id"
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
+        scratch = self.run / "tmp" / "account-fixture"
+        scratch.mkdir(mode=0o700)
+        signed_in = codex.inventory((codex.store,), auth=(codex.credential,), signed_in=True)
+        boot_files = tuple(scratch / name for name in boundary.CODEX_BOOT_FILES)
+        inventory = replace(signed_in, probe_scratch=scratch, shared_state=(), state_files=())
+        profile = self.root / "probe.sb"
+        command = boundary.wrapped_command(profile, [str(self.executable)], inventory, port=49152)
+        text = profile.read_text()
+        self.assert_installation_id_grants(text, command, installation_id)
+        writes = [line for line in text.splitlines() if "allow" in line and "file-write*" in line]
+        params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+        self.assertEqual({params[line.split('"')[1]] for line in writes}, set(map(str, boot_files)))
+        self.assertTrue(all("(literal " in line for line in writes))
+        self.assertIn(f'sqlite_home="{scratch}"', codex.account_argv("file", scratch))
+        self.assertIn(f'log_dir="{scratch / "disabled-logs"}"', codex.account_argv("file", scratch))
+        with self.assertRaises(boundary.BoundaryError):
+            replace(inventory, state_files=(codex.store / "state_5.sqlite",)).validate()
+        with self.assertRaises(boundary.BoundaryError):
+            replace(inventory, installation_id=codex.credential).validate()
+        boot_files[0].touch()
+        with self.assertRaises(boundary.BoundaryError):
+            inventory.validate()
+        boot_files[0].unlink()
+        installation_id.unlink()
+        with self.assertRaises(boundary.BoundaryError):
+            inventory.validate()
+
+    def test_ipc_window_catches_an_early_helper_prompt_with_a_distinct_pid(self):
+        events = [
+            {"eventMessage": "fixture:start", "timestamp": "2026-12-11 13:01:00"},
+            {"eventMessage": "Showing authorization dialog", "processID": 450,
+             "processImagePath": "/usr/libexec/SecurityAgent", "timestamp": "2026-12-11 13:01:01"},
+            {"eventMessage": "fixture:end", "timestamp": "2026-12-11 13:10:00"},
+        ]
+        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, True), ([], True))
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events([events[0], {"eventType": "lossEvent"}, events[-1]], "fixture", 123, True)
+        events[1]["eventMessage"] = "<private>"
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events(events, "fixture", 123, True)
+
+    def test_probe_argv_selects_the_backend_and_exercises_tls_without_credentials(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        argv = codex.account_argv("keyring")
+        self.assertIn('cli_auth_credentials_store="keyring"', argv)
+        self.assertNotIn("login", argv)
+        for plan in (codex, self.plan):
+            tls = plan.tls_argv(12345)
+            self.assertEqual(tls[:4], ["/usr/bin/curl", "--disable", "--silent", "--head"])
+            self.assertIn("http://127.0.0.1:12345", tls)
+            self.assertEqual(tls[-1], f"https://{native.HOSTS[plan.provider][0]}/")
+            self.assertNotIn("--insecure", tls)
+
+    def test_codex_launch_controls_cover_signed_in_session_account_and_archive(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "config.toml").write_text('[mcp_servers.fixture]\ncommand = "test"\n')
+        scratch = self.run / "tmp" / "account-fixture"
+        for argv in (codex.argv(["app-server"], "session"), codex.account_argv("file", scratch),
+                     codex.argv(["--no-daemon", "archive", base.THREAD_ONE], "archive")):
+            settings = {arg for flag, arg in zip(argv, argv[1:]) if flag == "-c"}
+            self.assertTrue({
+                "check_for_update_on_startup=false", "features.hooks=false", "features.apps=false",
+                "features.plugins=false", "features.goals=false", "features.memories=false",
+                'mcp_servers."fixture".enabled=false', "analytics.enabled=false", "notify=[]",
+            } <= settings)
+
+    def test_account_probe_rejects_valid_reply_followed_by_failed_exit(self):
+        source = """
+import json, sys
+print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+    "message": "app-server request: account/read", "connection_id": "ConnectionId(1)", "request_id": "Integer(2)",
+}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
+}}), flush=True)
+assert sys.stdin.read() == ""
+sys.exit(42)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), sys.executable, "-c", source],
+            capture_output=True, timeout=4,
+        )
+        self.assertEqual(result.returncode, 125)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_account_trace_requires_structured_witness_and_keeps_credentials_private(self):
+        source = """
+import hashlib, json, sys
+mode = sys.argv[1]
+key = hashlib.sha256(b"synthetic trace credential").hexdigest()
+print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+if mode != "empty":
+    message = 'quoted "account/read" in an unrelated event' if mode == "quoted" else "app-server request: account/read"
+    print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+        "message": message, "connection_id": "ConnectionId(1)", "request_id": "Integer(2)", "secret": key,
+    }}), file=sys.stderr, flush=True)
+if mode == "refresh":
+    print(json.dumps({"target": "codex_login::auth::manager", "level": "INFO",
+                      "fields": {"message": "Refreshing token", "secret": key}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
+}}), flush=True)
+assert sys.stdin.read() == ""
+"""
+        for mode, verdict in (("empty", 75), ("quoted", 75), ("refresh", 76), ("healthy", 0)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), sys.executable, "-c", source, mode],
+                    capture_output=True, timeout=4, cwd=self.run / "ws",
+                )
+                self.assertEqual(result.returncode, verdict)
+                self.assertEqual((result.stdout, result.stderr), (b"", b""))
+                self.assertEqual(list((self.run / "ws").iterdir()), [])
+
+    def test_state_cleanup_after_partial_allocation_preserves_preexisting_directory(self):
+        first, second = self.plan.store / "projects" / "first", self.plan.store / "projects" / "second"
+        second.mkdir()
+        (second / "unrelated.jsonl").write_text("protected")
+        state = native.StateReservation((first, second))
+        try:
+            with self.assertRaises(FileExistsError):
+                state.allocate()
+            (first / "partial").touch()
+        finally:
+            state.close(cleanup=True)
+        self.assertFalse(first.exists())
+        self.assertEqual((second / "unrelated.jsonl").read_text(), "protected")
+
+    def test_state_cleanup_refuses_substituted_identity(self):
+        path = self.plan.state().paths[0]
+        state = native.StateReservation((path,))
+        state.allocate()
+        path.rename(path.with_suffix(".original"))
+        path.mkdir(mode=0o700)
+        with self.assertRaises(boundary.BoundaryError):
+            state.close(cleanup=True)
+        self.assertTrue(path.is_dir())
+
+    def test_provider_flags_and_proxy_are_derived_from_the_row(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture", "NO_PROXY": "*",
+                                     "https_proxy": "unexpected", "CODEX_HOME": "/unexpected"}):
+            env = self.plan.environment(12345, native=True)
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertEqual(env["HTTP_PROXY"], env["HTTPS_PROXY"])
+        self.assertEqual({env[name] for name in ("TMPDIR", "TMP", "TEMP")}, {str(self.run / "tmp")})
+        self.assertFalse({"ANTHROPIC_API_KEY", "NO_PROXY", "https_proxy", "CODEX_HOME"} & env.keys())
+        self.assertEqual(native.HOSTS, {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)})
+        flags = [*native.CLAUDE_SDK_ARGS, "--permission-mode", "auto", "--model", "haiku"]
+        self.assertTrue(self.plan.permits(flags, "session", "C-A"))
+        self.assertFalse(self.plan.permits(flags, "session", "C-F"))
+        self.assertFalse(self.plan.permits(flags + ["--settings", "foreign"], "session", "C-A"))
+        self.assertIn("--strict-mcp-config", self.plan.argv(flags, "session"))
+        self.assertIn("--safe-mode", self.plan.argv(flags, "session"))
+
+    def test_auth_status_requires_existing_first_party_subscription(self):
+        payload = {"loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai",
+                   "configDirectory": str(self.plan.store), "subscriptionType": "max"}
+        self.assertTrue(native.valid_claude_auth(payload, self.plan.store))
+        for override in ({"authMethod": "api_key"}, {"loggedIn": False},
+                         {"configDirectory": "/unexpected"}, {"apiProvider": "thirdParty"},
+                         {"subscriptionType": "team"}, {"subscriptionType": None}):
+            self.assertFalse(native.valid_claude_auth(payload | override, self.plan.store))
+
+    def test_proxy_refuses_all_refresh_and_sign_in_targets(self):
+        forbidden = ("platform.claude.com", "claude.ai", "auth.openai.com", "chat.openai.com",
+                     "mcp-proxy.anthropic.com")
+        for allowed in native.HOSTS.values():
+            with patch.object(boundary, "LocalServer"), patch.object(boundary, "public_route") as resolve:
+                proxy = boundary.ConnectProxy(allowed)
+            for host in forbidden:
+                header = f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode()
+                client = Mock(recv=Mock(side_effect=[bytes([byte]) for byte in header]))
+                proxy._tunnel(client, Mock())
+                client.sendall.assert_called_once_with(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            self.assertEqual(proxy.counts(), {"tunnels": 0, "rejected": len(forbidden)})
+            resolve.assert_called_once_with(allowed[0])
+
+    def test_native_keychain_gate_accepts_healthy_login_and_refuses_observed_auth_activity(self):
+        system_security = Path("/usr/bin/security")
+        security = self.root / "security"
+        security.touch()
+        build_inventory = self.plan.inventory
+
+        def inventory_with_fixture_security(*args, **kwargs):
+            inventory = build_inventory(*args, **kwargs)
+            runtime = tuple(security if path == system_security else path for path in inventory.runtime)
+            return replace(inventory, runtime=runtime)
+
+        self.enterContext(patch.object(self.plan, "inventory", side_effect=inventory_with_fixture_security))
+        healthy = {
+            "loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai",
+            "configDirectory": str(self.plan.store), "subscriptionType": "max",
+        }
+        for observation in ("", "Keychain access prompt", "refresh token requested", "fallback login"):
+            with self.subTest(observation=observation):
+                watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+                watch.native = self.plan
+                watch.inventory = self.plan.inventory((self.plan.store,))
+                watch.ipc = {"com.apple.securityd"}
+                watch.row_blocked = False
+                watch._native_sentinel = Mock()
+                help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+                status = json.dumps(healthy | {"diagnostic": observation}).encode()
+                self.assertTrue(native.valid_auth("claude", status, self.plan.store))
+                watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (0, b""), (0, status)])
+                try:
+                    with patch.object(native, "keychain_item", side_effect=[True, (b"creation", b"modified")]):
+                        if observation:
+                            with self.assertRaisesRegex(native.Unestablished, "subscription login was not attested"):
+                                watch._native_gate()
+                        else:
+                            watch._native_gate()
+                    self.assertEqual(watch.inventory.mach, ("com.apple.securityd",))
+                    self.assertEqual(watch.inventory.auth, ())
+                    self.assertIn(security, watch.inventory.runtime)
+                    self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                                     ["help", "ipc_probe", "tls_probe", "auth"])
+                finally:
+                    watch.native_state.close(cleanup=True)
+
+    def test_keychain_metadata_change_stops_the_watchdog(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.native_state = None
+        watch.stopped = threading.Event()
+        watch.guard = Mock(matches=Mock(return_value=True))
+        watch.keychain_before = (b"creation", b"before")
+        with patch.object(native, "keychain_item", return_value=(b"creation", b"after")) as lookup:
+            with self.assertRaisesRegex(harness.HarnessError, "Keychain item changed"):
+                watch._check_guard()
+            lookup.assert_called_once_with(*self.plan.keychain_key(), stamp=True)
+        self.assertTrue(watch.stopped.is_set())
+        self.assertTrue(watch.config_changed)
+
+    def test_native_gate_refuses_state_collision_before_auth(self):
+        self.plan.state().paths[0].mkdir(mode=0o700)
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.row_blocked = False
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (0, b"")])
+        with patch.object(native, "keychain_item", return_value=False):
+            with self.assertRaisesRegex(native.Unestablished, "state could not be reserved"):
+                watch._native_gate()
+        watch.native_state.close(cleanup=True)
+        self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                         ["help", "ipc_probe", "tls_probe"])
+
+    def test_native_gate_requires_tls_evidence_before_auth(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.row_blocked = False
+        watch.ipc = frozenset()
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (125, b"")])
+        with patch.object(native, "keychain_item", return_value=False):
+            with self.assertRaisesRegex(native.Unestablished, "TLS probe failed"):
+                watch._native_gate()
+        self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                         ["help", "ipc_probe", "tls_probe"])
+
+    def test_native_ipc_window_observes_both_witnesses(self):
+        require_unified_log(self)
+        window = native.begin_ipc()
+        services, issue = native.observe_ipc(window, os.getpid())
+        self.assertEqual((services, issue), (frozenset(), False))
+
+    def test_native_log_queries_collect_denial_and_refresh(self):
+        require_unified_log(self)
+        window = native.begin_ipc()
+        with subprocess.Popen(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as logger:
+            pid = logger.pid
+            logger.communicate(
+                f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd\n"
+                "refresh token requested\n".encode(), timeout=3,
+            )
+            self.assertEqual(logger.returncode, 0)
+        self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset({"com.apple.securityd"}), True))
+
+    def test_native_inventory_sentinel(self):
+        from test_live_modes import require_seatbelt, require_socket
+
+        require_seatbelt(self)
+        require_socket(self, ("127.0.0.1", 0))
+        state = self.plan.state()
+        state.allocate()
+        self.addCleanup(state.close, cleanup=True)
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.unsettled_groups = False
+        watch.ticket = self.root
+        watch.inventory = self.plan.inventory((self.plan.store,), state.paths)
+        self.assertEqual(type(watch.inventory), boundary.PathInventory)
+
+        def probe(_, kind):
+            self.assertEqual(kind, "boundary_probe")
+            with closing(boundary.ConnectProxy(())) as proxy:
+                argv, reads = watch._sentinel_command(proxy.port)
+                command = boundary.wrapped_command(
+                    self.root / "profile", argv, watch.inventory, port=proxy.port, reads=reads,
+                    startup=False,
+                )
+                result = subprocess.run(
+                    command, cwd=self.run / "ws", env=self.plan.environment(proxy.port),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+                )
+                self.assertEqual(proxy.counts(), {"tunnels": 0, "rejected": 2})
+                return result.returncode, result.stdout
+
+        watch._probe_call = probe
+        watch._native_sentinel()
+        self.assertEqual(list(state.paths[0].iterdir()), [])
+
+
+class NativeIpcFixtureTest(unittest.TestCase):
+    def test_native_ipc_window_requires_both_witnesses(self):
+        pid = os.getpid()
+        cases = (
+            (None, False, (frozenset(), False)),
+            (None, True, (frozenset({"com.apple.securityd"}), True)),
+            ("start", False, None),
+            ("end", False, None),
+        )
+        for missing_witness, auth, expected in cases:
+            with self.subTest(missing_witness=missing_witness, auth=auth):
+                events = []
+
+                # The host can drop or withhold unified log records even when Seatbelt works.
+                def run(command, **_):
+                    if command[:3] == ["/usr/bin/logger", "-t", "agent-subprocess-live"]:
+                        message = command[3]
+                        if message.rsplit(":", 1)[-1] != missing_witness:
+                            events.append({"eventMessage": message})
+                        return subprocess.CompletedProcess(command, 0)
+                    self.assertEqual(command[:5], [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), "ipc"])
+                    start, _, marker, child_pid, mode = command[5:]
+                    self.assertEqual((start, marker, child_pid, mode),
+                                     (window.start, window.marker, str(pid), "auth" if auth else "fixture"))
+                    try:
+                        verdict = probe.ipc_from_events(events, marker, pid, auth)
+                    except ValueError:
+                        return subprocess.CompletedProcess(command, 125)
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(verdict).encode())
+
+                with patch.object(native.subprocess, "run", side_effect=run):
+                    window = native.begin_ipc()
+                    if auth:
+                        events.extend([
+                            {"eventMessage": f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd"},
+                            {"processID": pid, "eventMessage": "refresh token requested"},
+                        ])
+                    if missing_witness:
+                        with self.assertRaisesRegex(native.Unestablished, "IPC diagnostics were incomplete"):
+                            native.observe_ipc(window, pid, auth=auth)
+                    else:
+                        self.assertEqual(native.observe_ipc(window, pid, auth=auth), expected)
+
+if __name__ == "__main__":
+    unittest.main()

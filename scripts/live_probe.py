@@ -1,0 +1,335 @@
+"""Private provider-side probes. Only status codes cross the launch boundary."""
+
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import threading
+import time
+
+MAX_REPLY_BYTES = 64 * 1024
+MAX_LOG_BYTES = 2 * 1024 * 1024
+LOG_COMMAND = ("/usr/bin/log",)
+KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
+TRUST_IPC = frozenset({
+    "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd",
+    "com.apple.securityd.systemkeychain",
+})
+AUTH_HELPERS = {"SecurityAgent", "security", "securityd", "securityd_system", "authd",
+                "authorizationhost", "coreauthd"}
+AUTH_SUBSYSTEMS = {"com.apple.securityd", "com.apple.authorization", "com.apple.LocalAuthentication"}
+AUTH_CHANNEL = re.compile(r"\bauth(?:entication)? (?:status|state|check)\b", re.I)
+APP_SERVER_TRACE = "codex_app_server::message_processor"
+LOGIN_TRACE = "codex_login::auth::manager"
+TRACE_MISSING, TRACE_AUTH_ACTIVITY = 75, 76
+TRACE_UNFRAMED, TRACE_UNFRAMED_AFTER_WITNESS, TRACE_NO_EOF = 77, 78, 79
+TRACE_ERRORS = {
+    TRACE_MISSING: "no request witness",
+    TRACE_UNFRAMED: "malformed or incomplete stderr records",
+    TRACE_UNFRAMED_AFTER_WITNESS: "request witness accompanied by malformed or incomplete stderr records",
+    TRACE_NO_EOF: "stderr did not close",
+}
+CODEX_TRACE_ENV = {"LOG_FORMAT": "json", "RUST_LOG": f"{APP_SERVER_TRACE}=trace,{LOGIN_TRACE}=info"}
+LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
+HELPER_DENIAL = (
+    r"Sandbox: (?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\) deny\(\d+\) mach-lookup "
+)
+
+
+def reply_frames(stream, deadline):
+    """Read the entire private response pipe within one byte and time budget."""
+    fd = stream.fileno()
+    pending = b""
+    remaining = MAX_REPLY_BYTES
+    while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        chunk = os.read(fd, min(8192, remaining + 1))
+        if not chunk and not pending:
+            return
+        if not chunk or len(chunk) > remaining or time.monotonic() >= deadline:
+            break
+        remaining -= len(chunk)
+        lines = (pending + chunk).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            frame = json.loads(line)
+            if not isinstance(frame, dict):
+                raise ValueError("Invalid account probe frame")
+            yield frame
+    raise ValueError("The account probe stream did not complete")
+
+
+def rpc(process, frames, request, request_id):
+    """Send a typed App Server request and read only its matching reply."""
+    process.stdin.write(json.dumps(request).encode() + b"\n")
+    process.stdin.flush()
+    for frame in frames:
+        if type(frame.get("id")) is int and frame["id"] == request_id:
+            result = frame.get("result")
+            if isinstance(result, dict) and "error" not in frame:
+                return result
+            break
+        if "id" not in frame and isinstance(frame.get("method"), str) and not auth_issue(frame):
+            continue
+        break
+    raise ValueError("Invalid account probe reply")
+
+
+def read_auth_trace(fd, deadline, methods):
+    """Consume private App Server stderr in memory and return a fixed verdict."""
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L695-L734
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/message_processor.rs#L705-L717
+    witnesses = {f"app-server request: {method}" for method in methods}
+    covered = issue = invalid = dropping = False
+    pending = b""
+    while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            if issue:
+                return TRACE_AUTH_ACTIVITY
+            if invalid or pending:
+                return TRACE_UNFRAMED_AFTER_WITNESS if covered else TRACE_UNFRAMED
+            return 0 if covered else TRACE_MISSING
+        if time.monotonic() >= deadline:
+            break
+        lines = (pending + chunk).split(b"\n")
+        if dropping:
+            if len(lines) == 1:
+                continue
+            lines.pop(0)
+            dropping = False
+        pending = lines.pop()
+        if len(pending) > MAX_REPLY_BYTES:
+            invalid = dropping = True
+            pending = b""
+        for line in lines:
+            if not line.lstrip().startswith(b"{"):
+                # The JSON tracing subscriber shares stderr with ordinary diagnostics.
+                # Plain text can reveal auth activity, but cannot attest the tracing channel.
+                issue |= auth_issue(line)
+                continue
+            try:
+                event = json.loads(line) if len(line) <= MAX_REPLY_BYTES else None
+                fields = event["fields"]
+                if not isinstance(fields, dict):
+                    raise ValueError
+                target, level, message = event["target"], event["level"], fields.get("message", "")
+                if not all(isinstance(value, str) for value in (target, level, message)):
+                    raise ValueError
+                message_bytes = message.encode()
+            except (TypeError, KeyError, ValueError, RecursionError):
+                invalid = True
+                continue
+            issue |= auth_issue(message_bytes)
+            connection_id, request_id = fields.get("connection_id"), fields.get("request_id")
+            covered |= (
+                target == APP_SERVER_TRACE and level == "TRACE" and message in witnesses
+                and isinstance(connection_id, str) and re.fullmatch(r"ConnectionId\(\d+\)", connection_id) is not None
+                and isinstance(request_id, str) and re.fullmatch(r'Integer\(-?\d+\)|String\(".*"\)', request_id) is not None
+            )
+    return TRACE_AUTH_ACTIVITY if issue else TRACE_NO_EOF
+
+
+def account(argv, *, deadline=None, signed_out=False, report_pid=False):
+    """Read account type without requesting tokens or forwarding any payload."""
+    # https://learn.chatgpt.com/docs/app-server#1-check-auth-state
+    deadline = deadline if deadline is not None else time.monotonic() + 6
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            verdict = []
+            trace_fd = os.dup(process.stderr.fileno())
+            process.stderr.close()
+
+            def drain_trace():
+                with os.fdopen(trace_fd, "rb") as stream:
+                    try:
+                        verdict.append(read_auth_trace(stream.fileno(), deadline, {"account/read"}))
+                    except OSError:
+                        verdict.append(TRACE_MISSING)
+
+            reader = threading.Thread(target=drain_trace, daemon=True)
+            reader.start()
+            if report_pid:
+                print(json.dumps({"pid": process.pid}), flush=True)
+            frames = reply_frames(process.stdout, deadline)
+            rpc(process, frames, {"id": 1, "method": "initialize", "params": {
+                "clientInfo": {"name": "agent-subprocess-live", "version": "1"},
+            }}, 1)
+            process.stdin.write(b'{"method":"initialized"}\n')
+            result = rpc(process, frames, {"id": 2, "method": "account/read", "params": {"refreshToken": False}}, 2)
+            process.stdin.close()
+            for frame in frames:
+                if "id" in frame or not isinstance(frame.get("method"), str) or auth_issue(frame):
+                    raise ValueError("Unexpected account probe activity during shutdown")
+            if process.wait(timeout=max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+                raise ValueError("The account probe child did not exit cleanly before its deadline")
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            if verdict != [0]:
+                return verdict[0] if verdict else TRACE_MISSING
+            info = result.get("account")
+            if signed_out:
+                return 1 if result.get("requiresOpenaiAuth") is True and "account" in result and info is None else 125
+            return int(not (
+                result.get("requiresOpenaiAuth") is True
+                and isinstance(info, dict) and info.get("type") == "chatgpt"
+            ))
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def auth_issue(value):
+    """Recognize native auth requests or diagnostics without retaining their text."""
+    if isinstance(value, dict):
+        if value.get("method") == "account/chatgptAuthTokens/refresh":
+            return True
+        if value.get("is_error") is not True:
+            return False
+        value = str(value.get("result", "")).encode()
+    return re.search(
+        rb"keychain (access prompt|prompt|dialog)|securityagent.{0,80}(prompt|dialog)"
+        rb"|user interaction is not allowed|(?:refresh|fallback) login"
+        rb"|refresh token (requested|expired|failed)|token refresh (requested|failed|started)"
+        rb"|(?:failed to refresh|refreshing) (?:oauth |access )?token"
+        rb"|please (?:run /login|sign in)|not logged in",
+        value, re.IGNORECASE,
+    ) is not None
+
+
+def ipc_from_events(events, marker, pid, authenticated):
+    """Reduce only the events between the two native witnesses."""
+    services = set()
+    inside = issue = False
+    denied = re.compile(r"\(" + str(pid) + r"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)")
+    for event in events:
+        if not isinstance(event, dict):
+            break
+        message = event.get("eventMessage", "")
+        if not isinstance(message, str):
+            break
+        if message == f"{marker}:start":
+            inside = True
+            continue
+        if not inside:
+            continue
+        if message == f"{marker}:end":
+            return sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
+        if event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I):
+            break
+        if message.startswith("Sandbox: "):
+            services.update(denied.findall(message))
+            if authenticated:
+                helper_denial = re.search(HELPER_DENIAL + r"([\w.-]+)(?=[\s\x22]|$)", message)
+                if helper_denial:
+                    services.add(helper_denial[1])
+        # A platform auth helper may act under its own PID or report the
+        # requesting child. Conservatively reject activity from either in
+        # this window when it cannot be attributed more narrowly.
+        source = (event.get("processImagePath") or "").rsplit("/", 1)[-1]
+        helper = source in AUTH_HELPERS or event.get("subsystem") in AUTH_SUBSYSTEMS
+        if authenticated and (helper or event.get("processID") == pid):
+            if source == "SecurityAgent" and "<private>" in message:
+                break
+            issue |= auth_issue(message.encode()) or (
+                helper and re.search(r"prompt|dialog|user interaction", message, re.I) is not None
+            )
+    raise ValueError("Incomplete native diagnostic window")
+
+
+def log_events(start, end, *filters):
+    """Run one bounded log query with no raw diagnostic output to the supervisor."""
+    with subprocess.Popen(
+        [*LOG_COMMAND, "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+         "--style", "ndjson", *filters],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        data = bytearray()
+        deadline = time.monotonic() + 2
+        fd = process.stdout.fileno()
+        try:
+            while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > MAX_LOG_BYTES or time.monotonic() >= deadline:
+                    raise ValueError("Native diagnostics exceeded their limit")
+            else:
+                raise ValueError("Native diagnostics did not complete")
+            if process.wait(timeout=max(0.1, deadline - time.monotonic())):
+                raise ValueError("Native diagnostics are unavailable")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    events = [json.loads(line) for line in data.splitlines()]
+    if not all(isinstance(event, dict) for event in events):
+        raise ValueError("Invalid native diagnostics")
+    return events
+
+
+def provider_auth_activity(events, pid):
+    """Classify the output of the PID query, including incomplete coverage."""
+    issue = covered = False
+    for event in events:
+        message = event.get("eventMessage", "")
+        if (
+            not isinstance(message, str) or event.get("eventType") in {"lossEvent", "droppedEvent"}
+            or re.search(LOG_LOSS, message, re.I)
+        ):
+            raise ValueError("Incomplete provider diagnostics")
+        if message:
+            if event.get("processID") != pid or "<private>" in message:
+                raise ValueError("Provider diagnostics could not be attributed")
+            rejected = auth_issue(message.encode())
+            issue |= rejected
+            covered |= rejected or AUTH_CHANNEL.search(message) is not None
+    if not covered:
+        raise ValueError("The provider auth diagnostic channel was not observed")
+    return issue
+
+
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
+    """Read unified-log events in a separate process and emit a verdict only."""
+    helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
+    subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
+    predicate = (
+        f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
+        f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid}) deny("'
+        ' AND eventMessage CONTAINS "mach-lookup ")'
+        f' OR (eventMessage MATCHES[c] ".*{LOG_LOSS}.*")'
+        f' OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})'
+    )
+    if authenticated:
+        predicate += " OR (eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
+    for _ in range(3):
+        context = log_events(start, end, "--predicate", predicate)
+        try:
+            services, issue = ipc_from_events(context, marker, pid, authenticated)
+        except ValueError:
+            time.sleep(0.1)
+            continue
+        if authenticated and not provider_trace:
+            # Claude uses the PID log query. Codex's provider auth witness comes from its stderr reader.
+            events = log_events(start, end, "--process", str(pid))
+            issue |= provider_auth_activity(events, pid)
+        return services, issue
+    raise ValueError("Native diagnostics did not include both witnesses")
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:2] == ["ipc"]:
+            start, end, marker, pid, mode = sys.argv[2:]
+            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"}, provider_trace=mode == "trace")))
+            code = 0
+        elif sys.argv[1:2] == ["trace"]:
+            code = read_auth_trace(0, float(sys.argv[2]), {"thread/start", "thread/resume"})
+        elif sys.argv[1:2] in (["account"], ["backend"]):
+            code = account(sys.argv[3:], deadline=float(sys.argv[2]),
+                           signed_out=sys.argv[1] == "backend", report_pid=True)
+        else:
+            code = account(sys.argv[1:])
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        code = 125
+    sys.exit(code)
