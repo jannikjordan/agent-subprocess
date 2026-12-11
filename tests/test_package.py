@@ -101,7 +101,6 @@ class PackageTest(unittest.TestCase):
             "aarch64-pc-windows-msvc": pe(0xAA64),
             "aarch64-unknown-linux-musl": elf(183, interpreter=False),
             "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
-            "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
         }
         for triple, data in cases.items():
             with self.subTest(triple=triple):
@@ -115,7 +114,7 @@ class PackageTest(unittest.TestCase):
             ("x86_64-pc-windows-msvc", pe(0x8664, b"x_test_interactive"), "test hook"),
             ("x86_64-unknown-linux-musl", elf(62, interpreter=True), "dynamically"),
             ("aarch64-apple-darwin", macho(0x0100000C, (12, 0)), "macOS 12.0"),
-            ("x86_64-pc-windows-msvc", macho(0x01000007, (10, 12)), "Mach-O"),
+            ("x86_64-pc-windows-msvc", macho(0x0100000C, (11, 0)), "Mach-O"),
             ("riscv64gc-unknown-linux-gnu", elf(243, interpreter=False), "Unsupported"),
         )
         for triple, data, message in cases:
@@ -172,11 +171,11 @@ class PackageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tests/test_x.py"):
             package.check_sdist(sdist)
 
-    def test_release_set_is_six_cores_six_wheels_and_the_sdist(self):
+    def test_release_set_is_five_cores_five_wheels_and_the_sdist(self):
         names = package.asset_names("1.2.3")
-        self.assertEqual(len(names), 13)
-        self.assertEqual(sum(name.endswith(".whl") for name in names), 6)
-        self.assertEqual(sum(name.startswith(package.CORE) for name in names), 6)
+        self.assertEqual(len(names), 11)
+        self.assertEqual(sum(name.endswith(".whl") for name in names), 5)
+        self.assertEqual(sum(name.startswith(package.CORE) for name in names), 5)
 
     def test_test_binaries_are_never_release_assets(self):
         for name in package.asset_names("1.2.3"):
@@ -190,7 +189,6 @@ class PackageTest(unittest.TestCase):
         # built from it by the real packaging path.
         headers = {
             "aarch64-apple-darwin": macho(0x0100000C, (11, 0)),
-            "x86_64-apple-darwin": macho(0x01000007, (10, 12)),
             "x86_64-unknown-linux-musl": elf(62, interpreter=False),
             "aarch64-unknown-linux-musl": elf(183, interpreter=False),
             "x86_64-pc-windows-msvc": pe(0x8664),

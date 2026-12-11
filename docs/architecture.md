@@ -349,8 +349,8 @@ into the changelog.
 | Node | A TypeScript package plus one tarball per platform. | Inside the platform package. Before registry publishing, each GitHub Release carries one installable tarball per platform that includes the core. A missing core is a `core_error` that names the expected package. |
 | .NET | One NuGet package. | Packed under `runtimes/{rid}/native/`. The resolver checks `runtimes/{rid}/native/` below the app base directory, then the base directory itself, which covers framework-dependent and RID-specific publish. A build target in the package sets the Unix executable bit at build and publish time, so startup works from read-only output. Tests cover both layouts. |
 
-Targets: macOS arm64 and x64, Linux x64 and arm64 (static musl), Windows
-x64 and arm64. Each advertised target gets a smoke test that installs the
+The targets are macOS arm64, Linux x64 and arm64 (static musl), and Windows
+x64 and arm64. Each target gets a smoke test that installs the
 packaged artifact on a clean machine without Rust and runs a fake CLI.
 
 Core, protocol and every SDK shipped at that point release together under
@@ -403,9 +403,10 @@ Each phase is one or more PRs into `dev` with independent review.
 2. **Rust core at parity (done).** `agent-subprocess-core` and `fake-cli`
    pass the conformance cases and the fault tests on macOS, Windows and
    Linux.
-3. **Release pipeline (done).** Six core targets, Python wheels with the
-   core as package data and clean-install smoke tests. The first published
-   release assets come with `0.4.0`.
+3. **Release pipeline (done).** Core builds and Python wheels for the
+   [release targets](versioning.md#release-assets). The wheels bundle the
+   core and undergo clean-install smoke tests. The first published release
+   assets came with `0.4.0`.
 4. **Python cutover (done, ships in 0.4.0).** The Python SDK runs on the
    core with the same public API. Release notes name the supported targets,
    the install command for the release wheels, and `v0.3.0` as the rollback
