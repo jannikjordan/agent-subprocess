@@ -486,6 +486,11 @@ class ProviderGroup:
                 os.killpg(self.leader.pid, 0)
             except ProcessLookupError:
                 return True
+            except PermissionError as error:
+                # XNU can return EPERM for a group with only zombies. It can
+                # also deny signaling a live group, so require ESRCH either way.
+                if sys.platform != "darwin" or error.errno != errno.EPERM:
+                    raise
             time.sleep(0.02)
         return False
 

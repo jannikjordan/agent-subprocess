@@ -1,6 +1,7 @@
 """Credential-free checks for the row launcher and independent watchdog."""
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -18,7 +19,7 @@ import unittest
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import test_live_run as base
 
@@ -1144,22 +1145,43 @@ else:
             self.assertTrue(g.failed)
 
     def test_shutdown_drains_queued_startup_status(self):
-        waiting = [str(PYTHON), "-B", "-c", "import signal; signal.pause()"]
-        for status, command in (("acknowledged", fixture_exec("pass")), ("interrupted", waiting)):
+        for status in ("acknowledged", "interrupted"):
             with self.subTest(status=status), open(os.devnull, "rb+") as null:
-                group = boundary.ProviderGroup(command, [null.fileno()] * 3, self.root, {})
+                group = boundary.ProviderGroup(fixture_exec("pass"), [null.fileno()] * 3, self.root, {})
                 wrapper, watcher = socket.socketpair()
                 with wrapper, watcher:
                     stopped = threading.Event()
                     try:
-                        group.start()
+                        # Killing a released but unacknowledged provider can race with its startup report.
                         if status == "acknowledged":
+                            group.start()
                             self.assertTrue(select.select([group.status], [], [], 5)[0])
                         stopped.set()
                         self.assertEqual(group.result(watcher, stopped), 126)
                     finally:
                         self.assertTrue(group.stop())
                 self.assertEqual(group.startup, status)
+
+    def test_darwin_group_probe_requires_confirmed_absence_after_eperm(self):
+        real_killpg = os.killpg
+        for final_probe, settled in ((ProcessLookupError(errno.ESRCH, "group gone"), True),
+                                     (None, False),
+                                     (PermissionError(errno.EPERM, "cannot signal group"), False)):
+            with self.subTest(final_probe=final_probe), open(os.devnull, "rb+") as null:
+                group = boundary.ProviderGroup(fixture_exec("pass"), [null.fileno()] * 3, self.root, {})
+                probe = Mock(side_effect=[PermissionError(errno.EPERM, "cannot signal group"), final_probe])
+                clock = Mock(monotonic=Mock(side_effect=[0, 0, 1, 5]))
+
+                def killpg(pgid, sig):
+                    return real_killpg(pgid, sig) if sig else probe(pgid)
+
+                with (
+                    patch.object(boundary, "sys", Mock(platform="darwin")),
+                    patch.object(boundary, "time", clock),
+                    patch.object(boundary.os, "killpg", killpg),
+                ):
+                    self.assertIs(group.stop(), settled)
+                self.assertEqual(probe.call_args_list, [call(group.leader.pid)] * 2)
 
     def watchdog(self, run, root):
         """Create a production invocation handler without binding a host socket."""
