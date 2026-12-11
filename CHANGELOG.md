@@ -91,6 +91,13 @@
   except for a discovery probe that the conformance runners use to prove
   discovery stays confined.
 
+### Fixed
+
+- Claude interactive sessions can change approval modes without an explicit
+  effort setting when the CLI omits it from the startup report.
+- Interrupting Claude during text generation now ends the turn as
+  `interrupted`.
+
 ## 0.4.0
 
 The Rust core now runs every operation. Consuming projects have to adapt:

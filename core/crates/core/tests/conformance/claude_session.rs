@@ -1426,17 +1426,13 @@ fn claude_reopen_keeps_implicit_and_explicit_config_separate_from_the_claim() {
 }
 
 #[test]
-fn claude_reopen_refuses_when_the_effective_selection_cannot_be_pinned() {
+fn claude_reopen_refuses_when_the_effective_model_cannot_be_pinned() {
     let work = Workspace::new();
     let mut steps = initialize(Some("default"));
-    steps.extend([user("one", "default"), init("default"), result()]);
-    let mut script = work.script(steps, "manual", false);
-    let argv = script["session"]["expect_argv"]["equals"]
-        .as_array_mut()
-        .unwrap();
-    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
-    argv.drain(index..index + 2);
-    let mut core = work.open(&script, json!({"effort":null}));
+    let mut system = init("default");
+    system["send"]["model"] = Value::Null;
+    steps.extend([user("one", "default"), system, result()]);
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
     session(&core, "awaiting_attestation", "ask");
     prompt(&mut core, "one", "first");
     until(&core, |frame| frame["kind"] == "turn_finished");
@@ -1457,33 +1453,47 @@ fn claude_reopen_refuses_when_the_effective_selection_cannot_be_pinned() {
 }
 
 #[test]
-fn claude_interrupt_ack_keeps_a_completed_result_in_either_order() {
-    for ack_first in [true, false] {
+fn claude_interrupt_ack_keeps_the_native_result_in_either_order() {
+    for (ack_first, terminal_reason, expected) in [
+        (true, None, "completed"),
+        (false, None, "completed"),
+        (true, Some("aborted_streaming"), "interrupted"),
+        (false, Some("aborted_streaming"), "interrupted"),
+        (true, Some("api_error"), "failed"),
+        (false, Some("api_error"), "failed"),
+    ] {
         let work = Workspace::new();
         let mut steps = initialize(Some("default"));
         let [request, ack] = interrupt(1);
         steps.extend([user("one", "default"), init("default"), request]);
+        let terminal = terminal_reason.map_or_else(result, |reason| {
+            send(json!({"$template":"claude.result_interrupted","terminal_reason":reason}))
+        });
         if ack_first {
-            steps.extend([ack, result()]);
+            steps.extend([ack, terminal]);
         } else {
-            steps.extend([result(), ack]);
+            steps.extend([terminal, ack]);
         }
         let mut core = work.open(&work.script(steps, "manual", false), json!({}));
         session(&core, "awaiting_attestation", "ask");
         prompt(&mut core, "one", "one");
         session(&core, "attested", "ask");
         core.send(&json!({"type":"interrupt","command_id":"interrupt"}));
-        let (mut accepted, mut completed) = (0, 0);
+        let (mut accepted, mut finished) = (0, 0);
         until(&core, |frame| {
             if frame["data"]["command_id"] == "interrupt" {
                 assert_eq!(frame["data"]["outcome"], "accepted", "{frame}");
                 accepted += 1;
             }
             if frame["kind"] == "turn_finished" {
-                assert_eq!(frame["data"]["outcome"], "completed", "{frame}");
-                completed += 1;
+                assert_eq!(frame["data"]["outcome"], expected, "{frame}");
+                assert_eq!(
+                    frame["data"]["error"]["code"].as_str(),
+                    (expected == "failed").then_some("provider_error")
+                );
+                finished += 1;
             }
-            accepted == 1 && completed == 1
+            accepted == 1 && finished == 1
         });
         work.close_after_output(&mut core, false);
         finish(core, None, "turn_finished");

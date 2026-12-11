@@ -11,8 +11,8 @@ from _process_fixture import ProcessHandle, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
 from _session_cases import BOUND
 from agent_subprocess import (
-    AnswerSnapshot, ApprovalRequest, ApprovalResolved, Client, SessionFailure, SessionFinished, SessionRequest,
-    SessionState, TitleChanged, TurnFinished, TurnStarted,
+    AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, Client, SessionFailure, SessionFinished,
+    SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
@@ -147,10 +147,10 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(BOUND):
                 yield Client(executables=executables)
 
-    async def open(self, client, provider, **values):
+    async def open(self, client, provider, *, effort="low", **values):
         """Use one launch shape for both providers, including model selection."""
         return await client.open_session(SessionRequest(
-            provider, self.workspace, model=MODELS[provider], effort="low", workspace_trusted=True, **values,
+            provider, self.workspace, model=MODELS[provider], effort=effort, workspace_trusted=True, **values,
         ))
 
     async def until(self, events, kind, **fields):
@@ -207,7 +207,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             {"touch": "rename-written"},
         )
         async with self.client("claude", first) as client:
-            async with await self.open(client, "claude") as session:
+            async with await self.open(client, "claude", effort=None) as session:
                 events = session.events()
                 first_send = await self.accepted(session.send("First"))
                 await self.until(events, TurnStarted, command_id=first_send.command_id)
@@ -233,12 +233,15 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.accepted(session.set_title(TITLE))
                 await self.until(events, TitleChanged, title=TITLE, title_source="set")
                 await self.written("rename-written")
-                self.stage_claude("plan", "mode-reopened")
+                self.stage_claude("plan", "mode-reopened", with_turn=True)
                 await self.accepted(session.set_approval_mode("plan"))
                 await self.until(events, SessionState, state="awaiting_attestation",
                                  approval_mode="plan", native_session_id=CLAUDE_ID)
                 stale = await session.reply(request_ids[0], "allow")
                 self.assertEqual(stale.error.reason, "request_not_pending")
+                await self.accepted(session.send("Resumed"))
+                await self.until(events, SessionState, state="attested", approval_mode="plan")
+                await self.until(events, TurnFinished, outcome="completed")
                 await self.written("mode-reopened")
                 await self.accepted(session.close())
                 closed = await self.terminal(events, "closed", native_session_id=CLAUDE_ID, error=None)
@@ -254,6 +257,9 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.terminal(events, "closed", native_session_id=CLAUDE_ID, error=None)
         first, switched, resumed = self.session_launches("claude")
         self.assertEqual(first[first.index("--model") + 1], MODELS["claude"])
+        self.assertEqual(switched[switched.index("--model") + 1], "claude-haiku-5-5")
+        for launch in (first, switched):
+            self.assertNotIn("--effort", launch)
         for launch in (switched, resumed):
             self.assertEqual(launch[launch.index("--resume") + 1], CLAUDE_ID)
             self.assertEqual(launch[launch.index("--permission-mode") + 1], "plan")
@@ -262,6 +268,27 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         steps = [claude_input("Resumed", CLAUDE_ID), native("claude.system_init"), native("claude.result")] if with_turn else []
         scenario = claude_scenario(self.workspace, mode, *steps, {"touch": marker})
         write_scenario(self.root / "claude.scenario.json", scenario, "claude.observations.jsonl")
+
+    async def test_claude_interrupt_after_first_text_delta_leaves_the_session_usable(self):
+        scenario = claude_scenario(
+            self.workspace, "manual", claude_input("Count"), native("claude.system_init"),
+            native("claude.stream_event", event={"delta": {"text": "1\n"}}), *claude_interrupt(1),
+            native("claude.result_interrupted", terminal_reason="aborted_streaming"),
+            claude_input("Continue", CLAUDE_ID), native("claude.result"), {"touch": "continued-written"},
+        )
+        async with self.client("claude", scenario) as client:
+            async with await self.open(client, "claude") as session:
+                events = session.events()
+                await self.accepted(session.send("Count"))
+                await self.until(events, AnswerDelta, text="1\n")
+                await self.accepted(session.interrupt())
+                await self.until(events, TurnFinished, outcome="interrupted", error=None)
+                await self.accepted(session.send("Continue"))
+                await self.until(events, TurnFinished, outcome="completed", error=None)
+                await self.written("continued-written")
+                await self.accepted(session.close())
+                await self.terminal(events, "closed", error=None)
+        self.assertEqual(len(self.session_launches("claude")), 1)
 
     async def test_claude_question_and_plan_exit_use_their_own_request_ids(self):
         question = {"questions": [{**{key: value for key, value in QUESTION.items() if key != "id"},

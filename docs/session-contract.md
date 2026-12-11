@@ -142,10 +142,12 @@ the early mode matched. The core holds approvals until attestation and
 denies pending requests if attestation fails. Call
 `set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
 turns. A successful switch reopens the CLI on the same native ID, ends
-process-scoped grants and repeats attestation. If the reopened session
-becomes ready before the `system/init` check, its state is
-`awaiting_attestation`. An unavailable mode or missing acknowledgement
-leaves the current provider in place.
+process-scoped grants and repeats attestation. The core carries the resolved
+model and any explicit or reported effort to the new process. If the caller
+omits `effort` and Claude reports no value, the new process also lets Claude
+select its default. If the reopened session becomes ready before the
+`system/init` check, its state is `awaiting_attestation`. An unavailable mode
+or missing acknowledgement leaves the current provider in place.
 
 ### Turns and approvals
 
