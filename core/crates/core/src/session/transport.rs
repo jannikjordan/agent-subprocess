@@ -76,6 +76,7 @@ type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Syn
 
 enum Outbound {
     Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    TurnStart(Vec<u8>, Arc<ProviderEvents>, u64, oneshot::Sender<()>),
     Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
 }
 
@@ -133,6 +134,9 @@ impl Writer {
                             let _ = flushed.send(());
                         }
                     }
+                    Outbound::TurnStart(line, events, turn, revoked) => {
+                        write_turn_start(&mut output, &line, &events, turn, revoked).await?;
+                    }
                     Outbound::Approval(events, dispatch, encode_reply) => {
                         write_approval(
                             &mut output,
@@ -189,6 +193,17 @@ impl Writer {
         self.enqueue(message, None)
     }
 
+    pub(crate) fn turn_start(
+        &self,
+        message: Value,
+        events: Arc<ProviderEvents>,
+        turn: u64,
+    ) -> io::Result<oneshot::Receiver<()>> {
+        let (revoked, result) = oneshot::channel();
+        self.queue(Outbound::TurnStart(encode(message)?, events, turn, revoked))?;
+        Ok(result)
+    }
+
     pub(crate) fn approval(
         &self,
         events: Arc<ProviderEvents>,
@@ -221,6 +236,69 @@ pub(crate) fn encode(message: Value) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("Provider output exceeds the frame limit"));
     }
     Ok(line)
+}
+
+async fn write_turn_start(
+    output: &mut impl Input,
+    line: &[u8],
+    events: &ProviderEvents,
+    turn: u64,
+    revoked: oneshot::Sender<()>,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    crate::hooks::pause_at("codex-turn-write").await;
+    let mut changes = events.approval_changes();
+    let mut offset = 0;
+    let end = line.len() - usize::from(cfg!(windows));
+    let written = std::future::poll_fn(|cx| {
+        match events.while_active(Some(turn), || {
+            poll_frame(output, cx, line, &mut offset, end)
+        }) {
+            Some(attempt) => attempt.map(|result| result.map(|()| true)),
+            None => Poll::Ready(Ok(false)),
+        }
+    });
+    tokio::pin!(written);
+    let sent = loop {
+        tokio::select! {
+            result = &mut written => break result?,
+            Ok(()) = changes.changed() => {},
+        }
+    };
+    if sent {
+        output.write_all(&line[end..]).await?;
+        output.flush().await
+    } else {
+        let _ = revoked.send(());
+        if offset == 0 {
+            return Ok(());
+        }
+        // A partial request cannot share the stream with a later refusal.
+        #[cfg(windows)]
+        output.abandon_write();
+        Err(writer_closed())
+    }
+}
+
+fn poll_frame(
+    output: &mut impl Input,
+    cx: &mut std::task::Context<'_>,
+    line: &[u8],
+    offset: &mut usize,
+    end: usize,
+) -> Poll<io::Result<()>> {
+    while *offset < end {
+        // EOF may delimit a record. Leave the closing brace out of the prefix
+        // so a revoked partial write cannot be interpreted as a complete request.
+        let tail = line.len() - 2;
+        let chunk = if *offset < tail { tail } else { end };
+        let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[*offset..chunk]))?;
+        if bytes == 0 {
+            return Poll::Ready(Err(writer_closed()));
+        }
+        *offset += bytes;
+    }
+    Poll::Ready(Ok(()))
 }
 
 async fn write_approval(
@@ -290,19 +368,7 @@ async fn write_approval(
                 end = line.len() - usize::from(cfg!(windows));
                 decision.clone_from(&reply.decision);
             }
-            while offset < end {
-                // Leave the closing brace out of a partial frame. On Windows
-                // the pipe also waits for the prefix write before taking this tail.
-                let tail = line.len() - 2;
-                let chunk = if offset < tail { tail } else { end };
-                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..chunk]))
-                    .map_err(|_| failed())?;
-                if bytes == 0 {
-                    return Poll::Ready(Err(failed()));
-                }
-                offset += bytes;
-            }
-            Poll::Ready(Ok(()))
+            poll_frame(output, cx, &line, &mut offset, end).map_err(|_| failed())
         })
         .await
         .map_err(|_| writer_closed())?;

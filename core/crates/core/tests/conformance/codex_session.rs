@@ -858,6 +858,90 @@ fn codex_settings_drift_cuts_off_a_send_during_the_store_check() {
     assert!(!work.methods().iter().any(|name| name == "turn/start"));
 }
 
+fn drift(thread: &str) -> Value {
+    json!({"send":{"method":"thread/settings/updated","params":{
+        "threadId":thread,"threadSettings":null
+    }}})
+}
+
+#[test]
+fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
+    let contract = include_str!("../../../../../docs/session-contract.md");
+    assert!(contract.contains(
+        "requests permission to write beneath that root for the rest of the native\nprocess."
+    ));
+    assert!(contract.contains("The core omits `accept_for_session` for this request."));
+    assert!(contract.contains("Codex plan notifications have fake-CLI coverage. Live S1 X5 verification\nof those notifications is pending."));
+}
+
+#[test]
+fn codex_settings_drift_revokes_a_start_at_the_write_boundary() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.env.push((
+        hooks::EXIT_GATE.into(),
+        format!("codex-turn-write:{}", work.root.path.display()).into(),
+    ));
+    let mut steps = open_trusted(&work, attested(&work, false));
+    steps.extend([json!({"wait_for_file":"exited"}), drift(ID)]);
+    let mut core = work.start(true, &script(steps), json!({}));
+    await_mode(&core, "ask");
+    send(&mut core, "held", "Synthetic prompt");
+    read_until(&core, |frame| frame["kind"] == "turn_started");
+    work.wait("revoked");
+    work.touch("resume");
+    finished(core, "failed", Some("unsupported_setting"), None);
+    assert!(!work.methods().iter().any(|name| name == "turn/start"));
+}
+
+#[test]
+fn codex_binds_early_settings_to_the_opening_thread() {
+    if hooks_ignored() {
+        return;
+    }
+    for (resume, id) in [(true, ID), (true, OTHER_ID), (false, ID)] {
+        let work = Workspace::new();
+        let mut steps = preflight(&work, work.trusted());
+        steps.extend([
+            expect_thread(&work, resume, false),
+            json!({"touch":"opening"}),
+            json!({"wait_for_file":"respond"}),
+            drift(id),
+            json!({"send":attested(&work, false)}),
+        ]);
+        if id == OTHER_ID {
+            steps.extend(resume_checks(&work));
+            steps.extend([
+                turn_start(8, "Queued"),
+                json!({"send":{"$template":"codex.turn_response","id":8}}),
+                json!({"send":{"$template":"codex.turn_completed"}}),
+            ]);
+        }
+        let extra = if resume {
+            json!({"resume_session_id":ID})
+        } else {
+            json!({})
+        };
+        let mut core = work.start(true, &script(steps), extra);
+        work.wait("opening");
+        send(&mut core, "queued", "Queued");
+        work.touch("respond");
+        if id == OTHER_ID {
+            read_until(&core, |frame| frame["kind"] == "turn_finished");
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            finished(core, "failed", Some("unsupported_setting"), None);
+        }
+        assert_eq!(
+            work.methods().iter().any(|name| name == "turn/start"),
+            id == OTHER_ID
+        );
+    }
+}
+
 #[test]
 fn codex_start_reads_locality_when_the_open_response_omits_it() {
     if hooks_ignored() {
@@ -1113,14 +1197,18 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
 }
 
 #[test]
-fn codex_inventory_and_open_keep_interactive_off_without_the_debug_hook() {
-    let work = Workspace::new();
+fn codex_inventory_and_open_gate_the_candidate_in_debug_and_release() {
+    let mut work = Workspace::new();
+    if !hooks_ignored() {
+        work.env
+            .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
+    }
     let fake = json!({
         "version":"codex-cli 0.175.0",
         "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
     });
     let executable = fake_override(&work.root.path, "codex", &fake);
-    let mut core = Core::start(work.launch(false));
+    let mut core = Core::start(work.launch(true));
     assert!(
         core.hello()["features"]
             .as_array()
@@ -1143,13 +1231,14 @@ fn codex_inventory_and_open_keep_interactive_off_without_the_debug_hook() {
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     let before = work.records();
     finished(
-        work.start(hooks_ignored(), &fake, json!({})),
+        work.start(true, &fake, json!({})),
         "failed",
         Some("unsupported_setting"),
         None,
     );
     assert_eq!(work.records(), before);
     if !hooks_ignored() {
+        work.env.clear();
         finished(
             work.start(true, &script(preflight(&work, json!({}))), json!({})),
             "failed",

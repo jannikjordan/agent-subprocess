@@ -183,6 +183,8 @@ to associate updates with an accepted send. The answer can include deltas
 followed by a snapshot of the completed message. Tool, plan and usage
 updates depend on what the provider reports. Claude plan updates from
 TodoWrite and task tools have fake-CLI coverage only.
+Codex plan notifications have fake-CLI coverage. Live S1 X5 verification
+of those notifications is pending.
 
 Each command returns a `CommandResult`, also present in the event stream.
 Check `outcome` and `error` before proceeding. A command that fails locally
@@ -207,9 +209,11 @@ Codex command approvals use the decisions offered on the request. A complete
 command preview may offer a single-use `accept`. When the core cannot verify
 that the request exposes all of its permission scope, it offers refusal
 decisions. Use `decline` when offered and `cancel` to interrupt the turn.
-File approvals include the authoritative patch and any requested write
-root. Permission grants, when offered, cover the displayed permissions for
-the current turn.
+File approvals include the authoritative patch. A non-null `grant_root`
+requests permission to write beneath that root for the rest of the native
+process. Show this scope alongside the patch before asking for `accept`.
+The core omits `accept_for_session` for this request. Permission grants,
+when offered, cover the displayed permissions for the current turn.
 
 ### Closing, titles and resume
 

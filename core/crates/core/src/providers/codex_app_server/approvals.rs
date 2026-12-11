@@ -92,11 +92,7 @@ impl Kind {
                     "file_change",
                     json!({"changes":patch,"grant_root":root,"reason":reason}),
                     json!(["accept", "accept_for_session", "decline", "cancel"]),
-                    patch.is_some()
-                        && (root.is_null()
-                            || root.as_str().is_some_and(|path| {
-                                nonempty(root) && Path::new(path).is_absolute()
-                            })),
+                    patch.is_some() && file_request_is_complete(params),
                 )
             }
             Self::Permissions => (
@@ -230,6 +226,60 @@ fn nullable_string(value: &Value) -> bool {
     value.is_null() || value.is_string()
 }
 
+fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.iter().all(|(name, value)| valid(name, value)))
+}
+
+fn file_request_is_complete(params: &Value) -> bool {
+    members(params, |key, value| match key {
+        "threadId" | "turnId" | "itemId" => nonempty(value),
+        "startedAtMs" => value.is_i64(),
+        "reason" => nullable_string(value),
+        "grantRoot" => {
+            value.is_null()
+                || (nonempty(value)
+                    && value
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).is_absolute()))
+        }
+        _ => false,
+    })
+}
+
+/// Keep an approval patch only when its whole native envelope is understood.
+pub(super) fn patch_frame<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    let item = &params["item"];
+    match method {
+        "item/started" if item["type"] == "fileChange" => {
+            let complete = item["status"] == "inProgress"
+                && members(params, |key, value| match key {
+                    "item" | "threadId" | "turnId" => true,
+                    "startedAtMs" => value.is_i64(),
+                    _ => false,
+                })
+                && members(item, |key, value| match key {
+                    "id" | "type" | "status" | "changes" => true,
+                    "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
+                    _ => false,
+                });
+            Some((&item["id"], complete.then_some(&item["changes"])))
+        }
+        "item/fileChange/patchUpdated" => {
+            let complete = members(params, |key, _| {
+                matches!(key, "itemId" | "threadId" | "turnId" | "changes")
+            });
+            Some((&params["itemId"], complete.then_some(&params["changes"])))
+        }
+        "item/completed" if item["type"] == "fileChange" => Some((&item["id"], None)),
+        _ => None,
+    }
+}
+
 fn valid_parsed_command_action(value: &Value) -> bool {
     if !value["command"].is_string() {
         return false;
@@ -245,36 +295,29 @@ fn valid_parsed_command_action(value: &Value) -> bool {
 
 fn command_action(params: &Value) -> Option<Value> {
     // An unrecognized member may carry authority absent from the preview.
-    let known_members = params
-        .as_object()?
-        .iter()
-        .all(|(name, value)| match name.as_str() {
-            "kind"
-            | "threadId"
-            | "turnId"
-            | "itemId"
-            | "environmentId"
-            | "availableDecisions"
-            | "networkApprovalContext"
-            | "command"
-            | "cwd" => true,
-            "startedAtMs" => value.is_i64(),
-            "approvalId" => {
-                value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
-            }
-            "additionalPermissions" => value.is_null(),
-            "reason" => nullable_string(value),
-            "commandActions" => {
-                value.is_null() || approval::array(value, valid_parsed_command_action)
-            }
-            "proposedExecpolicyAmendment" => {
-                value.is_null() || approval::array(value, Value::is_string)
-            }
-            "proposedNetworkPolicyAmendments" => {
-                value.is_null() || approval::array(value, valid_network_amendment)
-            }
-            _ => false,
-        });
+    let known_members = members(params, |name, value| match name {
+        "kind"
+        | "threadId"
+        | "turnId"
+        | "itemId"
+        | "environmentId"
+        | "availableDecisions"
+        | "networkApprovalContext"
+        | "command"
+        | "cwd" => true,
+        "startedAtMs" => value.is_i64(),
+        "approvalId" => value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id),
+        "additionalPermissions" => value.is_null(),
+        "reason" => nullable_string(value),
+        "commandActions" => value.is_null() || approval::array(value, valid_parsed_command_action),
+        "proposedExecpolicyAmendment" => {
+            value.is_null() || approval::array(value, Value::is_string)
+        }
+        "proposedNetworkPolicyAmendments" => {
+            value.is_null() || approval::array(value, valid_network_amendment)
+        }
+        _ => false,
+    });
     if !known_members {
         return None;
     }
@@ -351,11 +394,20 @@ pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
         .as_array()?
         .iter()
         .map(|entry| {
+            if entry.as_object()?.len() != 3 {
+                return None;
+            }
             let path = entry["path"]
                 .as_str()
                 .filter(|_| nonempty(&entry["path"]))?;
             let diff = entry["diff"].as_str()?;
             let kind = &entry["kind"];
+            let valid = members(kind, |key, _| {
+                key == "type" || (key == "move_path" && kind["type"] == "update")
+            });
+            if !valid {
+                return None;
+            }
             match kind["type"].as_str()? {
                 "add" | "delete" => Some(json!({"path":path,"diff":diff,"kind":kind["type"]})),
                 "update" if kind["move_path"].is_null() => {

@@ -12,8 +12,9 @@ from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait
 from _session_cases import BOUND
 from agent_subprocess import (
     AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, Client, SessionFailure, SessionFinished,
-    SessionError, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
+    SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
+from agent_subprocess._session_queue import SessionQueue
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 MODE_HOOK = HOOK_PREFIX + "PERMISSION_MODE_CANDIDATE"
@@ -175,6 +176,12 @@ def codex_command(number, **params):
 
 def codex_decision(number, decision):
     return expected({"id": number, "result": {"decision": decision}}, exact=True)
+
+
+def codex_settings(settings, thread_id=CODEX_ID):
+    return {"send": {"method": "thread/settings/updated", "params": {
+        "threadId": thread_id, "threadSettings": settings,
+    }}}
 
 
 def codex_file(number, change, decision):
@@ -825,18 +832,13 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         update = {name: opened[name] for name in ("cwd", "approvalPolicy", "approvalsReviewer", "activePermissionProfile")}
         update.update(sandboxPolicy=opened["sandbox"], environments=opened["thread"]["environments"])
 
-        def settings(settings, thread_id=CODEX_ID):
-            return {"send": {"method": "thread/settings/updated", "params": {
-                "threadId": thread_id, "threadSettings": settings,
-            }}}
-
         interrupt = {"method": "turn/interrupt", "id": 8, "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}
         bad = {**update, "environments": None}
         scenario = self.codex_start(
             *codex_ready(self.workspace), *codex_turn(7, "Check drift"),
-            settings(bad, "00000000-0000-7000-8000-00000000c0df"), settings(update),
+            codex_settings(bad, "00000000-0000-7000-8000-00000000c0df"), codex_settings(update),
             codex_command(0), {"wait_for_file": "report-drift"},
-            settings(bad), codex_command(1, itemId="late"),
+            codex_settings(bad), codex_command(1, itemId="late"),
             {**codex_decision(1, "decline"), "defer": [interrupt, {"id": 0}]},
             {**codex_decision(0, "decline"), "defer": [interrupt]},
             expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
@@ -856,6 +858,72 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(SessionError):
                         await command
         self.assertEqual(self.codex_methods().count("turn/start"), 1)
+
+    @needs_debug_core
+    async def test_codex_drift_refuses_requests_before_the_start_acknowledgement(self):
+        begin, started = codex_turn(7, "Check drift")
+        scenario = self.codex_start(
+            *codex_ready(self.workspace), begin,
+            codex_command(0), codex_settings(None), codex_command(1, itemId="late"),
+            codex_decision(0, "decline"), codex_decision(1, "decline"), started,
+            *rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN),
+            codex_completed("interrupted"), {"touch": "drift-drained"},
+        )
+        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
+            async with await self.open(client, "codex") as session:
+                await self.accepted(session.send("Check drift"))
+                await self.written("drift-drained")
+                result = await self.terminal(session.events(), "failed", native_session_id=CODEX_ID)
+                self.assertEqual(result.error.code, "unsupported_setting")
+        self.assertIn("turn/interrupt", self.codex_methods())
+
+    @needs_debug_core
+    async def test_codex_interrupt_and_close_drain_a_saturated_unread_queue(self):
+        full = asyncio.Event()
+
+        class ObservedQueue(SessionQueue):
+            def __init__(self, session_ref, provider):
+                super().__init__(session_ref, provider, frames=8)
+
+            def can_read(self, **options):
+                reading = super().can_read(**options)
+                if not reading:
+                    full.set()
+                return reading
+
+        titles = [native("codex.thread_name_updated", params={"threadName": f"Synthetic {n}"}) for n in range(24)]
+        scenario = self.codex_start(
+            *codex_ready(self.workspace), *codex_turn(7, "Fill queue"),
+            *[native("codex.agent_message_completed", params={"item": {"id": f"msg-{n}", "text": "Full"}})
+              for n in range(8)],
+            *rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN),
+            codex_completed("interrupted"), {"wait_for_file": "interrupt-returned"},
+            *titles, {"send": {"id": 0, "method": "item/tool/call", "params": {}}},
+            expected({"id": 0, "result": {"success": False, "contentItems": []}}, exact=True),
+            {"touch": "flood-processed"}, {"wait_for_file": "allow-fake-exit"},
+        )
+        lock, pid_file = "saturated-provider.lock", "saturated-provider.pid"
+        scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
+        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
+            with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
+                session = await self.open(client, "codex")
+            async with session:
+                events = session.events()
+                await self.until(events, SessionState)
+                await self.accepted(session.send("Fill queue"))
+                await full.wait()
+                process = ProcessHandle(int((self.root / pid_file).read_text("ascii"))) if os.name == "nt" else None
+                if process is not None:
+                    self.addCleanup(process.close)
+                self.assertTrue(lock_held(self.root / lock))
+                await self.accepted(session.interrupt())
+                (self.root / "interrupt-returned").touch()
+                await self.written("flood-processed")
+                await self.accepted(session.close())
+                discarded = await self.until(events, SessionNotice, reason="events_discarded")
+                self.assertGreater(discarded.count, 0)
+                await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
+                self._assert_idle_provider_exited(lock, process)
 
     @needs_debug_core
     async def test_codex_mode_reopen_invalidates_old_approval_and_reattests(self):

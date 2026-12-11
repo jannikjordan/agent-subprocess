@@ -368,6 +368,10 @@ impl ProviderEvents {
     }
 
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+        if matches!(event, ProviderEvent::Failed(_)) {
+            // Stop provider writes even when the event queue delays delivery.
+            self.stop_grants(u64::MAX);
+        }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
         if let ProviderEvent::Ready(report, _) | ProviderEvent::Attested(report, _) = &event {
@@ -407,7 +411,6 @@ impl ProviderEvents {
             | ProviderEvent::Interrupted(turn) => {
                 state.stop_grants(*turn);
             }
-            ProviderEvent::Failed(_) => state.stop_grants(u64::MAX),
             _ => {}
         }
         if matches!(
@@ -713,19 +716,22 @@ impl ProviderEvents {
         turn: Option<u64>,
         send: impl FnOnce() -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
+        self.while_active(turn, send)
+            .transpose()
+            .map(|sent| sent.is_some())
+    }
+
+    /// Keep a synchronous provider write poll ordered with revocation.
+    pub(crate) fn while_active<T>(&self, turn: Option<u64>, send: impl FnOnce() -> T) -> Option<T> {
         let state = self.gate.lock().unwrap();
         let close = self.close.borrow();
         self.stop.with_reason(|stop| {
-            if state.draining
+            let blocked = state.draining
                 || state.input_closed
                 || turn.is_some_and(|turn| turn <= state.grants_closed_through)
                 || stop.is_some()
-                || close.is_some()
-            {
-                return Ok(false);
-            }
-            send()?;
-            Ok(true)
+                || close.is_some();
+            (!blocked).then(send)
         })
     }
 
