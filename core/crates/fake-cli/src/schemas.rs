@@ -21,8 +21,9 @@ macro_rules! embed {
 }
 
 /// Every schema file, by file name.
-pub const SCHEMAS: [(&str, &str); 12] = embed!(
+pub const SCHEMAS: [(&str, &str); 18] = embed!(
     "cancel.schema.json",
+    "codec-vectors.schema.json",
     "common.schema.json",
     "conformance-case.schema.json",
     "event.schema.json",
@@ -32,8 +33,13 @@ pub const SCHEMAS: [(&str, &str); 12] = embed!(
     "hello.schema.json",
     "list-providers.schema.json",
     "message.schema.json",
+    "open-session.schema.json",
     "run.schema.json",
+    "runner.schema.json",
     "sdk-case.schema.json",
+    "session-case.schema.json",
+    "session-command.schema.json",
+    "session-event.schema.json",
 );
 
 /// The parsed schema called `name`.

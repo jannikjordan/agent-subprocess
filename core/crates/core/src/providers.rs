@@ -1,15 +1,20 @@
 //! Provider adapters: Codex and Claude Code arguments, the child
 //! environment, native event decoding and error classification.
 
+use crate::evidence;
 use crate::failure::Failure;
-use crate::platform::{self, Environment, Platform};
+use crate::platform::{self, Platform};
+pub use crate::user_cli::child_environment;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+
+pub(crate) mod claude_session;
+pub(crate) mod codex_app_server;
+mod session_events;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -34,6 +39,58 @@ impl Provider {
             Self::Claude => "claude",
         }
     }
+
+    /// Locate the native store from the environment and cwd used to launch the CLI.
+    pub(crate) fn store(self, env: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
+        let (variable, directory) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Self::Codex => ("CODEX_HOME", ".codex"),
+        };
+        let get = |name: &str| {
+            env.iter()
+                .rfind(|(key, _)| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case(OsStr::new(name))
+                    } else {
+                        key == name
+                    }
+                })
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.is_empty())
+        };
+        // Codex 0.175.0 reads CODEX_HOME with std::env::var and ignores non-Unicode values.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/utils/home-dir/src/lib.rs
+        let configured =
+            get(variable).filter(|path| self != Self::Codex || path.to_str().is_some());
+        let path = match configured {
+            Some(path) => path.into(),
+            None => self.store_home(&get)?.join(directory),
+        };
+        Some(cwd.join(path))
+    }
+
+    #[cfg(unix)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        let _ = self;
+        get("HOME")
+            .or_else(platform::account_home)
+            .map(PathBuf::from)
+    }
+
+    #[cfg(windows)]
+    fn store_home(self, get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Profile;
+        // Codex uses the profile folder even when USERPROFILE is overridden.
+        let home = match self {
+            Self::Claude => get("USERPROFILE").map(PathBuf::from),
+            #[cfg(debug_assertions)]
+            Self::Codex => crate::hooks::get(crate::hooks::CONFINE)
+                .map(|root| PathBuf::from(root).join("elsewhere")),
+            #[cfg(not(debug_assertions))]
+            Self::Codex => None,
+        };
+        home.or_else(|| platform::known_folder(&FOLDERID_Profile))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,11 +99,38 @@ pub enum Permission {
     WorkspaceRead,
 }
 
+/// Whether a run keeps its native session, and which one it continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session<'a> {
+    Ephemeral,
+    Persistent,
+    Resume(&'a str),
+}
+
 /// One CLI invocation. It drives both the argv and the options to verify.
 pub struct Launch {
     pub globals: Vec<String>,
     pub scope: Vec<String>,
     pub args: Vec<String>,
+    pub nested: Option<Nested>,
+}
+
+/// A subcommand after a launch's `args`. Each side of it is checked against
+/// its own help, so the options before it stay with the parent subcommand.
+pub struct Nested {
+    /// The full scope, parent words included.
+    pub scope: Vec<String>,
+    pub args: Vec<String>,
+    /// The positional arguments the nested help's usage line must name. A
+    /// CLI that answers an unknown subcommand with its parent's help fails.
+    pub positionals: &'static [&'static str],
+}
+
+/// What one subcommand's help has to show.
+pub struct Requirement<'a> {
+    pub scope: &'a [String],
+    pub options: Vec<&'a str>,
+    pub positionals: Option<&'static [&'static str]>,
 }
 
 /// The option tokens among launch arguments, exactly as they are passed.
@@ -63,19 +147,38 @@ impl Launch {
             globals: Vec::new(),
             scope: scope.iter().map(|&word| word.to_owned()).collect(),
             args,
+            nested: None,
         }
     }
 
     pub fn argv(&self) -> impl Iterator<Item = &String> {
-        self.globals.iter().chain(&self.scope).chain(&self.args)
+        let nested = self.nested.iter().flat_map(|nested| {
+            let words = nested.scope.get(self.scope.len()..).unwrap_or_default();
+            words.iter().chain(&nested.args)
+        });
+        self.globals
+            .iter()
+            .chain(&self.scope)
+            .chain(&self.args)
+            .chain(nested)
     }
 
-    /// The options each subcommand's help has to declare.
-    pub fn required(&self) -> impl Iterator<Item = (&[String], Vec<&str>)> {
-        let globals = (!self.globals.is_empty()).then(|| (&[][..], options(&self.globals)));
+    /// What each subcommand's help has to show.
+    pub fn required(&self) -> impl Iterator<Item = Requirement<'_>> {
+        let plain = |scope, args| Requirement {
+            scope,
+            options: options(args),
+            positionals: None,
+        };
+        let globals = (!self.globals.is_empty()).then(|| plain(&[][..], &self.globals));
+        let nested = self.nested.iter().map(move |nested| Requirement {
+            positionals: Some(nested.positionals),
+            ..plain(&nested.scope, &nested.args)
+        });
         globals
             .into_iter()
-            .chain([(self.scope.as_slice(), options(&self.args))])
+            .chain([plain(&self.scope, &self.args)])
+            .chain(nested)
     }
 }
 
@@ -85,31 +188,33 @@ pub struct Settings<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub permissions: &'a str,
+    pub persistent: bool,
+    pub resume_session_id: Option<&'a str>,
 }
 
-const NONESSENTIAL_ENV: [(&str, &str); 3] = [
-    ("DO_NOT_TRACK", "1"),
-    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-    ("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1"),
-];
-const ENV_KEYS: [&str; 8] = [
-    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
-];
-const WINDOWS_ENV_KEYS: [&str; 10] = [
-    "APPDATA",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "SYSTEMROOT",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "WINDIR",
-];
+/// Whether `value` is a UUID in canonical lowercase form, the only session
+/// reference a run accepts: names and paths never reach the CLI.
+pub fn is_session_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
+}
+
 const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-/// Settings every Codex launch pins, above user and profile configuration.
+const CODEX_COMMON_CONFIG: [&str; 7] = [
+    "analytics.enabled=false",
+    "feedback.enabled=false",
+    "otel.exporter='none'",
+    "otel.trace_exporter='none'",
+    "otel.metrics_exporter='none'",
+    "features.exec_permission_approvals=false",
+    "features.request_permissions_tool=false",
+];
+
+/// Settings restricted Codex launches pin above user and profile configuration.
 ///
 /// The endpoint keys are the credential-routing keys Codex itself refuses
 /// from project config (`PROJECT_LOCAL_CONFIG_DENYLIST` in
@@ -121,18 +226,15 @@ const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// read as unset, so the built-in `openai` provider keeps its default
 /// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
 /// Managed requirements still take precedence.
-const CODEX_CONFIG: [&str; 28] = [
+const CODEX_RESTRICTED_STARTUP_CONFIG: [&str; 6] = [
     "approval_policy='never'",
     "model_provider='openai'",
     "chatgpt_base_url='https://chatgpt.com/backend-api/'",
     "openai_base_url=''",
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
-    "analytics.enabled=false",
-    "feedback.enabled=false",
-    "otel.exporter='none'",
-    "otel.trace_exporter='none'",
-    "otel.metrics_exporter='none'",
+];
+const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
     "web_search='disabled'",
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
@@ -165,53 +267,6 @@ pub fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
 }
 
-/// The allowlisted environment given to every provider process.
-///
-/// Built once from the core's own environment. Discovery reads the full
-/// trusted environment separately.
-pub fn child_environment() -> Vec<(OsString, OsString)> {
-    static ENVIRONMENT: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
-    ENVIRONMENT
-        .get_or_init(|| build_child_environment(&platform::environment()))
-        .clone()
-}
-
-fn build_child_environment(source: &Environment) -> Vec<(OsString, OsString)> {
-    let windows = cfg!(windows);
-    let allowed = |key: &OsStr| {
-        let listed = |keys: &[&str]| keys.iter().any(|name| key == *name);
-        (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)))
-            && !NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
-            && key != "PATH"
-    };
-    let mut env: Vec<(OsString, OsString)> = source
-        .iter()
-        .filter(|(key, _)| allowed(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    env.extend(
-        NONESSENTIAL_ENV
-            .iter()
-            .map(|(key, value)| ((*key).into(), (*value).into())),
-    );
-    let entries = source
-        .get(OsStr::new("PATH"))
-        .into_iter()
-        .flat_map(|path| platform::split_list(path).filter(|entry| Path::new(entry).is_absolute()));
-    let mut path = OsString::new();
-    for entry in entries {
-        if !path.is_empty() {
-            path.push(platform::LIST_SEPARATOR);
-        }
-        path.push(entry);
-    }
-    if path.is_empty() && !windows {
-        path.push("/bin:/usr/bin");
-    }
-    env.push(("PATH".into(), path));
-    env
-}
-
 fn workspace_has_codex_config(cwd: &Path) -> bool {
     // The user's default CLI configuration is suppressed by --ignore-user-config.
     let home = platform::home_directory().map(|home| platform::resolve_lenient(&home));
@@ -240,8 +295,10 @@ pub fn config_path(path: &Path) -> Result<&str, Failure> {
 pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
     let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
-    CODEX_CONFIG
+    CODEX_RESTRICTED_STARTUP_CONFIG
         .iter()
+        .chain(&CODEX_COMMON_CONFIG)
+        .chain(&CODEX_RESTRICTED_CAPABILITY_CONFIG)
         .map(|setting| (*setting).to_owned())
         .chain(Some(project))
         .chain(extra.iter().cloned())
@@ -273,8 +330,12 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
             format!("log_dir={directory}"),
         ],
     );
+    codex_app_server_stdio(config)
+}
+
+fn codex_app_server_stdio(config_args: impl IntoIterator<Item = String>) -> Launch {
     let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
-    args.extend(config);
+    args.extend(config_args);
     Launch::new(&["app-server"], args)
 }
 
@@ -292,6 +353,7 @@ pub fn claude_launch(
     model: Option<&str>,
     effort: Option<&str>,
     input_format: &str,
+    session: Session,
 ) -> Launch {
     let mut args: Vec<String> = [
         "--print",
@@ -317,8 +379,17 @@ pub fn claude_launch(
         "dontAsk",
     ]
     .iter()
+    .filter(|&&arg| arg != "--no-session-persistence" || session == Session::Ephemeral)
     .map(|arg| (*arg).to_owned())
     .collect();
+    if session != Session::Ephemeral {
+        // With the default `on`, every resume reuses the first turn's system
+        // prompt, so the instructions this launch sends would be ignored.
+        args.extend(["--system-prompt-snapshot", "off"].map(str::to_owned));
+    }
+    if let Session::Resume(id) = session {
+        args.extend(["--resume".to_owned(), id.to_owned()]);
+    }
     if permissions == Permission::WorkspaceRead {
         let tools = CLAUDE_READ_TOOLS.join(",");
         args.extend([
@@ -340,11 +411,15 @@ pub fn claude_launch(
 }
 
 /// Build a restricted `codex exec` process reading the prompt from stdin.
+///
+/// A resumed session gets the fresh run's restrictions again: every option
+/// stays before `resume <id> -`, where `codex exec` applies it (S0b R1, R2).
 pub fn codex_run_launch(
     permissions: Permission,
     model: Option<&str>,
     effort: Option<&str>,
     cwd: &str,
+    session: Session,
 ) -> Launch {
     let mut config = Vec::new();
     if let Some(effort) = effort {
@@ -361,6 +436,7 @@ pub fn codex_run_launch(
         "never",
     ]
     .iter()
+    .filter(|&&arg| arg != "--ephemeral" || session == Session::Ephemeral)
     .map(|arg| (*arg).to_owned())
     .collect();
     if permissions == Permission::WorkspaceRead {
@@ -382,13 +458,27 @@ pub fn codex_run_launch(
     if let Some(model) = model {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }
-    args.push("-".to_owned());
-    Launch::new(&["exec"], args)
+    let Session::Resume(id) = session else {
+        args.push("-".to_owned());
+        return Launch::new(&["exec"], args);
+    };
+    args.extend(["-C".to_owned(), cwd.to_owned()]);
+    Launch {
+        nested: Some(Nested {
+            scope: ["exec", "resume"].map(str::to_owned).into(),
+            args: [id, "-"].map(str::to_owned).into(),
+            // `<id> -`: the session, then the prompt read from stdin.
+            positionals: &["SESSION_ID", "PROMPT"],
+        }),
+        ..Launch::new(&["exec"], args)
+    }
 }
 
-/// Validate the settings and build the provider arguments for a run.
-pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
-    for value in [settings.model, settings.effort].into_iter().flatten() {
+pub(crate) fn validate_model_effort(
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), Failure> {
+    for value in [model, effort].into_iter().flatten() {
         if !is_token(value) {
             return Err(Failure::new(
                 "invalid_request",
@@ -396,6 +486,12 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             ));
         }
     }
+    Ok(())
+}
+
+/// Validate the settings and build the provider arguments for a run.
+pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
+    validate_model_effort(settings.model, settings.effort)?;
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
         "workspace_read" => Permission::WorkspaceRead,
@@ -412,6 +508,7 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             "Workspace-only reads are supported on macOS.",
         ));
     }
+    let session = run_session(settings)?;
     let model = settings.model.filter(|model| !model.is_empty());
     let effort = settings.effort.filter(|effort| !effort.is_empty());
     match settings.provider {
@@ -422,16 +519,77 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
                     "Choose a workspace without project Codex configuration.",
                 ));
             }
+            let cwd = config_path(cwd)?;
             Ok((
                 permissions,
-                codex_run_launch(permissions, model, effort, config_path(cwd)?),
+                codex_run_launch(permissions, model, effort, cwd, session),
             ))
         }
         Provider::Claude => Ok((
             permissions,
-            claude_launch(permissions, model, effort, "text"),
+            claude_launch(permissions, model, effort, "text", session),
         )),
     }
+}
+
+/// The run's session mode, refused before launch when the request or the
+/// provider's evidence does not allow it.
+fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
+    let session = match (settings.persistent, settings.resume_session_id) {
+        (false, None) => return Ok(Session::Ephemeral),
+        (false, Some(_)) => {
+            return Err(Failure::new(
+                "invalid_request",
+                "Resuming a session needs a persistent session.",
+            ));
+        }
+        (true, None) => Session::Persistent,
+        (true, Some(id)) if is_session_id(id) => Session::Resume(id),
+        (true, Some(_)) => {
+            return Err(Failure::new(
+                "invalid_request",
+                "A session ID must be a lowercase UUID.",
+            ));
+        }
+    };
+    if !evidence::supports(settings.provider, evidence::SESSION) {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "This provider does not support persistent sessions.",
+        ));
+    }
+    Ok(session)
+}
+
+/// Whether `diagnostic` is the provider's startup report that it found no
+/// session `id` (S0 C3 and X4). `id` is a canonical UUID.
+fn missing_session(provider: Provider, diagnostic: &str, id: &str) -> bool {
+    let phrase = match provider {
+        Provider::Claude => "no conversation found with session id: ",
+        Provider::Codex => "no rollout found for thread id ",
+    };
+    let message = diagnostic.to_lowercase();
+    let named = format!("{phrase}{id}");
+    message.match_indices(&named).any(|(index, _)| {
+        // The ID ends where the UUID ends, not inside a longer token.
+        message[index + named.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !next.is_ascii_alphanumeric() && next != '-')
+    })
+}
+
+pub(crate) fn missing_session_failure(
+    provider: Provider,
+    diagnostic: &str,
+    id: &str,
+) -> Option<Failure> {
+    missing_session(provider, diagnostic, id).then(|| {
+        Failure::new(
+            "session_not_found",
+            "The CLI found no session with this ID.",
+        )
+    })
 }
 
 /// Classify a provider diagnostic into a public failure, if recognized.
@@ -515,6 +673,8 @@ fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
 /// large or deeply nested metadata the core ignores cannot fail a run or a
 /// probe.
 pub enum Shape {
+    /// Keep each member and reject duplicate keys at every depth.
+    Unique,
     /// A scalar. A nested value here becomes an empty one of the same kind.
     Leaf,
     /// A token count, read from its exact JSON text: a whole number from 0
@@ -581,6 +741,7 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
 impl Shape {
     fn member(&self, name: &str) -> Option<&'static Shape> {
         match self {
+            Self::Unique => Some(&Self::Unique),
             Self::Object(members) => members
                 .iter()
                 .find(|(member, _)| *member == name)
@@ -638,13 +799,17 @@ impl<'de> Visitor<'de> for &'static Shape {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut kept = Vec::new();
-        match self {
-            Shape::Array(item) => {
-                while let Some(value) = items.next_element_seed(*item)? {
-                    kept.push(value);
-                }
+        let shape = match self {
+            Shape::Array(item) => Some(*item),
+            Shape::Unique => Some(self),
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            while let Some(value) = items.next_element_seed(shape)? {
+                kept.push(value);
             }
-            _ => while items.next_element::<IgnoredAny>()?.is_some() {},
+        } else {
+            while items.next_element::<IgnoredAny>()?.is_some() {}
         }
         Ok(Value::Array(kept))
     }
@@ -654,6 +819,9 @@ impl<'de> Visitor<'de> for &'static Shape {
         while let Some(name) = members.next_key::<String>()? {
             match self.member(&name) {
                 Some(shape) => {
+                    if matches!(self, Shape::Unique) && kept.contains_key(&name) {
+                        return Err(serde::de::Error::custom("duplicate JSON field"));
+                    }
                     kept.insert(name, members.next_value_seed(shape)?);
                 }
                 None => {
@@ -677,13 +845,17 @@ fn count(text: &str) -> Value {
 /// Parse one JSON object, keeping only the members `shape` names. `None`
 /// when the text is not one JSON object.
 pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Value>> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = shape.deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    match value {
+    match parse_value(text, shape)? {
         Value::Object(members) => Some(members),
         _ => None,
     }
+}
+
+fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = shape.deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(value)
 }
 
 /// The kind of a decoded live event.
@@ -720,6 +892,10 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    /// The provider reported that the session started.
+    started: bool,
+    persistent: bool,
+    resume: Option<String>,
 }
 
 fn invalid_record() -> Failure {
@@ -739,6 +915,39 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            started: false,
+            persistent: false,
+            resume: None,
+        }
+    }
+
+    /// A decoder for a persistent run, which keeps every session ID it
+    /// observes, and that resumes `resume` when given.
+    pub fn persistent(self, persistent: bool, resume: Option<&str>) -> Self {
+        Self {
+            persistent,
+            resume: resume.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// Classify a provider diagnostic for this run, if recognized. Only the
+    /// provider's own report, before the session started, that it found no
+    /// session with the requested ID ends `session_not_found`.
+    pub fn recognize(&self, diagnostic: &str) -> Option<Failure> {
+        self.resume
+            .as_deref()
+            .filter(|_| !self.started)
+            .and_then(|id| missing_session_failure(self.provider, diagnostic, id))
+            .or_else(|| recognized_error(diagnostic))
+    }
+
+    /// Record that the session started. A not-found hint from before the
+    /// start no longer describes this run.
+    fn start(&mut self) {
+        self.started = true;
+        if self.hint.as_ref().map(|hint| hint.code) == Some("session_not_found") {
+            self.hint = None;
         }
     }
 
@@ -777,8 +986,14 @@ impl Decoder {
 
     fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         match kind {
-            "thread.started" => self.native_session_id = token(event.get("thread_id")),
-            "turn.started" => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
+            "thread.started" => {
+                self.start();
+                self.native_session_id = token(event.get("thread_id"));
+            }
+            "turn.started" => {
+                self.start();
+                return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
+            }
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
@@ -791,7 +1006,7 @@ impl Decoder {
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str);
                 if let Some(message) = message {
-                    self.error = recognized_error(message);
+                    self.error = self.recognize(message);
                 }
                 if self.error.is_none() {
                     self.error = Some(self.hint.clone().unwrap_or_else(|| {
@@ -801,7 +1016,7 @@ impl Decoder {
             }
             "error" => {
                 if let Some(message) = event.get("message").and_then(Value::as_str)
-                    && let Some(hint) = recognized_error(message)
+                    && let Some(hint) = self.recognize(message)
                 {
                     self.hint = Some(hint);
                 }
@@ -906,6 +1121,12 @@ impl Decoder {
     }
 
     fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        self.start();
+        if self.persistent && !self.claude_initialized {
+            // A persistent session exists even when this launch is refused,
+            // so the caller gets its ID with the refusal.
+            self.native_session_id = token(event.get("session_id"));
+        }
         let tools = event.get("tools").and_then(Value::as_array);
         let servers = event.get("mcp_servers").and_then(Value::as_array);
         let (Some(tools), Some(servers)) = (tools, servers) else {
@@ -952,14 +1173,16 @@ impl Decoder {
             .and_then(Value::as_str)
             .is_some_and(|subtype| subtype != "success");
         if is_error == Some(&Value::Bool(true)) || failed_subtype {
-            let mut hint = text.and_then(Value::as_str).and_then(recognized_error);
+            let mut hint = text
+                .and_then(Value::as_str)
+                .and_then(|text| self.recognize(text));
             if hint.is_none()
                 && let Some(errors) = event.get("errors").and_then(Value::as_array)
             {
                 hint = errors
                     .iter()
                     .filter_map(Value::as_str)
-                    .find_map(recognized_error);
+                    .find_map(|error| self.recognize(error));
             }
             self.error = Some(hint.unwrap_or_else(|| {
                 Failure::new("provider_error", "Claude reported a failed turn.")
@@ -1019,45 +1242,155 @@ mod tests {
         assert!(!is_token(&"a".repeat(201)));
     }
 
+    const RESUME_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
     #[test]
-    fn child_environment_is_allowlisted() {
-        let source = [
-            ("HOME", "/home/user"),
-            ("SECRET", "x"),
-            ("PATH", "relative:/usr/bin::/bin"),
-            ("DO_NOT_TRACK", "0"),
-        ]
-        .map(|(key, value)| (key.into(), value.into()))
-        .into();
-        let env = build_child_environment(&source);
-        let get = |name: &str| {
-            env.iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, v)| v.to_str().unwrap())
-        };
-        assert_eq!(get("SECRET"), None);
-        assert_eq!(get("DO_NOT_TRACK"), Some("1"));
-        assert_eq!(get("HOME"), Some("/home/user"));
-        if cfg!(unix) {
-            assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
+    fn session_ids_are_canonical_lowercase_uuids() {
+        assert!(is_session_id(RESUME_ID));
+        for refused in [
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "{0f8fad5b-d9cb-469f-a165-70867728950e}",
+            "0f8fad5bd9cb469fa16570867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950",
+            "0f8fad5b-d9cb-469f-a165-70867728950e0",
+            "0f8fad5b-d9cb-469f-a165_70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950g",
+            "../sessions/0f8fad5b-d9cb-469f-a165",
+            "my-session",
+            "",
+        ] {
+            assert!(!is_session_id(refused), "{refused}");
         }
-        assert_eq!(env.iter().filter(|(key, _)| key == "PATH").count(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn child_environment_keeps_values_that_are_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        let odd = OsStr::from_bytes(b"/opt/caf\xe9/bin");
-        let mut path = odd.to_os_string();
-        path.push(":relative:/usr/bin");
-        let source: Environment = [("PATH".into(), path), ("LANG".into(), odd.into())].into();
-        let env = build_child_environment(&source);
-        let get = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, v)| v);
-        let mut expected = odd.to_os_string();
-        expected.push(":/usr/bin");
-        assert_eq!(get("PATH"), Some(&expected));
-        assert_eq!(get("LANG").map(OsString::as_os_str), Some(odd));
+    fn resume_options_stay_before_the_nested_subcommand() {
+        let launch = codex_run_launch(
+            Permission::PromptOnly,
+            Some("m"),
+            None,
+            "/w",
+            Session::Resume(RESUME_ID),
+        );
+        let argv: Vec<&str> = launch.argv().map(String::as_str).collect();
+        assert_eq!(argv[..2], ["exec", "--json"]);
+        assert_eq!(
+            argv[argv.len() - 5..],
+            ["-C", "/w", "resume", RESUME_ID, "-"]
+        );
+        assert!(!argv.contains(&"--ephemeral"));
+        let required: Vec<Requirement> = launch.required().collect();
+        assert_eq!(required.len(), 2);
+        assert_eq!(required[0].scope, ["exec"]);
+        let options = &required[0].options;
+        assert!(options.contains(&"-C") && options.contains(&"--sandbox"));
+        assert_eq!(required[0].positionals, None);
+        assert_eq!(required[1].scope, ["exec", "resume"]);
+        assert!(required[1].options.is_empty());
+        assert_eq!(required[1].positionals, Some(&["SESSION_ID", "PROMPT"][..]));
+
+        let claude = claude_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            "text",
+            Session::Resume(RESUME_ID),
+        );
+        let argv: Vec<&str> = claude.argv().map(String::as_str).collect();
+        assert!(!argv.contains(&"--no-session-persistence"));
+        let after = |flag: &str| {
+            argv.iter()
+                .position(|arg| *arg == flag)
+                .map(|index| argv[index + 1])
+        };
+        assert_eq!(after("--system-prompt-snapshot"), Some("off"));
+        assert_eq!(after("--resume"), Some(RESUME_ID));
+    }
+
+    #[test]
+    fn missing_sessions_are_classified_only_for_the_requested_id_before_start() {
+        const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+        let claude = |id: &str| format!("No conversation found with session ID: {id}");
+        let codex = |id: &str| {
+            format!(
+                "Error: thread/resume: thread/resume failed: no rollout found for thread id {id} (code -32600)"
+            )
+        };
+        let decoder = |provider, resume| {
+            Decoder::new(provider, Permission::PromptOnly).persistent(true, resume)
+        };
+        let code = |decoder: &Decoder, text: &str| decoder.recognize(text).map(|f| f.code);
+        for (provider, own, foreign) in [
+            (Provider::Claude, claude(RESUME_ID), codex(RESUME_ID)),
+            (Provider::Codex, codex(RESUME_ID), claude(RESUME_ID)),
+        ] {
+            let resumed = decoder(provider, Some(RESUME_ID));
+            assert_eq!(code(&resumed, &own), Some("session_not_found"));
+            assert_eq!(
+                code(&resumed, &own.to_uppercase()),
+                Some("session_not_found")
+            );
+            // Another provider's wording, another ID, a longer token, no resume.
+            assert_eq!(code(&resumed, &foreign), None);
+            assert_eq!(code(&resumed, &own.replace(RESUME_ID, OTHER)), None);
+            assert_eq!(
+                code(&resumed, &own.replace(RESUME_ID, &format!("{RESUME_ID}0"))),
+                None
+            );
+            assert_eq!(code(&decoder(provider, None), &own), None);
+            assert_eq!(code(&resumed, "please log in"), Some("auth_required"));
+        }
+        // After the session started, the same text is an ordinary failure.
+        let mut started = decoder(Provider::Codex, Some(RESUME_ID));
+        started.decode(br#"{"type":"turn.started"}"#).unwrap();
+        assert_eq!(code(&started, &codex(RESUME_ID)), None);
+        // A not-found hint seen before the start does not survive it.
+        let mut hinted = decoder(Provider::Codex, Some(RESUME_ID));
+        let error = serde_json::json!({"type": "error", "message": codex(RESUME_ID)}).to_string();
+        hinted.decode(error.as_bytes()).unwrap();
+        assert_eq!(
+            hinted.hint.as_ref().map(|hint| hint.code),
+            Some("session_not_found")
+        );
+        hinted
+            .decode(br#"{"type":"thread.started","thread_id":"t"}"#)
+            .unwrap();
+        assert!(hinted.hint.is_none());
+    }
+
+    #[test]
+    fn a_refused_persistent_claude_init_keeps_its_session_id() {
+        let init = format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{RESUME_ID}","tools":["Bash"],"mcp_servers":[]}}"#
+        );
+        for (persistent, kept) in [(true, Some(RESUME_ID)), (false, None)] {
+            let mut claude =
+                Decoder::new(Provider::Claude, Permission::PromptOnly).persistent(persistent, None);
+            assert_eq!(
+                claude.decode(init.as_bytes()).unwrap_err().code,
+                "permission_denied"
+            );
+            assert_eq!(claude.native_session_id.as_deref(), kept);
+        }
+    }
+
+    #[test]
+    fn codex_never_combines_the_sandbox_with_workspace_permission_keys() {
+        // S0 X4: with both, a resumed session read outside the workspace.
+        let sessions = [Session::Ephemeral, Session::Resume(RESUME_ID)];
+        let profiles = [Permission::PromptOnly, Permission::WorkspaceRead];
+        for (permissions, session) in profiles.into_iter().flat_map(|p| sessions.map(|s| (p, s))) {
+            let launch = codex_run_launch(permissions, None, None, "/work", session);
+            let args: Vec<&str> = launch.argv().map(String::as_str).collect();
+            // Separate or attached values: --sandbox x, --sandbox=x, -s x, -sx.
+            let sandbox = args.iter().any(|arg| {
+                arg.starts_with("--sandbox") || (arg.starts_with("-s") && !arg.starts_with("--"))
+            });
+            let workspace_keys = args.iter().any(|arg| {
+                arg.contains("default_permissions") || arg.contains("permissions.provider-proxy")
+            });
+            assert_ne!(sandbox, workspace_keys, "{permissions:?}: {args:?}");
+        }
     }
 
     fn nested(depth: usize) -> String {
@@ -1154,4 +1487,25 @@ mod tests {
         );
         assert!(recognized_error("something else").is_none());
     }
+}
+
+#[test]
+fn non_unicode_codex_home_uses_the_same_store_as_the_restricted_launch() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+    #[cfg(unix)]
+    let invalid = OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = OsString::from_wide(&[0xd800]);
+
+    let cwd = std::env::current_dir().unwrap();
+    let restricted = [("HOME".into(), cwd.clone().into_os_string())];
+    let mut interactive = restricted.to_vec();
+    interactive.push(("CODEX_HOME".into(), invalid));
+    assert_eq!(
+        Provider::Codex.store(&interactive, &cwd),
+        Provider::Codex.store(&restricted, &cwd),
+    );
 }

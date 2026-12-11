@@ -1,0 +1,25 @@
+{
+  "$schema": "../schema/runner.schema.json",
+  "slack_seconds": 2.0,
+  "epsilon_seconds": 0.05,
+  "reap_bound_seconds": 10.0,
+  "close_bound_seconds": 20.0,
+  "run_deadline_seconds": 10,
+  "inventory_deadline_seconds": 15,
+  "discovery_roots": [
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMFILES",
+    "PROGRAMW6432",
+    "NPM_CONFIG_PREFIX",
+    "HOMEBREW_PREFIX",
+    "CODEX_INSTALL_DIR"
+  ],
+  "trace_names": ["write", "cancel_write", "abort", "held", "released", "settle", "exited", "armed"],
+  "close_grace_seconds": 5.0,
+  "control_reserve_bytes": 34603008,
+  "session_queue_frames": 256,
+  "rust_only_operations": ["discover", "frames"]
+}

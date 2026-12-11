@@ -7,17 +7,39 @@
 //! the design. The library target exists so tests can reach discovery
 //! directly; the binary is the supported interface.
 
+/// Keep hook labels at their call sites without embedding them in release binaries.
+macro_rules! hook_label {
+    ($label:expr) => {{
+        #[cfg(debug_assertions)]
+        {
+            $label
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            ""
+        }
+    }};
+}
+
 mod auth;
+mod claims;
 mod compat;
 pub mod discovery;
+mod evidence;
 mod failure;
+#[cfg(debug_assertions)]
 pub mod hooks;
+#[cfg(not(debug_assertions))]
+#[path = "hooks/disabled.rs"]
+mod hooks;
 mod operation;
 pub mod platform;
 mod process;
 mod protocol;
 pub mod providers;
+mod session;
 mod time;
+mod user_cli;
 
 use process::{StopReason, stop_channel};
 use protocol::{Inbound, RunIdentity, Writer};
@@ -58,8 +80,11 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
         return STARTUP_EXIT;
     }
-    let (sender, mut frames) = mpsc::unbounded_channel();
-    if protocol::spawn_reader(sender).is_err() {
+    // The stdin reader reserves one slot for an ordered overflow marker.
+    let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
+    let (stop_handle, stop) = stop_channel();
+    let (close_tx, close) = tokio::sync::watch::channel(None);
+    if protocol::spawn_reader(sender, close_tx, stop_handle.clone()).is_err() {
         return STARTUP_EXIT;
     }
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
@@ -67,7 +92,13 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     // the receipt of the complete request frame and only pipe transit stays
     // uncounted (docs/protocol.md "Deadlines").
     let start = Instant::now();
-    let (stop_handle, stop) = stop_channel();
+    let first = match first {
+        Inbound::OpenSession(id, request) => {
+            session::run(id, request, writer, frames, close, &stop, start).await;
+            return 0;
+        }
+        other => other,
+    };
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
@@ -99,7 +130,7 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
         }
         Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),
         Inbound::Eof => writer.close(),
-        Inbound::Cancel | Inbound::Invalid => return INVALID_FRAME_EXIT,
+        _ => return INVALID_FRAME_EXIT,
     }
     0
 }

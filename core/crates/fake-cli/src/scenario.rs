@@ -113,6 +113,7 @@ pub fn open<'a>(args: &'a [String], usage: &str) -> Result<Opened<'a>, String> {
 }
 
 /// Appends one JSON object per line, tagged with the invocation kind and PID.
+#[derive(Clone)]
 pub struct Observer {
     path: PathBuf,
     kind: &'static str,

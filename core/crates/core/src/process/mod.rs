@@ -16,7 +16,9 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::mpsc as sync_mpsc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::AsyncWrite;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -31,6 +33,8 @@ pub use unix::{install_panic_cleanup, lead_own_group};
 mod windows;
 #[cfg(windows)]
 use windows as sys;
+#[cfg(all(test, windows))]
+pub(crate) use windows::stdin_pipe_for_test;
 #[cfg(windows)]
 pub use windows::{install_panic_cleanup, lead_own_group};
 
@@ -47,7 +51,9 @@ const POLL: Duration = Duration::from_millis(10);
 /// Why an operation was asked to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// A `cancel` frame or stdin EOF.
+    /// The SDK closed stdin without a command.
+    Eof,
+    /// A `cancel` frame.
     Cancel,
     /// An invalid SDK frame after the operation frame. It overrides an
     /// earlier cancellation: invalid input decides the result until the
@@ -61,6 +67,7 @@ pub struct Stop(watch::Receiver<Option<StopReason>>);
 
 /// Sets the stop request. A later request only replaces a cancellation
 /// with [`StopReason::Invalid`].
+#[derive(Clone)]
 pub struct StopHandle(watch::Sender<Option<StopReason>>);
 
 pub fn stop_channel() -> (StopHandle, Stop) {
@@ -73,7 +80,7 @@ impl StopHandle {
         self.0.send_if_modified(|current| {
             let replace = match *current {
                 None => true,
-                Some(StopReason::Cancel) => reason == StopReason::Invalid,
+                Some(StopReason::Cancel | StopReason::Eof) => reason == StopReason::Invalid,
                 Some(StopReason::Invalid) => false,
             };
             if replace {
@@ -91,6 +98,11 @@ impl Stop {
 
     pub fn reason(&self) -> Option<StopReason> {
         *self.0.borrow()
+    }
+
+    pub(crate) fn with_reason<T>(&self, read: impl FnOnce(Option<StopReason>) -> T) -> T {
+        let reason = self.0.borrow();
+        read(*reason)
     }
 
     /// Resolve once a stop is requested. Never resolves if none can arrive.
@@ -145,8 +157,11 @@ pub struct Spec {
     pub label: &'static str,
 }
 
-type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
-type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
+#[cfg(unix)]
+pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
+#[cfg(windows)]
+pub(crate) type ChildInput = tokio::net::windows::named_pipe::NamedPipeServer;
+pub(crate) type ChildOutput = Box<dyn AsyncRead + Send + Unpin>;
 
 /// A started provider process with its pipes and its contained tree.
 pub struct Child {
@@ -171,8 +186,10 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
         .spawn(move || {
             let _context = runtime.enter();
             for (spec, reply) in receiver {
+                #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
                 let started = sys::spawn(&spec);
+                #[cfg(debug_assertions)]
                 if let (Ok(_), Some(delay)) = (&started, delay) {
                     std::thread::sleep(delay);
                 }
@@ -266,6 +283,25 @@ pub fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
     Ok(())
 }
 
+/// Run filesystem work off the session runtime, within the caller's budget.
+pub(crate) async fn bounded_fs<T: Send + 'static>(
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] stage: &'static str,
+    deadline: Instant,
+    failure_message: &'static str,
+    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> Result<T> {
+    let task = tokio::task::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        crate::hooks::exit_gate(stage);
+        check()
+    });
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| Failure::timeout())?
+        .map_err(|_| Failure::new("core_error", failure_message))?
+        .map_err(Into::into)
+}
+
 /// Run a managed process and return how it ended.
 ///
 /// Interactive handlers return bytes to send, or [`Reply::Close`] for EOF.
@@ -277,47 +313,151 @@ pub async fn run_child(
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
-    if stop.is_set() {
-        return Err(Failure::cancelled().into());
-    }
-    if Instant::now() >= deadline {
-        return Err(Failure::timeout().into());
-    }
+    run_child_in(
+        invocation,
+        on_record,
+        stop,
+        deadline,
+        on_started,
+        crate::providers::child_environment(),
+        std::convert::identity,
+    )
+    .await
+}
+
+/// Run a probe in the same environment as a managed provider session.
+/// Publish its outcome before waiting for confirmed process cleanup.
+pub(crate) async fn run_child_in<T>(
+    invocation: Invocation<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut (impl FnMut() + ?Sized)>,
+    env: Vec<(OsString, OsString)>,
+    on_exit: impl FnOnce(Result<Exit>) -> T,
+) -> T {
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),
-        env: crate::providers::child_environment(),
+        env,
         label: invocation.label,
     };
+    let mut child = match start_child(spec, stop, deadline).await {
+        Ok(child) => child,
+        Err(error) => return on_exit(Err(error)),
+    };
+    if let Some(started) = on_started {
+        started();
+    }
+    #[cfg(debug_assertions)]
+    let label = invocation.label;
+    let outcome = on_exit(interact(&mut child, invocation, on_record, stop, deadline).await);
+    #[cfg(debug_assertions)]
+    if hooks::enabled(hooks::EXIT_GATE) {
+        hooks::pause_at(&format!("{label}-cleanup")).await;
+    }
+    cleanup(&mut child).await;
+    outcome
+}
+
+async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
+    if stop.is_set() {
+        return Err(Failure::cancelled().into());
+    }
+    check_deadline(deadline)?;
+    let mut child = spawn_contained(spec, stop, deadline).await?;
+    let started = before_stop(child.tree.start(), stop, deadline)
+        .await
+        .map_err(Error::from)
+        .and_then(|started| started);
+    if let Err(error) = started {
+        cleanup(&mut child).await;
+        return Err(error);
+    }
+    if stop.is_set() {
+        cleanup(&mut child).await;
+        return Err(Failure::cancelled().into());
+    }
+    Ok(child)
+}
+
+/// Lend the managed child pipes to an adapter until it closes or is stopped.
+pub(crate) async fn with_session_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    with_session_child_diagnostics(spec, stop, startup, exchange, |error, _| error).await
+}
+
+/// Run a session and classify a bounded stderr sample without forwarding it.
+pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+    classify: impl FnOnce(Error, &str) -> Error,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut child = start_child(spec, stop, startup).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let stderr = child.stderr.take();
+    let mut drain = tokio::spawn(async move {
+        let mut sample = Vec::new();
+        read_stderr(stderr, &mut sample, None).await;
+        sample
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = stop.wait() => Err(Failure::cancelled().into()),
+        result = exchange(input, output) => result,
+    };
+    // EOF gives a native session a chance to release its writer cleanly.
+    child.tree.wait_settled(GRACE).await;
+    cleanup(&mut child).await;
+    let sample = match timeout(GRACE, &mut drain).await {
+        Ok(result) => result.unwrap_or_default(),
+        Err(_) => {
+            drain.abort();
+            let _ = drain.await;
+            Vec::new()
+        }
+    };
+    outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
     let mut spawn = request_spawn(spec)?;
-    let mut child = match before_stop(&mut spawn, stop, deadline).await {
-        Ok(Ok(Ok(child))) => child,
-        Ok(Ok(Err(error))) => return Err(error),
-        Ok(Err(_)) => return Err(Error::Os(io::Error::other("the spawner stopped"))),
+    match before_stop(&mut spawn, stop, deadline).await {
+        Ok(Ok(Ok(child))) => Ok(child),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(_)) => Err(Error::Os(io::Error::other("the spawner stopped"))),
         Err(failure) => {
             // The OS may still be creating the process. Keep the handle so
             // the tree is reaped before the failure is reported.
             if let Ok(Ok(mut child)) = spawn.await {
                 cleanup(&mut child).await;
             }
-            return Err(failure.into());
+            Err(failure.into())
         }
-    };
-    let outcome = async {
-        // Start-up can hang in the child, so it yields to a stop request
-        // and the deadline like the rest of the invocation.
-        before_stop(child.tree.start(), stop, deadline).await??;
-        if stop.is_set() {
-            return Err(Failure::cancelled().into());
-        }
-        if let Some(started) = on_started {
-            started();
-        }
-        interact(&mut child, invocation, on_record, stop, deadline).await
     }
-    .await;
-    cleanup(&mut child).await;
-    outcome
+}
+
+#[cfg(debug_assertions)]
+pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
+    if let Ok(mut child) = start_child(spec, stop, deadline).await {
+        stop.wait().await;
+        cleanup(&mut child).await;
+    }
 }
 
 enum Input {
@@ -338,7 +478,7 @@ enum Input {
 async fn interact(
     child: &mut Child,
     invocation: Invocation<'_>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Exit> {
@@ -365,7 +505,7 @@ async fn interact(
                     invocation.blank_records,
                     deadline
                 ),
-                async { Ok(read_stderr(stderr, &mut sample, deadline).await) },
+                async { Ok(read_stderr(stderr, &mut sample, Some(deadline)).await) },
             )?;
             Ok(stdout_cut || stderr_cut)
         };
@@ -385,10 +525,18 @@ async fn interact(
         check_deadline(deadline)?;
         match exited {
             Some(code) => {
+                #[cfg(debug_assertions)]
                 hooks::exit_gate(invocation.label);
                 (
                     code,
-                    drain_after_exit(&mut child.tree, pipes, stop, deadline).await?,
+                    drain_after_exit(
+                        &mut child.tree,
+                        pipes,
+                        stop,
+                        deadline,
+                        hooks::drain_grace(invocation.label),
+                    )
+                    .await?,
                 )
             }
             None => {
@@ -417,18 +565,26 @@ async fn drain_after_exit(
     mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
     stop: &Stop,
     deadline: Instant,
+    test_grace: Option<Duration>,
 ) -> Result<Output> {
+    let grace = test_grace.unwrap_or(GRACE);
     for force in [false, true] {
         tree.stop(force).await;
         tokio::select! {
             biased;
-            drained = timeout(GRACE, &mut pipes) => {
+            drained = timeout(grace, &mut pipes) => {
                 if let Ok(result) = drained {
                     return Ok(if result? { Output::CutOff } else { Output::Complete });
                 }
             }
             () = stop.wait() => return Err(Failure::cancelled().into()),
-            () = sleep_until(deadline) => return Ok(Output::CutOff),
+            () = sleep_until(deadline) => {
+                #[cfg(debug_assertions)]
+                if test_grace.is_some() {
+                    eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
+                }
+                return Ok(Output::CutOff);
+            }
         }
     }
     // A grace period that ran out with the deadline ends at the deadline.
@@ -456,7 +612,7 @@ fn is_blank(record: &[u8]) -> bool {
 
 async fn read_records(
     stdout: Option<ChildOutput>,
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<mpsc::UnboundedSender<Input>>,
     blank_records: bool,
     deadline: Instant,
@@ -502,7 +658,7 @@ async fn read_records(
 
 fn handle_record(
     record: &[u8],
-    on_record: &mut RecordHandler<'_>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<&mpsc::UnboundedSender<Input>>,
 ) -> Result<()> {
     let reply = on_record(record)?;
@@ -522,7 +678,11 @@ fn handle_record(
 
 /// Read stderr to its end and keep its start in `sample`. Returns true
 /// when the deadline ended the read first.
-async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline: Instant) -> bool {
+async fn read_stderr(
+    stderr: Option<ChildOutput>,
+    sample: &mut Vec<u8>,
+    deadline: Option<Instant>,
+) -> bool {
     let Some(mut stderr) = stderr else {
         return false;
     };
@@ -530,7 +690,7 @@ async fn read_stderr(stderr: Option<ChildOutput>, sample: &mut Vec<u8>, deadline
     loop {
         // A read error on a closed pipe is the end of the stream.
         let size = stderr.read(&mut chunk).await.unwrap_or(0);
-        if check_deadline(deadline).is_err() {
+        if deadline.is_some_and(|deadline| check_deadline(deadline).is_err()) {
             return true;
         }
         if size == 0 {
@@ -576,6 +736,7 @@ async fn cleanup(child: &mut Child) {
 /// child left. Like tree cleanup it retries without limit. Elsewhere it
 /// has nothing to do.
 pub async fn settle_orphans() {
+    #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
         tokio::time::sleep(hold).await;
@@ -706,7 +867,7 @@ mod tests {
         async fn stderr_is_not_sampled() {
             for data in [&b"late"[..], b""] {
                 let mut sample = Vec::new();
-                assert!(read_stderr(Some(Box::new(data)), &mut sample, Instant::now()).await);
+                assert!(read_stderr(Some(Box::new(data)), &mut sample, Some(Instant::now())).await);
                 assert!(sample.is_empty());
             }
         }

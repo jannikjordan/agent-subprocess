@@ -16,6 +16,7 @@
 
 use fake_cli::lineage::parent;
 use fake_cli::scenario::{self, Observer};
+use fake_cli::session;
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
     ASSERTION_EXIT, StepResult, common_step, count, repeated, status, write_bytes, write_json,
@@ -29,10 +30,14 @@ use std::thread;
 use std::time::Duration;
 
 /// Synthetic help by the exact subcommand whose help is probed.
-const HELP: [(&[&str], &str); 4] = [
+const HELP: [(&[&str], &str); 5] = [
     (
         &["exec"],
         include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+    ),
+    (
+        &["exec", "resume"],
+        include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"),
     ),
     (
         &["app-server"],
@@ -76,7 +81,7 @@ fn main() {
         }
     };
     let (scenario, base, cli_args) = (opened.scenario, opened.base, opened.args);
-    let kind = classify(cli_args);
+    let kind = classify(&scenario, cli_args);
     let observer = Observer::new(opened.observations, kind);
     let context = Context {
         base,
@@ -84,12 +89,14 @@ fn main() {
     };
     let outcome = record_invocation(&context, &scenario, cli_args).and_then(|()| match kind {
         "version" => version(&scenario),
-        "help" => help(&scenario, cli_args),
+        "help" => help(&context, &scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
         "account" => claude_account(&context, &scenario, cli_args),
         "usage" => claude_usage(&context, &scenario, cli_args),
+        "agents" => claude_agents(&context, &scenario, cli_args),
+        "session" => run_session(&context, &observer, &scenario, cli_args),
         _ => run(&context, &scenario, cli_args),
     });
     match outcome {
@@ -157,20 +164,31 @@ fn declared_env(scenario: &Value) -> Map<String, Value> {
         .collect()
 }
 
-/// Name the invocation the way the library issues it.
-fn classify(args: &[String]) -> &'static str {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args == ["--version"] {
-        "version"
-    } else if args.last() == Some(&"--help") {
-        "help"
-    } else if args.first() == Some(&"app-server") || args.ends_with(&["auth", "status", "--json"]) {
-        "account"
-    } else if args
+/// Name the invocation the way the library issues it. A `session` section
+/// takes the stream-json and App Server invocations its `select_argv`
+/// accepts (all of them without one); the probes keep the rest.
+fn classify(scenario: &Value, args: &[String]) -> &'static str {
+    let strings: Vec<&str> = args.iter().map(String::as_str).collect();
+    let app_server = strings.first() == Some(&"app-server");
+    let stream_json = strings
         .windows(2)
-        .any(|pair| pair == ["--input-format", "stream-json"])
-    {
+        .any(|pair| pair == ["--input-format", "stream-json"]);
+    let selected = || {
+        section(scenario, "session")
+            .is_some_and(|spec| check_argv(spec.get("select_argv"), args).is_ok())
+    };
+    if strings == ["--version"] {
+        "version"
+    } else if strings.last() == Some(&"--help") {
+        "help"
+    } else if (app_server || stream_json) && selected() {
+        "session"
+    } else if app_server || strings.ends_with(&["auth", "status", "--json"]) {
+        "account"
+    } else if stream_json {
         "usage"
+    } else if strings.contains(&"agents") && strings.contains(&"--json") {
+        "agents"
     } else {
         "run"
     }
@@ -195,14 +213,26 @@ fn version(scenario: &Value) -> Outcome {
 
 /// Print the probed subcommand's synthetic help, as the scenario's `help`
 /// section changes it. An unknown subcommand fails like a real CLI.
-fn help(scenario: &Value, args: &[String]) -> Outcome {
-    let scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+fn help(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let spec = section(scenario, "help");
+    if let Some(spec) = spec
+        && let Some(code) = run_before(context, spec)?
+    {
+        return Ok(code);
+    }
+    if let Some(milliseconds) = spec.map_or(Ok(None), |spec| count(spec, "sleep_ms"))? {
+        thread::sleep(Duration::from_millis(milliseconds));
+    }
+    let field = |name: &str| spec.and_then(|spec| spec.get(name));
+    let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    if field("parent_for_nested") == Some(&Value::Bool(true)) && scope.len() > 1 {
+        // Like a CLI that ignores an unknown word after a subcommand.
+        scope.pop();
+    }
     let Some((_, default)) = HELP.iter().find(|(known, _)| *known == scope) else {
         eprintln!("fake-cli: no help for {scope:?}");
         return Ok(UNCONFIGURED_EXIT);
     };
-    let spec = section(scenario, "help");
-    let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let omitted: Vec<&str> = field("omit")
         .and_then(Value::as_array)
         .into_iter()
@@ -268,7 +298,7 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
     let read = read_message(&mut input)?;
     expect_field(&read, "method", &json!("account/read"))?;
     expect_field(&read, "params", &json!({ "refreshToken": false }))?;
-    answer_account(
+    answer_probe(
         &mut output,
         account,
         |result| json!({ "id": read["id"], "result": result }),
@@ -303,7 +333,7 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         return Err("the account status probe received stdin".to_owned());
     }
     let mut output = io::stdout();
-    answer_account(&mut output, account, |result| {
+    answer_probe(&mut output, account, |result| {
         // Pretty output checks that the reader accepts a multi-line document.
         Value::String(serde_json::to_string_pretty(&result).unwrap_or_default())
     });
@@ -356,6 +386,35 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
     usage.map_or(Ok(0), |usage| exit_code(usage, 0))
 }
 
+/// Answer `claude agents --json`, the advisory list of live Claude sessions.
+fn claude_agents(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    let Some(agents) = section(scenario, "agents") else {
+        eprintln!("fake-cli: no agents configured");
+        return Ok(UNCONFIGURED_EXIT);
+    };
+    check_argv(agents.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, agents)? {
+        return Ok(code);
+    }
+    answer_probe(&mut io::stdout(), agents, |result| result);
+    exit_code(agents, 0)
+}
+
+/// Run the scripted interactive session of the `session` section.
+fn run_session(
+    context: &Context,
+    observer: &Observer,
+    scenario: &Value,
+    args: &[String],
+) -> Outcome {
+    let spec = section(scenario, "session").ok_or("no session configured")?;
+    check_argv(spec.get("expect_argv"), args)?;
+    if let Some(code) = run_before(context, spec)? {
+        return Ok(code);
+    }
+    session::run(&context.base, observer, spec)
+}
+
 /// Run the section's `before` steps. `Some(code)` ends the process.
 fn run_before(context: &Context, section: &Map<String, Value>) -> Result<Option<i32>, String> {
     for step in section
@@ -381,14 +440,14 @@ fn usage_error(scenario: &Value) -> String {
 }
 
 /// Write `raw` verbatim, or the wrapped `result`, as one stdout line.
-fn answer_account(
+fn answer_probe(
     output: &mut impl Write,
-    account: &Map<String, Value>,
+    spec: &Map<String, Value>,
     wrap: impl FnOnce(Value) -> Value,
 ) {
-    let line = match account.get("raw").and_then(Value::as_str) {
+    let line = match spec.get("raw").and_then(Value::as_str) {
         Some(raw) => raw.to_owned(),
-        None => match wrap(account.get("result").cloned().unwrap_or(Value::Null)) {
+        None => match wrap(spec.get("result").cloned().unwrap_or(Value::Null)) {
             Value::String(text) => text,
             message => message.to_string(),
         },
@@ -406,12 +465,37 @@ fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(run.get("expect_argv"), args)?;
+    if let Some(option) = run.get("record_file_arg").and_then(Value::as_str) {
+        record_file_arg(context, option, args)?;
+    }
     let steps = run
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     run_steps(context, &steps)
+}
+
+/// Record the path that follows `option` and the text of that file at launch,
+/// so a runner can compare the content and check the file is gone after the
+/// run. The path is made absolute against this process's working directory,
+/// where the CLI would resolve it, so a runner elsewhere checks the same file.
+/// Null values mean the option, or a readable UTF-8 file, was absent.
+fn record_file_arg(context: &Context, option: &str, args: &[String]) -> Result<(), String> {
+    let path = args
+        .iter()
+        .position(|arg| arg == option)
+        .and_then(|index| args.get(index + 1))
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path)));
+    let content = path.as_ref().and_then(|path| {
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_STDIN_BYTES).read_to_end(&mut data))
+            .ok()
+            .and_then(|_| String::from_utf8(data).ok())
+    });
+    let path = path.map(|path| path.to_string_lossy().into_owned());
+    context.record(json!({ "file_arg": { "option": option, "path": path, "content": content } }))
 }
 
 /// Run a grandchild started by a `spawn` step: `--fake-cli-grandchild <base> <steps>`.
@@ -488,6 +572,20 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
     } else if let Some(spawn) = step.get("spawn") {
         let steps = spawn.get("steps").cloned().unwrap_or(json!([]));
         spawn_grandchild(&context.base, &steps)?;
+    } else if let Some(output) = step.get("record_env_names") {
+        let names = output["names"]
+            .as_array()
+            .ok_or("expected environment names")?;
+        let present: Vec<_> = names
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect();
+        let path = output["file"]
+            .as_str()
+            .ok_or("expected environment output file")?;
+        fs::write(context.path(path)?, json!(present).to_string())
+            .map_err(|error| error.to_string())?;
     } else {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
@@ -577,8 +675,19 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
             .unwrap_or_default()
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if spec.get("equals").is_some() && args != strings("equals") {
-        return Err(format!("argv {args:?} differs from the expected list"));
+    if spec.get("equals").is_some() {
+        let cwd = std::env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        let cwd = cwd.to_string_lossy();
+        // As a JSON string, quotes included, the way the core writes TOML keys.
+        let cwd_json = Value::String(cwd.to_string()).to_string();
+        let placeholders = [("{cwd_json}", cwd_json.as_str()), ("{cwd}", &cwd)];
+        let expected: Vec<String> = strings("equals")
+            .into_iter()
+            .map(|item| expand(item, &placeholders))
+            .collect();
+        if args != expected {
+            return Err(format!("argv {args:?} differs from the expected list"));
+        }
     }
     if !args.starts_with(&strings("prefix")) {
         return Err(format!("argv {args:?} lacks the expected prefix"));
@@ -594,6 +703,11 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
     for item in strings("absent") {
         if args.contains(&item) {
             return Err(format!("argv contains {item:?}"));
+        }
+    }
+    for item in strings("absent_prefix") {
+        if args.iter().any(|arg| arg.starts_with(item)) {
+            return Err(format!("an argument starts with {item:?}"));
         }
     }
     for item in strings("contains_substring") {
@@ -618,6 +732,27 @@ fn check_argv(spec: Option<&Value>, args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Replace each placeholder in one pass over `template`, so text a
+/// replacement inserts is never scanned again.
+fn expand(template: &str, placeholders: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        match placeholders.iter().find(|(name, _)| rest.starts_with(name)) {
+            Some((name, value)) => {
+                output.push_str(value);
+                rest = &rest[name.len()..];
+            }
+            None => {
+                let next = rest.chars().next().unwrap_or_default();
+                output.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    output
 }
 
 fn hold_lock(path: &Path) -> Result<(), String> {

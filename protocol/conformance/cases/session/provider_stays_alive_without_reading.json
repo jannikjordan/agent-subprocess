@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An idle provider that has stopped reading survives until the SDK closes the session.",
+  "operation": "session",
+  "requires": ["x_test_interactive"],
+  "request": {"provider":"claude","approval_mode":"ask"},
+  "adapter": {"start":[{"report":{}},{"stop_reading":{}},{"touch":"stopped"}]},
+  "script": [
+    {"wait_for_file":{"path":"stopped"}},
+    {"interrupt":{},"as":"interrupt"},
+    {"close":{},"as":"close"}
+  ],
+  "expect": {
+    "result":{"status":"closed","error":null},
+    "commands":{"interrupt":{"outcome":"accepted"},"close":{"outcome":"accepted"}}
+  }
+}

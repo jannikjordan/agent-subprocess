@@ -17,24 +17,34 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use agent_subprocess_core::hooks;
+#[path = "../../src/hooks/names.rs"]
+pub mod hooks;
 
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
+/// The shared runner constants (docs/sdk-conformance.md, S7), read once.
+pub fn runner_constants() -> &'static Value {
+    static CONSTANTS: OnceLock<Value> = OnceLock::new();
+    CONSTANTS.get_or_init(|| read_json(&repository().join("protocol/conformance/runner.json")))
+}
+
 /// Discovery roots besides PATH. Every process test points them into its own
 /// directory so an installed CLI is never a candidate.
-pub const DISCOVERY_ROOTS: [&str; 9] = [
-    "HOME",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PROGRAMFILES",
-    "PROGRAMW6432",
-    "NPM_CONFIG_PREFIX",
-    "HOMEBREW_PREFIX",
-    "CODEX_INSTALL_DIR",
-];
+pub fn discovery_roots() -> impl Iterator<Item = &'static str> {
+    runner_constants()["discovery_roots"]
+        .as_array()
+        .expect("discovery_roots")
+        .iter()
+        .map(|root| root.as_str().expect("a discovery root"))
+}
+
+/// A number of seconds from the shared runner constants.
+pub fn runner_seconds(key: &str) -> f64 {
+    runner_constants()[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("runner.json has no {key}"))
+}
 
 /// Names a prebuilt release core to test instead of the one cargo built.
 /// Release smoke tests run the shipped core this way on hosts without Rust.
@@ -152,11 +162,11 @@ pub enum Line {
 
 /// Lets a test stall the core's stdout reader.
 #[derive(Clone, Default)]
-pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<OnceLock<Option<usize>>>);
 
 impl Gate {
     pub fn closed() -> Self {
-        Self(Arc::new((Mutex::new(true), Condvar::new())))
+        Self(Arc::new((Mutex::new(true), Condvar::new())), Arc::default())
     }
 
     pub fn open(&self) {
@@ -170,13 +180,18 @@ impl Gate {
             closed = self.0.1.wait(closed).unwrap();
         }
     }
+
+    /// Bytes in the pipe just before the held reader started reading again.
+    pub fn buffered(&self) -> Option<usize> {
+        self.1.get().copied().flatten()
+    }
 }
 
 /// A running core with its stdin, a frame channel and captured stderr.
 pub struct Core {
     pub child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<Line>,
+    lines: Receiver<(Line, usize)>,
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Asks the stdout reader to close its read handle.
     abandon: Arc<AtomicBool>,
@@ -204,27 +219,41 @@ fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
 }
 
 #[cfg(windows)]
-fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
+fn pipe_available(stdout: &ChildStdout) -> Option<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0u32;
+    // SAFETY: peeks at an open pipe handle without reading.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            stdout.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    (peeked != 0).then_some(available as usize)
+}
+
+#[cfg(unix)]
+fn pipe_available(stdout: &ChildStdout) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    let mut available = 0;
+    // SAFETY: FIONREAD takes a pointer to an int and does not drain the pipe.
+    let result = unsafe { libc::ioctl(stdout.as_raw_fd(), libc::FIONREAD, &mut available) };
+    (result == 0).then_some(available as usize)
+}
+
+#[cfg(windows)]
+fn wait_readable(stdout: &ChildStdout, abandon: &AtomicBool) -> bool {
     loop {
         if abandon.load(Ordering::SeqCst) {
             return false;
         }
-        let mut available = 0u32;
-        // SAFETY: peeks at an open pipe handle without reading.
-        let peeked = unsafe {
-            PeekNamedPipe(
-                stdout.as_raw_handle(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
         // A failed peek is a closed pipe, which the read reports.
-        if peeked == 0 || available > 0 {
+        if pipe_available(stdout) != Some(0) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -250,19 +279,28 @@ fn parse_line(line: &[u8]) -> Line {
 }
 
 /// Read core stdout into lines. Reads only when data is ready, so the read
-/// handle closes promptly once `abandon` is set.
+/// handle closes promptly once `abandon` is set. With a [`Cap`] it reports
+/// the excess and stops reading once the core wrote more frames after
+/// `hello`, or more bytes in all, than the cap allows, so a core that never
+/// stops writing cannot grow the channel while the runner waits. Bytes are
+/// counted as they are read, before any buffering or parsing.
 fn read_lines(
     mut stdout: ChildStdout,
-    sender: &std::sync::mpsc::Sender<Line>,
+    sender: &std::sync::mpsc::Sender<(Line, usize)>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
+    cap: Option<Cap>,
 ) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 65_536];
     let mut delivered = false;
+    let mut lines = 0usize;
+    let mut received = 0usize;
+    let send = |line, size| sender.send((line, size));
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
+            gate.1.get_or_init(|| pipe_available(&stdout));
         }
         if !wait_readable(&stdout, abandon) {
             return;
@@ -270,23 +308,43 @@ fn read_lines(
         let size = match stdout.read(&mut chunk) {
             Ok(0) | Err(_) => {
                 if !pending.is_empty() {
-                    let _ = sender.send(Line::Invalid("unterminated frame".to_owned()));
+                    let _ = send(Line::Invalid("unterminated frame".to_owned()), 0);
                 }
-                let _ = sender.send(Line::Eof);
+                let _ = send(Line::Eof, 0);
                 return;
             }
             Ok(size) => size,
         };
+        received += size;
+        if let Some(cap) = cap.filter(|cap| received > cap.bytes) {
+            let _ = send(
+                Line::Invalid(format!("more than {} bytes of output", cap.bytes)),
+                0,
+            );
+            return;
+        }
         pending.extend_from_slice(&chunk[..size]);
         while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=end).collect();
             delivered = true;
-            if sender.send(parse_line(&line)).is_err() {
+            // The first line is hello, which the limit does not count.
+            if let Some(cap) = cap.filter(|cap| lines > cap.frames) {
+                let _ = send(
+                    Line::Invalid(format!("more than {} frames after hello", cap.frames)),
+                    0,
+                );
+                return;
+            }
+            lines += 1;
+            if send(parse_line(&line), line.len()).is_err() {
                 return;
             }
         }
         if pending.len() >= MAX_CORE_FRAME {
-            let _ = sender.send(Line::Invalid("oversized or unterminated frame".to_owned()));
+            let _ = send(
+                Line::Invalid("oversized or unterminated frame".to_owned()),
+                0,
+            );
             return;
         }
     }
@@ -336,8 +394,51 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     }
 }
 
+/// How much output a capped core's reader takes: `frames` after `hello`,
+/// and `bytes` in all.
+#[derive(Clone, Copy, Debug)]
+pub struct Cap {
+    pub frames: usize,
+    pub bytes: usize,
+}
+
+/// Write `data` to `sink` on a helper thread and wait at most `limit`.
+/// Returns the sink when the write finished in time; on a timeout the
+/// helper keeps it until the write fails, which killing the core causes.
+pub fn write_within<W: Write + Send + 'static>(
+    mut sink: W,
+    data: Vec<u8>,
+    limit: Duration,
+) -> (Option<W>, std::io::Result<()>) {
+    let (sender, done) = channel();
+    std::thread::spawn(move || {
+        let written = sink.write_all(&data).and_then(|()| sink.flush());
+        let _ = sender.send((sink, written));
+    });
+    match done.recv_timeout(limit) {
+        Ok((sink, written)) => (Some(sink), written),
+        Err(_) => (
+            None,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the core did not take the frame in time",
+            )),
+        ),
+    }
+}
+
 impl Core {
     pub fn start(launch: Launch) -> Self {
+        Self::spawn(launch, None)
+    }
+
+    /// Start a core whose stdout reader stops past `cap` and reports the
+    /// excess as an invalid line.
+    pub fn start_capped(launch: Launch, cap: Cap) -> Self {
+        Self::spawn(launch, Some(cap))
+    }
+
+    fn spawn(launch: Launch, cap: Option<Cap>) -> Self {
         // The core counts a request's budget from its hello, so the slow,
         // once-per-process setup (building the fake CLI, compiling the
         // schemas) must not fall between the hello and the request.
@@ -345,6 +446,7 @@ impl Core {
         message_validator();
         let mut command = Command::new(core_binary());
         command
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(launch.env)
             .envs(launch.native_env)
             .stdin(Stdio::piped())
@@ -374,7 +476,8 @@ impl Core {
         let gate = launch.gate;
         let abandon = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abandon);
-        let reader = std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag));
+        let reader =
+            std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag, cap));
         Self {
             child,
             stdin,
@@ -387,10 +490,15 @@ impl Core {
 
     /// The next line, or `None` when `limit` passes first.
     pub fn next_line(&self, limit: Duration) -> Option<Line> {
+        self.next_line_with_size(limit).map(|(line, _)| line)
+    }
+
+    /// Include the original wire size, including the newline.
+    pub fn next_line_with_size(&self, limit: Duration) -> Option<(Line, usize)> {
         match self.lines.recv_timeout(limit) {
             Ok(line) => Some(line),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(Line::Eof),
+            Err(RecvTimeoutError::Disconnected) => Some((Line::Eof, 0)),
         }
     }
 
@@ -400,7 +508,8 @@ impl Core {
             Some(Line::Frame(frame)) if frame["type"] == "hello" => {
                 assert_eq!(frame["protocol"], 1);
                 let fields: Vec<&String> = frame.as_object().expect("object").keys().collect();
-                assert_eq!(fields, ["core_version", "protocol", "type"]);
+                assert_eq!(fields, ["core_version", "features", "protocol", "type"]);
+                assert!(frame["features"].is_array(), "hello.features is a list");
                 frame
             }
             other => panic!("expected hello, got {other:?}"),
@@ -411,6 +520,16 @@ impl Core {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         stdin.write_all(data)?;
         stdin.flush()
+    }
+
+    /// Write `data` to stdin within `limit`; a core that stops reading
+    /// stdin fails the write instead of blocking the caller. After a
+    /// timeout stdin counts as closed.
+    pub fn send_within(&mut self, data: &[u8], limit: Duration) -> std::io::Result<()> {
+        let stdin = self.stdin.take().expect("stdin is open");
+        let (stdin, written) = write_within(stdin, data.to_vec(), limit);
+        self.stdin = stdin;
+        written
     }
 
     pub fn send(&mut self, frame: &Value) {
@@ -468,9 +587,8 @@ pub fn confined_env(
     host_env: &[(String, String)],
 ) -> Vec<(String, String)> {
     let elsewhere = root.join("elsewhere").to_string_lossy().into_owned();
-    let mut env: Vec<(String, String)> = DISCOVERY_ROOTS
-        .iter()
-        .map(|key| ((*key).to_owned(), elsewhere.clone()))
+    let mut env: Vec<(String, String)> = discovery_roots()
+        .map(|key| (key.to_owned(), elsewhere.clone()))
         .collect();
     env.push(("PATH".to_owned(), path.unwrap_or_else(|| elsewhere.clone())));
     env.extend(host_env.iter().cloned());

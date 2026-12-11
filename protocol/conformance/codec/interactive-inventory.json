@@ -1,0 +1,43 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "An inventory rejects resume-only errors and interactive error reasons.",
+  "context": {"operation": "list_providers"},
+  "vectors": [
+    {
+      "name": "inventory without interactive values",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":{\"code\":\"cli_missing\",\"message\":\"x\"}},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null}]}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "inventory can advertise verified permission modes per provider",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\",\"interactive_auto_review\",\"interactive_full_access\",\"future_capability\"]},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\"]}]}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "inventory rejects a boolean feature list",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":true},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\"]}]}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "inventory rejects duplicate feature names",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\",\"interactive\"]},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":true,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null,\"features\":[\"interactive\"]}]}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "inventory error code session_busy",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":{\"code\":\"session_busy\",\"message\":\"x\"}},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null}]}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "inventory error with a reason",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"providers\":[{\"provider\":\"codex\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":{\"code\":\"cli_missing\",\"reason\":\"wrong_kind\",\"message\":\"x\"}},{\"provider\":\"claude\",\"executable\":null,\"version\":null,\"compatible\":false,\"auth_status\":\"unknown\",\"plan\":null,\"limits\":[],\"usage_status\":\"not_requested\",\"error\":null}]}",
+      "expect": {"accept": false, "code": "core_error"}
+    }
+  ]
+}

@@ -1,0 +1,1314 @@
+use super::{
+    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, approvals,
+    attest_requirements, events, launch, matches_cwd, reviews, rpc, trust,
+};
+use crate::claims::Store;
+use crate::failure::{Error, Failure, Result};
+use crate::operation::{check_executable, check_platform, find_installation};
+use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
+use crate::protocol::ModelSelection;
+use crate::providers::{Provider, is_session_id, missing_session_failure};
+use crate::session::{
+    Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
+    Transport, approval, transport,
+};
+use approvals::{Kind, Pending};
+use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::BufReader;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, Instant, timeout_at};
+
+pub(super) struct AppServer {
+    argv: Vec<OsString>,
+    environment: Vec<(OsString, OsString)>,
+    store: Store,
+}
+
+pub(crate) async fn prepare(
+    request: &OpenSession,
+    stop: &Stop,
+    startup: Instant,
+) -> std::result::Result<impl Adapter + use<>, Failure> {
+    let launch = launch();
+    let platform = check_platform()?;
+    let executable = request.executable.as_deref();
+    check_executable(executable)?;
+    let installation = find_installation(
+        Provider::Codex,
+        platform,
+        executable,
+        &[&launch],
+        Path::new(&request.cwd),
+        stop,
+        startup,
+    )
+    .await
+    .map_err(Error::into_failure)?;
+    if let Some(problem) = installation.problem {
+        return Err(Failure::new("unsupported_setting", problem));
+    }
+    let environment = request.environment.clone();
+    let store = Store::new(
+        Provider::Codex,
+        Provider::Codex.store(&environment, Path::new(&request.cwd)),
+    );
+    let resume = request.resume.is_some();
+    let implicit_home = !environment.iter().any(|(key, value)| {
+        key == "CODEX_HOME" && value.to_str().is_some_and(|path| !path.is_empty())
+    });
+    let binding = tokio::task::spawn_blocking(move || {
+        store.bind(resume, !resume && implicit_home)?;
+        Ok::<_, Failure>(store)
+    });
+    let store = process::before_stop(binding, stop, startup)
+        .await?
+        .map_err(|_| {
+            Failure::new(
+                "core_error",
+                "The Codex session store lookup could not finish.",
+            )
+        })??;
+    Ok(AppServer {
+        argv: process::command(&installation.argv, launch.argv()),
+        environment,
+        store,
+    })
+}
+
+struct NativeSession {
+    cwd: PathBuf,
+    selection: ModelSelection,
+    generation: u64,
+    trust_workspace: bool,
+    mode: String,
+    resume: Option<String>,
+    title: Option<String>,
+}
+
+enum Next {
+    Close,
+    Reopen {
+        mode: String,
+        deadline: Instant,
+        thread: String,
+    },
+}
+
+impl Adapter for AppServer {
+    fn permission_modes(&self) -> &'static [&'static str] {
+        PermissionMode::ELEVATED
+    }
+
+    fn store(&self, _provider: Provider, _cwd: &Path) -> Store {
+        self.store.clone()
+    }
+
+    fn start(
+        self: Box<Self>,
+        request: &OpenSession,
+        events: ProviderEvents,
+        startup: Instant,
+    ) -> Transport {
+        let requested = NativeSession {
+            cwd: PathBuf::from(&request.cwd),
+            selection: request.selection.clone(),
+            generation: 1,
+            trust_workspace: request.trust_workspace,
+            mode: request.mode.clone(),
+            resume: request.resume.clone(),
+            title: request.title.clone(),
+        };
+        transport::worker(
+            events,
+            crate::session::TitleControl::Independent,
+            move |controls, events, stop| {
+                Box::pin(async move { self.run(requested, startup, controls, events, stop).await })
+            },
+        )
+    }
+}
+
+impl AppServer {
+    async fn run(
+        &self,
+        mut request: NativeSession,
+        mut startup: Instant,
+        controls: &mut mpsc::Receiver<Control>,
+        events: &Arc<ProviderEvents>,
+        stop: &Stop,
+    ) -> Result<()> {
+        loop {
+            let store = self.store.clone();
+            tokio::select! {
+                biased;
+                command = controls.recv() => {
+                    if !matches!(command, Some(Control::Close) | None) {
+                        return Err(unexpected_control().into());
+                    }
+                    events.close_input(|| {}).await?;
+                    return Ok(());
+                }
+                () = stop.wait() => return Ok(()),
+                result = bounded_fs(hook_label!("store-spawn"), startup, move || store.verify()) => result?,
+            }
+            let mut env = self.environment.clone();
+            env.retain(|(key, _)| key != "CODEX_HOME");
+            if let Some(home) = self.store.bound_path() {
+                env.push(("CODEX_HOME".into(), super::config_path(home)?.into()));
+            }
+            let spec = Spec {
+                argv: self.argv.clone(),
+                env,
+                cwd: request.cwd.clone(),
+                label: hook_label!("session"),
+            };
+            let context = &mut request;
+            let controls = &mut *controls;
+            match process::with_session_child(spec, stop, startup, |stdin, stdout| async move {
+                let opened = Connection::open(stdin, stdout, context, self, events, startup);
+                let connection = tokio::select! {
+                    biased;
+                    control = controls.recv() => return match control {
+                        Some(Control::Close) | None => Ok(Next::Close),
+                        _ => Err(unexpected_control().into()),
+                    },
+                    result = opened => result?,
+                };
+                // Empty threads may lack a rollout, and null effort cannot be pinned.
+                let mode_changes_after = context
+                    .selection
+                    .effort
+                    .as_ref()
+                    .map(|_| u64::from(context.resume.is_none()));
+                events
+                    .send(ProviderEvent::Ready(
+                        connection.report(context),
+                        mode_changes_after,
+                    ))
+                    .await?;
+                connection.drive(controls, &self.store).await
+            })
+            .await?
+            {
+                Next::Close => {
+                    events.close_input(|| {}).await?;
+                    return Ok(());
+                }
+                Next::Reopen {
+                    mode,
+                    deadline,
+                    thread,
+                } => {
+                    request.mode = mode;
+                    request.resume = Some(thread);
+                    request.generation += 1;
+                    startup = deadline;
+                }
+            }
+        }
+    }
+}
+
+struct Connection<'a> {
+    reader: rpc::Reader<BufReader<ChildOutput>>,
+    writer: rpc::Writer,
+    home: PathBuf,
+    thread: String,
+    settings: ThreadSettings,
+    early_settings: HashMap<String, AttestationRefusal>,
+    model: Value,
+    title: Value,
+    title_set: bool,
+    events: &'a Arc<ProviderEvents>,
+    generation: u64,
+    pending: HashMap<String, Pending>,
+    rename: Option<Rename>,
+    command_scope_visible: bool,
+    expired_probe: Option<RequestId>,
+}
+
+struct Rename {
+    id: RequestId,
+    title: String,
+    deadline: Instant,
+}
+
+impl<'a> Connection<'a> {
+    async fn open(
+        stdin: ChildInput,
+        stdout: ChildOutput,
+        request: &mut NativeSession,
+        server: &AppServer,
+        events: &'a Arc<ProviderEvents>,
+        startup: Instant,
+    ) -> Result<Self> {
+        let mode = PermissionMode::parse(&request.mode)?;
+        let settings = ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?;
+        let reader = rpc::Reader::new(BufReader::new(stdout));
+        let writer = rpc::Writer::new(stdin);
+        let mut unsupported = Vec::new();
+        let (reader, writer, initialize) =
+            rpc::initialize(reader, writer, startup, true, |event| {
+                if let Received::UnsupportedRequest { method } = event
+                    && unsupported.len() < CONTROL_QUEUE
+                {
+                    unsupported.push(method);
+                }
+            })
+            .await
+            .map_err(|error| {
+                if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
+                    control_timeout()
+                } else {
+                    exchange_failure("initialize", error)
+                }
+            })?;
+        let mut connection = Self {
+            reader,
+            writer,
+            home: initialize.codex_home.into(),
+            thread: String::new(),
+            settings,
+            early_settings: HashMap::new(),
+            model: Value::Null,
+            title: Value::Null,
+            title_set: false,
+            events,
+            generation: request.generation,
+            pending: HashMap::new(),
+            rename: None,
+            command_scope_visible: false,
+            expired_probe: None,
+        };
+        for method in unsupported {
+            connection.unsupported(&method, None).await?;
+        }
+        Self::verify_store(
+            &connection.home,
+            &server.store,
+            hook_label!("store-initialize"),
+            startup,
+        )
+        .await?;
+        let requirements = connection
+            .call("configRequirements/read", Value::Null, startup, None)
+            .await?;
+        attest_requirements(&requirements).map_err(AttestationRefusal::failure)?;
+        let command_requirements_allow = command_requirements_allow(&requirements);
+        let sqlite_home = connection.check_trust(request, server, startup).await?;
+        let launch_home = server
+            .store
+            .bound_path()
+            .expect("verified Codex home")
+            .to_owned();
+        let cwd = request.cwd.clone();
+        let environment = server.environment.clone();
+        bounded_fs(hook_label!("sqlite-home"), startup, move || {
+            super::store::verify_sqlite_home(
+                &requirements,
+                &sqlite_home,
+                &environment,
+                &cwd,
+                &launch_home,
+            )
+        })
+        .await?;
+
+        let (method, mut params) = connection.settings.request(
+            request.selection.model.as_deref(),
+            request.selection.effort.as_deref(),
+        );
+        let guarded_start = request.resume.is_none() && !request.trust_workspace;
+        if guarded_start {
+            // Codex uses the process directory when cwd is omitted. Its native
+            // auto-trust branch requires an explicit request cwd.
+            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477
+            params.as_object_mut().expect("thread params").remove("cwd");
+        }
+        Self::verify_store(
+            &connection.home,
+            &server.store,
+            hook_label!("store-open"),
+            startup,
+        )
+        .await?;
+        let opened = connection
+            .call(method, params, startup, request.resume.as_deref())
+            .await?;
+        connection
+            .settings
+            .attest(&opened)
+            .map_err(AttestationRefusal::failure)?;
+        let thread = opened["thread"]["id"]
+            .as_str()
+            .filter(|id| {
+                is_session_id(id) && request.resume.as_deref().is_none_or(|resume| id == &resume)
+            })
+            .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
+        connection.thread = thread.to_owned();
+        if let Some(error) = connection.early_settings.remove(thread) {
+            return Err(error.failure().into());
+        }
+        connection.early_settings.clear();
+        let environments = &opened["thread"]["environments"];
+        if !environments.is_null() {
+            connection
+                .settings
+                .attest_locality(environments)
+                .map_err(AttestationRefusal::failure)?;
+        }
+        // The native decision can change while the provider opens the thread.
+        connection.check_trust(request, server, startup).await?;
+        process::check_deadline(startup)?;
+        let effective = ModelSelection {
+            model: opened["model"].as_str().map(str::to_owned),
+            effort: opened["reasoningEffort"].as_str().map(str::to_owned),
+        };
+        if effective.model.as_deref().is_none_or(str::is_empty) {
+            return Err(Failure::protocol("Codex returned an invalid effective model.").into());
+        }
+        if request.generation > 1 && request.selection != effective {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex changed the model or effort during reopen.",
+            )
+            .into());
+        }
+        connection.model = json!(effective.model);
+        request.selection = effective;
+        connection.title = string_value(&opened["thread"]["name"]);
+        let experimental = connection.probe_experimental_transport(startup).await?;
+        connection.command_scope_visible = command_requirements_allow && experimental;
+        if request.resume.is_some() || environments.is_null() {
+            connection
+                .attest_loaded_thread(&request.cwd, startup)
+                .await?;
+        }
+        if let Some(title) = request.title.take() {
+            let result = connection
+                .call(
+                    "thread/name/set",
+                    connection.name_params(&title),
+                    startup,
+                    None,
+                )
+                .await?;
+            name_ack(&result)?;
+            connection.title = json!(title.trim());
+            connection.title_set = true;
+        }
+        Ok(connection)
+    }
+
+    async fn attest_loaded_thread(&mut self, cwd: &Path, startup: Instant) -> Result<()> {
+        // A cold resume can return stored metadata without an environment selection.
+        // Read the loaded thread on this connection before accepting any prompt.
+        let loaded = self
+            .call(
+                "thread/read",
+                json!({"threadId": self.thread, "includeTurns": false}),
+                startup,
+                None,
+            )
+            .await?;
+        let thread = &loaded["thread"];
+        if thread["id"] != self.thread || !matches_cwd(&thread["cwd"], cwd) {
+            return Err(AttestationRefusal::Locality.failure().into());
+        }
+        self.settings
+            .attest_locality(&thread["environments"])
+            .map_err(|error| error.failure().into())
+    }
+
+    async fn verify_store(
+        home: &Path,
+        store: &Store,
+        stage: &'static str,
+        until: Instant,
+    ) -> Result<()> {
+        let home = home.to_owned();
+        let store = store.clone();
+        bounded_fs(stage, until, move || store.verify_reported(&home)).await
+    }
+
+    async fn check_trust(
+        &mut self,
+        request: &NativeSession,
+        server: &AppServer,
+        startup: Instant,
+    ) -> Result<Value> {
+        let (method, params) = trust::config_read(&request.cwd)?;
+        let config = self.call(method, params, startup, None).await?;
+        let sqlite_home = config["config"]["sqlite_home"].clone();
+        let cwd = request.cwd.clone();
+        let environment = server.environment.clone();
+        let decision = bounded_fs(hook_label!("trust"), startup, move || {
+            trust::resolve(&config, &cwd, &environment).map_err(|error| match error {
+                trust::TrustReadError::InvalidConfig => {
+                    Failure::protocol("Codex returned invalid workspace trust settings.")
+                }
+                trust::TrustReadError::InspectRoot(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    Failure::new(
+                        "permission_denied",
+                        "The core could not inspect the Codex workspace.",
+                    )
+                }
+                _ => Failure::new(
+                    "core_error",
+                    "The core could not determine Codex workspace trust.",
+                ),
+            })
+        })
+        .await?;
+        decision.authorize(request.trust_workspace).map_err(|_| {
+            Failure::new("unsupported_setting", "Codex workspace trust is required.")
+                .with_reason("workspace_untrusted")
+        })?;
+        Ok(sqlite_home)
+    }
+
+    fn report(&self, request: &NativeSession) -> Value {
+        json!({
+            "native_session_id": self.thread, "state": "attested",
+            "approval_mode": request.mode, "model": self.model, "cwd": request.cwd,
+            "title": self.title, "title_source": self.title_source(),
+        })
+    }
+
+    fn title_source(&self) -> &'static str {
+        if self.title_set {
+            "set"
+        } else if self.title.is_null() {
+            "unknown"
+        } else {
+            "provider"
+        }
+    }
+
+    fn name_params(&self, title: &str) -> Value {
+        json!({"threadId":self.thread,"name":title})
+    }
+
+    async fn call(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        startup: Instant,
+        resume: Option<&str>,
+    ) -> Result<Value> {
+        process::check_deadline(startup)?;
+        let deadline = startup.min(Instant::now() + CONTROL_TIMEOUT);
+        let pending = self.request(method, params)?;
+        timeout_at(deadline, self.wait_for_response(method, &pending))
+            .await
+            .map_err(|_| {
+                if deadline == startup {
+                    exchange_failure(method, ExchangeError::Timeout)
+                } else {
+                    control_timeout()
+                }
+            })??
+            .map_err(|error| {
+                if method == "thread/read" {
+                    AttestationRefusal::Locality.failure().into()
+                } else {
+                    remote_failure(&error, resume).into()
+                }
+            })
+    }
+
+    async fn wait_for_response(
+        &mut self,
+        method: &'static str,
+        pending: &RequestId,
+    ) -> Result<std::result::Result<Value, RemoteError>> {
+        loop {
+            let message = self.receive(method).await?;
+            self.observe_settings(&message)?;
+            match message {
+                Message::Response { id, result } if &id == pending => return Ok(Ok(result)),
+                Message::Error { id, error } if &id == pending => return Ok(Err(error)),
+                Message::Request { id, method, params } => {
+                    self.server_request(id, &method, params.unwrap_or(Value::Null), None)
+                        .await?;
+                }
+                Message::Notification { .. } => {}
+                _ => return Err(exchange_failure(method, ExchangeError::UnexpectedResponse).into()),
+            }
+        }
+    }
+
+    async fn probe_experimental_transport(&mut self, startup: Instant) -> Result<bool> {
+        // This read-only catalog RPC checks the initialized connection bit.
+        // App Server copies that same bit into the outbound permission filter.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/common.rs#L1284-L1289
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/message_processor.rs#L1017-L1024
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/lib.rs#L1234-L1253
+        let method = "collaborationMode/list";
+        let id = self.request(method, json!({}))?;
+        let until = startup.min(Instant::now() + Duration::from_secs(1));
+        match timeout_at(until, self.wait_for_response(method, &id)).await {
+            Ok(result) => Ok(result?.is_ok_and(|value| value["data"].is_array())),
+            Err(_) => {
+                // Older servers can leave an unknown RPC unanswered.
+                self.expired_probe = Some(id);
+                process::check_deadline(startup)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn request(&mut self, method: &'static str, params: Value) -> Result<RequestId> {
+        self.writer
+            .request(method, params)
+            .map_err(|error| exchange_failure(method, ExchangeError::Write(error)).into())
+    }
+
+    async fn receive(&mut self, stage: &'static str) -> Result<Message> {
+        loop {
+            let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
+                .await
+                .and_then(|frame| frame.ok_or(ExchangeError::Eof))
+                .map_err(|error| exchange_failure(stage, error))?;
+            if matches!(&message, Message::Response { id, .. } | Message::Error { id, .. }
+                if self.expired_probe.as_ref() == Some(id))
+            {
+                self.expired_probe = None;
+                continue;
+            }
+            approvals::cap_permission_request(&mut message);
+            return Ok(message);
+        }
+    }
+
+    fn observe_settings(&mut self, message: &Message) -> std::result::Result<(), Failure> {
+        let expected = self.settings.resume_id.as_deref().unwrap_or(&self.thread);
+        if let Message::Notification {
+            method,
+            params: Some(params),
+        } = message
+            && method == SETTINGS_UPDATED
+            && let Some(thread) = params["threadId"].as_str().filter(|id| is_session_id(id))
+            && (expected.is_empty() || expected == thread)
+            && let Err(error) = self.settings.attest_update(&params["threadSettings"])
+        {
+            if !self.thread.is_empty() {
+                return Err(error.failure());
+            }
+            if self.early_settings.len() == 32 && !self.early_settings.contains_key(thread) {
+                return Err(Failure::protocol(
+                    "Too many Codex settings reports before open.",
+                ));
+            }
+            self.early_settings
+                .entry(thread.to_owned())
+                .or_insert(error);
+        }
+        Ok(())
+    }
+
+    fn drifted(&self) -> bool {
+        self.events.grants_stopped(u64::MAX)
+    }
+
+    async fn drive(
+        mut self,
+        controls: &mut mpsc::Receiver<Control>,
+        store: &Store,
+    ) -> Result<Next> {
+        let mut turn: Option<Turn> = None;
+        let mut closing = false;
+        let mut approval_changes = self.events.approval_changes();
+        #[cfg(debug_assertions)]
+        let writer_gate = crate::hooks::exit_gate_directory("codex-approval-write");
+        loop {
+            if closing {
+                if self.events.close_input(|| {}).await? {
+                    self.writer.finish().await.map_err(write_failure)?;
+                    return Ok(Next::Close);
+                }
+                #[cfg(debug_assertions)]
+                if let Some(directory) = &writer_gate {
+                    let _ = crate::hooks::touch(&directory.join("cutoff-pending"));
+                }
+            }
+            let control_by = turn
+                .as_ref()
+                .and_then(|turn| turn.start_by)
+                .into_iter()
+                .chain(self.rename.as_ref().map(|rename| rename.deadline))
+                .min();
+            tokio::select! {
+                revoked = Turn::revocation(&mut turn) => {
+                    if revoked {
+                        let id = turn.take().expect("pending start").id;
+                        self.events.send(ProviderEvent::FinishedAfterInterrupt(id, "interrupted")).await?;
+                    } else {
+                        turn.as_mut().expect("pending start").revoked = None;
+                    }
+                }
+                Ok(()) = approval_changes.changed(), if closing => {}
+                () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
+                    return Err(control_timeout().into());
+                }
+                control = controls.recv() => match control {
+                    Some(Control::Send { .. } | Control::SetMode { .. } | Control::SetTitle(_))
+                        if self.drifted() => {}
+                    Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
+                        self.writer.finish().await.map_err(write_failure)?;
+                        return Ok(Next::Reopen { mode, deadline, thread: self.thread });
+                    }
+                    Some(Control::Send { turn: id, text }) if turn.is_none() => {
+                        let home = self.home.clone();
+                        let deadline = Instant::now() + CONTROL_TIMEOUT;
+                        let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);
+                        tokio::pin!(checked);
+                        let mut title = None;
+                        let send = loop {
+                            process::check_deadline(deadline)?;
+                            tokio::select! {
+                                biased;
+                                control = controls.recv() => match control {
+                                    Some(Control::Close) | None => {
+                                        closing = true;
+                                        break false;
+                                    }
+                                    Some(Control::Interrupt(turn)) if turn == id => {
+                                        self.events.send(ProviderEvent::Interrupted(id)).await?;
+                                        break false;
+                                    }
+                                    Some(Control::SetTitle(name)) => title = Some(name),
+                                    _ => return Err(unexpected_control().into()),
+                                },
+                                incoming = self.receive("before turn/start") => {
+                                    self.handle(incoming?, None).await?;
+                                    if self.drifted() { break false; }
+                                },
+                                result = &mut checked => {
+                                    result?;
+                                    break true;
+                                }
+                            }
+                        };
+                        if send {
+                            let (start, revoked) = self.writer.turn_start(json!({
+                                "threadId": self.thread,
+                                "input": [{"type":"text", "text":text}],
+                            }), Arc::clone(self.events), id).map_err(write_failure)?;
+                            turn = Some(Turn {
+                                id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
+                                revoked: Some(revoked),
+                                ..Turn::default()
+                            });
+                        }
+                        if let Some(title) = title.filter(|_| !closing && !self.drifted()) { self.rename(title)?; }
+                    }
+                    Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
+                        turn.as_mut().unwrap().interrupt = true;
+                        #[cfg(debug_assertions)]
+                        if let Some(dir) = crate::hooks::exit_gate_directory("codex-turn-prefix") {
+                            let _ = crate::hooks::touch(&dir.join("interrupt-held"));
+                        }
+                    }
+                    Some(Control::Interrupt(id)) if self.drifted() && turn.is_none() => {
+                        // Drift can stop a send before there is a native turn to interrupt.
+                        self.events.send(ProviderEvent::Interrupted(id)).await?;
+                    }
+                    Some(Control::Interrupt(_)) => {}
+                    Some(Control::SetTitle(title)) => self.rename(title)?,
+                    Some(Control::Approval(dispatch)) => {
+                        let pending = self.pending.get(&dispatch.reply.key.request).cloned();
+                        self.writer.approval(Arc::clone(self.events), dispatch, pending).map_err(write_failure)?;
+                    }
+                    Some(Control::Close) | None => closing = true,
+                    _ => return Err(unexpected_control().into()),
+                },
+                incoming = self.receive("session") => {
+                    self.handle(incoming?, turn.as_mut()).await?;
+                },
+            }
+            if let Some(active) = turn.as_mut() {
+                active.interrupt |= self.drifted();
+                if active.interrupt
+                    && active.interrupt_request.is_none()
+                    && let Some(id) = active.native.as_deref()
+                {
+                    active.interrupt_request = Some(self.request(
+                        "turn/interrupt",
+                        json!({
+                            "threadId": self.thread, "turnId": id,
+                        }),
+                    )?);
+                    #[cfg(debug_assertions)]
+                    if let Some(directory) = &writer_gate {
+                        let _ = crate::hooks::touch(&directory.join("interrupt-enqueued"));
+                    }
+                }
+                if let Some(event) = active.finished() {
+                    turn = None;
+                    self.events.send(event).await?;
+                }
+            }
+        }
+    }
+
+    fn rename(&mut self, title: String) -> Result<()> {
+        let id = self.request("thread/name/set", self.name_params(&title))?;
+        self.rename = Some(Rename {
+            id,
+            title,
+            deadline: Instant::now() + CONTROL_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn update_title(&mut self, title: Value, set: bool) -> Value {
+        self.title = title;
+        self.title_set = set;
+        json!({"title":self.title,"title_source":self.title_source()})
+    }
+
+    async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+        if !self.drifted()
+            && let Err(error) = self.observe_settings(&message)
+        {
+            self.events.send(ProviderEvent::Failed(error)).await?;
+            #[cfg(debug_assertions)]
+            if let Some(dir) = crate::hooks::exit_gate_directory("codex-turn-write") {
+                let _ = crate::hooks::touch(&dir.join("revoked"));
+            }
+            if let Some(turn) = turn {
+                for early in std::mem::take(&mut turn.early) {
+                    if matches!(early, Message::Request { .. }) {
+                        self.handle_confirmed(early, None).await?;
+                    } else {
+                        turn.early.push(early);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.drifted() && matches!(message, Message::Request { .. }) {
+            return self.handle_confirmed(message, None).await;
+        }
+        if let Some(turn) = turn.as_deref_mut().filter(|turn| turn.start.is_some()) {
+            let early = match &message {
+                Message::Request {
+                    method,
+                    params: Some(params),
+                    id,
+                } if params["threadId"] == self.thread => {
+                    Some(params.to_string().len() + method.len() + id.to_json().to_string().len())
+                }
+                Message::Notification {
+                    method,
+                    params: Some(params),
+                } if params["threadId"] == self.thread
+                    && !matches!(
+                        method.as_str(),
+                        "thread/name/updated" | SETTINGS_UPDATED | reviews::WARNING
+                    )
+                    && reviews::Phase::from_method(method).is_none_or(|phase| {
+                        self.settings.mode == PermissionMode::AutoReview
+                            && phase.keep_early(params, &turn.early)
+                    }) =>
+                {
+                    Some(params.to_string().len() + method.len())
+                }
+                _ => None,
+            };
+            if let Some(bytes) = early {
+                turn.early_bytes += bytes;
+                if turn.early_bytes > 2 * 1024 * 1024 || turn.early.len() == 32 {
+                    return Err(
+                        Failure::protocol("Too many Codex events before turn start.").into(),
+                    );
+                }
+                turn.early.push(message);
+                return Ok(());
+            }
+        }
+        self.handle_confirmed(message, turn.as_deref_mut()).await?;
+        if let Some(turn) = turn.filter(|turn| turn.start.is_none()) {
+            for message in std::mem::take(&mut turn.early) {
+                self.handle_confirmed(message, Some(turn)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
+        match message {
+            Message::Request { id, method, params } => {
+                self.server_request(id, &method, params.unwrap_or(Value::Null), turn.as_deref())
+                    .await
+            }
+            Message::Response { id, result }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                name_ack(&result)?;
+                let rename = self.rename.take().expect("matching rename");
+                let title = self.update_title(json!(rename.title.trim()), true);
+                self.events
+                    .send(ProviderEvent::TitleResult(Ok(title)))
+                    .await?;
+                Ok(())
+            }
+            Message::Error { id, error }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                self.rename = None;
+                self.events
+                    .send(ProviderEvent::TitleResult(Err(remote_failure(
+                        &error, None,
+                    ))))
+                    .await?;
+                Ok(())
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if params["threadId"] == self.thread => {
+                match method.as_str() {
+                    SETTINGS_UPDATED => {}
+                    reviews::WARNING
+                        if self.settings.mode == PermissionMode::AutoReview && !self.drifted() =>
+                    {
+                        if let Some(data) = reviews::warning(&params) {
+                            self.events
+                                .send(ProviderEvent::SessionEvent("notice", data))
+                                .await?;
+                        }
+                    }
+                    "serverRequest/resolved" => {
+                        if let Some(id) = RequestId::decode(params["requestId"].clone()) {
+                            self.withdraw(&request_key(&id)).await?;
+                        }
+                    }
+                    "thread/name/updated"
+                        if params["threadName"].is_null() || params["threadName"].is_string() =>
+                    {
+                        let title = params["threadName"].clone();
+                        // The notification following a successful setter confirms the same name.
+                        if title != self.title {
+                            let data = self.update_title(title, false);
+                            self.events
+                                .send(ProviderEvent::SessionEvent("title", data))
+                                .await?;
+                        }
+                    }
+                    _ => {
+                        if let Some(turn) = turn {
+                            self.turn_notification(turn, &method, params).await?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Message::Notification { .. } => Ok(()),
+            message => {
+                let turn = turn.ok_or_else(unexpected_response)?;
+                turn.receive(message)
+            }
+        }
+    }
+
+    async fn turn_notification(
+        &mut self,
+        turn: &mut Turn,
+        method: &str,
+        params: Value,
+    ) -> Result<()> {
+        if method == "turn/completed" {
+            if turn.native.as_deref() == Some(turn_id(&params)?) && !turn.ended() {
+                turn.outcome = Some(match params["turn"]["status"].as_str() {
+                    Some("completed") => "completed",
+                    Some("interrupted") => "interrupted",
+                    Some("failed") => "failed",
+                    _ => {
+                        return Err(
+                            Failure::protocol("Codex returned an invalid turn outcome.").into()
+                        );
+                    }
+                });
+                self.events.stop_grants(turn.id);
+            }
+        } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
+            if self.settings.mode == PermissionMode::AutoReview
+                && let Some(phase) = reviews::Phase::from_method(method)
+            {
+                if let Some(event) = turn
+                    .reviews
+                    .project(self.generation, turn.id, phase, &params)
+                {
+                    self.events.send(event).await?;
+                }
+                return Ok(());
+            }
+            self.patch_notification(turn, method, &params).await?;
+            turn.events
+                .notification(turn.id, method, &params, self.events)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn server_request(
+        &mut self,
+        id: RequestId,
+        method: &str,
+        params: Value,
+        turn: Option<&Turn>,
+    ) -> Result<()> {
+        let kind = Kind::from_method(method);
+        let key = request_key(&id);
+        let Some(turn) = turn.filter(|turn| {
+            params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
+        }) else {
+            // A response containing only a recycled ID can settle the live
+            // request. Leave that ID under the confirmed turn's control.
+            if self.pending.contains_key(&key) {
+                return Ok(());
+            }
+            return self.refuse_request(&id, method, kind, None).await;
+        };
+        let full_access_drift = self.settings.mode == PermissionMode::FullAccess
+            && (kind.is_some_and(|kind| kind != Kind::Question)
+                || approvals::mcp_tool_approval(method, &params));
+        if full_access_drift {
+            // Revoke before waiting for a recycled RPC ID's pending write.
+            self.events.stop_grants(u64::MAX);
+        }
+        let old = self.events.replace_request(self.generation, &key).await?;
+        self.pending.remove(&key);
+        if full_access_drift {
+            self.refuse_request(&id, method, kind, Some(turn)).await?;
+            self.events
+                .send(ProviderEvent::Failed(
+                    AttestationRefusal::ActionApproval.failure(),
+                ))
+                .await?;
+            return Ok(());
+        }
+        let Some(kind) = kind else {
+            return self.refuse_request(&id, method, None, Some(turn)).await;
+        };
+        if kind == Kind::Command && params.get("kind").is_some_and(|kind| kind != "command") {
+            self.writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure)?;
+            return self.unsupported(method, Some(turn)).await;
+        }
+        if old != crate::session::Replacement::Vacant {
+            // A duplicate RPC identity cannot safely refer to either action.
+            return self
+                .writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure);
+        }
+        let item = params["itemId"]
+            .as_str()
+            .filter(|id| crate::protocol::is_wire_id(id));
+        let Some(item) = item.filter(|_| !turn.interrupt) else {
+            return self
+                .writer
+                .respond(&id, kind.refusal())
+                .map_err(write_failure);
+        };
+        let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_visible);
+        let item = item.to_owned();
+        let mut request = approval::Request {
+            key: approval::Key {
+                instance: 0,
+                generation: self.generation,
+                turn: turn.id,
+                request: key.clone(),
+                item: Some(item.clone()),
+            },
+            preview,
+            credit: None,
+        };
+        request.normalize()?;
+        self.events.retain_live(self.generation, &mut self.pending);
+        self.pending.insert(key, Pending { id, item, kind });
+        self.events.send(ProviderEvent::Approval(request)).await?;
+        Ok(())
+    }
+
+    async fn refuse_request(
+        &mut self,
+        id: &RequestId,
+        method: &str,
+        kind: Option<Kind>,
+        turn: Option<&Turn>,
+    ) -> Result<()> {
+        if let Some(kind) = kind {
+            return self
+                .writer
+                .respond(id, kind.refusal())
+                .map_err(write_failure);
+        }
+        match method {
+            approvals::ELICITATION => self.writer.respond(id, json!({"action":"decline"})),
+            approvals::DYNAMIC => self
+                .writer
+                .respond(id, json!({"contentItems":[],"success":false})),
+            _ => self.writer.method_not_found(id),
+        }
+        .map_err(write_failure)?;
+        self.unsupported(method, turn).await
+    }
+
+    async fn withdraw(&mut self, key: &str) -> Result<bool> {
+        if self.pending.remove(key).is_none() {
+            return Ok(false);
+        }
+        Ok(!self
+            .events
+            .withdraw_requests(self.generation, |request| request == key)
+            .await?
+            .is_empty())
+    }
+
+    async fn unsupported(&mut self, method: &str, turn: Option<&Turn>) -> Result<()> {
+        let data = json!({"reason":"unsupported_request","method":method});
+        let event = match turn {
+            Some(turn) => ProviderEvent::Event(turn.id, "notice".into(), data),
+            None => ProviderEvent::SessionEvent("notice", data),
+        };
+        self.events.send(event).await?;
+        Ok(())
+    }
+
+    async fn patch_notification(
+        &mut self,
+        turn: &mut Turn,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let Some((id, patch)) = approvals::patch_frame(method, params) else {
+            return Ok(());
+        };
+        let Some(id) = id.as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
+            return Ok(());
+        };
+        turn.patches.update(id, method, patch);
+        // A later patch cannot be authorized by an approval for the old preview.
+        let changed = self
+            .events
+            .withdraw_requests(self.generation, |key| {
+                self.pending
+                    .get(key)
+                    .is_some_and(|pending| pending.item == id && pending.kind == Kind::File)
+            })
+            .await?;
+        for key in changed {
+            let pending = self.pending.remove(&key).expect("live native patch");
+            self.writer
+                .respond(&pending.id, Kind::File.refusal())
+                .map_err(write_failure)?;
+        }
+        Ok(())
+    }
+}
+
+async fn bounded_fs<T: Send + 'static>(
+    stage: &'static str,
+    deadline: Instant,
+    check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
+) -> Result<T> {
+    process::bounded_fs(
+        stage,
+        deadline,
+        "The Codex filesystem lookup could not finish.",
+        check,
+    )
+    .await
+}
+
+#[derive(Default)]
+struct Turn {
+    id: u64,
+    start: Option<RequestId>,
+    start_by: Option<Instant>,
+    revoked: Option<oneshot::Receiver<()>>,
+    native: Option<String>,
+    outcome: Option<&'static str>,
+    interrupt: bool,
+    interrupt_request: Option<RequestId>,
+    interrupt_ack: bool,
+    patches: approvals::Patches,
+    events: events::TurnEvents,
+    reviews: reviews::Reviews,
+    early: Vec<Message>,
+    early_bytes: usize,
+}
+
+impl Turn {
+    async fn revocation(turn: &mut Option<Self>) -> bool {
+        match turn.as_mut().and_then(|turn| turn.revoked.as_mut()) {
+            Some(revoked) => revoked.await.is_ok(),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn matches(&self, params: &Value) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|id| params["turnId"] == *id)
+    }
+
+    fn ended(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    fn receive(&mut self, message: Message) -> Result<()> {
+        match message {
+            Message::Response { id, result } if self.start.as_ref() == Some(&id) => {
+                self.start = None;
+                self.start_by = None;
+                let native = turn_id(&result)?;
+                self.native = Some(native.to_owned());
+            }
+            Message::Response { id, .. } if self.interrupt_request.as_ref() == Some(&id) => {
+                self.interrupt_ack = true;
+            }
+            Message::Error { id, error }
+                if self.interrupt_request.as_ref() == Some(&id)
+                    && error.code == -32600
+                    && error.message == "no active turn to interrupt" =>
+            {
+                self.interrupt_ack = true;
+            }
+            Message::Error { id, error }
+                if self.start.as_ref() == Some(&id)
+                    || self.interrupt_request.as_ref() == Some(&id) =>
+            {
+                return Err(remote_failure(&error, None).into());
+            }
+            _ => return Err(unexpected_response().into()),
+        }
+        Ok(())
+    }
+
+    fn finished(&self) -> Option<ProviderEvent> {
+        if self.interrupt && !self.interrupt_ack {
+            return None;
+        }
+        Some(ProviderEvent::Finished(self.id, self.outcome?))
+    }
+}
+
+fn turn_id(value: &Value) -> Result<&str> {
+    value["turn"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or_else(|| Failure::protocol("Codex returned an invalid turn ID.").into())
+}
+
+fn string_value(value: &Value) -> Value {
+    value.as_str().map_or(Value::Null, |value| json!(value))
+}
+
+fn request_key(id: &RequestId) -> String {
+    id.to_json().to_string()
+}
+
+fn command_requirements_allow(result: &Value) -> bool {
+    // Managed requirements can override either flag pinned by launch().
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L205
+    // This RPC loads fresh config, so the request itself must also expose
+    // its scope even when the requirements here appear safe.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/config_manager_service.rs#L203-L215
+    let Some(requirements) = result.get("requirements") else {
+        return false;
+    };
+    if requirements.is_null() {
+        return true;
+    }
+    match requirements.get("featureRequirements") {
+        Some(Value::Null) => true,
+        Some(Value::Object(features)) => features.iter().all(|(feature, enabled)| {
+            enabled.is_boolean()
+                && !(matches!(
+                    feature.as_str(),
+                    "exec_permission_approvals" | "request_permissions_tool"
+                ) && *enabled == true)
+        }),
+        _ => false,
+    }
+}
+
+fn name_ack(result: &Value) -> Result<()> {
+    if !result.is_object() {
+        return Err(unexpected_response().into());
+    }
+    Ok(())
+}
+
+fn write_failure(error: std::io::Error) -> Error {
+    exchange_failure("session", ExchangeError::Write(error)).into()
+}
+
+fn unexpected_control() -> Failure {
+    Failure::new(
+        "core_error",
+        "Codex received an unexpected session control.",
+    )
+}
+
+fn unexpected_response() -> Failure {
+    Failure::protocol("Codex returned an unexpected App Server response.")
+}
+
+fn control_timeout() -> Failure {
+    Failure::new("provider_error", "A Codex App Server request timed out.")
+}
+
+fn exchange_failure(stage: &'static str, error: ExchangeError) -> Failure {
+    let (code, problem) = match error {
+        ExchangeError::Timeout => ("timeout", "timed out"),
+        ExchangeError::Read(rpc::ReadError::Io(..)) => ("provider_error", "could not read stdout"),
+        ExchangeError::Write(..) => ("provider_error", "could not write stdin"),
+        ExchangeError::Eof => ("provider_error", "reached end of stdout"),
+        ExchangeError::InitializeRejected(..) => ("provider_error", "was rejected"),
+        ExchangeError::Read(rpc::ReadError::InvalidMessage) => {
+            ("protocol_error", "returned an invalid JSON-RPC frame")
+        }
+        ExchangeError::Read(rpc::ReadError::LineTooLong) => {
+            ("protocol_error", "returned an oversized JSON-RPC frame")
+        }
+        ExchangeError::Read(rpc::ReadError::UnterminatedLine) => {
+            ("protocol_error", "returned an unterminated JSON-RPC frame")
+        }
+        ExchangeError::InvalidInitializeResult => {
+            ("protocol_error", "returned invalid handshake fields")
+        }
+        ExchangeError::UnexpectedResponse => ("protocol_error", "returned an unexpected response"),
+    };
+    Failure::new(code, format!("Codex App Server {stage} {problem}."))
+}
+
+fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
+    if error.code == -32600
+        && resume
+            .is_some_and(|id| error.message == format!("thread {id} already has an active writer"))
+    {
+        return Failure::new(
+            "session_busy",
+            "Another Codex process is writing to this session.",
+        );
+    }
+    resume
+        .filter(|_| error.code == -32600)
+        .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
+        .or_else(|| super::super::recognized_error(&error.message))
+        .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
+}

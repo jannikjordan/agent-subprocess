@@ -1,5 +1,161 @@
 # Changelog
 
+## 0.5.0
+
+### Release scope
+
+- **Claude Code.** Python supports persistent one-shot runs and resume, plus
+  interactive chat in `ask`, `accept_edits` and `plan`. Native terminal
+  handoff is not verified live. Claude does not offer `allow_for_session` in
+  this release. Plan updates from TodoWrite and task tools have fake CLI
+  coverage only, and live Bash approval was not established.
+- **Codex.** Python supports persistent one-shot runs and resume, plus
+  interactive chat in `ask`, `accept_edits` and `plan`. Two-way handoff with
+  the native terminal UI passed the live check on Codex CLI 0.175.0. The
+  check on 0.177.0 verified handoff via `codex exec resume`, and the terminal
+  UI rerun was inconclusive. Interactive chat streams answer deltas.
+  Restricted runs still use `codex exec` and emit complete answer messages.
+  Interactive plan notifications have fake CLI coverage only. Standalone
+  permission requests, file approvals with a non-null `grant_root`, and
+  network escalation were not verified live.
+- Both providers exclude `auto_review` and `full_access` from release
+  inventory and refuse them with `unsupported_setting`. Fake CLI tests cover
+  all four provider/mode pairs. Live checks remain unverified because the
+  test host lacked authorized controls for per-process credential isolation
+  and confirmation of descendant exit.
+- Final JSON Schema output and opt-in task reports remain paused until after
+  0.5.0 for both providers, including reports on Codex resume.
+  Interactive input is text only. Resume does not restore the transcript,
+  and follow-up messages must wait for the active turn to finish. The SDK
+  has no API to list native sessions.
+
+### Integration changes
+
+- Update the Python SDK and any separately deployed core together. On older
+  cores, persistent runs fail with `core_error` and interactive opens fail
+  with `unsupported_setting`. Remove any arguments from custom core launchers.
+- Pickled `RunRequest` and `ProviderInfo` objects from 0.4.0 are incompatible
+  with 0.5.0. Rebuild queued requests from saved fields and refresh cached
+  inventory when upgrading.
+- Bind each saved session ID to its user, provider, account and workspace.
+  Handle `session_not_found` and `session_busy` on resume. For a fresh Codex
+  chat, wait for a completed turn before offering Resume. Restricted Codex
+  resume was verified for library-created sessions. It remains unverified
+  whether reapplying restrictions overrides a wider sandbox saved by another
+  client.
+- Check `ProviderInfo.features` for `interactive` before offering chat.
+  Have the user approve the workspace before setting `workspace_trusted=True`.
+  Interactive `user_cli` sessions load the provider's user configuration and
+  applicable workspace configuration, including hooks and MCP servers.
+  Restricted runs use launch settings that suppress inherited hooks and MCP
+  servers. Get consent before enabling `trust_workspace` for an undecided
+  Codex workspace, since a write-capable session can record trust in Codex's
+  configuration. Present only the decisions offered on each approval request.
+  [Python session contract](docs/session-contract.md)
+
+### Added
+
+- Python can open interactive Claude Code and Codex sessions with `Client.open_session`.
+  The session exposes typed events and commands for turns, approvals,
+  interruption, titles, approval modes, close and resume. See the
+  [Python session contract](docs/session-contract.md#interactive-sessions).
+
+- Protocol 1 defines `auto_review` and `full_access`, per-request
+  full-access acknowledgement, and approval review events.
+- Every Claude interactive session resume requires a matching mode report
+  before the first prompt.
+- Codex attests local workspace roots and legacy permissions before the
+  first turn, drains on settings drift, and offers single-use command
+  acceptance for complete previews. The live `ask` cold-resume check
+  passed on Codex CLI 0.177.0.
+- The [console chat example](examples/python/assistant_sidebar/README.md)
+  streams answers and tool activity, shows approval scope, and resumes by ID.
+- Persistent resumes and interactive sessions share a per-user writer claim
+  keyed by provider, store directory identity and native session ID.
+  A competing library operation receives `session_busy`. Cleanup releases
+  the claim before `finished`.
+- The interactive core validates approval replies and denies
+  outstanding requests during shutdown. Command results take priority
+  over queued events, and the core holds one unwritten turn completion
+  at a time. Conformance cases cover these rules under backpressure.
+- Protocol 1 defines the opt-in `interactive` feature on the wire: the
+  `open_session` frame, the session commands
+  with one `command_result` each, `session_event` kinds with per-kind
+  approval rules, a session `finished`, session error codes with a typed
+  `reason`, and the backpressure and draining rules in `docs/protocol.md`.
+  Run and inventory errors omit `reason`.
+  `protocol/conformance/codec` holds the first common codec vectors, and
+  `scripts/gen_protocol_tables.py` generates the Python SDK's
+  wire tables from the schemas, with a drift test.
+- The fake CLI scripts interactive sessions. A `session` section runs the
+  Claude stream-json mode or the Codex App Server mode with one engine.
+  Scripts consume frames in wire
+  order (`expect`, exact matching, `defer` for input a CLI queues),
+  capture values, send recorded frame templates (Claude Code 2.1.340,
+  codex-cli 0.175.0), and can stop reading for backpressure tests. The fake
+  records every frame it receives and each step, fails on input the script
+  never consumed, bounds every wait, and records `completed` only when the
+  script ran to its end. An `agents` section answers `claude agents --json`.
+- The conformance suite gains the interactive case format
+  (`session-case.schema.json`): `session` cases driven through the public
+  session API against a scripted adapter, raw `frames` cases for the wire
+  rules, and the first cases for turns, approvals, close and
+  backpressure. Python runs the shared session cases in the debug suite.
+  `docs/sdk-conformance.md` starts the SDK runner contract,
+  `protocol/conformance/runner.json` holds the shared runner constants the
+  runners read, and `protocol/conformance/core-features.json` lists the
+  features each core build must advertise, so a core cannot skip a
+  shipped feature's cases by no longer listing it; its test seam features
+  put a case in the release skip set, as test hooks do.
+- The core lists the request features it implements in `hello.features`.
+  The Python SDK returns `core_error` before writing a `run` request that
+  opts into an unadvertised feature. A valid interactive open returns
+  `unsupported_setting` if the core does not advertise `interactive`.
+  The SDK also rejects unsolicited run opt-in values (`report` events,
+  `structured_output`, the `output_invalid` and `session_not_found` codes)
+  as `core_error`. Conformance cases can declare `requires`. The Python
+  runner skips cases with unsupported features and lists them by name.
+  `sdks/python/tests/make_api_snapshot.py`
+  regenerates the public API snapshot, and its test names added, removed and
+  changed members separately.
+- The core implements the opt-in `session` feature and lists it in
+  `hello.features`. `run.session` is `ephemeral` (the default, unchanged
+  provider arguments) or `persistent`, which lets the CLI keep the session;
+  `run.resume_session_id` continues one by its lowercase UUID, with the
+  same restrictions as a fresh run. For Codex this is verified only for
+  sessions the library created; whether the re-sent restrictions override
+  a wider sandbox saved by another client is not proven. When the provider
+  reports at startup that it has no session with that ID, the run ends
+  `failed` with the new `session_not_found` code. Each provider is enabled
+  by a recorded live check.
+- Python `RunRequest` gains `session` (`"ephemeral"` by default or
+  `"persistent"`) and `resume_session_id` (hidden from `repr`), and the
+  package exports `SessionMode`, so an application can continue a
+  conversation: run with `session="persistent"`, keep the result's
+  `native_session_id`, and pass it back with the next prompt. The
+  application decides which stored ID a user may resume (see
+  `docs/session-contract.md`). A core without the `session` feature fails
+  a persistent or resume request with `core_error` before any provider
+  starts; an explicit `session="ephemeral"` is not sent and still works.
+
+### Changed
+
+- A release core refuses command-line arguments: started with any, it
+  writes one line to stderr and exits with status 2 before `hello`. The
+  release staging checks this on every target. Debug builds do the same,
+  except for a discovery probe that the conformance runners use to prove
+  discovery stays confined.
+
+### Fixed
+
+- Codex accepts the `emittedAtMs` timestamp on App Server notifications
+  sent by CLI 0.177.0, including during interactive startup.
+- Claude interactive sessions can change approval modes without an explicit
+  effort setting when the CLI omits it from the startup report. A report that
+  conflicts with an explicit effort fails attestation.
+- Interrupting Claude during text generation now ends the turn as
+  `interrupted`.
+
 ## 0.4.0
 
 The Rust core now runs every operation. Consuming projects have to adapt:

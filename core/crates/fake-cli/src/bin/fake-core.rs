@@ -502,7 +502,7 @@ fn run_steps(shared: &Arc<Shared>, base: &Path, steps: &[Value]) -> Result<i32, 
     Ok(0)
 }
 
-/// Steps only the core has: raw bytes, floods, controlled reads, closing stdout.
+/// Steps only the core has: raw bytes, floods, controlled reads, closing pipes.
 fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepResult {
     if let Some(hex) = step.get("stdout_hex").and_then(Value::as_str) {
         write_bytes(&mut stdout(), &decode_hex(hex)?, None);
@@ -529,9 +529,15 @@ fn core_step(shared: &Shared, base: &Path, step: &Map<String, Value>) -> StepRes
         }
     } else if step.get("check_frame") == Some(&Value::Bool(true)) {
         check_frame(shared)?;
-    } else if step.contains_key("close_stdout") {
-        stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
-        shared.record("closed_stdout", Value::Null)?;
+    } else if let Some((name, stream)) = [("stdin", Stream::Stdin), ("stdout", Stream::Stdout)]
+        .into_iter()
+        .find(|(name, _)| step.contains_key(&format!("close_{name}")))
+    {
+        if matches!(stream, Stream::Stdin) {
+            shared.shutdown()?;
+        }
+        stdio::close(&[stream]).map_err(|error| format!("close_{name}: {error}"))?;
+        shared.record(&format!("closed_{name}"), Value::Null)?;
     } else if let Some(spawn) = step.get("spawn").and_then(Value::as_object) {
         spawn_holder(shared, base, spawn)?;
     } else {

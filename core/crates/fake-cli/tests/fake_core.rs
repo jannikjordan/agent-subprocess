@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::{errors, link_directory, private_directory, registry, validator};
+use common::{errors, private_directory, registry, validator};
+use fake_cli::executable::link_directory;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -562,6 +563,22 @@ fn stdout_closes_once_however_often_it_is_closed_and_later_output_goes_nowhere()
 }
 
 #[test]
+fn closing_stdin_after_a_read_breaks_the_pipe_while_the_core_is_alive() {
+    let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
+        { "read_stdin": { "bytes": 1 } },
+        { "close_stdin": true },
+        { "wait_for_file": "release" },
+    ] }));
+    core.send(b"x");
+    core.wait_for_record("closed_stdin");
+    assert!(core.child.try_wait().unwrap().is_none());
+    let write = core.stdin.as_mut().unwrap().write_all(b"y");
+    assert_eq!(write.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    core.create("release");
+    assert_eq!(core.exit_code(), Some(0));
+}
+
+#[test]
 fn a_child_keeps_stdout_open_after_the_core_exited_until_it_is_released() {
     let mut core = Core::start(json!({ "steps": [
         { "emit": hello() },
@@ -609,6 +626,22 @@ fn scenario_paths_cannot_leave_their_directory() {
     let mut core = Core::start(json!({ "observe": "../elsewhere.jsonl", "steps": [] }));
     assert_eq!(core.exit_code(), Some(2));
     assert!(!core.directory.join("../elsewhere.jsonl").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_junction_accepts_mixed_separators_and_shell_characters() {
+    let root = private_directory();
+    let target = root.join("mixed path/target & %SystemRoot%");
+    let link = root.join("junction & %SystemRoot%");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("marker"), b"junction target").unwrap();
+
+    link_directory(&link, &target);
+
+    assert_eq!(fs::read(link.join("marker")).unwrap(), b"junction target");
+    fs::remove_dir(&link).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

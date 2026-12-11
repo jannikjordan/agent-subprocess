@@ -13,7 +13,13 @@
       "description": "transport needs only the SDK's core process layer: handshake, frames, watchdog and settling, judged by the settled result and what fake-core saw. public needs the public queue and models too, and also judges the public events.",
       "enum": ["transport", "public"]
     },
-    "operation": {"enum": ["run", "list_providers"]},
+    "operation": {"enum": ["run", "list_providers", "session"]},
+    "requires": {
+      "description": "Opt-in features the case needs, as in conformance cases. A runner whose supported set lacks one skips the case and names it (S5).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "conformance-case.schema.json#/$defs/feature"}
+    },
     "request": {"type": "object"},
     "core": {"$ref": "#/$defs/core"},
     "fake": {
@@ -45,6 +51,18 @@
       }
     },
     {
+      "if": {"properties": {"operation": {"const": "session"}}},
+      "then": {
+        "required": ["requires"],
+        "properties": {
+          "scope": {"const": "public"},
+          "requires": {"contains": {"const": "interactive"}},
+          "request": {"$ref": "session-case.schema.json#/$defs/session_request"},
+          "expect": {"$ref": "#/$defs/session_expect"}
+        }
+      }
+    },
+    {
       "if": {"properties": {"scope": {"const": "transport"}}},
       "then": {
         "properties": {"expect": {"not": {"anyOf": [{"required": ["events"]}, {"required": ["truncation"]}]}}}
@@ -55,9 +73,13 @@
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
     {
+      "if": {"properties": {"scope": {"const": "public"}}},
+      "then": {"properties": {"request": {"not": {"required": ["opt_in"]}}}}
+    },
+    {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "codex"}}},
           "expect": {"required": ["provider_launched"]}
         }
@@ -67,7 +89,7 @@
     {
       "if": {
         "properties": {
-          "operation": {"const": "run"},
+          "operation": {"enum": ["run", "session"]},
           "request": {"properties": {"provider": {"const": "claude"}}},
           "expect": {"required": ["provider_launched"]}
         }
@@ -82,6 +104,17 @@
     }
   ],
   "$defs": {
+    "session_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result"],
+      "properties": {
+        "result": {"$ref": "session-case.schema.json#/$defs/session_expect/properties/result"},
+        "core": {"$ref": "#/$defs/core_expect"},
+        "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
+        "provider_launched": {"$ref": "#/$defs/provider_launched"}
+      }
+    },
     "core": {
       "description": "What the SDK starts as the core: a fake-core scenario, a path with nothing behind it, or a regular file that cannot be executed.",
       "oneOf": [
@@ -138,6 +171,20 @@
           "exclusiveMinimum": 0,
           "maximum": 30
         },
+        "deadline_after_started": {
+          "description": "The transport runner sets a new deadline after it receives the started event that acknowledges the request.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seconds"],
+          "properties": {
+            "seconds": {"type": "number", "exclusiveMinimum": 0},
+            "touch_on_deadline": {
+              "description": "The runner creates this file beside the scenario when the SDK observes the new deadline.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
         "touch_on_sdk_write": {
           "description": "The runner creates a file when it observes the SDK's first write attempt. It is for the case that tests that attempt; delivery of a later frame is observed by fake-core itself (read_stdin lines).",
@@ -193,7 +240,15 @@
             }
           ]
         },
-        "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0}
+        "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0},
+        "session": {"description": "RunRequest.session.", "enum": ["ephemeral", "persistent"]},
+        "resume_session_id": {"description": "RunRequest.resume_session_id.", "type": "string"},
+        "opt_in": {
+          "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        }
       }
     },
     "error": {"$ref": "conformance-case.schema.json#/$defs/error_match"},

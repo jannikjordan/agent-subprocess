@@ -1,9 +1,9 @@
 # Multi-language architecture plan
 
 Status: phases 1 to 4 of the [delivery order](#delivery-order) are built.
-Version 0.4.0 ships the Rust core and the Python SDK. The Node.js and C#
-SDKs are planned. This page records the design, the trust boundary, failure
-cases and the delivery order. The [vision](../VISION.md) states the goals.
+Version 0.4.0 ships the Rust core and the Python SDK. Version 0.5.0 adds
+interactive sessions and explicit resume. The C# and Node.js SDKs are
+planned, C# first. The [vision](../VISION.md) states the goals.
 
 ## Decision
 
@@ -11,6 +11,13 @@ Implement the session runtime once, in Rust, as a standalone executable
 called `agent-subprocess-core`. Each SDK bundles the core for its platform,
 starts one core process per operation and talks to it over a versioned
 JSON-lines protocol on stdio. The SDKs stay thin and idiomatic.
+
+An interactive `session` runs in the same core and lives until the app
+closes it. Each open chat holds one provider process. Claude Code runs as one
+long-lived stream-json process with approvals over its control protocol. Codex
+runs as one App Server process with one thread. Every SDK exposes the same
+operation without provider logic of its own. See
+[Interactive sessions](#interactive-sessions).
 
 Rejected options, with reasons:
 
@@ -31,14 +38,15 @@ Rejected options, with reasons:
 
 ## Protocol
 
-One core process handles one operation: a run or a provider inventory.
+One core process handles a run, a provider inventory or an interactive
+session.
 Every line is one UTF-8 JSON object with a `type` field, terminated by
 `\n`. The core writes only protocol lines to stdout. Diagnostics go to
 stderr, which the SDK drains and discards unless a debug option is set.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| core to SDK, first line | `hello` | `protocol` (integer major), `core_version` |
+| core to SDK, first line | `hello` | `protocol` (integer major), `core_version`, `features` (the opt-in request features the core implements) |
 | SDK to core | `run` | `run_id`, `provider`, `cwd`, `prompt` (text), `model`, `effort`, `permissions`, `deadline_seconds` (the remaining budget), optional `executable` |
 | SDK to core | `list_providers` | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | Request cancellation. Closing stdin has the same effect. |
@@ -54,7 +62,12 @@ Rules:
   incompatible `hello` fails with `core_error`, and no provider process
   starts. Conformance tests assert that no fake CLI was launched.
 - Within a major version, changes only add optional fields. Readers ignore
-  unknown fields.
+  unknown fields. New request features are opt-in: the core advertises
+  them in `hello.features`, the SDK sends an opt-in field only when the core
+  advertised its feature, and the core sends an opt-in value (an event
+  kind, result field or error code) only for a request that opted in. The
+  SDK rejects an unsolicited one as `core_error`. `hello.features` and the
+  inventory entry's `features` are always on.
 - The SDK assigns the run ID, so events can be routed before the first
   core line arrives. The core echoes it in every event and in the result.
 - Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB
@@ -77,6 +90,112 @@ Rules:
   one `activity` event with `stream_truncated` immediately before
   `finished`. Public sequence numbers stay contiguous. A conformance case
   overflows both queues in one run.
+
+### Interactive sessions
+
+Python exposes interactive sessions in 0.5.0. The future C# and Node.js
+SDKs use the same core contract.
+
+The `session` operation is opt-in. The core advertises `interactive` in
+`hello.features` and, per provider, in the inventory entry's `features` only
+when that provider's checks pass. An SDK sends session frames only after it
+sees the feature. A new SDK on an old core, or a provider with the feature
+off, gets `unsupported_setting` before any provider starts.
+
+| Direction | Message | Content |
+| --- | --- | --- |
+| SDK to core | `open_session` | provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, optional `trust_workspace`, `approval_mode`, model, effort, optional `resume_session_id`, title, `env_passthrough` and bounds |
+| SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
+| core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
+| core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
+| core to SDK, last line | `finished` | always last |
+
+Wire enums for modes, decision kinds, tool categories and event kinds are
+opaque to the SDKs. Only the core knows what a provider does. Tool output,
+approval actions and titles are content. In core-to-SDK output they appear
+only in event payloads. Content in any message, including titles in requests
+and commands, stays out of diagnostics and of SDK `repr` and default log
+output.
+
+Rules:
+
+- **Turns.** One turn at a time. A `send` during a running turn is rejected
+  with `turn_active`; the app waits for `turn_finished` or interrupts the
+  active turn. Every event of a turn
+  carries its `turn_id`, and `turn_finished` closes it exactly once.
+- **Approval modes.** `ask`, `accept_edits` and `plan`. A mode change is
+  accepted between turns and reopens the provider process on the same native
+  session, so narrowing a mode never keeps an older grant. Bypass and
+  automatic-review modes, and the CLI flags that enable them, are refused
+  with `unsupported_setting`.
+- **Attestation.** The core compares what the provider reports with what
+  was requested and fails closed on any difference.
+  - Codex, before the first prompt: the thread response must show the
+    requested sandbox, approval policy, approvals reviewer, `cwd` and
+    runtime roots. On resume, a metadata-only read on the same connection
+    verifies the local environment and its roots. The stored thread
+    workspace must equal the requested one. A
+    stored thread workspace that differs on resume is `permission_denied`.
+    Any other difference, an effective `cwd` mismatch included, is
+    `unsupported_setting`. No turn starts and the provider closes. Codex
+    `ask` and `accept_edits` both map to workspace-write with approval on
+    request and the user as reviewer, because workspace-write already edits
+    inside the workspace without asking. `plan` is read-only.
+  - Claude must report the expected mode in `initialize` on resume or
+    reopen. A fresh session in a base mode can proceed if the report is
+    missing. The core checks mode and workspace again in `system/init`
+    before granting approvals. When `system/init` arrives during the first
+    turn, the prompt and hooks can run before that check.
+- **Approvals.** Each request has an opaque, core-assigned ID bound to its
+  provider process, turn and item. The core offers only decisions it can
+  honor and shows the exact action. Anything outside the supported set
+  (MCP elicitation, dynamic tool calls, unknown requests) is declined by the
+  core with a typed notice. Stale, duplicate or unoffered replies are
+  rejected and never forwarded. Persistent grants and policy amendments are
+  never offered. Tool output and model text never appear as decision data. If the action
+  to approve is cut off by a cap or was never observed (for example a patch
+  without its item data), the request is marked incomplete and only denial
+  or cancellation is offered. When the provider withdraws a request, the ID
+  is invalid from that moment: the core emits `approval_resolved` and
+  rejects any later reply instead of forwarding it.
+- **Closing.** On `close`, cancel, SDK exit, deadline or provider exit the
+  core denies every open and newly arriving request while the provider
+  channel is writable, interrupts, closes provider stdin, waits a bounded
+  grace period and falls back to process containment. A provider that has
+  already exited needs no denial. Provider reading never waits on the SDK's
+  event queue, so an app that stops reading cannot hang a close. Droppable
+  events are coalesced or counted. On ordinary completion every queued
+  non-droppable frame (approvals, `command_result`, the final snapshot and
+  `turn_finished`) is written before `finished`. On an explicit `close` the
+  core may discard queued events it cannot deliver within the grace period;
+  it reports the count in an `events_discarded` notice before `finished`.
+- **Persistence and handoff.** Interactive sessions use the native CLI
+  history. A fresh Codex thread can report an ID before its first turn
+  creates a saved rollout. The app can offer Resume after a completed
+  turn and handles `session_not_found` if the stored thread is missing.
+  A library-side claim allows one library writer per
+  native session (`session_busy` on contention), and each provider's own
+  locking or live-session listing is used where it exists. The library never
+  lists sessions and never reads transcript or history files. The app may
+  supply a native ID it obtained, and the library resumes it. Authorization
+  stays with the app: it decides that this user, provider, account and
+  workspace may resume that ID, as for one-shot resume. Codex also checks the
+  stored thread workspace against the requested one. Claude has no
+  workspace metadata to check, and the live-session check the core runs for
+  it is advisory only. Titles are set
+  only through official CLI paths; a provider without one reports the
+  operation as unsupported.
+- **User configuration and environment.** The `user_cli` profile is not a
+  sandbox. It forwards a fixed allowlist of environment variables plus the
+  names the app lists, and it forces telemetry off. Both providers require `workspace_trusted: true`, the
+  app's acknowledgement. For Codex the library never overrides trust. An
+  explicitly untrusted workspace is refused with `unsupported_setting` and
+  no app option changes that. An undecided workspace is refused unless the
+  app also sets `trust_workspace`. Codex then records trust in the user's
+  `config.toml`, as the native CLI does, and the app should ask its user
+  first.
+- **First-release limits.** No transcript restore on resume, plain-text user
+  input only, no message into a running turn, no automatic reviewers.
 
 ## Deadlines and cancellation
 
@@ -296,16 +415,25 @@ Each phase is one or more PRs into `dev` with independent review.
    The installed candidate proves through the public SDK that it delegates
    to the bundled core: `hello` is observed and the fake CLI records the
    core as its parent.
-5. **Assistant features.** Explicit resume, live Codex text deltas, final
-   JSON Schema output and opt-in live task reports, built once in the core
-   and exposed in Python first.
-6. **Node SDK.** `client.run`, `client.start` with an async iterator and
-   `AbortSignal`, `client.listProviders`. It inherits the assistant features
-   from the core. Added to the release pipeline and smoke tests.
-7. **C# SDK.** `Client.RunAsync`, `Client.Start` returning a session with
-   `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
-   `ListProvidersAsync`, with the same inherited features. Added to the
+5. **Explicit resume (0.5.0).** Resume of a persistent native session by ID,
+   built once in the core and exposed in Python first.
+6. **Interactive sessions (0.5.0).** The `session` operation and the
+   `user_cli` profile in the core, public in Python first, released with
+   resume. Provider support is on only when its checks pass. C# and Node.js
+   inherit them.
+7. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
+   session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
+   `ListProvidersAsync`, an interactive session type and the same inherited
+   features. Added to the release pipeline and smoke tests. It comes before
+   Node.js because the first interactive consumer is a C# application.
+8. **Node SDK (planned, 0.7.0).** `client.run`, `client.start` with an async
+   iterator and `AbortSignal`, `client.listProviders` and an interactive
+   session. It inherits the same features from the core. Added to the
    release pipeline and smoke tests.
+9. **Further assistant features (after 0.5.0).** Final JSON Schema output,
+   opt-in live task reports and live Codex text deltas for restricted runs,
+   built once in the core and exposed in Python first. They are paused until
+   0.5.0 ships.
 
 ## Owner decisions
 

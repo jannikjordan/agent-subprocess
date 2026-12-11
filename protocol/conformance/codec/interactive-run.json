@@ -1,0 +1,55 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "A fresh run rejects resume-only or interactive error codes, interactive reasons and session frames.",
+  "context": {"operation": "run", "run_id": "r1", "provider": "codex"},
+  "vectors": [
+    {
+      "name": "run error without interactive values",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"provider_error\",\"message\":\"x\"}}}",
+      "expect": {"accept": true, "fields": {"result.error.code": "provider_error"}}
+    },
+    {
+      "name": "unsolicited session_busy in a fresh run",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"session_busy\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run error code turn_active",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"turn_active\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run error code session_closing",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"session_closing\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run error code unsupported_operation",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_operation\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run error with a reason",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "session_event in a run",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"r1\",\"provider\":\"codex\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "session result for a run",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"r1\",\"provider\":\"codex\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    }
+  ]
+}

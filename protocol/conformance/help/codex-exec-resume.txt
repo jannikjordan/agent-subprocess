@@ -1,0 +1,13 @@
+Synthetic help for tests.
+
+Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+
+Arguments:
+  [SESSION_ID]
+          Mentions --restricted in a description
+
+Options:
+  -c, --config <key=value>
+          Mentions --restricted in a description
+      --json
+          Mentions --restricted in a description

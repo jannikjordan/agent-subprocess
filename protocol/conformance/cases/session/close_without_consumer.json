@@ -1,0 +1,45 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Close with a saturated core event lane. Resume wire reads at the discard cutoff while public consumption stays paused through terminal settlement.",
+  "operation": "session",
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
+  "request": {"provider":"codex","approval_mode":"ask"},
+  "adapter": {
+    "mark_cleanup":true,
+    "contain_fake_process":{"run":{"steps":[
+      {"hold_lock":"provider.lock"},
+      {"touch":"holding-lock"},
+      {"wait_for_file":"release-provider","timeout_ms":60000}
+    ]}},
+    "start":[{"report":{}}],
+    "turns":[[
+      {"snapshots":{"count":600,"text_bytes":16384}},
+      {"touch":"filled"},
+      {"await_interrupt_request":{}},
+      {"touch":"interrupt-observed"},
+      {"stop_reading":{}}
+    ]]
+  },
+  "script":[
+    {"consume":"stop"},
+    {"send":"Synthetic task.","as":"work","wait":false},
+    {"wait_for_file":{"path":"holding-lock"}},
+    {"wait_for_file":{"path":"filled"}},
+    {"close":{},"as":"close","wait":false},
+    {"wait_for_file":{"path":"interrupt-observed"}},
+    {"wait_for_file":{"path":"cleanup-started"}},
+    {"await_command":"close"}
+  ],
+  "expect":{
+    "cleanup_before_finished":true,
+    "held_terminal_max_bytes":2048,
+    "result":{"status":"closed","error":null},
+    "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+    "timing":{"from_command":"close","seconds":5},
+    "released_locks":["provider.lock"],
+    "events":{
+      "counts":{"notice":1,"turn_started":1,"turn_finished":1},
+      "in_order":[{"kind":"turn_finished"},{"kind":"notice","data":{"reason":"events_discarded"}},{"kind":"finished"}]
+    }
+  }
+}

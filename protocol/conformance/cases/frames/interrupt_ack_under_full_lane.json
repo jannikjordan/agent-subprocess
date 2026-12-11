@@ -1,0 +1,43 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Park the writer between frames before sending interrupt and close. Sample the held pipe through turn_started before resuming the writer. Queued deltas only follow the close result.",
+  "operation": "frames",
+  "requires": ["x_test_interactive", "x_test_interactive_control"],
+  "request": {"hold_reading": true, "hold_writer_after_turn_started": true, "frames": [
+    {"type":"open_session","session_ref":"{session_ref}","provider":"codex","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"c1","text":"Synthetic task."},
+    {"wait_for_file":{"path":"writer-paused"}},
+    {"wait_for_file":{"path":"filled"}},
+    {"type":"interrupt","command_id":"c2"},
+    {"wait_for_file":{"path":"result-queued"}},
+    {"type":"close","command_id":"c3"},
+    {"wait_for_file":{"path":"close-result-queued"}},
+    {"release_reading":true},
+    {"await_frame":{"kind":"turn_started"}},
+    {"touch":"resume"}
+  ]},
+  "adapter": {"start":[{"report":{}}],"turns":[[
+    {"updates":{"count":600,"text_bytes":16384}},
+    {"touch":"filled"},
+    {"await_interrupt_request":{}},
+    {"assert_core_pending":{"command_result":"c2"}},
+    {"ack_interrupt":{}},
+    {"await_core":{"command_result":"c2"}},
+    {"touch":"result-queued"},
+    {"await_core":{"command_result":"c3"}},
+    {"touch":"close-result-queued"}
+  ]]},
+  "expect": {
+    "held_control_result":"c3",
+    "commands":{"c1":{"outcome":"accepted"},"c2":{"outcome":"accepted"},"c3":{"outcome":"accepted"}},
+    "counts":{"turn_started":1,"turn_finished":1},
+    "frames":[
+      {"kind":"command_result","data":{"command_id":"c2"}},
+      {"kind":"command_result","data":{"command_id":"c3"}},
+      {"kind":"answer_delta"},
+      {"kind":"turn_finished","data":{"outcome":"interrupted"}},
+      {"kind":"notice","data":{"reason":"updates_dropped"}}
+    ],
+    "finished":{"type":"finished","session":{"status":"closed","error":null}}
+  }
+}

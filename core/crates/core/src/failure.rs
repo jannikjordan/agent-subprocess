@@ -11,6 +11,7 @@ use std::io;
 pub struct Failure {
     pub code: &'static str,
     pub message: String,
+    reason: Option<&'static str>,
 }
 
 impl Failure {
@@ -18,6 +19,7 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
     }
 
@@ -38,8 +40,17 @@ impl Failure {
         Self::new("invalid_request", "The SDK sent an invalid protocol frame.")
     }
 
+    pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
     pub fn to_json(&self) -> Value {
-        json!({ "code": self.code, "message": self.message })
+        let mut frame = json!({ "code": self.code, "message": self.message });
+        if let Some(reason) = self.reason {
+            frame["reason"] = json!(reason);
+        }
+        frame
     }
 }
 

@@ -14,8 +14,8 @@ from tempfile import TemporaryDirectory
 
 from stream import EXAMPLE_DIR, FAKE_PROVIDER
 
-sys.path.append(str(FAKE_PROVIDER.parent))
-import test_analysis_job  # noqa: E402
+sys.path.append(str(EXAMPLE_DIR.parent))
+from _test_support import require_core  # noqa: E402
 
 # Separate limits: for the first update, then for the run to end.
 READY_SECONDS = 60
@@ -104,8 +104,9 @@ def is_running(pid: int) -> bool:
 class StreamRunTest(unittest.TestCase):
     """These start the core, so they need a platform wheel or the override."""
 
-    # The same rule as the other example: skip without a core, fail where one is required.
-    setUpClass = classmethod(test_analysis_job.AnalysisJobTest.setUpClass.__func__)
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_core()
 
     def test_prints_events_then_the_result(self) -> None:
         script = EXAMPLE_DIR / "stream.py"

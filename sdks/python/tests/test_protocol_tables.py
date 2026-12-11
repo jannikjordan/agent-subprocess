@@ -1,0 +1,97 @@
+"""The generated wire tables match protocol/schema (SI2 drift test)."""
+
+import importlib.util
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from copy import deepcopy
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+from _repository import REPOSITORY
+
+from agent_subprocess import _protocol_tables
+from agent_subprocess._session_wire import SessionFrames
+from agent_subprocess._wire import WireError
+
+SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
+generator = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(generator)
+
+
+class ProtocolTablesTest(unittest.TestCase):
+    def test_the_packaged_tables_equal_the_schemas(self):
+        self.assertEqual(generator.main(["check"]), 0)
+
+    def test_a_stale_table_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stale = Path(directory) / "_protocol_tables.py"
+            text = generator.render_python(generator.tables())
+            stale.write_text(text.replace('"plan_accepted"', '"plan_done"'), encoding="utf-8")
+            with patch.dict(generator.TARGETS, {"python": stale}), redirect_stderr(StringIO()) as error:
+                with patch.object(generator, "ROOT", Path(directory)):
+                    self.assertEqual(generator.main(["check"]), 1)
+            self.assertIn("_protocol_tables.py", error.getvalue())
+
+    def test_the_tables_carry_the_interactive_values(self):
+        self.assertIn("plan_accepted", _protocol_tables.TURN_OUTCOMES)
+        self.assertIn("awaiting_attestation", _protocol_tables.SESSION_STATES)
+        self.assertIn("events_discarded", _protocol_tables.NOTICE_REASONS)
+        self.assertEqual(_protocol_tables.SDK_NOTICE_REASONS, {"stream_truncated"})
+        self.assertEqual(_protocol_tables.SDK_ERROR_CODES, {"consumer_stalled"})
+        self.assertIn("workspace_untrusted", _protocol_tables.ERROR_REASONS)
+        self.assertEqual(_protocol_tables.ERROR_REASONS_BY_CODE["permission_denied"], {"unrestricted_ack_required"})
+        self.assertEqual(_protocol_tables.DROPPABLE, {
+            ("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None),
+        })
+        for kind, status in _protocol_tables.DROPPABLE:
+            self.assertIn(kind, _protocol_tables.SESSION_EVENT_KINDS)
+            self.assertTrue(status is None or status in _protocol_tables.TOOL_STATUSES)
+
+    def test_every_closed_enum_of_a_session_frame_has_a_table(self):
+        reachable = generator.closed_enums("session-event") | generator.closed_enums("common", "/$defs/session_result")
+        tabled = {(schema, path) for _, schema, path in generator.ENUMS}
+        self.assertEqual(reachable - tabled, set())
+        self.assertIn(("session-event", "/$defs/approval_action/properties/changes/items/properties/kind"), reachable)
+
+    def test_regeneration_applies_changed_complete_preview_requirements(self):
+        event = (
+            b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+            b'"kind":"approval_request","turn_id":"t1","data":{"request_id":"a1","kind":"tool",'
+            b'"decisions":["allow"],"preview_complete":true,"action":{"tool":"test","input":{}}}}'
+        )
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}')
+        with self.assertRaises(WireError) as error:
+            decoder.accept(event)
+        self.assertEqual(error.exception.code, "core_error")
+
+        schema = deepcopy(generator.load("session-event"))
+        rules = schema["$defs"]["approval"]["allOf"]
+        rule = next(rule for rule in rules if rule["if"]["properties"] == {
+            "kind": {"const": "tool"}, "preview_complete": {"const": True},
+        })
+        rule["then"]["properties"]["action"]["required"].remove("paths")
+        load_original = generator.load
+        with patch.object(generator, "load", side_effect=lambda name: (
+            schema if name == "session-event" else load_original(name)
+        )):
+            generated = {}
+            exec(generator.render_python(generator.tables()), generated)
+        with patch.object(_protocol_tables, "APPROVAL_REQUIRED_ACTION", generated["APPROVAL_REQUIRED_ACTION"]):
+            self.assertEqual(decoder.accept(event)["data"]["action"], {"tool": "test", "input": {}})
+
+    def test_session_codes_extend_the_run_codes(self):
+        self.assertEqual(_protocol_tables.PROVIDERS, {"codex", "claude"})
+        self.assertFalse(_protocol_tables.SESSION_ERROR_CODES & _protocol_tables.ERROR_CODES)
+        self.assertIn("session_closing", _protocol_tables.SESSION_ERROR_CODES)
+        self.assertEqual(_protocol_tables.PLAN_EXIT_MODES, {"ask", "accept_edits"})
+
+    def test_sdk_only_values_never_come_from_the_core(self):
+        self.assertFalse(_protocol_tables.SDK_ERROR_CODES & (_protocol_tables.ERROR_CODES | _protocol_tables.SESSION_ERROR_CODES))
+        self.assertFalse(_protocol_tables.SDK_NOTICE_REASONS & _protocol_tables.NOTICE_REASONS)
+
+
+if __name__ == "__main__":
+    unittest.main()

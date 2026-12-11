@@ -1,15 +1,16 @@
 //! The two operations: one provider run and one provider inventory.
 
 use crate::auth::{Window, account_launch, check_subscription, usage_launches};
-use crate::compat::Installation;
+use crate::claims::{Claim, Store};
+use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Settings, claude_launch, codex_run_launch,
-    config_path, recognized_error, run_launch,
+    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
+    claude_launch, claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -29,7 +30,7 @@ pub fn deadline_after(seconds: f64, start: Instant) -> Instant {
     start + budget.min(LONGEST_DEADLINE)
 }
 
-fn check_platform() -> std::result::Result<Platform, Failure> {
+pub(crate) fn check_platform() -> std::result::Result<Platform, Failure> {
     platform::current().ok_or_else(|| {
         Failure::new(
             "unsupported_setting",
@@ -38,7 +39,7 @@ fn check_platform() -> std::result::Result<Platform, Failure> {
     })
 }
 
-async fn find_installation<'a>(
+pub(crate) async fn find_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -47,7 +48,28 @@ async fn find_installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline);
+    select_installation(
+        provider,
+        platform,
+        executable,
+        (launches, HelpCache::default()),
+        cwd,
+        stop,
+        deadline,
+    )
+    .await
+}
+
+async fn select_installation<'a>(
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+    (launches, help): (&[&Launch], HelpCache),
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<Installation<'a>> {
+    let candidate = |argv| Installation::new(provider, argv, cwd, stop, deadline, help.clone());
     if let Some(executable) = executable {
         let binary = platform::resolve(Path::new(&executable[0]))?;
         if platform == Platform::Win32
@@ -119,7 +141,7 @@ fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDir
 }
 
 /// Validate an executable override from the SDK: an absolute path without NUL.
-fn check_executable(executable: Option<&[String]>) -> std::result::Result<(), Failure> {
+pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Result<(), Failure> {
     let valid = executable.is_none_or(|argv| {
         Path::new(&argv[0]).is_absolute() && argv.iter().all(|arg| !arg.contains('\0'))
     });
@@ -143,6 +165,7 @@ struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
     writer: &'a Writer,
+    claim: Option<Claim>,
 }
 
 impl RunState<'_> {
@@ -150,6 +173,7 @@ impl RunState<'_> {
         let Some((kind, value)) = self.decoder.decode(record)? else {
             return Ok(Reply::Nothing);
         };
+        #[cfg(debug_assertions)]
         if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
             panic!("test hook: panic during a run");
         }
@@ -172,6 +196,8 @@ async fn execute(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
+    // A late frame times out before anything else is checked, so it never
+    // reports a settings or path error.
     check_deadline(deadline)?;
     let platform = check_platform()?;
     let cwd = platform::resolve(Path::new(&request.cwd))
@@ -192,9 +218,11 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     let settings = Settings {
         provider: request.provider,
-        model: request.model.as_deref(),
-        effort: request.effort.as_deref(),
+        model: request.selection.model.as_deref(),
+        effort: request.selection.effort.as_deref(),
         permissions: &request.permissions,
+        persistent: request.persistent,
+        resume_session_id: request.resume_session_id.as_deref(),
     };
     let (_, run) = run_launch(&settings, &cwd)?;
     let argv = {
@@ -224,6 +252,12 @@ async fn execute(
         .await?;
         installation.argv
     };
+    if let Some(id) = request.resume_session_id.as_deref() {
+        let provider = request.provider;
+        // run_child uses the same cached restricted launch environment.
+        let store = Store::new(provider, provider.store(&child_environment(), &cwd));
+        state.claim = Some(store.claim(id, true, stop, deadline).await?);
+    }
     let run_command = command(&argv, run.argv());
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
@@ -234,7 +268,7 @@ async fn execute(
         input: prompt.as_bytes().to_vec(),
         interactive: false,
         blank_records: false,
-        label: "run",
+        label: hook_label!("run"),
     };
     let exit = run_child(
         invocation,
@@ -256,7 +290,7 @@ async fn execute(
     let (code, stderr) = (exit.code, exit.stderr);
     if let Some(error) = &decoder.error {
         let error = if error.code == "provider_error" {
-            recognized_error(&stderr).unwrap_or_else(|| error.clone())
+            decoder.recognize(&stderr).unwrap_or_else(|| error.clone())
         } else {
             error.clone()
         };
@@ -267,7 +301,7 @@ async fn execute(
         .as_deref()
         .is_some_and(|text| !text.chars().all(is_python_space));
     if code != 0 || !decoder.terminal || !answered {
-        if let Some(error) = decoder.hint.clone().or_else(|| recognized_error(&stderr)) {
+        if let Some(error) = decoder.hint.clone().or_else(|| decoder.recognize(&stderr)) {
             return Err(error.into());
         }
         if code != 0 && decoder.terminal {
@@ -288,6 +322,7 @@ pub struct RunOutcome {
     provider: Provider,
     error: Option<Failure>,
     decoder: Decoder,
+    claim: Option<Claim>,
 }
 
 impl RunOutcome {
@@ -295,10 +330,11 @@ impl RunOutcome {
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
     pub fn finish(self, stop: &Stop) -> Value {
+        let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error
+            self.error.or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -329,9 +365,11 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
         crate::providers::Permission::PromptOnly
     };
     let mut state = RunState {
-        decoder: Decoder::new(request.provider, permissions),
+        decoder: Decoder::new(request.provider, permissions)
+            .persistent(request.persistent, request.resume_session_id.as_deref()),
         answer_bytes: 0,
         writer,
+        claim: None,
     };
     let outcome = execute(&request, &mut state, stop, deadline).await;
     RunOutcome {
@@ -339,6 +377,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
+        claim: state.claim,
     }
 }
 
@@ -348,6 +387,7 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
+    interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
     limits: Vec<Window>,
@@ -357,7 +397,7 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
@@ -367,7 +407,18 @@ impl ProviderInfo {
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
-        })
+        });
+        if self.interactive {
+            let mut features = vec![crate::evidence::INTERACTIVE];
+            features.extend(
+                crate::evidence::PERMISSION_MODES
+                    .iter()
+                    .map(|&(_, feature)| feature)
+                    .filter(|feature| crate::evidence::supports(self.provider, feature)),
+            );
+            entry["features"] = json!(features);
+        }
+        entry
     }
 }
 
@@ -389,36 +440,74 @@ async fn probe_provider(
             None,
             None,
             config_path(check.path())?,
+            Session::Ephemeral,
         ),
-        Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text"),
+        Provider::Claude => claude_launch(
+            Permission::PromptOnly,
+            None,
+            None,
+            "text",
+            Session::Ephemeral,
+        ),
     };
     let account = account_launch(info.provider, check.path())?;
-    let mut installation = find_installation(
-        info.provider,
-        platform,
-        executable,
-        &[&account, &run],
-        check.path(),
-        stop,
-        deadline,
-    )
-    .await?;
-    info.executable = installation
-        .argv
-        .first()
-        .map(|path| platform::display_path(path));
-    info.compatible = installation.compatible();
-    let outcome = account_info(
-        info,
-        &mut installation,
-        check.path(),
-        include_usage,
-        stop,
-        deadline,
-    )
-    .await;
-    // Read last, so that it cannot use up the time of the checks.
-    info.version = installation.read_version().await?;
+    let provider = info.provider;
+    let help = HelpCache::default();
+    let (outcome, interactive) = tokio::join!(
+        async {
+            let mut installation = select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&account, &run], help.clone()),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await?;
+            info.executable = installation
+                .argv
+                .first()
+                .map(|path| platform::display_path(path));
+            info.compatible = installation.compatible();
+            let outcome = account_info(
+                info,
+                &mut installation,
+                check.path(),
+                include_usage,
+                stop,
+                deadline,
+            )
+            .await;
+            info.version = installation.read_version().await?;
+            outcome
+        },
+        async {
+            let requirements = match provider {
+                Provider::Claude if claude_session::supported(provider) => {
+                    claude_session::requirements()
+                }
+                Provider::Codex
+                    if crate::evidence::supports(provider, crate::evidence::INTERACTIVE) =>
+                {
+                    codex_app_server::launch()
+                }
+                _ => return false,
+            };
+            select_installation(
+                provider,
+                platform,
+                executable,
+                (&[&requirements], help.clone()),
+                check.path(),
+                stop,
+                deadline,
+            )
+            .await
+            .is_ok_and(|candidate| candidate.compatible())
+        },
+    );
+    info.interactive = interactive;
     outcome
 }
 
@@ -469,6 +558,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
+        interactive: false,
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),

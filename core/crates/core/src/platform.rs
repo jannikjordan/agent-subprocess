@@ -155,7 +155,7 @@ fn windows_home_text(var: Lookup) -> Option<OsString> {
 
 /// The account's home directory from the user database.
 #[cfg(unix)]
-fn account_home() -> Option<OsString> {
+pub(crate) fn account_home() -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let mut buffer: Vec<libc::c_char> = vec![0; 4096];
     loop {
@@ -191,6 +191,79 @@ fn account_home() -> Option<OsString> {
 #[cfg(not(unix))]
 fn account_home() -> Option<OsString> {
     None
+}
+
+/// Read a folder from the current Windows user profile.
+#[cfg(windows)]
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    known_folder_for_token(id, std::ptr::null_mut())
+}
+
+/// Read the known folder registered to the process account.
+#[cfg(windows)]
+pub(crate) fn account_known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
+
+    // The null-token lookup can expand profile settings using the process environment.
+    // https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath
+    let token = process_token(TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE).ok()?;
+    known_folder_for_token(id, token.as_raw_handle())
+}
+
+#[cfg(windows)]
+fn known_folder_for_token(
+    id: &windows_sys::core::GUID,
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+    let mut path = std::ptr::null_mut();
+    // SAFETY: callers supply either a live token or null. The out pointer is valid.
+    let status = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, token, &mut path) };
+    let directory = if status >= 0 && !path.is_null() {
+        // SAFETY: success returned a NUL-terminated UTF-16 allocation.
+        Some(PathBuf::from(unsafe { wide_string(path) }))
+    } else {
+        None
+    };
+    // SAFETY: the API requires freeing the returned allocation even on failure.
+    unsafe { CoTaskMemFree(path.cast()) };
+    directory
+}
+
+/// Open the process account's token with the requested access.
+#[cfg(windows)]
+pub(crate) fn process_token(
+    access: windows_sys::Win32::Security::TOKEN_ACCESS_MASK,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the out pointer is valid and success returns an owned token.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// Copy a live NUL-terminated Windows string.
+#[cfg(windows)]
+pub(crate) unsafe fn wide_string(path: *const u16) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the caller guarantees the allocation extends through the NUL.
+    unsafe {
+        let mut end = path;
+        while *end != 0 {
+            end = end.add(1);
+        }
+        OsString::from_wide(std::slice::from_raw_parts(
+            path,
+            end.offset_from(path) as usize,
+        ))
+    }
 }
 
 /// Where temporary directories may go, in the order Python's `tempfile`
@@ -277,49 +350,71 @@ fn holds_files(base: &Path) -> bool {
 /// and on Windows the protected ACL Python 3.13's `os.mkdir(path, 0o700)`
 /// sets, instead of the parent's inherited one.
 #[cfg(unix)]
-fn create_private_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
 #[cfg(windows)]
-fn create_private_directory(path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
-    // Full access for SYSTEM, Administrators and the owner, nothing inherited.
-    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: the string is NUL-terminated and the out pointer is valid.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
-    };
-    if converted == 0 {
+    let descriptor =
+        SecurityDescriptor::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")?;
+    let path = wide_path(path);
+    // SAFETY: the path and security attributes remain alive through this call.
+    if unsafe { CreateDirectoryW(path.as_ptr(), &descriptor.attributes()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let wide: Vec<u16> = extended_length(path).into_iter().chain([0]).collect();
-    // SAFETY: the path is NUL-terminated and the attributes stay alive.
-    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
-    let error = io::Error::last_os_error();
-    // SAFETY: the descriptor came from the conversion above.
-    unsafe { LocalFree(descriptor) };
-    if created == 0 { Err(error) } else { Ok(()) }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) struct SecurityDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl SecurityDescriptor {
+    pub(crate) fn new(sddl: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: the string is NUL-terminated and the out pointer is valid.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+
+    pub(crate) fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor came from the conversion above.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
+    extended_length(path).into_iter().chain([0]).collect()
 }
 
 /// An absolute path in the extended-length form, so a direct Win32 call
@@ -341,11 +436,11 @@ fn extended_length(path: &Path) -> Vec<u16> {
 
 /// A directory's file-system identity, without following a final link.
 #[derive(Debug, PartialEq, Eq)]
-struct Identity(u64, u64);
+pub(crate) struct Identity(pub(crate) u64, pub(crate) u64);
 
 impl Identity {
     #[cfg(unix)]
-    fn of(path: &Path) -> io::Result<Self> {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::symlink_metadata(path)?;
         if !metadata.is_dir() {
@@ -355,7 +450,7 @@ impl Identity {
     }
 
     #[cfg(windows)]
-    fn of(path: &Path) -> io::Result<Self> {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{

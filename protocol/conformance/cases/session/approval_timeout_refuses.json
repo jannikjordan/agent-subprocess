@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An unhandled approval expires with a refusal and a typed resolution while its turn can still finish.",
+  "operation":"session",
+  "requires":["x_test_interactive","x_test_interactive_control"],
+  "request":{"provider":"codex","approval_mode":"ask","approval_timeout_seconds":0.1},
+  "adapter":{"start":[{"report":{}}],"turns":[[
+    {"approval":{"kind":"permissions","preview_complete":true,"decisions":["grant","deny"],"action":{"permissions":{}}},"as":"pending"},
+    {"await_reply":"pending"},
+    {"finish":"completed"}
+  ]]},
+  "script":[{"send":"Synthetic task."},{"await_event":{"kind":"turn_finished"}},{"close":{}}],
+  "expect":{
+    "result":{"status":"closed","error":null},
+    "adapter":{"replies":[{"approval":"pending","decision":"deny","fields":{}}]},
+    "events":{"in_order":[{"kind":"approval_request"},{"kind":"approval_resolved","data":{"reason":"timed_out","decision":"deny"}},{"kind":"turn_finished","data":{"outcome":"completed"}}]}
+  }
+}

@@ -3,9 +3,10 @@
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Invocation, Reply, Stop, command, run_child};
+use crate::providers::codex_app_server::rpc::{initialize_request, initialized_notification};
 use crate::providers::{
-    Launch, Permission, Provider, Shape, claude_launch, claude_status_launch, codex_account_launch,
-    config_path, parse_object,
+    Launch, Permission, Provider, Session, Shape, claude_launch, claude_status_launch,
+    codex_account_launch, config_path, parse_object,
 };
 use crate::time;
 use serde_json::{Map, Value, json};
@@ -357,16 +358,7 @@ struct CodexAccountRead {
 
 impl ControlProbe for CodexAccountRead {
     fn initial(&self) -> Vec<u8> {
-        rpc(&[json!({
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "agent_subprocess",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            },
-        })])
+        rpc(&[initialize_request(1)])
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
@@ -392,7 +384,7 @@ impl ControlProbe for CodexAccountRead {
         if request_id == 1 && !self.initialized {
             self.initialized = true;
             return Ok(Reply::Send(rpc(&[
-                json!({ "method": "initialized" }),
+                initialized_notification(),
                 json!({ "id": 2, "method": "account/read", "params": { "refreshToken": false } }),
             ])));
         }
@@ -489,6 +481,7 @@ fn claude_usage_launch() -> Launch {
         Some("haiku"),
         Some("low"),
         "stream-json",
+        Session::Ephemeral,
     )
 }
 
@@ -542,7 +535,16 @@ async fn check_codex(
         limits: Vec::new(),
     };
     let probe = command(argv, account_launch(Provider::Codex, cwd)?.argv());
-    let code = match run_control_probe(&probe, cwd, &mut account, "account", stop, deadline).await {
+    let code = match run_control_probe(
+        &probe,
+        cwd,
+        &mut account,
+        hook_label!("account"),
+        stop,
+        deadline,
+    )
+    .await
+    {
         Ok(code) => code,
         Err(error) => {
             if is_cancelled(&error) || !include_usage {
@@ -593,7 +595,7 @@ async fn check_claude(
         input: Vec::new(),
         interactive: false,
         blank_records: false,
-        label: "account",
+        label: hook_label!("account"),
     };
     let exit_code = run_child(invocation, &mut collect, stop, deadline, None)
         .await?
@@ -624,7 +626,16 @@ async fn check_claude(
             limits: Vec::new(),
         };
         let usage = command(argv, claude_usage_launch().argv());
-        match run_control_probe(&usage, cwd, &mut probe, "usage", stop, deadline).await {
+        match run_control_probe(
+            &usage,
+            cwd,
+            &mut probe,
+            hook_label!("usage"),
+            stop,
+            deadline,
+        )
+        .await
+        {
             Ok(0) => limits = probe.limits,
             Ok(_) => {}
             Err(error) if is_cancelled(&error) => return Err(error),
@@ -640,6 +651,28 @@ async fn check_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_probe_uses_the_stable_handshake_and_reads_without_refresh() {
+        let mut probe = CodexAccountRead {
+            size: 0,
+            initialized: false,
+            include_usage: false,
+            plan: None,
+            limits: Vec::new(),
+        };
+        assert_eq!(probe.initial(), rpc(&[initialize_request(1)]));
+        let Ok(Reply::Send(frames)) = probe.handle(br#"{"id":1,"result":{}}"#) else {
+            panic!("expected the initialized notification and account read request");
+        };
+        assert_eq!(
+            frames,
+            rpc(&[
+                initialized_notification(),
+                json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}}),
+            ])
+        );
+    }
 
     #[test]
     fn codex_limits_prefer_the_codex_bucket() {

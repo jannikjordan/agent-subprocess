@@ -1,6 +1,7 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "Signed-in subscriptions report version, plan and no usage by default, without account identity.",
+  "requires": ["interactive"],
   "operation": "list_providers",
   "request": {
     "include_usage": false,
@@ -40,6 +41,7 @@
         "executable": "fake",
         "version": "codex-cli 0.171.0",
         "compatible": true,
+        "features": ["interactive"],
         "auth_status": "signed_in",
         "plan": "prolite",
         "limits": [],

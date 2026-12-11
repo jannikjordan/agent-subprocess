@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/open-session.schema.json",
+  "title": "open_session",
+  "description": "SDK to core, opt-in feature interactive. Starts one interactive session, the operation that lasts until the app closes it. The SDK sends it only when hello.features lists interactive. The core validates the values and answers invalid or unsupported settings with a failed finished before any provider starts.",
+  "type": "object",
+  "required": ["type", "session_ref", "provider", "cwd", "permissions", "workspace_trusted", "approval_mode"],
+  "properties": {
+    "type": {"const": "open_session"},
+    "session_ref": {
+      "description": "Assigned by the SDK and echoed by the core in every session_event and in the session result.",
+      "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "provider": {"$ref": "common.schema.json#/$defs/provider"},
+    "cwd": {"description": "The workspace. The core checks that it exists.", "type": "string"},
+    "permissions": {"description": "The access profile. user_cli is the only profile an interactive session accepts.", "const": "user_cli"},
+    "workspace_trusted": {
+      "description": "The app's acknowledgement that the user trusts this workspace. Anything but true is invalid_request.",
+      "type": "boolean"
+    },
+    "approval_mode": {
+      "description": "ask, accept_edits, plan, auto_review or full_access. Auto-review and full access require interactive_permission_modes in hello.features and provider support. The core refuses unavailable and unknown identifiers with unsupported_setting.",
+      "$ref": "common.schema.json#/$defs/open_identifier"
+    },
+    "acknowledge_unrestricted": {"$ref": "common.schema.json#/$defs/acknowledge_unrestricted"},
+    "model": {"$ref": "common.schema.json#/$defs/optional_string"},
+    "effort": {"$ref": "common.schema.json#/$defs/optional_string"},
+    "resume_session_id": {
+      "description": "A native session ID to continue; a lowercase canonical UUID, else invalid_request.",
+      "type": "string"
+    },
+    "title": {"description": "Title set at open through the provider's official path.", "type": "string", "minLength": 1},
+    "startup_timeout_seconds": {
+      "description": "Bounds the start until the session is ready; default 120. Expiry finishes timed_out.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "turn_deadline_seconds": {
+      "description": "Optional. A turn still running after this long is interrupted.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "approval_timeout_seconds": {
+      "description": "Optional. An approval request unanswered this long is denied. No timeout without it.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "idle_close_seconds": {
+      "description": "Optional. A session without a turn or a command for this long is closed.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "executable": {"$ref": "common.schema.json#/$defs/executable"},
+    "env_passthrough": {
+      "description": "Names of host environment variables forwarded to the CLI beyond the core's allowlist. Explicit names only, no wildcards; the core refuses the names it sets itself with invalid_request before launch.",
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"}
+    },
+    "trust_workspace": {
+      "description": "Lets a provider whose workspace trust is undecided record trust natively, a visible side effect in the user's provider configuration. Without it an undecided workspace is refused (unsupported_setting, reason workspace_untrusted).",
+      "type": "boolean"
+    }
+  }
+}

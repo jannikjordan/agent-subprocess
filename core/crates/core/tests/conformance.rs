@@ -14,38 +14,71 @@
 //! rule's set (`needs_debug_core`), whichever way the core was chosen. The
 //! run logs that set and can record it or compare it with a recorded one
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
+//!
+//! The harness runs every case whose `requires` its build ships
+//! (`protocol/conformance/core-features.json`, which the core's
+//! `hello.features` must equal) and skips the others, and checks that the core sends
+//! an opt-in value only for a request that opted in. `frames` cases write
+//! raw frames, for the wire rules no SDK can produce through its public API.
 
+#[path = "conformance/claude_session.rs"]
+mod claude_session;
+#[path = "conformance/codex_session.rs"]
+mod codex_session;
 mod common;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
-    Core, DISCOVERY_ROOTS, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
+    Cap, Core, Gate, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Left by an unusable PATH entry if a shell ever runs it.
 const SHELL_RAN: &str = "shell-ran";
 
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
-const DEFAULT_RUN_DEADLINE: f64 = 10.0;
-const DEFAULT_INVENTORY_DEADLINE: f64 = 15.0;
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
-const NEEDS_DEBUG_CORE: &str = "needs a debug core: discovery without an override";
+const NEEDS_DEBUG_CORE: &str =
+    "needs a debug core: discovery without an override, a test hook or a debug-only feature";
+/// The prefix of the core's test hook variables, which a release core ignores.
+const TEST_HOOK_PREFIX: &str = "AGENT_SUBPROCESS_CORE_TEST_";
 /// A file that receives the release skip set, one case name a line.
 const SKIP_RECORD: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_RECORD";
 /// A file with a recorded release skip set this run must match.
 const SKIP_EXPECT: &str = "AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT";
-/// Time a case may take beyond its own deadline before the harness gives up.
-const SLACK: Duration = Duration::from_secs(30);
+/// The most frames a raw case keeps, so a core that never stops fails.
+const MAX_RAW_FRAMES: usize = 10_000;
+/// The most bytes a raw case reads from the core in all, so a flood of
+/// large frames below the frame cap still fails with bounded memory.
+const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
+/// Time a case may take beyond its own deadline before the harness gives
+/// up: a harness-local budget against hangs, not the S7 timing slack.
+const GIVE_UP: Duration = Duration::from_secs(30);
+/// Opt-in request fields, which the harness sends as given.
+const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id", "reports"];
+/// Values a core sends only for a request that carried the opt-in field
+/// named here (docs/protocol.md, Versioning): event kinds, result fields,
+/// error codes.
+const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
+const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
+    ("output_invalid", "output_schema"),
+    ("session_not_found", "resume_session_id"),
+    ("session_busy", "resume_session_id"),
+];
+/// The pseudo field for an interactive session: its operation frame opts
+/// into every interactive value at once.
+const INTERACTIVE: &str = "open_session";
 
 type Outcome = Result<(), String>;
 
@@ -139,11 +172,6 @@ fn excluded_tags(case: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The release rule of docs/protocol.md: a wire case that leaves a provider
-/// to discovery needs the debug core's hooks to keep that search inside the
-/// case. Every other wire case names an absolute executable for each
-/// provider, so a release core never reaches an installed CLI. Discovery
-/// cases call the library in process and run on every build.
 /// Whether the core under test ignores the test hooks: a prebuilt release
 /// core, or this release build's own core. The hooks exist only in builds
 /// with debug assertions.
@@ -151,8 +179,32 @@ fn hooks_ignored() -> bool {
     release_core().is_some() || !cfg!(debug_assertions)
 }
 
-fn needs_debug_core(case: &Value) -> bool {
-    case["operation"] != "discover" && case["setup"].get("path_executables").is_some()
+/// The release rule of docs/protocol.md: a wire case that leaves a provider
+/// to discovery needs the debug core's hooks to keep that search inside the
+/// case, and a case that requires a feature only debug builds list (the
+/// test seam) cannot run on a release build at all. Every other wire case
+/// names an absolute executable for each provider, so a release core never
+/// reaches an installed CLI. Discovery cases call the library in process
+/// and run on every build.
+fn needs_debug_core(case: &Value, windows: bool) -> bool {
+    let setup = &case["setup"];
+    let sets_hook = setup["host_env"]
+        .as_object()
+        .is_some_and(|env| env.keys().any(|key| key.starts_with(TEST_HOOK_PREFIX)));
+    let debug_only = debug_only_features();
+    let needs_seam = case["requires"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|feature| debug_only.iter().any(|listed| listed == feature));
+    let needs_fake_profile =
+        windows && case["request"]["provider"] == "codex" && setup["resume_store"] == true;
+    case["operation"] != "discover"
+        && (setup.get("path_executables").is_some()
+            || sets_hook
+            || needs_seam
+            || needs_fake_profile)
 }
 
 /// The public view of one event, as the SDK would expose it.
@@ -161,12 +213,166 @@ struct Event {
     kind: String,
     text: Value,
     activity: Value,
+    report: Value,
 }
 
 impl Event {
-    fn view(&self, sequence: usize) -> Value {
-        json!({ "sequence": sequence, "kind": self.kind, "text": self.text, "activity": self.activity })
+    fn new(kind: &str, text: Value, activity: Value) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            text,
+            activity,
+            report: Value::Null,
+        }
     }
+
+    fn view(&self, sequence: usize) -> Value {
+        json!({
+            "sequence": sequence, "kind": self.kind, "text": self.text,
+            "activity": self.activity, "report": self.report,
+        })
+    }
+}
+
+/// The opt-in fields a case's request carries.
+fn opt_ins(request: &Value) -> Vec<&'static str> {
+    OPT_IN_FIELDS
+        .into_iter()
+        .filter(|field| request.get(*field).is_some())
+        .collect()
+}
+
+/// Fail when `frame` carries an opt-in value whose request field is not in
+/// `opted`. `hello.features` and inventory `features` are always-on.
+fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
+    let find = |table: &[(&str, &'static str)], key: Option<&str>| {
+        table
+            .iter()
+            .find(|(name, _)| Some(*name) == key)
+            .map(|(_, feature)| *feature)
+    };
+    let result = &frame["result"];
+    let mut errors: Vec<&Value> = vec![&result["error"]];
+    errors.extend(
+        frame["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| &entry["error"]),
+    );
+    // Session codes and reasons live only in session errors, whatever the
+    // request opted into.
+    for error in &errors {
+        ensure!(
+            error.get("reason").is_none(),
+            "a run or inventory error with a reason: {error}"
+        );
+        let code = error["code"].as_str().unwrap_or_default();
+        ensure!(
+            !session_only_codes().iter().any(|only| only == code),
+            "a run or inventory error with the session code {code}"
+        );
+    }
+    let mut used: Vec<(String, &str)> = Vec::new();
+    if frame["type"] == "session_event" || frame.get("session").is_some() {
+        used.push(("a session frame".to_owned(), INTERACTIVE));
+    }
+    if frame["type"] == "event" {
+        used.extend(
+            find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
+                .map(|f| ("kind report".to_owned(), f)),
+        );
+        if frame.get("report").is_some() {
+            used.push(("an event report".to_owned(), "reports"));
+        }
+    }
+    for (field, feature) in OPT_IN_RESULT_FIELDS {
+        if result.get(field).is_some() {
+            used.push((format!("result.{field}"), feature));
+        }
+    }
+    for code in errors.iter().filter_map(|error| error["code"].as_str()) {
+        used.extend(
+            find(&OPT_IN_ERROR_CODES, Some(code)).map(|f| (format!("error code {code}"), f)),
+        );
+    }
+    for (value, field) in used {
+        ensure!(
+            opted.contains(&field),
+            "the core sent {value} for a request without {field}"
+        );
+    }
+    Ok(())
+}
+
+/// The codes only a session error carries, read from the schema so the
+/// list is written once.
+fn session_only_codes() -> &'static [String] {
+    static CODES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CODES.get_or_init(|| {
+        let path = repository().join("protocol/schema/common.schema.json");
+        let schema: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        schema["$defs"]["session_error_code"]["anyOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|branch| branch["enum"].as_array())
+            .flatten()
+            .filter_map(|code| code.as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
+/// The S7 timing of a run that timed out: the core counts the deadline from
+/// the request frame, so the result arrives no earlier than the deadline
+/// (less `epsilon_seconds`) and no later than the deadline plus
+/// `slack_seconds`. `GIVE_UP` only keeps a hung core from blocking the run.
+fn check_deadline_timing(result: &Value, deadline: f64, settled: Duration) -> Outcome {
+    if result["status"] != "timed_out" {
+        return Ok(());
+    }
+    check_elapsed(deadline, settled)
+}
+
+fn check_elapsed(deadline: f64, settled: Duration) -> Outcome {
+    let (slack, epsilon) = (
+        common::runner_seconds("slack_seconds"),
+        common::runner_seconds("epsilon_seconds"),
+    );
+    let elapsed = settled.as_secs_f64();
+    if elapsed < deadline - epsilon {
+        return Err(format!(
+            "settled after {elapsed:.3} s, before the {deadline} s deadline"
+        ));
+    }
+    if elapsed > deadline + slack {
+        return Err(format!(
+            "settled after {elapsed:.3} s, beyond the {deadline} s deadline plus {slack} s slack"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_or_early_timeout_fails() {
+    let timed_out = json!({ "status": "timed_out" });
+    let slack = common::runner_seconds("slack_seconds");
+    let at = |seconds: f64| Duration::from_secs_f64(seconds);
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.2)).is_ok());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(3.0 + slack + 0.1)).is_err());
+    assert!(check_deadline_timing(&timed_out, 3.0, at(2.0)).is_err());
+    assert!(check_deadline_timing(&json!({ "status": "succeeded" }), 3.0, at(1.0)).is_ok());
+    assert!(check_elapsed(30.0, at(29.0)).is_err());
+    assert!(check_elapsed(30.0, at(39.0)).is_err());
+}
+
+/// The default deadlines of run and inventory cases (S7).
+fn run_deadline() -> f64 {
+    common::runner_seconds("run_deadline_seconds")
+}
+
+fn inventory_deadline() -> f64 {
+    common::runner_seconds("inventory_deadline_seconds")
 }
 
 struct Case<'a> {
@@ -195,7 +401,11 @@ impl Case<'_> {
             if Some(provider) == self.discovered() {
                 continue;
             }
-            let argv = match self.case["fake"].get(provider) {
+            let contained = (self.case["request"]["provider"] == provider
+                || self.case["request"]["frames"][0]["provider"] == provider)
+                .then(|| self.case["adapter"].get("contain_fake_process"))
+                .flatten();
+            let argv = match self.case["fake"].get(provider).or(contained) {
                 Some(scenario) => fake_override(&self.root.path, provider, scenario),
                 None => vec![
                     self.root
@@ -276,17 +486,32 @@ impl Case<'_> {
         }
         // Every discovery root and, without PATH entries, PATH itself point
         // here: an empty directory that belongs to the case.
-        fs::create_dir_all(self.root.path.join("elsewhere")).unwrap();
+        let home = self.root.path.join("elsewhere");
+        fs::create_dir_all(&home).unwrap();
+        if self.case.get("adapter").is_some() {
+            for store in [".claude", ".codex"] {
+                fs::create_dir_all(home.join(store)).unwrap();
+            }
+        }
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
     fn start_core(&self) -> Core {
-        let core = Core::start(Launch {
+        self.started(Core::start(self.launch(None)))
+    }
+
+    /// The case's launch; with a gate, the core's stdout is not read after
+    /// `hello` until the gate opens.
+    fn launch(&self, gate: Option<Gate>) -> Launch {
+        Launch {
             env: self.core_env(),
             native_env: Vec::new(),
-            gate: None,
+            gate,
             inherit: None,
-        });
+        }
+    }
+
+    fn started(&self, core: Core) -> Core {
         core.hello();
         core
     }
@@ -297,6 +522,11 @@ impl Case<'_> {
             .wait_exit(Duration::from_secs(10))
             .ok_or("the core did not exit after finished")?;
         ensure!(status.success(), "the core exited with {status}");
+        self.check_confined(core)
+    }
+
+    /// Check, after the core exited, that discovery stayed inside the case.
+    fn check_confined(&self, core: &Core) -> Outcome {
         let stderr = core.stderr_text();
         ensure!(
             !stderr.contains(common::hooks::ESCAPE_MARKER),
@@ -348,6 +578,17 @@ impl Case<'_> {
         }
         let request = &self.case["request"];
         let provider = request["provider"].as_str().unwrap();
+        if request.get("resume_session_id").is_some()
+            && (provider != "codex" || self.setup()["resume_store"] == true)
+        {
+            fs::create_dir_all(
+                self.root
+                    .path
+                    .join("elsewhere")
+                    .join(format!(".{provider}")),
+            )
+            .unwrap();
+        }
         let run_id = run_id();
         let mut frame = json!({
             "type": "run",
@@ -358,8 +599,14 @@ impl Case<'_> {
             "model": request.get("model"),
             "effort": request.get("effort"),
             "permissions": request.get("permissions").unwrap_or(&json!("prompt_only")),
-            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_RUN_DEADLINE)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(run_deadline())),
         });
+        for field in OPT_IN_FIELDS {
+            if let Some(value) = request.get(field) {
+                frame[field] = value.clone();
+            }
+        }
+        let opted = opt_ins(request);
         let mut executables = self.executables();
         if let Some(executable) = executables.remove(provider) {
             frame["executable"] = executable;
@@ -367,12 +614,13 @@ impl Case<'_> {
         let deadline = frame["deadline_seconds"].as_f64().unwrap_or(0.0).max(0.0);
         let mut core = self.start_core();
         core.send(&frame);
+        let sent = Instant::now();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
         let cancel_after = control["cancel_after_events"]
             .as_u64()
             .or(control["leave_after_events"].as_u64());
-        let limit = Duration::from_secs_f64(deadline) + SLACK;
+        let limit = Duration::from_secs_f64(deadline) + GIVE_UP;
         let mut events: Vec<Event> = Vec::new();
         let mut sdk_overflow = false;
         let mut core_sequence = 0;
@@ -382,6 +630,7 @@ impl Case<'_> {
                 Some(other) => return Err(format!("core stdout ended early: {other:?}")),
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
+            check_solicited(&frame, &opted)?;
             match frame["type"].as_str() {
                 Some("event") => {
                     core_sequence += 1;
@@ -397,11 +646,13 @@ impl Case<'_> {
                         sdk_overflow = true;
                         continue;
                     }
-                    events.push(Event {
-                        kind: frame["kind"].as_str().unwrap().to_owned(),
-                        text: frame["text"].clone(),
-                        activity: frame["activity"].clone(),
-                    });
+                    let mut event = Event::new(
+                        frame["kind"].as_str().unwrap(),
+                        frame["text"].clone(),
+                        frame["activity"].clone(),
+                    );
+                    event.report = frame["report"].clone();
+                    events.push(event);
                     if Some(events.len() as u64) == cancel_after {
                         core.send(&json!({ "type": "cancel" }));
                     }
@@ -410,23 +661,18 @@ impl Case<'_> {
                     // Released locks are checked once, when the result arrives.
                     self.released()?;
                     if sdk_overflow || frame["truncated"] == true {
-                        events.push(Event {
-                            kind: "activity".to_owned(),
-                            text: Value::Null,
-                            activity: json!("stream_truncated"),
-                        });
+                        let truncated = json!("stream_truncated");
+                        events.push(Event::new("activity", Value::Null, truncated));
                     }
-                    events.push(Event {
-                        kind: "finished".to_owned(),
-                        text: Value::Null,
-                        activity: Value::Null,
-                    });
+                    events.push(Event::new("finished", Value::Null, Value::Null));
                     break frame;
                 }
                 other => return Err(format!("unexpected frame type {other:?}")),
             }
         };
+        let settled = sent.elapsed();
         let result = &result["result"];
+        check_deadline_timing(result, deadline, settled)?;
         ensure!(result["provider"] == provider, "result provider");
         ensure!(result["run_id"] == run_id.as_str(), "result run id");
         if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
@@ -503,7 +749,13 @@ impl Case<'_> {
         if let Some(error) = expected.get("error") {
             check_error(&result["error"], error, "result")?;
         }
-        for key in ["text", "native_session_id", "actual_model", "usage"] {
+        for key in [
+            "text",
+            "native_session_id",
+            "actual_model",
+            "usage",
+            "structured_output",
+        ] {
             if let Some(value) = expected.get(key) {
                 ensure_eq(&result[key], value, key)?;
             }
@@ -554,21 +806,450 @@ impl Case<'_> {
         Ok(())
     }
 
+    /// Write the case's raw frames, keep stdin open and judge every frame
+    /// the core wrote until stdout ended, and its exit status, all within
+    /// one case budget.
+    fn frames(&self) -> Outcome {
+        let workspace = self.root.path.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let names = [
+            ("{run_id}", run_id()),
+            ("{session_ref}", run_id()),
+            ("{cwd}", workspace.to_string_lossy().into_owned()),
+        ];
+        let frames = self.case["request"]["frames"].as_array().unwrap();
+        // Checked before launch as well as by the schema: an inventory frame
+        // would leave discovery unconfined on a release core.
+        ensure!(
+            frames.iter().all(|frame| frame["type"] != "list_providers"
+                && frame
+                    .get("release_with_frame")
+                    .is_none_or(|step| step["frame"]["type"] == "send")),
+            "a raw case can race only a send, and list_providers uses its own operation"
+        );
+        let operation = substituted(&frames[0], &names);
+        let entries = frames[1..].iter().map(|frame| substituted(frame, &names));
+        let (written, _) = self.exchange(operation, entries)?;
+        check_frames(&written, self.expect())?;
+        self.check_adapter()?;
+        self.observed(&workspace)
+    }
+
+    fn adapter_launch(&self, gate: Option<Gate>) -> Result<Launch, String> {
+        let mut launch = self.launch(gate);
+        if let Some(adapter) = self.case.get("adapter") {
+            ensure!(!hooks_ignored(), "the adapter needs the debug core");
+            let path = self.root.path.join("adapter.json");
+            let handoff = json!({"adapter": adapter, "case_dir": self.root.path});
+            fs::write(&path, handoff.to_string()).map_err(|error| error.to_string())?;
+            launch
+                .native_env
+                .push((hooks::ADAPTER.into(), path.into_os_string()));
+        }
+        Ok(launch)
+    }
+
+    fn exchange(
+        &self,
+        mut operation: Value,
+        entries: impl Iterator<Item = Value>,
+    ) -> Result<(Vec<Value>, Map<String, Value>), String> {
+        let budget = Instant::now() + Duration::from_secs_f64(run_deadline()) + GIVE_UP;
+        let remaining = || budget.saturating_duration_since(Instant::now());
+        if let Some(executable) = self
+            .executables()
+            .remove(operation["provider"].as_str().unwrap_or_default())
+        {
+            operation["executable"] = executable;
+        }
+        let opted = match operation["type"].as_str() {
+            Some("run") => opt_ins(&operation),
+            Some(INTERACTIVE) => vec![INTERACTIVE],
+            _ => Vec::new(),
+        };
+        // Opened on every path, so a failing case never leaves the reader parked.
+        let hold = OpenOnDrop(Gate::closed());
+        let held = self.case["request"]["hold_reading"] == true
+            || self.case["script"][0]["consume"] == "stop";
+        let held_result = self.expect()["held_control_result"].as_str();
+        let park_writer = self.case["request"]["hold_writer_after_turn_started"] == true;
+        ensure!(
+            held_result.is_none() || park_writer,
+            "held control result requires a complete-frame writer barrier"
+        );
+        let mut launch = self.adapter_launch(held.then(|| hold.0.clone()))?;
+        if park_writer {
+            ensure!(
+                held && !hooks_ignored(),
+                "the writer barrier needs a held reader and debug core"
+            );
+            launch.native_env.push((
+                hooks::WRITER_GATE.into(),
+                self.root.path.clone().into_os_string(),
+            ));
+        }
+        // The reader stops at the frame and byte caps itself, so a flood
+        // while the runner waits at a barrier cannot grow memory without bound.
+        let mut core = self.started(Core::start_capped(
+            launch,
+            Cap {
+                frames: MAX_RAW_FRAMES,
+                bytes: MAX_RAW_BYTES,
+            },
+        ));
+        let mut written = Vec::new();
+        let mut wire_sizes = Vec::new();
+        // The command IDs written so far: a result for any other command is
+        // an early reply, which a later barrier must never take as its own.
+        let mut sent = HashMap::new();
+        let opened = Instant::now();
+        let mut read = |core: &Core,
+                        written: &mut Vec<Value>,
+                        sent: &HashMap<String, SentCommand>|
+         -> Result<bool, String> {
+            match core.next_line_with_size(remaining()) {
+                Some((Line::Frame(frame), size)) => {
+                    check_solicited(&frame, &opted)?;
+                    check_reply_sent(&frame, sent)?;
+                    if frame["type"] == "finished" {
+                        if self.expect()["cleanup_before_finished"] == true {
+                            ensure!(
+                                frame["x_test_cleanup_complete"] == true,
+                                "finished was published before adapter cleanup completed"
+                            );
+                        }
+                        self.released()?;
+                    }
+                    wire_sizes.push(size);
+                    written.push(frame);
+                    Ok(true)
+                }
+                Some((Line::Eof, _)) => Ok(false),
+                Some((other, _)) => Err(format!("core stdout: {other:?}")),
+                None => Err("stdout did not end within the case budget".to_owned()),
+            }
+        };
+        let mut aliases = Map::new();
+        let mut consumed = 0;
+        for entry in std::iter::once(operation.clone()).chain(entries) {
+            // An entry without a type is a runner step, never a frame.
+            let race = entry.get("release_with_frame");
+            let mut frame = race.map_or(&entry, |step| &step["frame"]).clone();
+            if let Some(alias) = frame["request_alias"].as_str() {
+                let id = aliases
+                    .get(alias)
+                    .ok_or_else(|| format!("unknown approval alias {alias}"))?;
+                frame.as_object_mut().unwrap().remove("request_alias");
+                frame["request_id"] = id.clone();
+            }
+            if frame.get("type").is_some() {
+                let mut line = frame.to_string().into_bytes();
+                line.push(b'\n');
+                let mut write = || {
+                    let at = Instant::now();
+                    core.send_within(&line, remaining())
+                        .map(|()| at)
+                        .map_err(|error| format!("write {}: {error}", frame["type"]))
+                };
+                let written_at = if let Some(race) = race {
+                    self.release_with_frame(race["path"].as_str().unwrap(), remaining(), write)?
+                } else {
+                    write()?
+                };
+                if operation["type"] == INTERACTIVE
+                    && is_session_command(&frame["type"])
+                    && let Some(command) = frame["command_id"].as_str()
+                {
+                    sent.entry(command.to_owned()).or_insert(SentCommand {
+                        send: frame["type"] == "send",
+                        written_at,
+                    });
+                }
+            } else if let Some(wait) = entry.get("wait_for_file") {
+                self.wait_for_file(wait, remaining())?;
+            } else if let Some((pattern, is_event)) = entry
+                .get("await_frame")
+                .map(|value| (value, false))
+                .or_else(|| entry.get("await_event").map(|value| (value, true)))
+            {
+                // Any frame read so far counts: an earlier await may have
+                // read past this one's frame already.
+                loop {
+                    if let Some((index, frame)) = written
+                        .iter()
+                        .enumerate()
+                        .skip(if is_event { consumed } else { 0 })
+                        .find(|(_, frame)| {
+                            if is_event {
+                                matches_event(frame, pattern, &aliases)
+                            } else {
+                                matches(frame, pattern)
+                            }
+                        })
+                    {
+                        if is_event {
+                            consumed = index + 1;
+                            bind_turn(frame, pattern, &mut aliases);
+                            if let Some(alias) = entry["capture"].as_str() {
+                                let id = [
+                                    &frame["data"]["request_id"],
+                                    &frame["data"]["call_id"],
+                                    &frame["turn_id"],
+                                ]
+                                .into_iter()
+                                .find(|id| id.is_string())
+                                .ok_or("event has no ID to capture")?;
+                                ensure!(
+                                    aliases.insert(alias.to_owned(), id.clone()).is_none(),
+                                    "alias {alias} was already bound"
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    ensure!(
+                        read(&core, &mut written, &sent)?,
+                        "stdout ended before {pattern}"
+                    );
+                }
+            } else if let Some(name) = entry["touch"].as_str() {
+                fs::write(self.case_path(name)?, b"").unwrap();
+            } else if entry.get("release_reading").is_some() {
+                hold.0.open();
+            } else if entry["close_stdin"] == true {
+                core.close_stdin();
+            } else {
+                return Err(format!("unsupported runner step: {entry}"));
+            }
+        }
+        hold.0.open();
+        while read(&core, &mut written, &sent)? {}
+        let terminal_bytes = self.expect()["held_terminal_max_bytes"].as_u64();
+        if held_result.is_some() || terminal_bytes.is_some() {
+            let buffered = hold
+                .0
+                .buffered()
+                .filter(|&bytes| bytes > 0)
+                .ok_or("no buffered bytes at the held reader boundary")?;
+            check_held_wire(&written, &wire_sizes, buffered, held_result, terminal_bytes)?;
+        }
+        let settled = Instant::now();
+        core.close_stdin();
+        let status = core.wait_exit(remaining()).ok_or("the core did not exit")?;
+        let expected_status = self.expect()["exit_status"].as_i64().unwrap_or(0);
+        ensure!(
+            status.code() == Some(expected_status as i32),
+            "the core exited with {status}, expected {expected_status}"
+        );
+        self.check_confined(&core)?;
+        let admitted = if self.case.get("adapter").is_some() {
+            match fs::read(self.root.path.join("admitted-commands.json")) {
+                Ok(data) => serde_json::from_slice(&data).map_err(|err| err.to_string())?,
+                // An operation rejected before the adapter starts never admits commands.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && !written.iter().any(|frame| frame["type"] == "session_event") =>
+                {
+                    HashSet::new()
+                }
+                Err(error) => return Err(format!("cannot read admitted commands: {error}")),
+            }
+        } else {
+            HashSet::new()
+        };
+        check_written(&written, &operation, &sent, &admitted)?;
+        if let Some(timing) = self.expect().get("timing") {
+            let from = if let Some(id) = timing["from_command"].as_str() {
+                sent.get(id)
+                    .ok_or_else(|| format!("no command {id} for settlement timing"))?
+                    .written_at
+            } else {
+                opened
+            };
+            check_elapsed(
+                timing["seconds"].as_f64().unwrap(),
+                settled.duration_since(from),
+            )?;
+        }
+        self.released()?;
+        self.check_redacted(&json!(written), &core.stderr_text())?;
+        Ok((written, aliases))
+    }
+
+    fn release_with_frame(
+        &self,
+        path: &str,
+        limit: Duration,
+        write: impl FnOnce() -> Result<Instant, String> + Send,
+    ) -> Result<Instant, String> {
+        let barrier = self.case_path(path)?;
+        std::thread::scope(|scope| {
+            let (waiting, arrived) = std::sync::mpsc::sync_channel(0);
+            let file = &barrier;
+            let sdk = scope.spawn(move || {
+                waiting.send(()).map_err(|error| error.to_string())?;
+                ensure!(
+                    common::eventually(limit, || file.exists()),
+                    "race barrier did not open"
+                );
+                write()
+            });
+            arrived
+                .recv_timeout(limit)
+                .map_err(|error| error.to_string())?;
+            fs::write(&barrier, []).map_err(|error| error.to_string())?;
+            sdk.join().expect("the racing SDK writer did not panic")
+        })
+    }
+
+    fn session(&self) -> Outcome {
+        let expect = self.expect();
+        ensure!(
+            expect["core_stdin_closed"] != true,
+            "the Rust driver keeps core stdin open through settlement"
+        );
+        ensure!(
+            !expect["commands"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, command)| command["outcome"] == "local_error"),
+            "the Rust wire driver cannot check a public SDK command error"
+        );
+        let workspace = self.root.path.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let mut request = self.case["request"].clone();
+        let request_map = request.as_object_mut().unwrap();
+        request_map.insert("type".to_owned(), json!(INTERACTIVE));
+        request_map.insert("session_ref".to_owned(), json!(run_id()));
+        request_map.insert("cwd".to_owned(), json!(workspace));
+        request_map.insert("permissions".to_owned(), json!("user_cli"));
+        request_map
+            .entry("workspace_trusted")
+            .or_insert(json!(true));
+        let mut entries = Vec::new();
+        for (index, step) in self.case["script"].as_array().unwrap().iter().enumerate() {
+            let command = [
+                "send",
+                "interrupt",
+                "set_mode",
+                "set_title",
+                "close",
+                "reply",
+            ]
+            .into_iter()
+            .find(|key| step.get(key).is_some());
+            if let Some(command) = command {
+                let id = step["as"]
+                    .as_str()
+                    .map_or_else(|| format!("c{index}"), str::to_owned);
+                let mut frame = json!({"type": command, "command_id": id});
+                match command {
+                    "send" => frame["text"] = step[command].clone(),
+                    "set_mode" => frame["approval_mode"] = step[command].clone(),
+                    "set_title" => frame["title"] = step[command].clone(),
+                    "reply" => {
+                        let mut reply = step[command].as_object().unwrap().clone();
+                        if let Some(alias) = reply.remove("request") {
+                            reply.insert("request_alias".to_owned(), alias);
+                        }
+                        reply.insert("type".to_owned(), json!("approval_reply"));
+                        reply.insert("command_id".to_owned(), json!(id));
+                        frame = Value::Object(reply);
+                    }
+                    _ => {}
+                }
+                entries.push(frame);
+                if step["wait"] != false {
+                    entries.push(await_command(&id));
+                }
+            } else if let Some(id) = step["await_command"].as_str() {
+                // A command await reopens the wire reader while public consumption stays paused.
+                if self.case["script"][0]["consume"] == "stop" {
+                    entries.push(json!({"release_reading": true}));
+                }
+                entries.push(await_command(id));
+            } else if step["consume"] == "stop" && index == 0 {
+                continue;
+            } else if step["consume"] == "resume" {
+                entries.push(json!({"release_reading": true}));
+            } else if step.get("cancel").is_some() {
+                entries.push(json!({"type": "cancel"}));
+            } else {
+                entries.push(step.clone());
+            }
+        }
+        let (written, mut aliases) = self.exchange(request, entries.into_iter())?;
+        for id in expect["commands"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| id)
+        {
+            aliases.insert(id.clone(), json!(id));
+        }
+        check_frames(
+            &written,
+            &json!({
+                "finished": {"type":"finished", "session":expect["result"]},
+                "commands": expect["commands"],
+            }),
+        )?;
+        check_session_events(&written, &expect["events"], &mut aliases)?;
+        self.check_adapter()?;
+        self.observed(&workspace)
+    }
+
+    fn check_adapter(&self) -> Outcome {
+        if let Some(expected) = self.expect().get("adapter") {
+            let observed: Value = serde_json::from_slice(
+                &fs::read(self.root.path.join("adapter-observed.json"))
+                    .map_err(|err| err.to_string())?,
+            )
+            .map_err(|err| err.to_string())?;
+            ensure!(
+                matches(&observed, expected),
+                "adapter observation {observed} did not match {expected}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A path a case names, confined to the case directory.
+    fn case_path(&self, name: &str) -> Result<PathBuf, String> {
+        fake_cli::scenario::resolve(&self.root.path, name)
+    }
+
+    /// Wait until a barrier file inside the case directory exists.
+    fn wait_for_file(&self, wait: &Value, limit: Duration) -> Outcome {
+        let path = self.case_path(wait["path"].as_str().unwrap())?;
+        let timeout = wait["timeout_ms"]
+            .as_u64()
+            .map_or(limit, |ms| Duration::from_millis(ms).min(limit));
+        ensure!(
+            common::eventually(timeout, || path.exists()),
+            "{} did not appear",
+            path.display()
+        );
+        Ok(())
+    }
+
     fn inventory(&self) -> Outcome {
         let request = &self.case["request"];
         let frame = json!({
             "type": "list_providers",
             "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
-            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(DEFAULT_INVENTORY_DEADLINE)),
+            "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(inventory_deadline())),
             "executables": self.executables(),
         });
         let mut core = self.start_core();
         core.send(&frame);
-        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + SLACK;
+        let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + GIVE_UP;
         let finished = match core.next_line(limit) {
             Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
             other => return Err(format!("expected finished, got {other:?}")),
         };
+        check_solicited(&finished, &[])?;
         self.finish_core(&mut core)?;
         self.observed(&self.root.path)?;
         let fake = fake_cli().to_string_lossy().into_owned();
@@ -603,6 +1284,917 @@ impl Case<'_> {
         ensure_eq(&json!(providers), &json!(PROVIDERS), "provider order")?;
         self.check_redacted(&json!(views), &core.stderr_text())
     }
+}
+
+/// `value` with every string equal to a placeholder replaced by its value.
+fn substituted(value: &Value, names: &[(&str, String)]) -> Value {
+    match value {
+        Value::String(text) => names
+            .iter()
+            .find(|(name, _)| name == text)
+            .map_or_else(|| value.clone(), |(_, replacement)| json!(replacement)),
+        Value::Array(items) => items.iter().map(|item| substituted(item, names)).collect(),
+        Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(key, item)| (key.clone(), substituted(item, names)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Whether `actual` holds every member of `expected`, recursively.
+fn matches(actual: &Value, expected: &Value) -> bool {
+    matches_pattern(actual, expected, None)
+}
+
+fn await_command(id: &str) -> Value {
+    json!({"await_frame": {"kind": "command_result", "data": {"command_id": id}}})
+}
+
+fn bind_turn(frame: &Value, pattern: &Value, aliases: &mut Map<String, Value>) {
+    if let Some(turn) = pattern["turn"].as_str() {
+        aliases
+            .entry(turn)
+            .or_insert_with(|| frame["turn_id"].clone());
+    }
+}
+
+fn matches_event(frame: &Value, pattern: &Value, aliases: &Map<String, Value>) -> bool {
+    let kind = if frame["type"] == "finished" {
+        &frame["type"]
+    } else {
+        &frame["kind"]
+    };
+    if kind != &pattern["kind"] {
+        return false;
+    }
+    if let Some(turn) = pattern["turn"].as_str() {
+        let id = &frame["turn_id"];
+        if id.is_null()
+            || !aliases.get(turn).map_or_else(
+                || !aliases.values().any(|alias| alias == id),
+                |known| known == id,
+            )
+        {
+            return false;
+        }
+    }
+    pattern
+        .get("data")
+        .is_none_or(|data| matches_pattern(&frame["data"], data, Some(aliases)))
+}
+
+fn matches_pattern(actual: &Value, expected: &Value, aliases: Option<&Map<String, Value>>) -> bool {
+    if let Some(aliases) = aliases
+        && let Some(name) = expected["$alias"].as_str()
+    {
+        return aliases.get(name) == Some(actual);
+    }
+    if let Some(members) = expected.as_object() {
+        return members.iter().all(|(key, value)| {
+            actual
+                .get(key)
+                .is_some_and(|actual| matches_pattern(actual, value, aliases))
+        });
+    }
+    values_equal(actual, expected)
+}
+
+fn check_session_events(
+    written: &[Value],
+    expect: &Value,
+    aliases: &mut Map<String, Value>,
+) -> Outcome {
+    let kinds: Vec<&Value> = written
+        .iter()
+        .map(|frame| frame.get("kind").unwrap_or(&frame["type"]))
+        .collect();
+    if let Some(expected) = expect["kinds"].as_array() {
+        ensure!(
+            kinds.iter().copied().eq(expected),
+            "session event kinds: {kinds:?}"
+        );
+    }
+    check_counts(kinds.iter().copied(), &expect["counts"])?;
+    let mut remaining = written.iter();
+    for pattern in expect["in_order"].as_array().into_iter().flatten() {
+        let frame = remaining
+            .find(|frame| matches_event(frame, pattern, aliases))
+            .ok_or_else(|| format!("no event matches {pattern} in order"))?;
+        bind_turn(frame, pattern, aliases);
+    }
+    for pattern in expect["absent"].as_array().into_iter().flatten() {
+        ensure!(!kinds.contains(&pattern), "unexpected event {pattern}");
+    }
+    Ok(())
+}
+
+/// Opens its gate when dropped.
+struct OpenOnDrop(Gate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Check what a raw case's core wrote, before any expectation: each frame
+/// is a valid core-to-SDK frame of the operation's variant (session events
+/// and a session result for `open_session`, run events and a run result
+/// otherwise) and identity, sequences run from 1 without gaps, each command
+/// has at most one result, and exactly one `finished` comes last.
+struct SentCommand {
+    send: bool,
+    written_at: Instant,
+}
+
+fn is_session_command(kind: &Value) -> bool {
+    static KINDS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        let path = repository().join("protocol/schema/session-command.schema.json");
+        let schema: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| {
+                branch["properties"]["type"]["const"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    });
+    kind.as_str().is_some_and(|kind| kinds.contains(kind))
+}
+
+fn check_written(
+    written: &[Value],
+    operation: &Value,
+    sent: &HashMap<String, SentCommand>,
+    admitted: &HashSet<String>,
+) -> Outcome {
+    let (event, payload, key) = if operation["type"] == INTERACTIVE {
+        ("session_event", "session", "session_ref")
+    } else {
+        ("event", "result", "run_id")
+    };
+    let identity = &operation[key];
+    let mut sequence = 0;
+    let mut answered = HashSet::new();
+    let mut accepted_sends = HashSet::new();
+    let mut turns = HashSet::new();
+    let mut active_turn = None;
+    for (index, frame) in written.iter().enumerate() {
+        let problems: Vec<String> = common::message_validator()
+            .iter_errors(frame)
+            .map(|error| error.to_string())
+            .collect();
+        ensure!(problems.is_empty(), "invalid frame {frame}: {problems:?}");
+        let kind = frame["type"].as_str().unwrap_or_default();
+        ensure!(
+            kind == event || kind == "finished",
+            "the core wrote a {kind} frame during {}",
+            operation["type"].as_str().unwrap_or_default()
+        );
+        if frame["kind"] == "command_result" {
+            let data = &frame["data"];
+            let command = data["command_id"].as_str().unwrap();
+            let sent = sent
+                .get(command)
+                .ok_or_else(|| format!("result for unsent command {command}"))?;
+            ensure!(answered.insert(command), "two results for {command}");
+            if sent.send && data["outcome"] == "accepted" {
+                accepted_sends.insert(command);
+            }
+        }
+        let turn = frame["turn_id"].as_str();
+        match frame["kind"].as_str() {
+            Some("turn_started") => {
+                let command = frame["data"]["command_id"].as_str().unwrap();
+                ensure!(
+                    accepted_sends.remove(command),
+                    "turn started without an unused accepted send {command}"
+                );
+                ensure!(
+                    active_turn.is_none() && turns.insert(turn),
+                    "overlapping or reused turn {frame}"
+                );
+                active_turn = turn;
+            }
+            Some("turn_finished") => {
+                ensure!(
+                    turn == active_turn && turn.is_some(),
+                    "unmatched turn finish {frame}"
+                );
+                active_turn = None;
+            }
+            _ if turn.is_some() => ensure!(turn == active_turn, "event outside its turn {frame}"),
+            _ => {}
+        }
+        let own = if kind == "finished" {
+            frame
+                .get(payload)
+                .ok_or_else(|| format!("finished without a {payload}: {frame}"))?
+        } else {
+            frame
+        };
+        ensure!(own[key] == *identity, "{kind} {key} {}", own[key]);
+        ensure!(
+            own["provider"] == operation["provider"],
+            "{kind} provider {}",
+            own["provider"]
+        );
+        if kind == "finished" {
+            ensure!(
+                accepted_sends.is_empty(),
+                "accepted sends without turns: {accepted_sends:?}"
+            );
+            if event == "session_event" {
+                for id in admitted {
+                    ensure!(answered.contains(id.as_str()), "command {id} has no result");
+                }
+            }
+            ensure!(active_turn.is_none(), "finished while a turn is active");
+            ensure!(
+                index + 1 == written.len(),
+                "frames after finished: {written:?}"
+            );
+        } else {
+            sequence += 1;
+            ensure!(
+                frame["sequence"] == sequence,
+                "sequence {} where {sequence} was due",
+                frame["sequence"]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_output_must_match_the_operation_variant() {
+    let open = json!({"type": INTERACTIVE, "session_ref": "s1", "provider": "codex"});
+    let run = json!({"type": "run", "run_id": "s1", "provider": "codex"});
+    // A run event that also carries the session's identity as an extension.
+    let event = json!({
+        "type": "event", "run_id": "s1", "session_ref": "s1", "provider": "codex",
+        "sequence": 1, "kind": "started", "text": null, "activity": null,
+    });
+    assert!(
+        check_written(
+            std::slice::from_ref(&event),
+            &run,
+            &HashMap::new(),
+            &HashSet::new()
+        )
+        .is_ok()
+    );
+    let problem = check_written(
+        std::slice::from_ref(&event),
+        &open,
+        &HashMap::new(),
+        &HashSet::new(),
+    )
+    .unwrap_err();
+    assert!(
+        problem.contains("event frame during open_session"),
+        "{problem}"
+    );
+}
+
+/// A `command_result` answers a command the runner has already written.
+fn check_reply_sent(frame: &Value, sent: &HashMap<String, SentCommand>) -> Outcome {
+    if frame["kind"] != "command_result" {
+        return Ok(());
+    }
+    let command = &frame["data"]["command_id"];
+    ensure!(
+        command.as_str().is_some_and(|id| sent.contains_key(id)),
+        "a result for {command} before the runner sent it"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reply_before_its_command_fails() {
+    let reply = |command: &str| json!({ "type": "session_event", "kind": "command_result", "data": { "command_id": command } });
+    let sent = ["c1", "c2"]
+        .into_iter()
+        .map(|id| {
+            (
+                id.to_owned(),
+                SentCommand {
+                    send: false,
+                    written_at: Instant::now(),
+                },
+            )
+        })
+        .collect();
+    // close_beats_pending_interrupt: c3 and c4 replies before turn_started.
+    for early in ["c3", "c4"] {
+        assert!(
+            check_reply_sent(&reply(early), &sent).is_err(),
+            "{early} passed"
+        );
+    }
+    // Commands already sent may be answered in either order.
+    assert!(check_reply_sent(&reply("c2"), &sent).is_ok());
+    assert!(check_reply_sent(&reply("c1"), &sent).is_ok());
+    let event = json!({ "type": "session_event", "kind": "turn_started", "data": {} });
+    assert!(check_reply_sent(&event, &HashMap::new()).is_ok());
+}
+
+#[test]
+fn session_turns_require_distinct_accepted_sends_and_command_results() {
+    let open = json!({"type": INTERACTIVE, "session_ref": "s1", "provider": "codex"});
+    let finished = json!({"type":"finished","session":{
+        "session_ref":"s1","provider":"codex","status":"closed","error":null,"native_session_id":null
+    }});
+    let frame = |sequence, kind, turn: Value, data| {
+        json!({
+            "type":"session_event","session_ref":"s1","provider":"codex",
+            "sequence":sequence,"kind":kind,"turn_id":turn,"data":data
+        })
+    };
+    let sent: HashMap<String, SentCommand> = ["c1", "c2"]
+        .into_iter()
+        .map(|id| {
+            (
+                id.to_owned(),
+                SentCommand {
+                    send: true,
+                    written_at: Instant::now(),
+                },
+            )
+        })
+        .collect();
+    let admitted = sent.keys().cloned().collect();
+    assert!(
+        check_written(
+            std::slice::from_ref(&finished),
+            &open,
+            &sent,
+            &HashSet::new()
+        )
+        .is_ok()
+    );
+    assert!(
+        check_written(&[finished], &open, &sent, &admitted)
+            .unwrap_err()
+            .contains("has no result")
+    );
+    let rejected = frame(
+        1,
+        "command_result",
+        Value::Null,
+        json!({
+            "command_id":"c1","outcome":"rejected",
+            "error":{"code":"turn_active","message":"The turn is active."}
+        }),
+    );
+    let start = frame(2, "turn_started", json!("t1"), json!({"command_id":"c1"}));
+    assert!(
+        check_written(&[rejected, start.clone()], &open, &sent, &admitted)
+            .unwrap_err()
+            .contains("without an unused accepted send")
+    );
+    let accepted = |sequence, command| {
+        frame(
+            sequence,
+            "command_result",
+            Value::Null,
+            json!({"command_id":command,"outcome":"accepted","error":null}),
+        )
+    };
+    let other = frame(4, "turn_started", json!("t2"), json!({"command_id":"c2"}));
+    assert!(
+        check_written(
+            &[accepted(1, "c1"), start, accepted(3, "c2"), other],
+            &open,
+            &sent,
+            &admitted
+        )
+        .unwrap_err()
+        .contains("overlapping or reused turn")
+    );
+}
+
+#[test]
+fn session_expectations_reject_forbidden_events_leaks_and_missing_locks() {
+    let frames = [json!({"kind":"turn_started"})];
+    assert!(
+        check_session_events(
+            &frames,
+            &json!({"absent":["turn_started"]}),
+            &mut Map::new()
+        )
+        .is_err()
+    );
+    if hooks_ignored() {
+        return;
+    }
+    for (key, value, error) in [
+        (
+            "redacted",
+            json!(["synthetic-model"]),
+            "reached a public value",
+        ),
+        (
+            "released_locks",
+            json!(["missing.lock"]),
+            "was never created",
+        ),
+        (
+            "core_stdin_closed",
+            json!(true),
+            "keeps core stdin open through settlement",
+        ),
+    ] {
+        let mut case = json!({
+            "operation":"session",
+            "request":{"provider":"claude","approval_mode":"ask","model":"synthetic-model"},
+            "adapter":{"start":[{"report":{}}]},
+            "script":[{"await_event":{"kind":"session"}},{"close":{},"as":"close"}],
+            "expect":{"result":{"status":"closed","error":null}}
+        });
+        case["expect"][key] = value;
+        let problem = Case {
+            case: &case,
+            root: TempDir::new("session-expect"),
+        }
+        .session()
+        .unwrap_err();
+        assert!(problem.contains(error), "{problem}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_handoff_rejects_a_fifo_within_the_startup_budget() {
+    if hooks_ignored() {
+        return;
+    }
+    let root = TempDir::new("handoff-fifo");
+    let path = root.path.join("handoff");
+    let native = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // A FIFO without a writer would block a synchronous open indefinitely.
+    assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+    let core_env = confined_env(&root.path, None, &[]);
+    let mut core = Core::start(Launch {
+        env: core_env,
+        native_env: vec![(hooks::ADAPTER.into(), path.into_os_string())],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let start = Instant::now();
+    core.send(&json!({
+        "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":root.path,
+        "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask",
+        "startup_timeout_seconds":0.1
+    }));
+    let limit = Duration::from_secs_f64(0.1 + common::runner_seconds("slack_seconds"));
+    let Some(Line::Frame(finished)) = core.next_line(limit) else {
+        panic!("handoff did not settle within the startup budget");
+    };
+    assert_eq!(finished["session"]["error"]["code"], "core_error");
+    assert!(
+        core.wait_exit(limit.saturating_sub(start.elapsed()))
+            .is_some_and(|status| status.success())
+    );
+}
+
+fn check_cleanup_marker_rejection(prepare: impl FnOnce(&Path) -> PathBuf) {
+    if hooks_ignored() {
+        return;
+    }
+    let root = TempDir::new("occupied-cleanup-marker");
+    let target = prepare(&root.path.join("cleanup-started"));
+    let contents = b"existing fixture contents";
+    fs::write(&target, contents).unwrap();
+    let case = Case {
+        case: &json!({
+            "operation":"session",
+            "request":{"provider":"codex","approval_mode":"ask"},
+            "adapter":{"mark_cleanup":true,"start":[{"report":{}}]},
+            "script":[{"await_event":{"kind":"session"}},{"close":{},"as":"close"}],
+            "expect":{"result":{"status":"failed","error":{"code":"core_error"}}}
+        }),
+        root,
+    };
+    let result = case.session();
+    assert_eq!(fs::read(target).unwrap(), contents);
+    result.unwrap();
+}
+
+#[test]
+fn cleanup_rejects_an_existing_marker() {
+    check_cleanup_marker_rejection(Path::to_path_buf);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_rejects_a_marker_symlink_without_writing_its_target() {
+    check_cleanup_marker_rejection(|marker| {
+        let target = marker.with_file_name("preserved");
+        std::os::unix::fs::symlink(&target, marker).unwrap();
+        target
+    });
+}
+
+#[test]
+fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut frames = vec![
+        json!({"type":INTERACTIVE,"session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}",
+               "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"}),
+        json!({"type":"send","command_id":"work","text":"Synthetic task."}),
+        json!({"wait_for_file":{"path":"active"}}),
+    ];
+    let slots = common::runner_seconds("session_queue_frames") as usize;
+    let burst = slots * 2 - 1;
+    let final_id = format!("burst-{}", burst - 1);
+    frames.extend((0..burst).map(
+        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"}),
+    ));
+    frames.extend([
+        json!({"touch":"burst-written"}),
+        json!({"wait_for_file":{"path":"backpressure"}}),
+        json!({"release_reading":true}),
+        await_command(&final_id),
+        json!({"type":"close","command_id":"close"}),
+    ]);
+    // Fill the stdout pipe before the burst so command slots cannot return
+    // to the reader until the gate opens.
+    let snapshot = json!({"event":{"kind":"answer_snapshot","data":{"text":"x".repeat(262_144)}}});
+    let mut turn = vec![snapshot; 5];
+    turn.extend([
+        json!({"touch":"active"}),
+        json!({"await_core":{"command_result":format!("burst-{}", slots - 1)}}),
+        json!({"wait_for_file":{"path":"burst-written"}}),
+        json!({"assert_core_pending":{"command_result":final_id}}),
+        json!({"touch":"backpressure"}),
+        json!({"await_interrupt":{}}),
+    ]);
+    let case = json!({
+        "operation":"frames","request":{"hold_reading":true,"frames":frames},
+        "adapter":{"start":[{"report":{}}],"turns":[turn]},
+        "expect":{
+            "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+            "counts":{"command_result":burst + 2,"turn_started":1,"turn_finished":1},
+            "finished":{"type":"finished","session":{"status":"closed","error":null}}
+        }
+    });
+    Case {
+        case: &case,
+        root: TempDir::new("protected-burst"),
+    }
+    .frames()
+    .unwrap();
+}
+
+#[test]
+fn cancel_and_eof_bypass_saturated_session_queues() {
+    stop_with_saturated_session_queues(false, false);
+}
+
+#[test]
+fn malformed_command_precedes_cancel_and_eof() {
+    stop_with_saturated_session_queues(true, false);
+}
+
+#[test]
+fn close_bypasses_occupied_result_slots() {
+    stop_with_saturated_session_queues(false, true);
+}
+
+fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
+    if hooks_ignored() {
+        return;
+    }
+    let slots = common::runner_seconds("session_queue_frames") as usize;
+    for eof in [false, true].into_iter().filter(|eof| !close || !eof) {
+        let case = json!({"adapter":{
+            "start":[{"report":{}}],
+            "turns":[[
+                {"touch":"turn-running"},
+                {"await_interrupt_request":{}},
+                {"await_core":{"command_admitted":format!("i{}", slots-1)}},
+                {"touch":"slots-occupied"},
+                {"sleep_ms":120000}
+            ]]
+        }});
+        let case = Case {
+            case: &case,
+            root: TempDir::new("occupied-command-slots"),
+        };
+        let mut core = case.started(Core::start_capped(
+            case.adapter_launch(None).unwrap(),
+            Cap {
+                frames: MAX_RAW_FRAMES,
+                bytes: MAX_RAW_BYTES,
+            },
+        ));
+        core.send(&json!({
+            "type":INTERACTIVE,"session_ref":"s1","provider":"claude","cwd":case.root.path,
+            "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
+        }));
+        core.send(&json!({"type":"send","command_id":"work","text":"Synthetic task."}));
+        case.wait_for_file(&json!({"path":"turn-running"}), GIVE_UP)
+            .unwrap();
+        send_interrupts(&mut core, "i", slots);
+        case.wait_for_file(&json!({"path":"slots-occupied"}), GIVE_UP)
+            .unwrap();
+        // Fill stdin's command queue and send one additional command before
+        // the stop. No slot can return while the adapter withholds its reply.
+        let mut tail = interrupt_frames("queued", 0..slots + 1);
+        if malformed {
+            tail.push_str("{\"type\":\"interrupt\"}\n");
+        }
+        if close {
+            tail.push_str("{\"type\":\"close\",\"command_id\":\"close\"}\n");
+        } else if !eof {
+            tail.push_str("{\"type\":\"cancel\"}\n");
+        }
+        core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
+        let deadline = Instant::now()
+            + Duration::from_secs_f64(
+                common::runner_seconds("close_grace_seconds")
+                    + common::runner_seconds("slack_seconds"),
+            );
+        if eof {
+            core.close_stdin();
+        }
+        let (status, error, turn) = if malformed {
+            ("failed", "invalid_request", "failed")
+        } else if close {
+            ("closed", "provider_error", "interrupted")
+        } else {
+            ("cancelled", "cancelled", "interrupted")
+        };
+        let mut close_accepted = false;
+        let mut rejected = HashSet::new();
+        let mut interrupted = 0;
+        loop {
+            let Some(Line::Frame(frame)) =
+                core.next_line(deadline.saturating_duration_since(Instant::now()))
+            else {
+                panic!("settlement waited for a provider reply with eof={eof}");
+            };
+            if frame["type"] == "finished" {
+                assert_eq!(frame["session"]["status"], status, "{frame}");
+                if close {
+                    assert!(close_accepted);
+                    assert!(frame["session"]["error"].is_null());
+                } else {
+                    assert_eq!(frame["session"]["error"]["code"], error, "{frame}");
+                }
+                break;
+            }
+            if frame["kind"] == "command_result" && frame["data"]["command_id"] == "close" {
+                assert_eq!(frame["data"]["outcome"], "accepted");
+                close_accepted = true;
+            } else if frame["kind"] == "command_result" && frame["data"]["command_id"] != "work" {
+                assert_eq!(frame["data"]["outcome"], "rejected");
+                assert_eq!(frame["data"]["error"]["code"], error);
+                assert!(rejected.insert(frame["data"]["command_id"].as_str().unwrap().to_owned()));
+            }
+            if frame["kind"] == "turn_finished" {
+                assert_eq!(frame["data"]["outcome"], turn);
+                interrupted += 1;
+            }
+        }
+        assert_eq!(rejected, (0..slots).map(|id| format!("i{id}")).collect());
+        assert_eq!(interrupted, 1);
+        case.finish_core(&mut core).unwrap();
+    }
+}
+
+fn send_interrupts(core: &mut Core, prefix: &str, count: usize) {
+    core.send_within(interrupt_frames(prefix, 0..count).as_bytes(), GIVE_UP)
+        .unwrap();
+}
+
+fn interrupt_frames(prefix: &str, ids: impl Iterator<Item = usize>) -> String {
+    let mut commands = String::new();
+    use std::fmt::Write as _;
+    for id in ids {
+        writeln!(
+            commands,
+            r#"{{"type":"interrupt","command_id":"{prefix}{id}"}}"#
+        )
+        .unwrap();
+    }
+    commands
+}
+
+#[test]
+fn session_command_limit_rejects_the_excess_id_and_settles() {
+    if hooks_ignored() {
+        return;
+    }
+    let adapter = json!({"adapter":{"start":[{"report":{}}]}});
+    let case = Case {
+        case: &adapter,
+        root: TempDir::new("command-limit"),
+    };
+    let limit = 16_384;
+    let mut core = case.started(Core::start_capped(
+        case.adapter_launch(None).unwrap(),
+        Cap {
+            frames: limit + 5,
+            bytes: MAX_RAW_BYTES,
+        },
+    ));
+    core.send(&json!({
+        "type":INTERACTIVE,"session_ref":"s1","provider":"codex","cwd":case.root.path,
+        "permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"
+    }));
+    let batch = common::runner_seconds("session_queue_frames") as usize;
+    let end = Instant::now() + GIVE_UP;
+    let read = || end.saturating_duration_since(Instant::now());
+    assert!(
+        matches!(core.next_line(read()), Some(Line::Frame(frame)) if frame["kind"] == "session")
+    );
+    for first in (0..=limit).step_by(batch) {
+        let after = (first + batch).min(limit + 1);
+        core.send_within(interrupt_frames("c", first..after).as_bytes(), read())
+            .unwrap();
+        for id in first..after {
+            let Some(Line::Frame(frame)) = core.next_line(read()) else {
+                panic!("no result for c{id}");
+            };
+            assert_eq!(frame["kind"], "command_result", "{frame}");
+            assert_eq!(frame["data"]["command_id"], format!("c{id}"));
+            let expected = if id == limit {
+                json!("command_limit")
+            } else {
+                Value::Null
+            };
+            assert_eq!(frame["data"]["error"]["code"], expected);
+        }
+    }
+    let Some(Line::Frame(finished)) = core.next_line(read()) else {
+        panic!("the session did not report its command limit");
+    };
+    assert_eq!(finished["type"], "finished");
+    assert_eq!(finished["session"]["status"], "failed");
+    assert_eq!(finished["session"]["error"]["code"], "command_limit");
+    assert!(matches!(core.next_line(GIVE_UP), Some(Line::Eof)));
+    case.finish_core(&mut core).unwrap();
+}
+
+/// The `finished`, `frames` and `commands` expectations of a frames case.
+fn check_frames(written: &[Value], expect: &Value) -> Outcome {
+    if expect["no_output"] == true {
+        ensure!(written.is_empty(), "frames after hello: {written:?}");
+        return Ok(());
+    }
+    let (finished, before) = written
+        .split_last()
+        .filter(|(last, _)| last["type"] == "finished")
+        .ok_or_else(|| format!("no finished frame: {written:?}"))?;
+    ensure!(
+        matches(finished, &expect["finished"]),
+        "finished {finished} does not match {}",
+        expect["finished"]
+    );
+    let mut rest = before.iter();
+    for pattern in expect["frames"].as_array().into_iter().flatten() {
+        ensure!(
+            rest.any(|frame| matches(frame, pattern)),
+            "no frame matches {pattern} in order: {written:?}"
+        );
+    }
+    check_counts(
+        written.iter().map(|frame| &frame["kind"]),
+        &expect["counts"],
+    )?;
+    for (command, outcome) in expect["commands"].as_object().into_iter().flatten() {
+        let results: Vec<&Value> = written
+            .iter()
+            .filter(|frame| {
+                frame["kind"] == "command_result" && frame["data"]["command_id"] == *command
+            })
+            .collect();
+        ensure!(
+            results.len() == 1,
+            "{command}: {} command results",
+            results.len()
+        );
+        let data = &results[0]["data"];
+        let actual = json!({"outcome": data["outcome"], "code": data["error"]["code"], "reason": data["error"]["reason"]});
+        let matched = outcome.as_array().map_or_else(
+            || matches(&actual, outcome),
+            |alternatives| {
+                alternatives
+                    .iter()
+                    .any(|expected| matches(&actual, expected))
+            },
+        );
+        ensure!(matched, "{command}: {actual} did not match {outcome}");
+    }
+    Ok(())
+}
+
+fn check_held_wire(
+    written: &[Value],
+    sizes: &[usize],
+    buffered: usize,
+    through_result: Option<&str>,
+    terminal_bytes: Option<u64>,
+) -> Outcome {
+    if through_result.is_some() {
+        let through_turn_start = written
+            .iter()
+            .position(|frame| frame["kind"] == "turn_started")
+            .map(|index| sizes[..=index].iter().sum());
+        ensure!(
+            through_turn_start == Some(buffered),
+            "held pipe contains {buffered} bytes, expected the complete prefix through turn_started ({through_turn_start:?})"
+        );
+    }
+    let mut offset = 0;
+    let mut prefix = buffered;
+    for (frame, size) in written.iter().zip(sizes) {
+        let start = offset;
+        offset += size;
+        if frame["kind"] == "command_result"
+            && through_result.is_some_and(|id| frame["data"]["command_id"] == id)
+        {
+            return Ok(());
+        }
+        if frame["type"] == "finished" {
+            if let Some(max) = terminal_bytes {
+                let extra = offset.saturating_sub(prefix) as u64;
+                ensure!(
+                    extra <= max,
+                    "finished took {extra} wire bytes beyond the held prefix, bound {max}"
+                );
+            }
+            break;
+        } else if !matches!(
+            frame["kind"].as_str(),
+            Some("command_result" | "turn_started" | "turn_finished" | "notice"),
+        ) {
+            // The control case parks between frames. The cutoff case can
+            // have one ordinary write in flight when the reader resumes.
+            let within_prefix = if through_result.is_some() {
+                offset <= buffered
+            } else {
+                start <= buffered
+            };
+            ensure!(
+                within_prefix,
+                "ordinary {} at wire byte {start} overtook control after the held boundary ({buffered} bytes)",
+                frame["kind"]
+            );
+            prefix = prefix.max(offset);
+        }
+    }
+    ensure!(
+        through_result.is_none(),
+        "no held command result for {through_result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn racing_command_expectations_accept_only_the_two_valid_results() {
+    let expect = json!({
+        "commands":{"racing":[{"outcome":"accepted"},{"outcome":"rejected","code":"turn_active"}]},
+        "finished":{"type":"finished"}
+    });
+    for (outcome, error, valid) in [
+        ("accepted", Value::Null, true),
+        ("rejected", json!({"code":"turn_active"}), true),
+        ("rejected", json!({"code":"invalid_request"}), false),
+    ] {
+        let written = [
+            json!({"kind":"command_result","data":{"command_id":"racing","outcome":outcome,"error":error}}),
+            json!({"type":"finished"}),
+        ];
+        assert_eq!(check_frames(&written, &expect).is_ok(), valid);
+    }
+}
+
+fn check_counts<'a>(kinds: impl Iterator<Item = &'a Value> + Clone, expect: &Value) -> Outcome {
+    for (kind, count) in expect.as_object().into_iter().flatten() {
+        let found = kinds
+            .clone()
+            .filter(|frame_kind| frame_kind.as_str() == Some(kind.as_str()))
+            .count();
+        ensure!(
+            Some(found as u64) == count.as_u64(),
+            "{found} {kind} frames, expected {count}"
+        );
+    }
+    Ok(())
 }
 
 fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
@@ -687,6 +2279,48 @@ fn check_source(
         if let Some(expected) = spec.get(flag) {
             let seen = entries.iter().any(|entry| entry[flag] == true);
             ensure_eq(&json!(seen), expected, &format!("{name} {flag}"))?;
+        }
+    }
+    if let Some(expected) = spec.get("recorded_file") {
+        check_recorded_file(name, entries, expected)?;
+    }
+    Ok(())
+}
+
+/// The run's `file_arg` record against `recorded_file`, checked after the
+/// run finished: the content as JSON, and that the path is gone.
+fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outcome {
+    let records: Vec<&Value> = entries
+        .iter()
+        .filter_map(|entry| entry.get("file_arg"))
+        .collect();
+    ensure!(
+        records.len() == 1,
+        "{name}: expected one file_arg record, got {}",
+        records.len()
+    );
+    let path = records[0]["path"]
+        .as_str()
+        .ok_or(format!("{name}: the file option was absent"))?;
+    ensure!(
+        Path::new(path).is_absolute(),
+        "{name}: the recorded path {path} is not absolute"
+    );
+    if let Some(json) = expected.get("json") {
+        let content = records[0]["content"]
+            .as_str()
+            .ok_or(format!("{name}: the file was unreadable"))?;
+        let parsed: Value =
+            serde_json::from_str(content).map_err(|error| format!("{name}: {error}"))?;
+        ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
+    }
+    if expected["absent_after"] == true {
+        // A dangling link is still an entry, so the metadata of the link
+        // itself counts; only a lookup that says "not found" proves absence.
+        match Path::new(path).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(format!("{name}: {path} still exists after the run")),
+            Err(error) => return Err(format!("{name}: cannot check {path}: {error}")),
         }
     }
     Ok(())
@@ -774,14 +2408,64 @@ enum Verdict {
     Fail(String),
 }
 
-/// Why a case may be skipped here: a host exclusion, then the release rule.
-/// Any other skip is a defect, never a pass.
+/// Why a case may be skipped here: a host exclusion, the release rule,
+/// then features this build does not ship, in that order (the Python
+/// runner's order). Any other skip is a defect, never a pass.
 fn expected_skip(case: &Value, release: bool) -> Option<String> {
     let excluded = excluded_tags(case);
     if !excluded.is_empty() {
         return Some(format!("not for this host ({})", excluded.join(", ")));
     }
-    (release && needs_debug_core(case)).then(|| NEEDS_DEBUG_CORE.to_owned())
+    if release && needs_debug_core(case, cfg!(windows)) {
+        return Some(NEEDS_DEBUG_CORE.to_owned());
+    }
+    let shipped = expected_features(release);
+    let missing: Vec<&str> = case["requires"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|feature| !shipped.iter().any(|listed| listed == feature))
+        .collect();
+    (!missing.is_empty()).then(|| format!("the build does not ship {}", missing.join(", ")))
+}
+
+/// The features a build of this kind must list, from the shared list
+/// rather than the core under test.
+fn expected_features(release: bool) -> Vec<String> {
+    expected_features_of(if release { "release" } else { "debug" })
+}
+
+fn expected_features_of(key: &str) -> Vec<String> {
+    let path = repository().join("protocol/conformance/core-features.json");
+    let listed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    serde_json::from_value(listed[key].clone()).unwrap()
+}
+
+/// The test seam features only debug builds list (`debug_only`).
+fn debug_only_features() -> Vec<String> {
+    expected_features_of("debug_only")
+}
+
+/// The features the core under test lists in `hello.features`, read once.
+fn core_features() -> &'static [String] {
+    static FEATURES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FEATURES.get_or_init(|| {
+        let root = TempDir::new("features");
+        let core = Core::start(Launch {
+            env: confined_env(&root.path, None, &[]),
+            native_env: Vec::new(),
+            gate: None,
+            inherit: None,
+        });
+        let hello = core.hello();
+        hello["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|feature| feature.as_str().map(str::to_owned))
+            .collect()
+    })
 }
 
 /// Compare every observed skip and its reason with the expected ones.
@@ -813,10 +2497,12 @@ fn run_case(case: &Value, release: bool) -> Verdict {
                 case,
                 root: TempDir::new("case"),
             };
-            if operation == "run" {
-                case.run()
-            } else {
-                case.inventory()
+            match operation {
+                "run" => case.run(),
+                "frames" => case.frames(),
+                "list_providers" => case.inventory(),
+                "session" => case.session(),
+                other => Err(format!("no driver for {other} cases yet")),
             }
         }
         None => Err("case without operation".to_owned()),
@@ -825,6 +2511,74 @@ fn run_case(case: &Value, release: bool) -> Verdict {
         Ok(()) => Verdict::Pass,
         Err(message) => Verdict::Fail(message),
     }
+}
+
+/// A core that stops listing a shipped feature fails here instead of
+/// skipping that feature's cases.
+#[test]
+fn the_core_lists_the_features_of_its_build() {
+    assert_eq!(core_features(), expected_features(hooks_ignored()));
+    let seam = debug_only_features();
+    assert!(!seam.is_empty(), "the debug-only list names the test seam");
+    assert!(
+        expected_features(true)
+            .iter()
+            .all(|feature| !seam.contains(feature)),
+        "a release build lists a debug-only feature"
+    );
+}
+
+#[test]
+fn an_old_sdk_can_run_with_the_interactive_seam_present() {
+    let path = repository().join("protocol/conformance/cases/argv/codex_inline_prompt.json");
+    let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let root = TempDir::new("old-sdk");
+    // An ordinary run never reads the adapter file, including on a debug core.
+    case["setup"]["host_env"][hooks::ADAPTER] = json!(root.path.join("missing.json"));
+    assert_eq!(
+        core_features()
+            .iter()
+            .any(|feature| feature == "x_test_interactive"),
+        !hooks_ignored()
+    );
+    Case { case: &case, root }.run().unwrap();
+}
+
+/// A seam case joins the release skip set like a hook case, while a case
+/// that only needs a production feature the build lacks stays a feature
+/// skip, which a strict release comparison rejects.
+#[test]
+fn a_seam_case_needs_the_debug_core() {
+    let seam = json!({"operation": "session", "requires": ["session", "x_test_interactive"]});
+    assert_eq!(
+        expected_skip(&seam, true).as_deref(),
+        Some(NEEDS_DEBUG_CORE)
+    );
+    let production = json!({"operation": "session", "requires": ["no_such_production_feature"]});
+    assert!(!needs_debug_core(&production, cfg!(windows)));
+    assert_eq!(
+        expected_skip(&production, true).as_deref(),
+        Some("the build does not ship no_such_production_feature")
+    );
+}
+
+#[test]
+fn windows_release_runs_rejected_resumes_without_a_scratch_profile() {
+    let path = repository().join("protocol/conformance/cases");
+    let case =
+        |name| -> Value { serde_json::from_slice(&fs::read(path.join(name)).unwrap()).unwrap() };
+    assert!(!needs_debug_core(
+        &case("errors/resume_id_not_canonical.json"),
+        true
+    ));
+    assert!(!needs_debug_core(
+        &case("errors/codex_resume_missing_cd.json"),
+        true
+    ));
+    assert!(needs_debug_core(
+        &case("argv/codex_resume_prompt_only.json"),
+        true
+    ));
 }
 
 #[test]
@@ -985,10 +2739,9 @@ fn confines_discovery(key: &str, case_insensitive: bool) -> bool {
     } else {
         key.to_owned()
     };
-    ["PATH"]
-        .iter()
-        .chain(DISCOVERY_ROOTS.iter())
-        .any(|reserved| key == *reserved)
+    std::iter::once("PATH")
+        .chain(common::discovery_roots())
+        .any(|reserved| key == reserved)
 }
 
 #[test]
@@ -1033,10 +2786,163 @@ fn sdk_cases_are_never_wire_cases() {
     }
 }
 
+/// The raw driver's hold really stops draining: while it lasts, a core
+/// whose provider flooded output cannot write `finished`, so it stays alive;
+/// once released it writes a successful `finished`, ends stdout and exits 0.
+#[test]
+fn a_held_reader_stops_draining_core_output() {
+    let flood = json!({ "fake": { "codex": {
+        "version": "codex-cli 0.171.0",
+        "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            { "emit": { "type": "turn.started" }, "repeat": 20000 },
+            { "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } },
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
+            { "touch": "flood.done" },
+        ] },
+    } } });
+    let case = Case {
+        case: &flood,
+        root: TempDir::new("hold"),
+    };
+    let workspace = case.root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let hold = OpenOnDrop(Gate::closed());
+    let mut core = case.started(Core::start(case.launch(Some(hold.0.clone()))));
+    core.send(&json!({
+        "type": "run", "run_id": run_id(), "provider": "codex",
+        "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only", "deadline_seconds": 30,
+        "executable": case.executables()["codex"],
+    }));
+    let done = case.root.path.join("flood.done");
+    assert!(common::eventually(GIVE_UP, || done.exists()));
+    assert!(
+        core.wait_exit(Duration::from_secs(2)).is_none(),
+        "the core finished while the runner held its stdout"
+    );
+    hold.0.open();
+    let finished = loop {
+        match core.next_line(GIVE_UP) {
+            Some(Line::Frame(frame)) if frame["type"] == "finished" => break frame,
+            Some(Line::Frame(_)) => {}
+            other => panic!("expected finished after the release, got {other:?}"),
+        }
+    };
+    assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+    assert!(
+        matches!(core.next_line(GIVE_UP), Some(Line::Eof)),
+        "stdout did not end after finished"
+    );
+    let status = core
+        .wait_exit(GIVE_UP)
+        .expect("the core exits once released");
+    assert!(status.success(), "the core exited with {status}");
+}
+
+/// A raw case's writes and reads stay within its budget: a core that stops
+/// reading stdin fails the write in time, and a flood of small or large
+/// frames stops at the frame cap or the byte budget.
+#[test]
+fn raw_io_stays_bounded() {
+    struct Stuck;
+    impl std::io::Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(3600));
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let started = Instant::now();
+    let (sink, written) = common::write_within(Stuck, b"{}\n".to_vec(), Duration::from_millis(200));
+    assert!(sink.is_none() && written.is_err(), "a blocked write passed");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the write held the runner"
+    );
+
+    // Many small frames stop at the frame cap.
+    let small = json!({ "emit": { "type": "turn.started" }, "repeat": 2000 });
+    let cap = Cap {
+        frames: 50,
+        bytes: MAX_RAW_BYTES,
+    };
+    let (frames, excess) = flood_until_cap(small, cap);
+    assert_eq!(frames, 50, "frames before the cap");
+    assert!(excess.contains("more than 50 frames"), "{excess}");
+
+    // Large frames below the frame cap stop at the byte budget.
+    let text = "x".repeat(64 * 1024);
+    let large = json!({
+        "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": text } },
+        "repeat": 200,
+    });
+    let cap = Cap {
+        frames: MAX_RAW_FRAMES,
+        bytes: 1024 * 1024,
+    };
+    let started = Instant::now();
+    let (frames, excess) = flood_until_cap(large, cap);
+    assert!(
+        frames < 20,
+        "{frames} large frames read past a 1 MiB budget"
+    );
+    assert!(excess.contains("more than 1048576 bytes"), "{excess}");
+    assert!(
+        started.elapsed() < GIVE_UP,
+        "the byte cap did not end the read in time"
+    );
+}
+
+/// Run a codex flood of `step` against a core capped by `cap`: the frames
+/// read before the cap and the invalid line that reported it, after which
+/// the reader must stop.
+fn flood_until_cap(step: Value, cap: Cap) -> (usize, String) {
+    let flood = json!({ "fake": { "codex": {
+        "version": "codex-cli 0.171.0",
+        "account": { "result": { "account": { "type": "chatgpt", "planType": "prolite" }, "requiresOpenaiAuth": true } },
+        "run": { "steps": [
+            { "read_stdin": {} },
+            step,
+            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } },
+        ] },
+    } } });
+    let case = Case {
+        case: &flood,
+        root: TempDir::new("flood"),
+    };
+    let workspace = case.root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut core = case.started(Core::start_capped(case.launch(None), cap));
+    core.send(&json!({
+        "type": "run", "run_id": run_id(), "provider": "codex",
+        "cwd": workspace.to_string_lossy(), "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only", "deadline_seconds": 30,
+        "executable": case.executables()["codex"],
+    }));
+    let mut frames = 0;
+    let excess = loop {
+        match core.next_line(GIVE_UP) {
+            Some(Line::Frame(_)) => frames += 1,
+            Some(Line::Invalid(text)) => break text,
+            other => panic!("the flood ended without reaching the cap: {other:?}"),
+        }
+    };
+    assert!(
+        matches!(core.next_line(Duration::from_secs(1)), Some(Line::Eof)),
+        "the reader kept reading past the cap"
+    );
+    (frames, excess)
+}
+
 /// A release core ignores every test hook. Runs only against the prebuilt
 /// core named by `AGENT_SUBPROCESS_RELEASE_CORE`, because a debug core
 /// honors the hooks. The hooks set here would panic the run, fail the
-/// Windows job and redirect discovery if the core read them.
+/// Windows job, refuse the persistent session and redirect discovery if the
+/// core read them.
 #[test]
 fn release_core_ignores_test_hooks() {
     if !hooks_ignored() {
@@ -1054,6 +2960,7 @@ fn release_core_ignores_test_hooks() {
     ] {
         env.push((hook.to_owned(), "1".to_owned()));
     }
+    env.push((hooks::EVIDENCE_OFF.to_owned(), "codex:session".to_owned()));
     let mut core = Core::start(Launch {
         env,
         native_env: Vec::new(),
@@ -1082,11 +2989,12 @@ fn release_core_ignores_test_hooks() {
         "cwd": workspace.to_string_lossy(),
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
-        "deadline_seconds": DEFAULT_RUN_DEADLINE,
+        "session": "persistent",
+        "deadline_seconds": run_deadline(),
         "executable": fake_override(&root.path, "codex", &scenario),
     }));
     let (mut activity, mut result) = (false, None);
-    while let Some(Line::Frame(frame)) = core.next_line(SLACK) {
+    while let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) {
         activity |= frame["kind"] == "activity";
         if frame["type"] == "finished" {
             result = Some(frame["result"].clone());
@@ -1101,6 +3009,58 @@ fn release_core_ignores_test_hooks() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+}
+
+/// An explicit null `resume_session_id` is not absence: the core refuses
+/// the frame before it looks for a provider. A wire-only check, because an
+/// SDK request has no way to send null for a field it omits when unset.
+#[test]
+fn explicit_null_resume_id_is_refused_before_discovery() {
+    let root = TempDir::new("null-resume");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let scenario = json!({ "version": "codex-cli 0.174.0", "run": { "steps": [] } });
+    let id = run_id();
+    core.send(&json!({
+        "type": "run",
+        "run_id": id,
+        "provider": "codex",
+        "cwd": workspace.to_string_lossy(),
+        "prompt": "Follow the synthetic instructions.",
+        "permissions": "prompt_only",
+        "session": "persistent",
+        "resume_session_id": null,
+        "deadline_seconds": run_deadline(),
+        "executable": fake_override(&root.path, "codex", &scenario),
+    }));
+    // The refusal is the only frame: no event before it, nothing after it.
+    let frame = match core.next_line(GIVE_UP) {
+        Some(Line::Frame(frame)) => frame,
+        other => panic!("expected finished, got {other:?}"),
+    };
+    assert_eq!(frame["type"], "finished", "{frame}");
+    let result = &frame["result"];
+    assert_eq!(result["run_id"], id, "{frame}");
+    assert_eq!(result["provider"], "codex", "{frame}");
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["error"]["code"], "invalid_request", "{result}");
+    assert!(
+        matches!(core.next_line(GIVE_UP), Some(Line::Eof)),
+        "the core wrote after finished"
+    );
+    let status = core
+        .wait_exit(Duration::from_secs(10))
+        .expect("the core exits after finished");
+    assert!(status.success(), "the core exited with {status}");
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }
 
 /// How the fake records an environment value: text, or hex bytes.
@@ -1159,10 +3119,10 @@ fn native_path_entries_and_values_reach_the_provider() {
     core.send(&json!({
         "type": "list_providers",
         "include_usage": false,
-        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "deadline_seconds": inventory_deadline(),
         "executables": {},
     }));
-    let finished = match core.next_line(SLACK) {
+    let finished = match core.next_line(GIVE_UP) {
         Some(Line::Frame(frame)) if frame["type"] == "finished" => frame,
         other => panic!("expected finished, got {other:?}"),
     };
@@ -1219,13 +3179,13 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
     core.send(&json!({
         "type": "list_providers",
         "include_usage": false,
-        "deadline_seconds": DEFAULT_INVENTORY_DEADLINE,
+        "deadline_seconds": inventory_deadline(),
         "executables": {
             "codex": fake_override(&root.path, "codex", &codex),
             "claude": fake_override(&root.path, "claude", &claude),
         },
     }));
-    match core.next_line(SLACK) {
+    match core.next_line(GIVE_UP) {
         Some(Line::Frame(frame)) if frame["type"] == "finished" => {}
         other => panic!("expected finished, got {other:?}"),
     }
@@ -1247,4 +3207,152 @@ fn only_codex_probes_fall_back_from_a_native_temp_base() {
             assert!(cwd.starts_with(&*base), "{provider} ran in {cwd}");
         }
     }
+}
+
+#[test]
+fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
+    let result = |extra: Value| {
+        let mut result = json!({ "status": "succeeded", "text": "Ready.", "error": null });
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({ "type": "finished", "result": result })
+    };
+    let failed = |code: &str| result(json!({ "error": { "code": code, "message": "x" } }));
+    let report =
+        json!({ "type": "event", "kind": "report", "report": { "name": "n", "fields": {} } });
+    let entry = json!({ "error": { "code": "session_not_found", "message": "x" } });
+    let inventory = json!({ "type": "finished", "providers": [{ "error": null }, entry] });
+    for (frame, field) in [
+        (report, "reports"),
+        (
+            json!({ "type": "event", "kind": "started", "report": {} }),
+            "reports",
+        ),
+        (result(json!({ "structured_output": {} })), "output_schema"),
+        (failed("output_invalid"), "output_schema"),
+        (failed("session_not_found"), "resume_session_id"),
+        (failed("session_busy"), "resume_session_id"),
+        (inventory, "resume_session_id"),
+    ] {
+        assert!(check_solicited(&frame, &[]).is_err(), "accepted {frame}");
+        assert!(check_solicited(&frame, &[field]).is_ok(), "refused {frame}");
+    }
+    let resume_only = failed("session_not_found");
+    assert!(
+        check_solicited(&resume_only, &["session"]).is_err(),
+        "a fresh persistent run got a resume error"
+    );
+    for error in [
+        json!({ "code": "turn_active", "message": "x" }),
+        json!({ "code": "cancelled", "message": "x", "reason": "event_backlog_full" }),
+    ] {
+        let frame = result(json!({ "error": error }));
+        assert!(
+            check_solicited(&frame, &[INTERACTIVE]).is_err(),
+            "a run error carried a session value: {frame}"
+        );
+    }
+    assert!(
+        session_only_codes()
+            .iter()
+            .any(|code| code == "session_closing")
+    );
+    let closed = json!({
+        "type": "finished",
+        "session": { "error": { "code": "session_closing", "message": "x" } },
+    });
+    assert!(
+        check_solicited(&closed, &[]).is_err(),
+        "an unsolicited session"
+    );
+    assert!(check_solicited(&closed, &[INTERACTIVE]).is_ok());
+    let hello = json!({ "type": "hello", "features": ["output_schema"] });
+    assert!(
+        check_solicited(&hello, &[]).is_ok(),
+        "hello.features is always-on"
+    );
+    let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
+    assert_eq!(opt_ins(&request), ["resume_session_id", "reports"]);
+}
+
+#[test]
+fn opt_in_expectations_fail_when_wrong() {
+    let case = json!({
+        "expect": {
+            "result": { "status": "succeeded", "structured_output": { "answer": 1 } },
+            "events": { "head": [{ "kind": "report", "report": { "name": "a", "fields": {} } }] },
+        }
+    });
+    let case = Case {
+        case: &case,
+        root: TempDir::new("self-test"),
+    };
+    let succeeded = |output: Value| json!({ "status": "succeeded", "structured_output": output });
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 1 })))
+            .is_ok()
+    );
+    assert!(
+        case.check_result(&succeeded(json!({ "answer": 2 })))
+            .is_err()
+    );
+    assert!(case.check_result(&succeeded(Value::Null)).is_err());
+    let mut event = Event::new("report", Value::Null, Value::Null);
+    event.report = json!({ "name": "a", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_ok());
+    event.report = json!({ "name": "b", "fields": {} });
+    assert!(case.check_events(&[event.view(1)]).is_err());
+    let file = case.root.path.join("schema.json");
+    fs::write(&file, "{}").unwrap();
+    let record = json!({ "file_arg": { "path": file.to_string_lossy(), "content": "{\"a\":1}" } });
+    let gone = json!({ "absent_after": true });
+    let records = [record];
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 1 } })).is_ok());
+    assert!(check_recorded_file("run", &records, &json!({ "json": { "a": 2 } })).is_err());
+    assert!(
+        check_recorded_file("run", &records, &gone).is_err(),
+        "a kept file passed"
+    );
+    fs::remove_file(&file).unwrap();
+    assert!(check_recorded_file("run", &records, &gone).is_ok());
+    assert!(
+        check_recorded_file("run", &[], &gone).is_err(),
+        "a missing record passed"
+    );
+    let relative = json!({ "file_arg": { "path": "missing.json", "content": null } });
+    assert!(
+        check_recorded_file("run", &[relative], &gone).is_err(),
+        "a relative path passed"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(case.root.path.join("nowhere"), &file).unwrap();
+        assert!(
+            check_recorded_file("run", &records, &gone).is_err(),
+            "a dangling link passed"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = case.root.path.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let inside = locked.join("schema.json");
+        let record = json!({ "file_arg": { "path": inside.to_string_lossy(), "content": null } });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = inside.symlink_metadata().err().map(|error| error.kind());
+        let outcome = check_recorded_file("run", &[record], &gone);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads through any mode, so the check needs a real denial.
+        if denied == Some(std::io::ErrorKind::PermissionDenied) {
+            assert!(outcome.is_err(), "a denied lookup passed as absent");
+        }
+    }
+    let absent = json!({ "file_arg": { "path": null, "content": null } });
+    assert!(
+        check_recorded_file("run", &[absent], &gone).is_err(),
+        "an absent option passed"
+    );
 }

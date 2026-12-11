@@ -12,8 +12,12 @@ together. Where the two disagree, fix whichever is wrong in the same change.
 ## Overview
 
 An SDK starts one core process per operation, by absolute path, with no
-arguments. An operation is one run or one provider inventory. The SDK and
-the core exchange JSON lines over the core's stdin and stdout:
+arguments. A release core started with any argument writes one line to
+stderr and exits with status 2 before `hello`; it reads no stdin and starts
+no provider. A debug build does the same for every command line except its
+discovery probe (see Conformance suite). An operation is one run or one
+provider inventory. The SDK and the core exchange JSON lines over the
+core's stdin and stdout:
 
 1. The core writes `hello`.
 2. The SDK checks `hello`, then writes one operation message: `run` or
@@ -70,6 +74,37 @@ rows guard against SDK defects and protect the provider processes.
   code or activity name is therefore a minor contract change: it is listed
   in the changelog, and an SDK only ever meets the values of its pinned core.
 - `hello.core_version` is the core's release version.
+- New request features are opt-in. The core lists the request features it
+  implements on the wire in `hello.features`. The SDK sends an opt-in request field only when the
+  core listed its feature (`resume_session_id` belongs to `session`), and
+  the core sends an opt-in value only for a request that carried its field:
+  the `report` event kind and the `report` member on any event (`reports`),
+  `structured_output` and the `output_invalid` code (`output_schema`), and
+  the `session_not_found` and `session_busy` codes (`resume_session_id`).
+  An SDK treats an unsolicited opt-in value as a
+  frame error. Two additions are
+  always on: `hello.features` and the inventory entry's `features`.
+  Requests without opt-in fields see the same statuses, codes, events,
+  result fields and provider arguments as before.
+- The interactive session is opt-in as a whole (feature `interactive`):
+  the `open_session` frame, the commands, `session_event`, the session
+  result of `finished`, the codes `turn_active`,
+  `session_closing` and `unsupported_operation`, and the error `reason`
+  member appear only in a session the SDK opened. The schemas keep them
+  apart: a run or an inventory error uses `error_code` without `reason`,
+  and a session uses `session_error`. See
+  [interactive sessions](#interactive-sessions).
+- An SDK requires `interactive_permission_modes` in `hello.features` before
+  requesting `auto_review` or `full_access`. Without it, the SDK returns
+  `unsupported_setting` locally and sends no frame. Provider inventory lists
+  `interactive_auto_review` and `interactive_full_access` only for verified
+  provider modes. Both adapters have fake CLI coverage for these modes.
+  Version 0.5.0 release cores omit both inventory features for both
+  providers and return `unsupported_setting` before launch or mode switch.
+  The live test host lacked authorized controls for per-process credential
+  isolation and confirmation of descendant exit. The separate Codex `ask`
+  cold-resume check passed, including the metadata read that attests the
+  local workspace and exact runtime roots. [Verification](verification.md#interactive-release-evidence)
 
 ## Handshake
 
@@ -80,8 +115,9 @@ it:
 - The deadline passes before `hello` arrives: `timed_out` with `timeout`.
 - The caller cancels before `hello` arrives: `cancelled` with `cancelled`.
 - Otherwise `core_error`: the first frame is malformed, oversized or not
-  `hello`, `protocol` is not the major version the SDK implements, or the
-  core exits or closes stdout without writing `hello`.
+  `hello`, `protocol` is not the major version the SDK implements,
+  `features` does not list a feature the request opts into (a missing list
+  is empty), or the core exits or closes stdout without writing `hello`.
 
 No provider process starts before the operation message, so in each of
 these cases the SDK kills the core on every platform and has made no write
@@ -101,12 +137,15 @@ operation as `failed` with `core_error`.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version` |
-| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable` |
+| core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
+| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
+
+The frames of an [interactive session](#interactive-sessions) are listed
+there.
 
 [`message.schema.json`](../protocol/schema/message.schema.json) accepts any
 single frame. [`common.schema.json`](../protocol/schema/common.schema.json)
@@ -130,8 +169,34 @@ UTF-8 within 1 MiB and free of NUL, and the permission profile must be
 supported on this host. Each failure is a `finished` result, never a
 protocol error.
 
+`session` (opt-in feature `session`) is `ephemeral`, the default, or
+`persistent`. An ephemeral run keeps no native session (Claude
+`--no-session-persistence`, Codex `--ephemeral`). A persistent run drops
+only that flag, so the CLI stores the session and the result's
+`native_session_id` names it, also when the run failed or was cancelled
+after the ID was observed. Claude persistent runs also send
+`--system-prompt-snapshot off`, so each launch's own restrictions apply.
+`resume_session_id` continues such a session: it needs `persistent` and a
+lowercase canonical UUID, otherwise `invalid_request` before any launch.
+Claude gets `--resume <id>`; Codex gets every option of a fresh run, then
+`-C <cwd>`, then `resume <id> -`, and each side is checked against its own
+help (`codex exec`, `codex exec resume`, whose usage line must name that
+subcommand and its `SESSION_ID`). A resumed run is held to its
+permission profile exactly like a fresh one. The CLI looks the ID up in
+the selected provider's own session store. When it reports at startup that
+it found no session with that ID, the run ends `failed` with
+`session_not_found`; the same text later in a run, or naming another ID,
+is an ordinary failure. A UUID can exist in more than one store, so the
+core cannot tell whose ID it is: callers bind each stored ID to the
+provider, account and workspace that created it and resume only there.
+A request that carries `resume_session_id` must send a string; `null` is
+`invalid_request`. A persistent Claude run reports the session ID from its
+first record, so a run refused for its tools still returns it.
+A provider without passing live evidence for sessions answers a
+persistent request with `unsupported_setting` before any launch.
+
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0"}
+{"type":"hello","protocol":1,"core_version":"0.4.0","features":["session"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -146,6 +211,44 @@ A cancelled run whose core writer queue overflowed:
 {"type":"cancel"}
 {"type":"finished","result":{"run_id":"6f1c2a9e","provider":"codex","status":"cancelled","text":null,"error":{"code":"cancelled","message":"The run was cancelled."},"native_session_id":null,"actual_model":null,"usage":null},"truncated":true}
 ```
+
+#### Session writer claims
+
+The core claims a native session before launching a persistent resume.
+Interactive sessions use the same claim on resume and take it as soon as
+the provider has created the store and reported a fresh native ID. A
+resume of a missing store returns `session_not_found`. A conflicting
+library operation finishes with `session_busy`. The core releases the
+claim after provider cleanup and before it sends `finished`, even when
+the operation fails.
+
+The key hashes the provider, the store directory's filesystem identity
+and the native ID. The core uses the device and inode on POSIX and the
+volume serial number and file index on Windows. The store comes from
+the effective launch environment. Claude uses
+`CLAUDE_CONFIG_DIR` or `.claude` in its default home. Codex uses
+`CODEX_HOME` or `.codex` in its default home. Restricted launches omit
+the store overrides and use the provider's default. Aliases that
+resolve to the same store compete for the same claim.
+
+Empty lock files stay in the OS account's claim directory. That directory
+is `Library/Application Support/agent-subprocess/claims` under the account
+home on macOS, `.local/state/agent-subprocess/claims` under the account
+home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
+known folder. The core takes an exclusive, non-blocking OS lock on the
+file. POSIX claim directories and files use modes 0700 and 0600. The core
+refuses symbolic links and writable ancestors outside the account's
+control. On macOS, extended ACLs may contain deny entries only. On
+Windows, the claim directory under Local AppData must be on a directly
+mounted local fixed drive. A substituted or remote drive returns
+`core_error` before the claim directory is opened or created. The core
+checks ancestry from the volume root, rejects reparse points and requires
+an owner-only lock file DACL. The default Windows system directories may
+grant permission to add a subdirectory, which does not permit replacing
+a verified child. A store resolution or writer
+claim setup failure returns `core_error`.
+Claims coordinate library processes running as the same OS user. Native
+CLI writers and writers under other OS accounts are outside this lock.
 
 ### Provider inventory
 
@@ -305,12 +408,465 @@ core writes a frame.
 - For an inventory, a core failure yields the usual two entries, `codex`
   then `claude`, each with `error.code` `core_error`.
 
+## Interactive sessions
+
+An interactive session is the third operation, opt-in feature
+`interactive`: one core process per open chat, alive until the app closes
+it. It carries frames in both directions after the operation frame. A
+core that implements it lists `interactive` in `hello.features`; the
+provider inventory says which providers support it. Restricted runs are
+unchanged.
+
+1. The core writes `hello`; the SDK checks it and writes `open_session`.
+2. The core starts the provider, attests it and writes a `session` event.
+3. The SDK writes commands (`send`, `approval_reply`, `interrupt`,
+   `set_mode`, `set_title`, `close`) at any time; each gets exactly one
+   `command_result` event.
+4. The core writes `session_event` frames for the session and its turns.
+5. After `close`, `cancel`, stdin EOF, a startup failure or the provider's
+   exit, the core drains, cleans up and writes `finished` with a session
+   result last.
+
+| Direction | Frame | Schema | Content |
+| --- | --- | --- | --- |
+| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
+| SDK to core | commands | [session-command](../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
+| SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
+| core to SDK | `session_event` | [session-event](../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
+| core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
+
+```jsonl
+{"type":"hello","protocol":1,"core_version":"0.5.0","features":["session","interactive"]}
+{"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
+{"type":"send","command_id":"c1","text":"Add a test for parse()."}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":2,"kind":"command_result","turn_id":null,"data":{"command_id":"c1","outcome":"accepted","error":null}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":3,"kind":"turn_started","turn_id":"t1","data":{"command_id":"c1"}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":4,"kind":"session","turn_id":null,"data":{"native_session_id":"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60","state":"attested","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":5,"kind":"approval_request","turn_id":"t1","data":{"request_id":"a1","kind":"tool","call_id":"k1","decisions":["allow","deny","cancel"],"preview_complete":true,"action":{"tool":"Write","input":{"file_path":"/work/app/test_parse.py","content":"def test_parse(): ..."},"paths":["/work/app/test_parse.py"]}}}
+{"type":"approval_reply","command_id":"c2","request_id":"a1","decision":"allow"}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":6,"kind":"command_result","turn_id":null,"data":{"command_id":"c2","outcome":"accepted","error":null}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":7,"kind":"approval_resolved","turn_id":"t1","data":{"request_id":"a1","reason":"answered","decision":"allow"}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":8,"kind":"answer_snapshot","turn_id":"t1","data":{"text":"Added test_parse.py."}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":9,"kind":"turn_finished","turn_id":"t1","data":{"outcome":"completed","error":null}}
+{"type":"set_title","command_id":"c3","title":"Parser tests"}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":10,"kind":"command_result","turn_id":null,"data":{"command_id":"c3","outcome":"rejected","error":{"code":"unsupported_operation","message":"The provider cannot rename an open session."}}}
+{"type":"interrupt","command_id":"c4"}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":11,"kind":"command_result","turn_id":null,"data":{"command_id":"c4","outcome":"accepted","error":null}}
+{"type":"set_mode","command_id":"c5","approval_mode":"plan"}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":12,"kind":"command_result","turn_id":null,"data":{"command_id":"c5","outcome":"accepted","error":null}}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":13,"kind":"session","turn_id":null,"data":{"native_session_id":"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60","state":"awaiting_attestation","approval_mode":"plan","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
+{"type":"close","command_id":"c6"}
+{"type":"session_event","session_ref":"s-41","provider":"claude","sequence":14,"kind":"command_result","turn_id":null,"data":{"command_id":"c6","outcome":"accepted","error":null}}
+{"type":"finished","session":{"session_ref":"s-41","provider":"claude","status":"closed","error":null,"native_session_id":"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60"}}
+```
+
+### Opening
+
+The core validates `open_session` before it starts any provider and
+answers a refused setting with a failed `finished`: `workspace_trusted`
+not true, a `resume_session_id` that is no lowercase canonical UUID, a
+missing working directory or a reserved name in `env_passthrough` are
+`invalid_request`. The core reserves its telemetry variables and
+`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`. It excludes the latter
+from the child environment. Unknown or unavailable approval modes, a
+provider without interactive support, and an untrusted workspace return
+`unsupported_setting`. Another library writer on the same native session
+returns `session_busy`.
+`startup_timeout_seconds` (default 120) bounds the start until the session
+is ready; expiry finishes `timed_out` with `timeout`.
+
+The approval modes are `ask`, `accept_edits`, `plan`, `auto_review` and
+`full_access`. Each open, resume or switch to an available `full_access`
+mode requires `acknowledge_unrestricted: true` on that frame. Omission or
+`false` returns `permission_denied` with reason
+`unrestricted_ack_required`. A malformed acknowledgement returns
+`invalid_request`. Selecting `auto_review` is its opt-in. The SDK omits
+the acknowledgement for legacy modes.
+
+Workspace trust. `workspace_trusted: true` is the app's acknowledgement
+that its user trusts the folder; without it nothing starts. The library
+never overrides a provider's own trust decision:
+
+- Codex starts the App Server and checks the projects map returned by
+  `config/read` before opening the thread. It checks the exact `cwd` entry
+  first, then the Git repository root. An explicit `untrusted` entry is
+  refused with `unsupported_setting` and reason `workspace_untrusted`.
+  An undecided workspace gets the same error unless `trust_workspace` is
+  true. With that opt-in, Codex may persist trust in the user's
+  `config.toml` at the scope Codex chooses. The app should ask its user
+  before setting the opt-in. Without it, a fresh `thread/start` inherits the
+  App Server's working directory. Codex requires an explicit request
+  `cwd` to write a trust entry during startup. The core checks trust again
+  before accepting a prompt. [Codex 0.175.0 trust-write condition](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477)
+- Claude: print mode shows no trust dialog and runs the project's hooks
+  and MCP servers; `workspace_trusted` is the only gate, and
+  `trust_workspace` writes nothing.
+
+Codex session open requires the SQLite directory to resolve within the
+claimed `CODEX_HOME`. The core checks managed requirements, the effective
+`sqlite_home` setting and the child environment before opening or resuming
+a thread. An external or unverifiable directory returns `unsupported_setting`.
+Keep the SQLite configuration stable while the App Server starts. Codex
+opens its thread store at launch, and its configuration RPCs read the
+current settings.
+
+The first `session` event reports the native session ID once known, the
+mode, model, workspace and title. `state` is `attested` once the core has
+checked the provider's mode and workspace. Codex reports these in the
+thread response. Claude sessions may start in `awaiting_attestation`
+until the first turn's `system/init`.
+
+The Claude adapter routes host prompts over stdio in both opt-in modes.
+`auto_review` requires `auto` and `full_access` requires `bypassPermissions`
+in `initialize.response.current_permission_mode` before the first user
+frame. Every explicit resume and mode-change reopen requires a matching
+initialize mode, including legacy modes. Claude may omit this field only
+on a fresh legacy session. The core checks mode, workspace and native ID
+in `system/init`. A valid pre-prompt report pins the ID and acquires the
+writer claim before any user frame. For resumes, reopens and opt-in modes, the
+core waits for the first turn's `system/init` before exposing approvals.
+It also checks mode reports in later `system/status` messages. On drift
+the core stops grants and turns, denies pending and arriving approvals
+while writable, and interrupts and drains to `unsupported_setting`.
+An active turn ends as `failed` with that error. A startup hook or native
+tool may already have run by the time the core sees a mismatch. A later
+`session` event reports attestation or reopen.
+
+Mixed versions: an SDK sends `open_session` only to a core that lists
+`interactive`. Against a core that does not, the SDK settles the session
+`failed` with `unsupported_setting` without writing a request and ends the
+core as after a failed handshake: the core works but does not offer the
+operation, so this is not `core_error`. An SDK that does not know
+`interactive` never sends session frames, and a core never sends a
+`session_event`, a session result or an interactive error code or reason
+to a run or an inventory.
+
+### Commands and turns
+
+- `command_id` is assigned by the SDK and unique within the session. Every
+  admitted command gets exactly one `command_result`, `accepted` or
+  `rejected` with an error. The core retains up to 16,384 distinct IDs,
+  including IDs of rejected commands. A reused ID is a frame error. The
+  next new ID after the limit is rejected with `command_limit` and the
+  session ends `failed` with the same code.
+- Turns run one at a time. An accepted `send` yields `turn_started` with
+  the core's `turn_id` and the command's ID; every event of the turn
+  carries the `turn_id`, and `turn_finished` closes it exactly once with
+  `completed`, `interrupted`, `failed` (with an error) or `plan_accepted`
+  (with `next_mode`, see approvals). `send` while a turn runs is
+  `turn_active`.
+- A `send` received during startup stays pending. The core accepts it
+  after dispatch to a ready adapter. If startup fails or the send is
+  interrupted before dispatch, the core rejects the command and emits
+  neither turn boundary.
+- `send.text` is nonempty, free of NUL and at most 1 MiB of UTF-8; the
+  SDK rejects a longer text as `invalid_request` before writing.
+- `interrupt` requests cancellation of a running turn. Its `command_result`
+  follows the provider's acknowledgement. The turn outcome can still be `completed`
+  if the turn finished as the interrupt arrived. Before dispatch, an
+  interrupt rejects a pending send without turn boundaries. An idle
+  interrupt is accepted. The core reads the acknowledgement even while
+  the SDK reads no events. If it takes more than 30 s, the session drains
+  with a provider failure.
+- `set_mode` is accepted only between turns
+  (`turn_active` otherwise) and reopens the provider on the same native
+  session in the new mode; the new mode is reported once attested.
+  The core checks mode availability and acknowledgement before closing the
+  current provider. A rejected switch leaves the current session usable.
+  A fresh Codex thread returns `unsupported_operation` for `set_mode` before
+  its first turn. [Codex 0.175.0 creates the rollout on the first turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
+  Codex also returns `unsupported_operation` when its effective reasoning
+  effort is unset and cannot be carried across a reopen.
+  `set_title` uses the provider's official path, else `unsupported_operation`.
+- Precedence when commands meet: `close` over `interrupt` over `send`.
+  After `close` or `cancel` the session is draining and rejects every
+  further command with `session_closing`.
+- Values such as `approval_mode`, `decision` and `next_mode` are open
+  identifiers in commands: the SDK forwards them unchanged and the core
+  decides. In core frames every enumeration is closed.
+
+### Events
+
+`sequence` numbers `session_event` frames from 1 without gaps among the
+frames the core wrote. Every kind has its `data` schema; tool data, actions
+and titles appear only here, never in diagnostics. `turn_id` is required
+on `turn_started`, `turn_finished` and the kinds that only occur in a turn
+(`answer_delta`, `answer_snapshot`, `tool_call`, `approval_request`,
+`approval_resolved`, `approval_review_started`, `approval_review_completed`),
+null on `session` and `command_result`; `plan`,
+`usage`, `title` and `notice` carry their turn or null.
+
+Caps: 256 KiB per text field and 1 MiB of tool data per frame. The kinds
+that carry capped provider content (`answer_snapshot`, `tool_call`,
+`approval_request`, `plan`) say `truncated: true` when a field hit its cap.
+`answer_delta` is never truncated: the core splits a longer text into
+consecutive deltas, and the turn's `answer_snapshot` carries the marker.
+Frame limits apply to identifiers, paths, titles and messages. The core caps
+a `guardian_warning` notice's `message` at 4096 UTF-8 bytes.
+The aggregate cap sums the UTF-8 bytes of the JSON values listed in
+`x-tool-data` in the [session event schema](../protocol/schema/session-event.schema.json).
+Count JSON syntax inside each value and omit its enclosing member name
+and surrounding whitespace. Structured values count in full without a
+separate nesting limit. An event over the cap is a frame error, even if
+it carries `truncated: true`.
+
+| Kind | Droppable | Data |
+| --- | --- | --- |
+| `session` | no | native ID, `state`, `approval_mode`, model, `cwd`, title, `title_source` |
+| `turn_started` | no | `command_id` of the `send` |
+| `answer_delta` | yes | text |
+| `answer_snapshot` | no | complete text of one finished message |
+| `tool_call` | `updated` only | `call_id`, `tool`, `category`, `status`, input, paths, command, output, `exit_code`, diff, `parent_call_id`; a completed or failed call carries the full capped output |
+| `approval_request` | no | see approvals |
+| `approval_resolved` | no | `request_id`, `reason`, `decision` sent |
+| `approval_review_started` | yes | Opaque `review_id`, optional target `call_id` |
+| `approval_review_completed` | no | Opaque `review_id`, optional target `call_id`, `status` of `approved`, `denied`, `timed_out` or `aborted` |
+| `plan` | no | entries with `pending`, `in_progress` or `completed` |
+| `usage` | no | token counts |
+| `title` | no | title and `title_source` |
+| `notice` | no | `reason`, with `count` for accounting, `method` for unsupported requests, or `message` for `guardian_warning` |
+| `command_result` | no | `command_id`, `outcome`, `error` |
+| `turn_finished` | no | `outcome`, `error`, `next_mode` |
+
+The droppable set is the schema annotation `x-droppable`; each SDK
+generates its table from it with `scripts/gen_protocol_tables.py`.
+
+Review events report provider verdicts in an `auto_review` session.
+A completion can arrive without a start or a correlated tool call.
+A completion for a known review must match its action and target. Several
+reviews can refer to the same call. The core issues opaque review IDs in
+the reserved `review:` namespace. An approval request ID cannot use that
+prefix. An `approval_reply` carrying a review ID is rejected.
+When a verdict exceeds the per-turn history limit, the core interrupts the
+turn and counts distinct discarded verdicts while draining. Exhausting the
+drain reserve ends the session with reason `event_backlog_full`.
+
+### Approvals
+
+An `approval_request` carries a core-assigned `request_id`, bound to one
+provider request in one provider process and turn, its `kind`, the
+`decisions` the core accepts, `preview_complete` and the exact `action` as
+structured provider data. Tool output and model text never become an
+action or a decision. The schema binds decisions and action members to the
+kind:
+
+| `kind` | Decisions | Action members (required when the preview is complete) |
+| --- | --- | --- |
+| `tool` | `allow`, `allow_for_session`, `deny`, `cancel` | `tool`, `input`, `paths`; `rule` (session scope) whenever `allow_for_session` is offered |
+| `question` | `answer`, `deny` | `questions` with their options |
+| `plan_exit` | `accept`, `deny` | `plan`, `next_modes` (`ask`, `accept_edits`; never `plan`) |
+| `command` | `accept`, `accept_for_session`, `decline`, `cancel` | Command preview with `command`, absolute `cwd` and optional `command_actions`, or a network-only preview with `network.host` and `network.protocol`. Either can include `reason`. |
+| `file_change` | `accept`, `accept_for_session`, `decline`, `cancel` | `changes`, each with its authoritative `diff` (and `move_path` for a move), `grant_root`; with a `grant_root`, `accept_for_session` is not offered |
+| `permissions` | `grant`, `deny` | `permissions` |
+
+When the action exceeded its cap or was not observed in full,
+`preview_complete` is false (a request marked `truncated` is never
+complete), the action may be partial, and only refusing
+decisions (`deny`, `decline`, `cancel`) are offered: an app never
+authorizes something it could not show.
+
+The core requests `exec_permission_approvals=false` and
+`request_permissions_tool=false` at each Codex launch. Codex 0.175.0 applies
+CLI overrides as session flags, then applies managed feature requirements,
+which can force either setting on. For command approval, the core checks
+`configRequirements/read` for unambiguous requirements that leave both
+flags disabled. It confirms experimental API access on the same connection
+through `collaborationMode/list`, since Codex can filter permission scope
+without that access. On a local request that passes these checks, a complete
+preview can offer plain `accept`. The core filters native decisions and
+omits policy amendments. If the requirements or transport checks leave
+scope uncertain, or the request has missing, ambiguous or extra permission
+scope, the preview is incomplete. The core offers `decline` and includes
+`cancel` if Codex offered it.
+[CLI session flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/loader/mod.rs#L465-L470),
+[managed feature precedence](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L206),
+[transport filtering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/transport.rs#L184-L205).
+
+An `approval_reply` names one offered decision. The adapter checks the
+specific native request instance, its deadline, and the session state
+at the native write boundary. The command result reflects the write outcome.
+Applying an approval `cancel` closes the turn to further grants at the
+adapter. Withdrawal or replacement settles the invalidated instance as
+soon as the core receives the event.
+The core rejects a reply to a request that is not pending (never issued,
+already answered or withdrawn: reason `request_not_pending`), a decision
+or field that does not belong to the request's kind (`wrong_kind`,
+`field_not_allowed`) and a decision not offered (`decision_not_offered`),
+each as `invalid_request`. Every request ends with one `approval_resolved`:
+`answered`, `provider_withdrawn`, `timed_out` (`approval_timeout_seconds`
+denied it), `turn_ended`, `draining` or `attestation_failed`; the last
+three deny it. A provider request no decision covers is
+declined by the core and reported as a `notice` with reason
+`unsupported_request` and its `method`.
+
+Plan exit. Accepting a `plan_exit` never lets the provider leave plan mode
+inside the turn. The reply must carry a `next_mode` from the request's
+`next_modes`; `plan` or any other value is rejected (`invalid_request`,
+reason `decision_not_offered`). On `accept` the core answers the provider
+with a denial and an interrupt (the message says the plan was approved
+and work continues in a new turn), denies every other request of that
+turn (`approval_resolved` reason `turn_ended`), ends the turn
+`plan_accepted` with `next_mode`, and only then reopens the provider in
+that mode on the same native session. The reopened provider starts
+`awaiting_attestation` where it reports late; the app's next `send` starts
+the work.
+
+### Backpressure, draining and order
+
+The core reads provider output at all times, also while the SDK does not
+read, so the provider's replies to control requests (an interrupt
+acknowledgement, a control response) are always read and acted on. It
+keeps two outbound lanes for the SDK and one writer that drains them:
+
+- The control lane holds `command_result` frames, the only frames with
+  priority: each is written ahead of queued events, after the frame being
+  written. The core reserves a result slot before admitting each command
+  and returns it after writing the result. It admits at most
+  `session_queue_frames` ordinary commands ahead of their written results.
+  The first `close` has its own admission and result slots. The bounded
+  stdin queue reserves a slot for an overflow marker. After overflow the
+  reader still recognizes the first `close`, `cancel`, EOF, and frame errors.
+  If the driver reaches the overflow marker first, it ends the session
+  with `core_error`. An earlier frame error takes precedence over a stop.
+  Turn boundaries use independent capacity reserved before accepting a
+  `send`.
+- The event lane holds every other `session_event` in the order the core
+  produced it, so each turn's events stay in order and its `turn_finished`
+  is never written ahead of them. It has `session_queue_frames` slots
+  (`runner.json`) for ordinary events. It also reserves one
+  `turn_finished`, one `session` event, a discard `notice`, and one
+  `approval_resolved` for each published approval. The writer emits
+  these frames in event order.
+
+When the event lane is full the core keeps reading and parsing provider
+output:
+
+- Droppable frames (`answer_delta`, `tool_call` `updated`) are discarded
+  and counted. A completed tool call carries its full capped output, and
+  the turn's `answer_snapshot` its full text, so nothing is lost but the
+  progress.
+- A provider control reply is handled at once and never queued: an
+  interrupt acknowledgement ends the turn, and a command whose result
+  depends on the provider gets its `command_result` in the control lane.
+- During a turn, a non-droppable event that does not fit ends the turn
+  instead of growing memory: the core denies the turn's open approval
+  requests, interrupts the provider, discards the turn's remaining events
+  and ends the turn `failed` with code `cancelled` and reason
+  `event_backlog_full`; its `turn_finished` uses the reserved slot. The
+  session stays open.
+- With no active turn, a session-level event that does not fit (`plan`,
+  `usage`, `title`, `notice`) is discarded and counted; a `session` event
+  uses its reserved slot, replacing a queued one that was not written
+  yet.
+- Discarded frames are counted, and the count goes out in one `notice`
+  in the reserved notice slot: `updates_dropped` for droppable frames,
+  `events_discarded` for others. While that slot is taken, further counts
+  accumulate and go out in the next notice once it is free.
+- A `send` is rejected with `cancelled` and reason `event_backlog_full`
+  while the reserved `turn_finished` slot still holds an unwritten frame,
+  so turns that nobody reads cannot pile up.
+
+Draining starts at `close`, `cancel`, stdin EOF, a startup or control
+timeout, the provider's exit or a core failure. The core stops forwarding
+droppable kinds. While the provider can still be written to it denies
+every known and newly arriving approval request. The core asks the
+provider to interrupt an active turn. It requests stdin closure after
+the interrupt acknowledgement or halfway through `close_grace_seconds`.
+An idle session requests it immediately. The adapter sends any pending
+refusals before closing stdin and confirms the cutoff. At the end of the
+grace period the core uses the same process-tree cleanup as a run. If a
+provider disconnects during explicit close before confirming the stdin
+cutoff, the session reports `provider_error`.
+
+- Protected frames are never discarded by the core: the `command_result`
+  of every command read before draining (the `close` result included),
+  the `turn_finished` of a running turn, each published approval's
+  `approval_resolved`, and `finished`.
+- On an ordinary end (provider exit, end of turn, stdin EOF) buffered
+  non-droppable provider events and turn completion are written before
+  `finished`.
+- On `close` or `cancel` the core may discard queued events other than
+  protected frames that it cannot deliver within `close_grace_seconds`;
+  it counts them and reports the count in one `notice` with reason
+  `events_discarded` in the reserved notice slot, written before
+  `finished`.
+- The core processes dispatch receipts already published at the drain
+  deadline before reporting any unresolved write as lost.
+- `finished` is the last frame, written after cleanup.
+
+SDK side, the same rules in every SDK:
+
+- Its public queue drops droppable kinds only, and its overflow is sticky
+  until the next `turn_finished`; then it emits one `notice` with reason
+  `stream_truncated` and that `turn_id`, a reason the core never sends.
+- When its public queue holds only non-droppable events and no command
+  awaits a result, it stops reading the core, which then applies the
+  rules above.
+- While a command awaits its result, or after `close`, it keeps reading.
+  A `command_result` settles its awaiting command as soon as it is read.
+  Every frame read goes to the public stream in the order read: past the
+  public queue's bound it goes to a reserve, which is the tail of the
+  same queue and bounded twice, by `control_reserve_bytes` (at least the
+  frame cap plus 1 MiB) and by `session_queue_frames` frames, protected
+  frames included. So events from many turns that nobody reads cannot
+  accumulate, and a `turn_finished` never overtakes an earlier event.
+  When dropping an update frees an ordinary slot, the first frame from the
+  reserve moves into that slot before the new event is queued.
+- After `close` was written and before its result has been read, an
+  event that fits neither
+  the queue nor the reserve is discarded and counted, while a protected
+  frame that does not fit means the consumer has stalled (below).
+- Once the `close` result has been read nothing awaits a result any
+  more: every frame that fits neither the queue nor the reserve,
+  protected frames included, is discarded and counted, and the stream
+  ends with one `events_discarded` notice carrying the core's and the
+  SDK's counts. No stall handling applies after that point.
+- If a matching `command_result` settles the last pending command outside
+  close draining and has nowhere to fit, the SDK holds that frame and
+  applies backpressure before reading another frame. The settled command
+  keeps its result. If a frame cannot fit while a result is still pending,
+  the SDK fails the await with `consumer_stalled`, a code
+  only SDKs use, closes the core's stdin (the core drains as on stdin
+  EOF) and keeps draining and discarding stdout until EOF. The session
+  then settles under the [watchdog](#watchdog) exactly as a run does: on
+  POSIX the SDK never kills the core, which stays the owner of provider
+  cleanup, and at expiry the SDK closes its pipes; on Windows it kills
+  the core at expiry and the core's job object ends the provider tree.
+- One writer serializes the SDK's commands; a command after `close` is a
+  local error. The SDK holds no approval state and forwards replies
+  unchanged.
+
+Bounds: no session deadline exists. The core bounds the start
+(`startup_timeout_seconds`), every control request to the provider (30 s
+of wall-clock time from the start of the write to the reply, time
+blocked writing to the provider included; expiry is a provider failure
+and drains), optionally each turn
+(`turn_deadline_seconds` interrupts it) and idleness
+(`idle_close_seconds` closes the session). The watchdog applies from
+`close`, `cancel` or stdin close as for a run.
+
+### Frame errors in a session
+
+The rules of [frame errors](#frame-errors) apply with the session as the
+operation. A command after a run's or an inventory's operation frame, an
+`open_session` after the operation frame, a command that fails its
+schema or reuses a `command_id`: the core stops or drains the operation
+and writes a failed `finished` with `invalid_request`. A
+command as the first frame is not attributable: the core writes nothing
+more and exits with status 2. A command that repeats a recognized member
+receives a rejected `command_result` with `invalid_request` if its first
+`command_id` is valid and unused. The core leaves the session open and
+sends nothing to the provider for that command. Unknown members are ignored.
+A command value the schema accepts but the core does not offer receives a
+rejected `command_result`.
+
 ## Error codes
 
 | Code | Meaning |
 | --- | --- |
 | `cli_missing` | No usable provider CLI was found or the override does not exist. |
-| `invalid_request` | A request value is invalid: deadline, working directory, prompt, model or effort. |
+| `invalid_request` | A request value is invalid: deadline, working directory, prompt, model, effort or session. |
 | `unsupported_setting` | CLI without a required option, permission profile, host or setting rejected by the CLI. |
 | `permission_denied` | The host denied access, the workspace has project Codex configuration, or the provider exposed or used a tool outside the profile. |
 | `auth_required` | The CLI is not signed in. |
@@ -321,7 +877,23 @@ core writes a frame.
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
+| `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
+| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
+| `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
+| `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
+| `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
+
+In an interactive session an error may carry a `reason` that refines its
+code: `workspace_untrusted` (`unsupported_setting`),
+`unrestricted_ack_required` (`permission_denied`, an available `full_access`
+request omitted the acknowledgement or supplied `false`), `event_backlog_full`
+(`cancelled`, a turn the core ended because the SDK did not read its
+events), and for a rejected
+`approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
+and `decision_not_offered` (`invalid_request`). `consumer_stalled` is
+reserved for SDKs, which report it when their control reserve fills; the
+core never sends it.
 
 Error messages are short fixed summaries. They never contain raw provider
 records, stderr, prompt text or account identity.
@@ -356,6 +928,19 @@ provider entry. Cases use synthetic data only.
 `macos_only`, `linux_only` and `non_macos`. A runner skips a case whose tags
 exclude its host and reports the skip.
 
+`requires` lists the opt-in features a case needs (see
+[versioning](#versioning)); the schema requires it for every opt-in
+request field (`output_schema`, `session` and `resume_session_id`,
+`reports`), and the runners pass those fields to the core as given. Such a
+case can expect `result.structured_output` and `report` events with their
+`report`. The Rust harness runs every case whose features its build ships
+(`protocol/conformance/core-features.json`, which the core's
+`hello.features` must equal) and checks, on every case, that
+the core sends no opt-in value the request did not opt into. An SDK runner
+keeps one set of the features it supports, skips exactly the cases whose
+`requires` is not a subset, names them, and asserts that its skips equal
+that rule's set.
+
 ### Fake CLI
 
 `core/crates/fake-cli` is a scripted stand-in for both CLIs. A runner writes
@@ -370,10 +955,30 @@ each invocation:
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`, or never answers for `{"hang": true}`. |
 | `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
-| `account` | `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
+| `session` | `app-server ...` or `--input-format stream-json`, when the scenario has a `session` section whose `select_argv` accepts them (all of them without one) | Runs the scripted interactive session (below). |
+| `account` | other `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
-| `usage` | `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
+| `agents` | `... agents ... --json` | Prints the list in `agents` (or `raw`) after its `before` steps. |
+| `usage` | other `--input-format stream-json` | Answers the Claude `initialize` and `get_usage` control requests from `usage`. |
 | `run` | anything else | Runs the `run.steps` script. |
+
+A `session` serves the Claude stream-json mode and the Codex App Server mode
+with one engine. Its required `script` consumes stdin frames in wire order:
+`expect` takes the next frame, which must contain its pattern (or equal it
+with `exact`), and fails the run on anything else except frames a `defer`
+pattern names, which stay queued for later steps (Claude queues a user frame
+sent during a turn). `capture` keeps values by JSON pointer, `send` writes a
+frame, `expect_eof` waits for stdin to close, and `stop_reading` stops
+reading so the writer's pipe fills. Frames may use `$var`, `$concat` and
+`$template`, the frame shapes recorded from Claude Code 2.1.340 and
+codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by
+a JSON merge patch. After the script the fake waits `eof_timeout_ms` for
+EOF. Input the script never consumed fails the run (exit 99) unless
+`allow_unexpected` is set, also before a scripted `exit`. Every received
+frame is recorded as `received`, each step as `step` before it runs, and
+only a script that ran to its end records `completed` with its exit code, so
+a runner proves a finished conversation by that record and sees where a
+killed fake stopped by the last `step`.
 
 Steps can read and check stdin, emit JSON records (whole, repeated or split
 into byte chunks), write raw stdout or stderr, sleep, ignore SIGTERM, close
@@ -381,7 +986,12 @@ stdio, hold a file lock, write its PID to a file, start a new session, end its m
 another thread runs (Linux), wait for a file, record whether a file descriptor
 is open, and spawn a grandchild that shares the output pipes. An `account` section can run `before` steps ahead of its
 answer, for example to start such a helper during a probe.
-`expect_argv` checks the received arguments. The fake
+`expect_argv` checks the received arguments; in `equals`, `{cwd}` stands
+for the fake's working directory and `{cwd_json}` for it as a JSON string. `run.record_file_arg` names
+an option whose next argument is a file; the fake records that path and
+the file's text at launch, and a case's `observed.<provider>.recorded_file`
+compares the text as JSON (`json`) and checks that the path is gone once
+the run has finished (`absent_after`). The fake
 appends what it observed (arguments, working directory, parent PID and
 parent executable, stdin, probe progress and failed assertions) to its
 observations file. `ppid` and `parent_exe` come from the operating system on
@@ -492,6 +1102,9 @@ system, and it does not re-check a path between validation and use.
 
 ### Runners
 
+The shared contract of the SDK runners, the interactive case format
+included, is the [SDK runner contract](sdk-conformance.md).
+
 - Each case runs in a fresh temporary directory that only the current user
   can open. Scenarios and observations live there and are removed after
   the case.
@@ -506,6 +1119,15 @@ system, and it does not re-check a path between validation and use.
   install and package manager roots point into it, and the fixed system
   and application directories are replaced. A guard fails the case if
   discovery yields any candidate outside it, and never launches one.
+- Before the first case that leaves a provider to discovery, an SDK runner
+  proves the confinement once: the core named by
+  `AGENT_SUBPROCESS_CORE_PATH` has the SHA-256 that the build identity
+  manifest (`AGENT_SUBPROCESS_FIXTURES_MANIFEST`) records for a debug build,
+  and the debug core's discovery probe (`--test-discover <provider>`, only
+  in builds with debug assertions) keeps an inert candidate on a `PATH`
+  entry inside the case and reports one outside it as dropped. Otherwise
+  those cases fail without launching; in local runs without a manifest
+  they are skipped and reported as fixture skips.
 - `released_locks` name files a fake process locked. The runner checks
   them once, when it receives the terminal result (for a case that leaves
   the run scope early, when the scope exit settles it), with no grace
@@ -517,7 +1139,12 @@ system, and it does not re-check a path between validation and use.
   `sdks/python/tests/test_discovery.py` does.
 - A release core honors no test hook, so a harness that runs a hook-free
   core applies one eligibility rule: a wire case (`run` or
-  `list_providers`) is eligible when it has no `setup.path_executables`.
+  `list_providers`) is eligible when it has no `setup.path_executables`
+  and its `setup.host_env` sets no `AGENT_SUBPROCESS_CORE_TEST_` variable,
+  and a session or frames case is eligible when it also requires no
+  `debug_only` feature of `protocol/conformance/core-features.json` (the
+  test seam). On Windows, Codex fixtures marked `setup.resume_store`
+  require a debug core to run against a scratch profile.
   A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when
   cargo built it without debug assertions (`cargo test --release`); both
   entry points skip the same set. Every provider of an eligible case gets
@@ -532,13 +1159,25 @@ system, and it does not re-check a path between validation and use.
   cases call discovery in process with a simulated host and start no core,
   so the Rust harness runs them in every build. A runner that cannot drive
   that hook skips them and says why.
-- The Python runner is `sdks/python/tests/test_conformance.py`. It builds
-  the fake with cargo, or uses the binary named by
-  `AGENT_SUBPROCESS_FAKE_CLI`, and skips the process cases when neither is
-  available.
+- The Python runner is `sdks/python/tests/test_conformance.py`.
+  `sdks/python/tests/_binaries.py fixtures --github-env` builds the debug
+  core, the fake CLI and fake-core, writes their manifest and exports
+  `AGENT_SUBPROCESS_CORE_PATH`, `AGENT_SUBPROCESS_FAKE_CLI`,
+  `AGENT_SUBPROCESS_FAKE_CORE` and `AGENT_SUBPROCESS_FIXTURES_MANIFEST`.
+  With `AGENT_SUBPROCESS_REQUIRE_CASES=1` (CI) every fixture must come from
+  its variable; locally a missing fixture without cargo skips the cases
+  that need it and the run reports them as fixture skips. At the end the
+  runner requires the passed cases to equal exactly the cases without an
+  exclusion reason (host, release, feature, scope or fixture skip); the
+  release smoke compares its reason-coded unpassed cases with the Rust
+  record through `scripts/package.py`. The features a runner supports come
+  from `sdks/<sdk>/supported-features.json`.
 
 `cargo test` in `core/` validates every schema against JSON Schema 2020-12,
-every case file against its case schema (`cases/` and `sdk/`) and every
+the codec vectors in `protocol/conformance/codec` against
+[`codec-vectors.schema.json`](../protocol/schema/codec-vectors.schema.json)
+(an accepted frame must also match the message schema, an outbound one in
+compact form), every case file against its case schema (`cases/` and `sdk/`) and every
 frame in the `jsonl` samples on this page against the message schema. It
 also asserts that no `sdk` case is read as a wire case.
 
@@ -569,7 +1208,11 @@ checked. A runner puts the SDK's own run ID where a scenario says
 on_demand`, `hello` and `read_stdin` for one byte, which waits until the SDK
 wrote its request, so a frame the core sends is usually a reply to it.
 `handshake/reply_right_after_hello` omits the barrier on purpose, and
-the handshake failure cases never reach it.
+the handshake failure cases never reach it. A `transport` run request can
+list `opt_in` request fields, which the runner passes through a test hook
+of the SDK's transport layer; a name that is no opt-in field stands for a
+feature of that name, so the `hello.features` gate is tested with a
+synthetic feature before any public field opts in.
 
 `scope` says what a runner needs. A `transport` case needs only the SDK's
 core process layer and is judged by the settled `result` and what fake-core
@@ -659,6 +1302,11 @@ must exit on a `cancel` frame reads through the request and cancel line
 feeds with `read_stdin {lines: 2}` and then ends, so it releases only after
 the frame reached its own stdin, whatever the SDK does with stdin
 afterwards.
+
+With `deadline_after_started`, the runner starts a new deadline when it
+receives the fake core's `started` event after the request read. The
+optional `touch_on_deadline` file releases a scenario waiting for the
+SDK to observe the deadline.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,

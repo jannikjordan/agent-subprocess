@@ -5,6 +5,7 @@
 //! The search is a pure function of that environment and a [`Host`], so the
 //! conformance suite can simulate any platform layout.
 
+#[cfg(debug_assertions)]
 use crate::hooks;
 use crate::platform::{self, Environment, Platform};
 use crate::providers::Provider;
@@ -44,14 +45,17 @@ impl Host {
             ],
             Platform::Win32 => &[],
         };
-        let system_bin_dirs = match hooks::get(hooks::SYSTEM_BIN_DIRS) {
-            Some(value) => std::env::split_paths(&value)
+        let system_bin_dirs = defaults.iter().map(PathBuf::from).collect();
+        let mac_applications = PathBuf::from("/Applications");
+        #[cfg(debug_assertions)]
+        let system_bin_dirs = hooks::get(hooks::SYSTEM_BIN_DIRS).map_or(system_bin_dirs, |value| {
+            std::env::split_paths(&value)
                 .filter(|path| !path.as_os_str().is_empty())
-                .collect(),
-            None => defaults.iter().map(PathBuf::from).collect(),
-        };
-        let mac_applications = hooks::get(hooks::APPLICATIONS)
-            .map_or_else(|| PathBuf::from("/Applications"), PathBuf::from);
+                .collect()
+        });
+        #[cfg(debug_assertions)]
+        let mac_applications =
+            hooks::get(hooks::APPLICATIONS).map_or(mac_applications, PathBuf::from);
         Self {
             platform,
             machine: platform::machine().to_owned(),
@@ -360,24 +364,57 @@ pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<Pat
 
 /// Discovery on the running host with the core's own trusted environment.
 pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
-    let env = platform::environment();
-    let found = candidates(provider, &env, &Host::current(platform));
+    let found = find_on_host(provider, platform);
+    #[cfg(debug_assertions)]
+    let found = {
+        let (kept, dropped) = confined(found);
+        for _ in dropped {
+            eprintln!("{}", hooks::ESCAPE_MARKER);
+        }
+        kept
+    };
+    found
+}
+
+fn find_on_host(provider: Provider, platform: Platform) -> Vec<PathBuf> {
+    candidates(provider, &platform::environment(), &Host::current(platform))
+}
+
+/// Host discovery split by the [`hooks::CONFINE`] guard into the candidates
+/// kept and those dropped for lying outside the confinement root.
+#[cfg(debug_assertions)]
+fn confined(found: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     match hooks::get(hooks::CONFINE) {
         Some(root) => {
             let root = PathBuf::from(root);
             found
                 .into_iter()
-                .filter(|candidate| {
-                    let inside = candidate.starts_with(&root);
-                    if !inside {
-                        eprintln!("{}", hooks::ESCAPE_MARKER);
-                    }
-                    inside
-                })
-                .collect()
+                .partition(|candidate| candidate.starts_with(&root))
         }
-        None => found,
+        None => (found, Vec::new()),
     }
+}
+
+/// The debug-only discovery probe (`--test-discover <provider>`): host
+/// discovery and its confinement guard as JSON, without launching anything.
+///
+/// The SDK conformance runners call it before any case that leaves a
+/// provider to discovery, to prove the hooks confine this core.
+#[cfg(debug_assertions)]
+pub fn probe(provider: Provider, platform: Platform) -> String {
+    let (kept, dropped) = confined(find_on_host(provider, platform));
+    let names = |paths: Vec<PathBuf>| -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    serde_json::json!({
+        "provider": provider.name(),
+        "kept": names(kept),
+        "dropped": names(dropped),
+    })
+    .to_string()
 }
 
 #[cfg(all(test, unix))]

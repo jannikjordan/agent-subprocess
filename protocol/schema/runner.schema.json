@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/runner.schema.json",
+  "title": "Runner constants",
+  "description": "Timing, identity and session bounds every SDK runner reads from protocol/conformance/runner.json (docs/sdk-conformance.md, S7). Runners copy no value.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "slack_seconds",
+    "epsilon_seconds",
+    "reap_bound_seconds",
+    "close_bound_seconds",
+    "run_deadline_seconds",
+    "inventory_deadline_seconds",
+    "discovery_roots",
+    "trace_names",
+    "close_grace_seconds",
+    "control_reserve_bytes",
+    "session_queue_frames",
+    "rust_only_operations"
+  ],
+  "properties": {
+    "$schema": {"type": "string"},
+    "slack_seconds": {"description": "Scheduling slack a runner adds to a bound.", "type": "number", "exclusiveMinimum": 0},
+    "epsilon_seconds": {"description": "Tolerance when two trace instants must coincide.", "type": "number", "exclusiveMinimum": 0},
+    "reap_bound_seconds": {"description": "Bound for an SDK to end a core it kills.", "type": "number", "exclusiveMinimum": 0},
+    "close_bound_seconds": {
+      "description": "Bound for the provider tree to end after host death or close.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "run_deadline_seconds": {"description": "Default deadline of a run case.", "type": "number", "exclusiveMinimum": 0},
+    "inventory_deadline_seconds": {"description": "Default deadline of an inventory case.", "type": "number", "exclusiveMinimum": 0},
+    "discovery_roots": {
+      "description": "Environment variables a runner points into the case directory (S4).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[A-Z0-9_]+$"}
+    },
+    "trace_names": {
+      "description": "The runner trace vocabulary (S7).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[a-z_]+$"}
+    },
+    "close_grace_seconds": {
+      "description": "Interactive: how long the core waits for a draining provider to exit, and to deliver queued events on close, before it stops the provider and counts the rest as discarded.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "control_reserve_bytes": {
+      "description": "Interactive: the SDK's reserve for frames read while a command awaits its result or after close; at least the 32 MiB inbound cap plus 1 MiB.",
+      "type": "integer",
+      "minimum": 34603008
+    },
+    "session_queue_frames": {
+      "description": "Interactive: the ordinary slots of the core's event lane, past which it keeps reading provider output and drops, discards or ends the turn (docs/protocol.md, Backpressure); the commands the core reads ahead of their written results; and the frame bound of the SDK's reserve.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "rust_only_operations": {
+      "description": "Case operations only the Rust harness runs, because no public SDK API produces them; SDK runners and the package smoke exclude them as host-excluded.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string"}
+    }
+  }
+}

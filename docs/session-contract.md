@@ -12,11 +12,262 @@ Import the public types from `agent_subprocess`. See the
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile, or a value that is not text, fails before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
+| `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
+| `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
 workspace and the requested permission profile independently of prompt text.
+
+## Sessions
+
+A persistent run returns the provider's session ID as `native_session_id`
+when the core reports it in `finished`. If the core dies before that, the
+SDK synthesizes the failed result without provider metadata, so the ID is
+absent even if the provider had started the session.
+Pass it as `resume_session_id` with `session="persistent"` to send a
+follow-up message in the same conversation. A failed or cancelled persistent
+run also returns the ID once the provider reported it; whether that session
+can be resumed is up to the provider.
+
+The application is the authorization boundary for resumes:
+
+- Resume only an ID your application stored, bound to the user or
+  principal, the provider, the account or worker, the canonical workspace
+  and the history scope it belongs to. The library checks that the ID is a
+  UUID and never establishes who owns it.
+- The CLI looks the ID up in its own store. Claude Code finds a session
+  from any project directory, so a resume from another workspace continues
+  the stored history there. An ID unknown to the selected provider ends
+  `failed` with `session_not_found`. A resume that conflicts with another
+  library writer returns `failed` with `session_busy`.
+- Each resumed run gets the request's permission profile again and is
+  checked like a fresh run. For Codex, this was verified for sessions the
+  library created. Whether the re-sent restrictions override a wider
+  sandbox saved by another client is not verified.
+- Serialize concurrent runs on one session yourself; the providers do not
+  define what two simultaneous resumes do.
+- The provider CLI stores persistent sessions in its own session history,
+  and the library never deletes them. Use `ephemeral` for anything that
+  should not be kept.
+
+A core without the `session` feature (older than this release) fails a
+persistent request, or one with a `resume_session_id`, with `core_error`
+before it starts a provider. An explicit `session="ephemeral"` is the
+default and is not sent, so it works with such a core.
+
+## Interactive sessions
+
+Use `await client.open_session(SessionRequest(...))` for a conversation with
+more than one turn. Pass the provider, workspace and optional model and
+effort as you would for a run. Check `ProviderInfo.features` for
+`interactive`. Packaged cores advertise it for compatible Claude Code and
+Codex CLI installations. A disabled provider or an older core without
+interactive support returns `unsupported_setting` before CLI launch.
+
+```python
+from agent_subprocess import (
+    AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
+    SessionState, TurnFinished,
+)
+
+
+async def converse(trusted_workspace, prompts):
+    request = SessionRequest(
+        "claude", trusted_workspace, model="haiku", workspace_trusted=True,
+        approval_mode="ask",
+    )
+    async with await Client().open_session(request) as session:
+        events = session.events()
+        async for event in events:
+            if isinstance(event, SessionFinished):
+                return event.result
+            if isinstance(event, SessionState):
+                break
+        try:
+            for prompt in prompts:
+                receipt = await session.send(prompt)
+                if receipt.outcome == "rejected":
+                    break
+                async for event in events:
+                    if isinstance(event, ApprovalRequest) and "deny" in event.decisions:
+                        await session.reply(event.request_id, "deny")
+                    elif isinstance(event, AnswerSnapshot):
+                        print(event.text)
+                    elif isinstance(event, TurnFinished):
+                        break
+                    elif isinstance(event, SessionFinished):
+                        return event.result
+        except SessionError as error:
+            print(error.code)
+        try:
+            await session.close()
+        except SessionError:
+            # Startup or another terminal failure may have closed it already.
+            pass
+        async for event in events:
+            if isinstance(event, SessionFinished):
+                return event.result
+```
+
+### Workspace and modes
+
+Set `workspace_trusted=True` after your app has approved the workspace for
+this user. The `user_cli` profile loads the provider's user configuration
+and applicable workspace configuration, including instruction files, hooks,
+MCP servers and plugins. The CLI can act with the access of the worker
+account and the selected mode. Launches disable telemetry and forward a
+fixed environment allowlist. Name any additional variables that hooks or
+servers need in `env_passthrough`, up to 64 distinct names.
+[Interactive launch environment](protocol.md#opening)
+
+| `approval_mode` | Claude behavior | Codex behavior |
+| --- | --- | --- |
+| `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
+| `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
+| `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
+
+Both adapters implement `auto_review` and `full_access` with fake CLI
+coverage. Version 0.5.0 excludes them for both providers. The live test
+host lacked authorized controls for per-process credential isolation and
+confirmation of descendant exit. [Verification](verification.md#interactive-release-evidence)
+
+Claude runs without a workspace trust dialog. Codex also checks its own
+trust configuration, using the workspace entry before the repository root.
+An explicitly untrusted workspace ends with `unsupported_setting` and
+reason `workspace_untrusted`. For an undecided workspace, get the user's
+consent before passing `trust_workspace=True`. A write-capable start can
+then record trust in Codex's user configuration. The core rechecks the
+native decision after opening the thread.
+
+A core without `interactive_permission_modes` refuses either elevated
+mode locally with `unsupported_setting`. On a core that supports the
+mode, missing consent for `full_access` gives `permission_denied` with
+reason `unrestricted_ack_required`. The refusal appears in the terminal
+result for an open and in the command result for a switch.
+
+The core checks `current_permission_mode` in Claude's `initialize` response
+before the first prompt. A matching report is required on resume, reopen,
+or in an elevated mode. A fresh session in a legacy mode may proceed
+without that report. The core checks the workspace, mode, and native
+session ID against Claude's `system/init`. If Claude reports an effort that
+conflicts with the caller's explicit choice, the session fails attestation
+with `unsupported_setting`. When Claude sends `system/init` during the
+first turn, the prompt and hooks can run before that check even when
+the early mode matched. The core holds approvals until attestation and
+denies pending requests if attestation fails. Call
+`set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
+turns. A successful switch reopens the CLI on the same native ID, ends
+process-scoped grants and repeats attestation. The core carries the resolved
+model and any explicit or reported effort to the new process. If the caller
+omits `effort` and Claude reports no value, the new process also lets Claude
+select its default. If the reopened session becomes ready before the
+`system/init` check, its state is `awaiting_attestation`. An unavailable mode
+or missing acknowledgement leaves the current provider in place.
+
+Codex reports `attested` before the first prompt. The check covers the
+legacy sandbox, explicit null permission profile, approval policy, reviewer,
+workspace, exact runtime roots and one local execution environment in the
+same workspace. Resume verifies locality with a metadata-only read on the
+same connection. In the successful live `ask` cold-resume check, Codex
+CLI 0.177.0 returned environments and the core verified locality with
+that read before sending a turn. Fake-CLI tests cover resumes that omit
+environments. A captured workspace mismatch on resume gives
+`permission_denied`. Policy and locality failures give `unsupported_setting`.
+Later settings drift stops turn starts
+and grants, declines approvals and interrupts the active turn. Actions
+Codex already started can still have effects.
+
+Codex needs a saved thread and a reported effort to switch modes. Reopening
+expires approval IDs and repeats workspace and permission checks.
+
+The fake-tested `auto_review` mapping can send Codex approval requests
+to the app. The usual
+preview rules apply to those requests. `ApprovalReviewStarted` and
+`ApprovalReviewCompleted` report Codex's own reviews. A completion can
+arrive on its own, and several reviews can refer to the same `call_id`.
+Only IDs from `ApprovalRequest` can be used with `reply()`. Codex review
+warnings appear as `SessionNotice` with reason `guardian_warning` and
+a message capped at 4096 UTF-8 bytes.
+
+Under the fake-tested `full_access` mapping, the app can answer
+questions. If Codex requests an action
+approval for the active turn, the core declines it and ends the session with
+`unsupported_setting`.
+
+### Turns and approvals
+
+Use one `events()` iterator for the entire session. Wait for `TurnFinished`
+before sending the next message. Use `TurnStarted.command_id` and `turn_id`
+to associate updates with an accepted send. The answer can include deltas
+followed by a snapshot of the completed message. Tool, plan and usage
+updates depend on what the provider reports. Claude plan updates from
+TodoWrite and task tools have fake-CLI coverage only.
+Codex plan notifications have fake-CLI coverage and await live verification.
+
+Each command returns a `CommandResult`, also present in the event stream.
+Check `outcome` and `error` before proceeding. A command that fails locally
+or loses the core before it can receive a receipt raises `SessionError`
+with a `code` and possible `reason`. Opening the handle does not imply the
+provider is ready. `SessionState` reports readiness and attestation, and
+`SessionFinished.result` is the authoritative terminal outcome. Handle
+`SessionError` around commands that may race startup or settlement.
+
+Show the exact `ApprovalRequest.action` and the offered `decisions`.
+Send the user's choice through `reply` with that request's ID only while
+it is pending. Incomplete previews offer refusal decisions. Claude tool
+requests can offer `allow`, `deny` and `cancel`. For a question, send
+`answer` and the selected `answers` mapping, or `deny`. To accept a plan
+exit, pass `accept` with an offered `next_mode`. The core ends the plan turn
+as `plan_accepted` and reopens in the selected mode before the next turn.
+`ApprovalResolved` marks the request as no longer pending. Automated review
+completions, when a provider emits them, are observations. Their
+`review_id` cannot be used with `reply`.
+
+Codex command approvals use the decisions offered on the request. A complete
+command preview may offer a single-use `accept`. When the core cannot verify
+that the request exposes all of its permission scope, it offers refusal
+decisions. Use `decline` when offered and `cancel` to interrupt the turn.
+File approvals include the authoritative patch. A non-null `grant_root`
+requests permission to write beneath that root for the rest of the native
+process. Show this scope alongside the patch before asking for `accept`.
+The core omits `accept_for_session` for this request. Permission grants,
+when offered, cover the displayed permissions for the current turn.
+
+### Closing, titles and resume
+
+`interrupt()` waits for the provider's acknowledgement of an interruption.
+An optional `turn_deadline_seconds` interrupts an overdue turn, and
+`idle_close_seconds` closes an idle session. `startup_timeout_seconds`
+bounds readiness. `approval_timeout_seconds` bounds an unanswered approval.
+`close()` ends the session and waits for cleanup. It works without a
+running event consumer. Under backpressure, an `events_discarded` notice
+reports discarded updates before `SessionFinished`. Leaving the async
+context settles the session, including on task cancellation.
+
+Pass `title` at open or call `set_title` between turns. Mid-session
+renaming requires Claude's connected `/rename` command. Resumed Claude
+sessions report unknown titles until a title is set. Keep the provider's
+lowercase canonical UUID from `SessionState.native_session_id` or
+`SessionFinished.result.native_session_id` and pass it as `resume_session_id`
+when reopening a saved session. A fresh Codex thread can report an ID
+before its first turn creates a saved rollout. Wait for a completed turn
+before offering Resume for a new Codex thread. On resume,
+`SessionFinished.result.error.code == "session_not_found"` means the
+native CLI could not find the saved session. Offer a new chat and keep
+the app's transcript available.
+
+Use the same account, workspace and store on resume. The application owns
+its transcript and any authorization to resume. Codex sets names through
+App Server and reports the native thread name when available. See the [resume
+policy above](#sessions).
+
+The library allows one writer per provider session ID and store for an OS
+user. It checks for a native Claude writer at resume when `claude agents`
+is available. A native writer started later can still overlap, so close
+one app before opening the other. Native Claude terminal handoff is not
+verified live.
 
 ## Run and cancellation
 
@@ -138,8 +389,10 @@ Unsuccessful results carry a normalized `error` with `code` and `message`.
 Expected codes include `cli_missing`, `invalid_request`,
 `unsupported_setting`, `permission_denied`, `auth_required`,
 `subscription_required`, `auth_check_failed`, `quota_exceeded`, `provider_error`,
-`protocol_error`, `core_error`, `timeout` and `cancelled`. `core_error`
-means the core is missing, failed the protocol, or missed the watchdog.
+`protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
+sessions only, `session_not_found` and `session_busy`. `core_error`
+covers a missing core, a protocol failure, a missed watchdog, or a store
+resolution or writer claim setup failure.
 Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized

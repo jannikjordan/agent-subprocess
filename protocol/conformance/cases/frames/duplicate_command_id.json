@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A command that reuses a command_id before the adapter reports readiness is a frame error. The core rejects the pending send once and ends the session with invalid_request.",
+  "requires": ["x_test_interactive"],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask"
+      },
+      {"type": "send", "command_id": "c1", "text": "Hi"},
+      {"type": "interrupt", "command_id": "c1"}
+    ]
+  },
+  "adapter": {"start": [{"sleep_ms": 120000}]},
+  "expect": {
+    "commands": {"c1": {"outcome": "rejected", "code": "invalid_request"}},
+    "counts": {"turn_started": 0, "turn_finished": 0},
+    "finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "invalid_request"}}}
+  }
+}

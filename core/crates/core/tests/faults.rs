@@ -37,6 +37,20 @@ fn answer() -> Vec<Value> {
     ]
 }
 
+/// Start the grandchild and wait until it holds its lock and ignores SIGTERM.
+fn start_grandchild() -> [Value; 2] {
+    [
+        json!({ "spawn": { "steps": [
+            { "ignore_sigterm": true },
+            { "hold_lock": "grandchild.lock" },
+            { "write_pid": "grandchild.pid" },
+            { "touch": "grandchild.started" },
+            { "sleep_ms": 60000 }
+        ] } }),
+        json!({ "wait_for_file": "grandchild.started" }),
+    ]
+}
+
 /// A long-running provider that holds `leader.lock` and, optionally, a
 /// grandchild that ignores SIGTERM and holds `grandchild.lock`.
 fn long_run(grandchild: bool) -> Value {
@@ -46,14 +60,7 @@ fn long_run(grandchild: bool) -> Value {
         json!({ "write_pid": "leader.pid" }),
     ];
     if grandchild {
-        steps.push(json!({ "spawn": { "steps": [
-            { "ignore_sigterm": true },
-            { "hold_lock": "grandchild.lock" },
-            { "write_pid": "grandchild.pid" },
-            { "touch": "grandchild.started" },
-            { "sleep_ms": 60000 }
-        ] } }));
-        steps.push(json!({ "wait_for_file": "grandchild.started" }));
+        steps.extend(start_grandchild());
     }
     steps.push(json!({ "emit": { "type": "turn.started" } }));
     steps.push(json!({ "sleep_ms": 60000 }));
@@ -340,21 +347,15 @@ fn stdin_eof_stops_the_provider_tree_and_finishes_cancelled() {
 fn a_probe_deadline_stops_a_sigterm_ignoring_probe_and_its_grandchild() {
     let harness = Harness::new("probe-deadline");
     let mut scenario = codex(json!([]));
-    scenario["account"]["before"] = json!([
-        { "ignore_sigterm": true },
-        { "hold_lock": "leader.lock" },
-        { "write_pid": "leader.pid" },
-        { "touch": "leader.started" },
-        { "spawn": { "steps": [
-            { "ignore_sigterm": true },
-            { "hold_lock": "grandchild.lock" },
-            { "write_pid": "grandchild.pid" },
-            { "touch": "grandchild.started" },
-            { "sleep_ms": 60000 }
-        ] } },
-        { "wait_for_file": "grandchild.started" },
-        { "sleep_ms": 60000 }
-    ]);
+    let mut steps = vec![
+        json!({ "ignore_sigterm": true }),
+        json!({ "hold_lock": "leader.lock" }),
+        json!({ "write_pid": "leader.pid" }),
+        json!({ "touch": "leader.started" }),
+    ];
+    steps.extend(start_grandchild());
+    steps.push(json!({ "sleep_ms": 60000 }));
+    scenario["account"]["before"] = Value::Array(steps);
     let mut core = harness.launch(&[], None);
     let watch = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
@@ -869,15 +870,15 @@ fn a_late_inventory_frame_times_out_before_its_overrides_are_checked() {
 
 #[test]
 fn work_that_fits_the_budget_after_a_slow_request_succeeds() {
-    // The SDK took 800 ms between `hello` and its write and then sent the
-    // 2 s it had left. The CLI needs 1.4 s: counted from `hello` it would
-    // end at 2.2 s and time out; counted from the frame's receipt it fits.
+    // At the write, an entire budget has already passed since `hello`.
+    // The fake CLI can answer immediately once the core receives the frame.
     let harness = Harness::new("slow-request");
     let mut core = harness.launch(&[], None);
-    std::thread::sleep(Duration::from_millis(800));
-    let mut steps = vec![json!({ "read_stdin": {} }), json!({ "sleep_ms": 1400 })];
+    let budget = Duration::from_secs(5);
+    std::thread::sleep(budget);
+    let mut steps = vec![json!({ "read_stdin": {} })];
     steps.extend(answer());
-    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", 2.0));
+    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", budget.as_secs_f64()));
     let (finished, _) = finished(&core, PATIENCE);
     assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
     assert_exits_cleanly(&mut core);
@@ -889,38 +890,32 @@ fn work_that_fits_the_budget_after_a_slow_request_succeeds() {
 #[test]
 fn a_cli_that_exits_within_its_budget_succeeds_when_cleanup_crosses_the_deadline() {
     let harness = Harness::new("drain-past-deadline");
-    let mut steps = vec![
-        json!({ "read_stdin": {} }),
-        json!({ "spawn": { "steps": [
-            { "ignore_sigterm": true },
-            { "touch": "grandchild.started" },
-            { "sleep_ms": 60000 }
-        ] } }),
-        json!({ "wait_for_file": "grandchild.started" }),
-        json!({ "wait_for_file": "go", "timeout_ms": 20000 }),
-    ];
+    let mut steps = vec![json!({ "read_stdin": {} })];
+    steps.extend(start_grandchild());
     steps.extend(answer());
     steps.push(json!({ "exit": 0 }));
-    let budget = Duration::from_secs(3);
-    let mut core = harness.launch(&[], None);
-    // The core's clock starts when it receives the frame sent here.
-    let launched = Instant::now();
-    core.send(&harness.run_frame(&codex(Value::Array(steps)), "Hi", budget.as_secs_f64()));
-    assert!(eventually(PATIENCE, || harness
-        .path("grandchild.started")
-        .exists()));
-    // The CLI exits about 120 ms before the deadline; the grandchild ignores
-    // SIGTERM, so the drain waits one 250 ms grace before it kills it.
-    let go = launched + budget - Duration::from_millis(120);
-    std::thread::sleep(go.saturating_duration_since(Instant::now()));
-    std::fs::File::create(harness.path("go")).unwrap();
+    // The leader exits as soon as its grandchild is ready. The grandchild
+    // holds the pipes through SIGTERM, and the post-exit drain grace exceeds
+    // the whole budget, so the core's deadline ends the drain.
+    let grace = format!("run:{}", (DRAIN_BUDGET * 2).as_millis());
+    let mut core = harness.launch(&[(hooks::DRAIN_GRACE, &grace)], None);
+    core.send(&harness.run_frame(
+        &codex(Value::Array(steps)),
+        "Hi",
+        DRAIN_BUDGET.as_secs_f64(),
+    ));
     let (frame, _) = finished(&core, PATIENCE);
-    assert!(
-        launched.elapsed() > budget,
-        "cleanup ended before the deadline"
-    );
+    assert!(harness.path("grandchild.started").exists());
+    assert!(harness.released("grandchild.lock"));
     assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_eq!(frame["result"]["text"], "Ready.", "{frame}");
     assert_exits_cleanly(&mut core);
+    assert!(
+        eventually(PATIENCE, || {
+            core.stderr_text().contains(hooks::DRAIN_DEADLINE_MARKER)
+        }),
+        "the deadline did not end the drain"
+    );
 }
 
 #[test]
@@ -1188,17 +1183,10 @@ fn a_descendant_holding_stdout_after_the_leader_exits_is_gone_at_finished() {
     let mut steps = vec![
         json!({ "read_stdin": {} }),
         json!({ "write_pid": "leader.pid" }),
-        json!({ "spawn": { "steps": [
-            { "ignore_sigterm": true },
-            { "hold_lock": "grandchild.lock" },
-            { "write_pid": "grandchild.pid" },
-            { "touch": "grandchild.started" },
-            { "sleep_ms": 60000 }
-        ] } }),
-        json!({ "wait_for_file": "grandchild.started" }),
-        // The test opens its process handles before the leader exits.
-        json!({ "wait_for_file": "watching" }),
     ];
+    steps.extend(start_grandchild());
+    // The test opens its process handles before the leader exits.
+    steps.push(json!({ "wait_for_file": "watching" }));
     steps.extend(answer());
     steps.push(json!({ "exit": 0 }));
     let mut core = harness.launch(&[], None);

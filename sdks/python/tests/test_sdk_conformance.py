@@ -21,12 +21,15 @@ core's launch that the core is gone.
 """
 
 import asyncio
+import dataclasses
+import errno
 import json
 import multiprocessing
 import os
 import queue
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,29 +37,30 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import _case_outcomes
 import _public_worker
-from _binaries import fake_core
+from _binaries import FixtureMissing, fake_core
 from _process_fixture import ProcessHandle
-from _repository import SDK_CASES
+from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
-from agent_subprocess import Prompt, RunEvent, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, SessionRequest, _core, _session_api
 from agent_subprocess._wire import CANCEL_FRAME, Finished
+from _session_cases import subset
 from test_conformance import PROVIDERS, _CaseMixin
 
-RUN_DEADLINE = 10
-INVENTORY_DEADLINE = 15
+RUN_DEADLINE = RUNNER["run_deadline_seconds"]
+INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
 # How late a result may arrive after its watchdog period, for scheduling.
-SLACK = 2.0
+SLACK = RUNNER["slack_seconds"]
 # How far apart a watchdog arm and the record of its trigger may be.
-EPSILON = 0.05
+EPSILON = RUNNER["epsilon_seconds"]
 # The bound for a case whose core the SDK must kill; the scenario's barrier
 # waits longer, so a core that outlives the bound fails the case.
-REAP_BOUND = 10.0
+REAP_BOUND = RUNNER["reap_bound_seconds"]
 # How long a core or holder may take to exit once the runner released it.
-CLOSE_BOUND = 20.0
+CLOSE_BOUND = RUNNER["close_bound_seconds"]
 # How long a public worker process may take to start serving.
 WORKER_START_BOUND = 30.0
 # What a killed core reports: SIGKILL on POSIX, TerminateProcess(1) on Windows.
@@ -81,17 +85,28 @@ ERROR = keys("code", "message_contains")
 RESULT = keys("status", "text", "text_repeat", error=ERROR)
 EVENT = keys("kind", "text", "activity")
 CANCEL = keys("at", "after_file")
-CASE = ("$schema", "description", "scope")
+CASE = ("$schema", "description", "scope", "requires")
+
+
+def session_fields(request: dict) -> dict:
+    """The case request's session settings, as RunRequest keywords."""
+    return {key: request[key] for key in ("session", "resume_session_id") if key in request}
+
+
 SUPPORTED = {
     "transport": keys(
         *CASE,
         operation=one_of("run", "list_providers"),
-        request=keys("provider", "deadline_seconds", "include_usage", prompt=keys("text", repeat=keys("text", "count"))),
+        request=keys(
+            "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id",
+            prompt=keys("text", repeat=keys("text", "count")),
+        ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
         control=keys(
             "touch_after_result", "watchdog_seconds", "touch_on_sdk_abort",
             cancel=CANCEL, touch_on_sdk_write=keys("first"), hold_frame_until_exit=keys("held"),
+            deadline_after_started=keys("seconds", "touch_on_deadline"),
         ),
         expect=keys(
             "sdk_first_write", "provider_launched", "transport_events",
@@ -109,7 +124,7 @@ SUPPORTED = {
     "public": keys(
         *CASE,
         operation=one_of("run"),
-        request=keys("provider", "deadline_seconds", prompt=keys("text")),
+        request=keys("provider", "deadline_seconds", "session", "resume_session_id", prompt=keys("text")),
         core=keys("scenario"),
         control=keys(cancel=CANCEL, consume=one_of("stream", "after_result")),
         expect=keys(
@@ -119,12 +134,26 @@ SUPPORTED = {
         ),
     ),
 }  # fmt: skip
+# Session handshake cases have no run controls or run-specific assertions.
+PUBLIC_SESSION = keys(
+    *CASE,
+    operation=one_of("session"),
+    request=keys("provider", "approval_mode"),
+    core=keys("scenario"),
+    fake=keys("codex", "claude"),
+    control=keys("touch_after_result"),
+    expect=keys(
+        "sdk_first_write", "provider_launched",
+        result=keys("status", error=keys("code", "reason")),
+        core=keys("stdin", "reaped_by_sdk"),
+    ),
+)
 # The trace record each watchdog trigger is checked against.
 TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "stdin_closed", "core_exit": "exit"}
 # A `terminate` arm stands for the handshake cause the transport names.
 CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
-# The case paths whose check passed in this process, per scope.
-PASSED: dict[str, set[str]] = {"transport": set(), "public": set()}
+# The case outcomes of this process, per scope.
+OUTCOMES = {scope: _case_outcomes.Outcomes(f"{scope} SDK conformance") for scope in ("transport", "public")}
 HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
@@ -147,7 +176,12 @@ def admitted_cases(root: Path) -> dict[str, list[tuple[str, str, dict]]]:
     routed.
     """
     cases = _case_outcomes.load(root)
-    schemas = schema_problems([case for _, _, case in cases])
+    try:
+        schemas = schema_problems([case for _, _, case in cases])
+    except FixtureMissing:
+        # Optional mode without fake-core: no case can run, and each one
+        # records its fixture skip by ID when it asks for fake-core.
+        schemas = [[] for _ in cases]
     rejected = {
         path: problems
         for (_, path, case), schema in zip(cases, schemas, strict=True)
@@ -183,9 +217,15 @@ def admission_problems(case: dict, schema: list[str]) -> list[str]:
 
 
 def unknown_obligations(case: dict) -> list[str]:
-    """Every member, value or variant of the case the runner of its scope cannot exercise."""
+    """Every member, value or variant of the case the runner of its scope cannot exercise.
+
+    The obligations a missing feature gates (`GATED`) are deferred until the
+    SDK supports it; every other member is checked now.
+    """
     if case.get("scope") not in SUPPORTED:
         return [f"scope={case.get('scope')!r}"]
+    if case["scope"] == "public" and case.get("operation") == "session":
+        return _unsupported(case, PUBLIC_SESSION, "")
     return _unsupported(case, SUPPORTED[case["scope"]], "")
 
 
@@ -265,6 +305,7 @@ class RunnerTrace:
         self._first_write = control.get("touch_on_sdk_write", {}).get("first")
         self._held = control.get("hold_frame_until_exit", {}).get("held")
         self._aborted = control.get("touch_on_sdk_abort")
+        self._deadline_release = control.get("deadline_after_started", {}).get("touch_on_deadline")
         self.exited = asyncio.Event()
 
     def record(self, event: str, **detail: object) -> None:
@@ -273,6 +314,8 @@ class RunnerTrace:
             self._observe(detail.pop("stdin"))
         elif event == "exit":
             self.exited.set()
+        elif event == "deadline" and self._deadline_release:
+            (self._root / self._deadline_release).touch()
 
     def _observe(self, pipe) -> None:
         write, abort = pipe.write, pipe.abort
@@ -320,9 +363,51 @@ class RunnerTrace:
 class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """A temporary directory, fake-core, and the cleanup every started core needs."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.fake_core = fake_core()
+    @property
+    def fake_core(self) -> Path:
+        """Located per test, so a missing fixture is recorded by case ID."""
+        return fake_core()
+
+    def assert_core(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
+        events = [entry["event"] for entry in observed]
+        reads = b"".join(bytes.fromhex(entry["hex"]) for entry in observed if entry["event"] == "read")
+        writes = trace.writes()
+        if expect.get("stdin") == "untouched":
+            self.assertEqual((writes, reads), ([], b""), "the SDK wrote to the core")
+        if expect.get("stdin") == "request_prefix":
+            self.assertEqual(len(writes), 1, "one request attempt and nothing after it")
+            self.assertIn("eof", events, "the core read to EOF")
+            self.assertTrue(0 < len(reads) < len(writes[0]), "a nonempty strict prefix")
+            self.assertTrue(writes[0].startswith(reads), "the core read the request's prefix")
+            abort, seen = trace.first("abort"), trace.first("cancel_file_seen")
+            self.assertIsNotNone(abort, "the SDK never aborted stdin")
+            # The fake resumes reading only once the runner saw the abort.
+            self.assertLess(seen[0], abort[0], "the abort came before the cancel was ready")
+        if "stdin_closed" in expect:
+            self.assertEqual("eof" in events, expect["stdin_closed"])
+        if "flood" in expect:
+            self.assertIn("flood_done", events)
+        if "reaped_by_sdk" in expect:
+            kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
+            reaped = (
+                kill is not None
+                and exit is not None
+                and kill[0] < exit[0] < settle[0]
+                and exit[2]["code"] == KILLED
+                and "exit" not in events  # the fake records its own end; a killed one never does
+            )
+            self.assertEqual(reaped, expect["reaped_by_sdk"], (kill, exit, settle))
+
+    def assert_first_write(self, expected: str | None, trace: RunnerTrace) -> None:
+        if expected is None:
+            return
+        write, hello = trace.first("write"), trace.first("hello")
+        if expected == "none":
+            self.assertEqual(trace.writes(), [], "the SDK attempted a write")
+        else:
+            self.assertIsNotNone(hello)
+            self.assertIsNotNone(write)
+            self.assertGreater(write[0], hello[0], "the SDK wrote before the complete hello")
 
     def install_scenario(self, scenario: dict) -> Path:
         binary = self.expect_scenario(scenario)
@@ -401,6 +486,14 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
+    @staticmethod
+    def arm_deadline(transport, remaining: float = 1.0) -> float:
+        """Set the short test deadline after the fixture reaches the stage under test."""
+        started = transport._loop.time()
+        transport._facts.deadline = started + remaining
+        transport._evaluate()
+        return started
+
     def fake_records(self) -> list[dict]:
         path = self.root / CORE_OBSERVATIONS
         return read_observations(path) if path.exists() else []
@@ -408,6 +501,17 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     def run_operation(self, run_id: str, deadline: float = RUN_DEADLINE, executable=None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
         return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class OptInRunOperation(_core.RunOperation):
+    """A run that carries the case's opt-in fields, synthetic features included."""
+
+    fields: frozenset[str] = frozenset()
+
+    @property
+    def opt_ins(self) -> frozenset[str]:
+        return self.fields
 
 
 class TransportConformanceTest(_CoreCase):
@@ -426,7 +530,8 @@ class TransportConformanceTest(_CoreCase):
         watchdog = control.get("watchdog_seconds", _core.WATCHDOG_SECONDS)
         operation = self.operation(case, run_id, executables)
         releases = [name for name in (control.get("touch_after_result"),) if name]
-        started = time.monotonic()
+        budget = operation.budget
+        deadline_at = time.monotonic() + budget
         delivered: list = []
         transport = self.start(
             self.install_core(case["core"], run_id),
@@ -440,8 +545,15 @@ class TransportConformanceTest(_CoreCase):
         # before the barriers open.
         controller = asyncio.create_task(self.cancel_when(transport, trace, control.get("cancel")))
         self.addAsyncCleanup(self.join, controller)
+        if deadline := control.get("deadline_after_started"):
+            acknowledged = await wait_until(
+                lambda: any(kind_of(event) == "started" for event in delivered), REAP_BOUND,
+            )
+            self.assertTrue(acknowledged, "the core never acknowledged the request")
+            budget = deadline["seconds"]
+            deadline_at = self.arm_deadline(transport, budget) + budget
         reaped = expect.get("core", {}).get("reaped_by_sdk")
-        bound = REAP_BOUND if reaped else operation.budget + watchdog + SLACK
+        bound = REAP_BOUND if reaped else budget + watchdog + SLACK
         finished = await asyncio.wait_for(transport.result(), bound)
         if settle_expect.get("late_reply") == "refused" and os.name == "nt":
             # The barrier is still closed, so only the SDK's kill can end it.
@@ -461,7 +573,7 @@ class TransportConformanceTest(_CoreCase):
         if expect.get("provider_launched") is False:
             for provider in case["fake"]:
                 self.assertEqual(launches(self.root, provider), [], provider)
-        self.assert_settle(settle_expect, trace, observed, watchdog, started, operation)
+        self.assert_settle(settle_expect, trace, observed, watchdog, deadline_at)
         if control.get("hold_frame_until_exit"):
             order = [trace.first(event) for event in ("held", "exit", "released", "settle")]
             self.assertTrue(all(order), f"missing hold records: {order}")
@@ -502,7 +614,10 @@ class TransportConformanceTest(_CoreCase):
             self.root,
             Prompt.text(text),
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
+            **session_fields(request),
         )
+        if "opt_in" in request:
+            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
         return _core.RunOperation(run_id, run, overrides[provider])
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
@@ -532,55 +647,14 @@ class TransportConformanceTest(_CoreCase):
         else:
             self.assert_result(case["expect"]["result"], result)
 
-    def assert_core(self, expect: dict, trace: RunnerTrace, observed: list[dict]) -> None:
-        events = [entry["event"] for entry in observed]
-        reads = b"".join(bytes.fromhex(entry["hex"]) for entry in observed if entry["event"] == "read")
-        writes = trace.writes()
-        if expect.get("stdin") == "untouched":
-            self.assertEqual((writes, reads), ([], b""), "the SDK wrote to the core")
-        if expect.get("stdin") == "request_prefix":
-            self.assertEqual(len(writes), 1, "one request attempt and nothing after it")
-            self.assertIn("eof", events, "the core read to EOF")
-            self.assertTrue(0 < len(reads) < len(writes[0]), "a nonempty strict prefix")
-            self.assertTrue(writes[0].startswith(reads), "the core read the request's prefix")
-            abort, seen = trace.first("abort"), trace.first("cancel_file_seen")
-            self.assertIsNotNone(abort, "the SDK never aborted stdin")
-            # The fake resumes reading only once the runner saw the abort.
-            self.assertLess(seen[0], abort[0], "the abort came before the cancel was ready")
-        if "stdin_closed" in expect:
-            self.assertEqual("eof" in events, expect["stdin_closed"])
-        if "flood" in expect:
-            self.assertIn("flood_done", events)
-        if "reaped_by_sdk" in expect:
-            kill, exit, settle = (trace.first(event) for event in ("kill", "exit", "settle"))
-            reaped = (
-                kill is not None
-                and exit is not None
-                and kill[0] < exit[0] < settle[0]
-                and exit[2]["code"] == KILLED
-                and "exit" not in events  # the fake records its own end; a killed one never does
-            )
-            self.assertEqual(reaped, expect["reaped_by_sdk"], (kill, exit, settle))
-
-    def assert_first_write(self, expected: str | None, trace: RunnerTrace) -> None:
-        if expected is None:
-            return
-        write, hello = trace.first("write"), trace.first("hello")
-        if expected == "none":
-            self.assertEqual(trace.writes(), [], "the SDK attempted a write")
-        else:
-            self.assertIsNotNone(hello)
-            self.assertIsNotNone(write)
-            self.assertGreater(write[0], hello[0], "the SDK wrote before the complete hello")
-
-    def assert_settle(self, expect, trace, observed, watchdog, started, operation) -> None:
+    def assert_settle(self, expect, trace, observed, watchdog, deadline_at) -> None:
         if not expect:
             return
         index, settled_at, settle = trace.first("settle")
         armed = trace.records_of("armed")
         if "armed_by" in expect:
             self.assertEqual(len(armed), 1, "the watchdog was armed exactly once")
-            self.assert_trigger(expect["armed_by"], armed[0], trace, started, operation)
+            self.assert_trigger(expect["armed_by"], armed[0], trace, deadline_at)
         if "at" in expect:
             self.assertEqual(settle["at"], expect["at"])
             if expect["at"] == "eof_and_exit":
@@ -610,7 +684,7 @@ class TransportConformanceTest(_CoreCase):
                     [("emit", "BrokenPipe")],
                 )
 
-    def assert_trigger(self, cause: str, armed, trace: RunnerTrace, started: float, operation) -> None:
+    def assert_trigger(self, cause: str, armed, trace: RunnerTrace, deadline_at: float) -> None:
         """The arm is at the instant of its trigger, which was recorded first."""
         index, _, detail = armed
         self.assertEqual(detail["by"], cause)
@@ -620,7 +694,7 @@ class TransportConformanceTest(_CoreCase):
         offset = trace.instant(armed) - trace.instant(trigger[0])
         self.assertLessEqual(abs(offset), EPSILON, f"armed {offset:.3f} s from {name}")
         if cause == "deadline":
-            self.assertGreaterEqual(trace.instant(armed) - started, operation.budget, "armed before the deadline")
+            self.assertGreaterEqual(trace.instant(armed), deadline_at, "armed before the deadline")
 
     def assert_expiry(self, trace: RunnerTrace, armed, watchdog: float) -> None:
         """Arm, then expiry one watchdog period later, then settlement.
@@ -663,33 +737,60 @@ class PublicWorker:
     A reader thread takes the worker's reports off the test's loop, so a
     partial message never blocks a bound. It holds each core by identity
     (`ProcessHandle`) before acknowledging its launch, so the core cannot be
-    reaped, nor its PID reused, before the test holds it. `end` stops the
-    worker, kills it if it does not close in time, and confirms every exit.
+    reaped, nor its PID reused, before the test holds it. Construct it, then
+    register `end` and only then `start` it, so a failing start is still
+    torn down. `end` stops the worker, kills it if it does not close in time,
+    and confirms every exit.
+
+    Two locks order the reader against `end`: `_acquiring` covers opening a
+    core's handle and, in `end`, killing the worker and closing its
+    commands, either of which can free the core's PID; `_sending` covers
+    every write to the commands and their close.
     """
 
     def __init__(self, spec: dict):
         context = multiprocessing.get_context("spawn")
-        commands, self._commands = context.Pipe(duplex=False)
-        self._reports, reports = context.Pipe(duplex=False)
+        self._child_commands, self._commands = context.Pipe(duplex=False)
+        self._reports, self._child_reports = context.Pipe(duplex=False)
         self._process = context.Process(
-            target=_public_worker.serve, args=(commands, reports, spec), name="public-case", daemon=True
+            target=_public_worker.serve,
+            args=(self._child_commands, self._child_reports, spec),
+            name="public-case",
+            daemon=True,
         )
-        self._process.start()
-        commands.close()
-        reports.close()
         self.cores: list[ProcessHandle] = []
         self.problems: list[str] = []
         self._sending = threading.Lock()
+        self._acquiring = threading.Lock()
+        self._released = False  # set under `_acquiring` once `end` may free the cores' PIDs
         self._inbox: queue.Queue[tuple[str, object]] = queue.Queue()
         self._messages: dict[str, object] = {}
         self._ended: tuple[list[str], str | None] | None = None
         self._closed = False
         self._reader = threading.Thread(target=self._read, name="public-case-reports", daemon=True)
-        self._reader.start()
+
+    def start(self) -> None:
+        """Start the reader, then the worker; the worker's ends close either way."""
+        try:
+            self._reader.start()
+            self._process.start()
+        finally:
+            # Once these close, the reader sees EOF when the worker is gone,
+            # or at once if it never started.
+            self._child_commands.close()
+            self._child_reports.close()
+
+    def _started(self) -> bool:
+        return self._process.pid is not None
 
     def _send(self, kind: str, value: object = None) -> None:
+        """Write a command unless `end` closed them; the reader's way to answer."""
         with self._sending:
-            self._commands.send((kind, value))
+            if not self._commands.closed:
+                self._commands.send((kind, value))
+
+    def _hold(self, pid: int) -> ProcessHandle:
+        return ProcessHandle(pid)
 
     def _read(self) -> None:
         """Receive every report until the worker's end closes the connection."""
@@ -700,12 +801,31 @@ class PublicWorker:
                 self._inbox.put(("gone", None))
                 return
             if kind == "core":
+                answer = self._adopt(value)
                 try:
-                    self.cores.append(ProcessHandle(value))
-                    self._send("held", value)
-                except OSError as error:
-                    self.problems.append(f"the test could not hold core {value}: {error!r}")
+                    if answer is not None:
+                        self._send(answer, value)
+                except OSError:
+                    pass  # the worker is gone; `end` confirms its exit
+            elif kind == "unheld":
+                self.problems.append(f"the worker gave up waiting for the test to hold core {value}")
             self._inbox.put((kind, value))
+
+    def _adopt(self, pid: int) -> str | None:
+        """Hold core `pid` for the teardown; the answer for the worker, None once released.
+
+        Once `end` released the worker the PID may be another process's, so
+        it is not opened.
+        """
+        with self._acquiring:
+            if self._released:
+                return None
+            try:
+                self.cores.append(self._hold(pid))
+            except OSError as error:
+                self.problems.append(f"the test could not hold core {pid}: {error!r}")
+                return "refused"
+            return "held"
 
     async def receive(self, *kinds: str, bound: float) -> tuple[str, object]:
         """The first of `kinds` the worker reports within `bound`; TimeoutError otherwise."""
@@ -718,70 +838,170 @@ class PublicWorker:
                 if kind in self._messages:
                     return kind, self._messages[kind]
             if "gone" in self._messages:
-                raise AssertionError(f"the public worker ended with exit code {self._process.exitcode}")
+                try:
+                    code = self._process.exitcode
+                except (OSError, ValueError) as refused:
+                    code = f"unknown ({refused!r})"
+                raise AssertionError(f"the public worker ended with exit code {code}")
             if time.monotonic() > give_up:
                 raise TimeoutError(f"the public worker reported none of {kinds} within {bound} s")
             await asyncio.sleep(0.01)
 
     def alive(self) -> bool:
         """Whether the worker process still runs; False once `end` confirmed its exit."""
-        return not self._closed and self._process.is_alive()
+        return not self._closed and self._started() and self._process.is_alive()
 
     def core_alive(self) -> bool:
         return any(not core.exited() for core in self.cores)
 
     async def end(self, bound: float) -> tuple[list[str], str | None]:
-        """Stop the worker, killing it if it does not close within `bound`; once.
+        """Stop the worker, killing it if it does not close within `bound`; once it finished.
 
         Returns everything that went wrong (a worker killed for absorbing the
-        stop, a process outliving its teardown, a handle that failed to close)
-        and the worker's own shutdown error, if any.
+        stop, a process outliving its teardown, a kill, wait or close the OS
+        refused) and the worker's own shutdown error, if any. Every step runs
+        whatever the steps before it did, except that the worker is never
+        released (killed or its commands ended) while the reader may still
+        open a core's handle or write to the commands: then `end` returns
+        what went wrong so far and a later call carries on.
         """
         if self._ended is not None:
             return self._ended
-        problems = self.problems
+        problems: list[str] = []
         error = None
-        try:
-            self._send("stop")
-        except OSError:
-            pass  # the worker is gone already
-        try:
-            _, error = await self.receive("closed", bound=bound)
-        except TimeoutError:
-            problems.append("the public case's task absorbed every cancellation")
-        except AssertionError as gone:
-            problems.append(str(gone))
-        if not await wait_until(lambda: not self.alive(), bound):
-            self._process.kill()
-            if not await wait_until(lambda: not self.alive(), bound):
-                problems.append("the public worker survived its kill")
-        # A killed worker closes the core's stdin, so the core ends on its own.
-        if not await wait_until(lambda: not self.core_alive(), bound):
-            problems.append("the public case's core outlived its teardown")
-        if not await wait_until(lambda: not self._reader.is_alive(), bound):
-            problems.append("the worker's reports never ended")
-        # Only what is confirmed ended is closed; anything else is reported above.
-        closes = [(f"core {core.pid}", core.close) for core in self.cores if core.exited()]
-        if not self.alive():
-            closes.append(("worker", self._process.close))
-            self._closed = True
-        closes.append(("commands", self._commands.close))
-        if not self._reader.is_alive():
-            closes.append(("reports", self._reports.close))
-        for name, close in closes:
+
+        def holds(condition, failure: str) -> bool:
             try:
-                close()
-            except (OSError, ValueError) as failure:
-                problems.append(f"closing the {name} handle failed: {failure!r}")
-        self._ended = problems, error
+                return condition()
+            except (OSError, ValueError) as refused:
+                problems.append(f"{failure}: {refused!r}")
+                return False
+
+        async def settled(condition, failure: str, report: bool = True) -> bool:
+            try:
+                if await wait_until(condition, bound):
+                    return True
+                if report:
+                    problems.append(failure)
+            except (OSError, ValueError) as refused:
+                problems.append(f"{failure}: {refused!r}")
+            return False
+
+        stopped = True
+        if self._started():
+            if await self._take(self._sending, bound):
+                try:
+                    if not self._commands.closed:
+                        self._commands.send(("stop", None))
+                except (OSError, ValueError):
+                    pass  # the worker is gone already
+                finally:
+                    self._sending.release()
+            else:
+                problems.append("the reader kept the commands busy")
+            try:
+                _, error = await self.receive("closed", bound=bound)
+            except TimeoutError:
+                problems.append("the public case's task absorbed every cancellation")
+            except AssertionError as gone:
+                problems.append(str(gone))
+            stopped = await settled(lambda: not self.alive(), "the public worker did not stop", report=False)
+        # Killing the worker or ending its commands (EOF, which also covers a
+        # kill the OS refused) can free its cores' PIDs, so it waits for a
+        # handle being opened, and no handle is opened after it.
+        if not await self._take(self._acquiring, bound):
+            problems.append("the reader never finished opening a core's handle")
+            return self.problems + problems, error
+        try:
+            self._released = True
+            if not stopped:
+                try:
+                    self._process.kill()
+                except (OSError, ValueError) as refused:
+                    problems.append(f"killing the public worker failed: {refused!r}")
+            if not await self._take(self._sending, bound):
+                problems.append("the reader kept the commands from closing")
+                return self.problems + problems, error
+            try:
+                self._close("commands", self._commands.close, problems)
+            finally:
+                self._sending.release()
+        finally:
+            self._acquiring.release()
+        if self._started():
+            await settled(lambda: not self.alive(), "the public worker survived its kill")
+        # The reader adds a handle for each core it hears of, so it ends
+        # before the cores are checked. A killed worker closes the core's
+        # stdin, so the core ends on its own.
+        await settled(lambda: not self._reader.is_alive(), "the worker's reports never ended")
+        await settled(lambda: not self.core_alive(), "the public case's core outlived its teardown")
+        # Only what is confirmed ended is closed; anything else is reported above.
+        for core in self.cores:
+            if holds(core.exited, f"checking core {core.pid}"):
+                self._close(f"core {core.pid}", core.close, problems)
+        if self._started() and holds(lambda: not self.alive(), "checking the public worker"):
+            self._close("worker", self._process.close, problems)
+            self._closed = True
+        if holds(lambda: not self._reader.is_alive(), "checking the reader"):
+            self._close("reports", self._reports.close, problems)
+        self._ended = self.problems + problems, error
         return self._ended
+
+    @staticmethod
+    async def _take(lock: threading.Lock, bound: float) -> bool:
+        """Acquire `lock` within `bound` without blocking the loop; True once held."""
+        return await wait_until(lambda: lock.acquire(blocking=False), bound)
+
+    @staticmethod
+    def _close(name: str, close, problems: list[str]) -> None:
+        try:
+            close()
+        except (OSError, ValueError) as failure:
+            problems.append(f"closing the {name} handle failed: {failure!r}")
 
 
 class _PublicCase(_CoreCase):
     """Runs one public operation through `Client`, with fake-core as the deployment's core."""
 
+    async def check_session_handshake(self, case: dict) -> None:
+        """The public SDK refuses a missing feature before writing the open frame."""
+        control, expect = case.get("control", {}), case["expect"]
+        binary = self.install_scenario(case["core"]["scenario"])
+        fake = case.get("fake", {})
+        executables = {provider: install_fake(self.root, provider, spec) for provider, spec in fake.items()}
+        executables.update({provider: self.root / "absent.exe" for provider in PROVIDERS if provider not in executables})
+        trace = RunnerTrace(self.root, control)
+
+        def start(core, operation, sink, **options):
+            return self.start(core, operation, sink, trace=trace, **options)
+
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+            _session_api, "CoreTransport", start,
+        ):
+            async with asyncio.timeout(REAP_BOUND):
+                session = await Client(executables=executables).open_session(
+                    SessionRequest(cwd=self.root, workspace_trusted=True, **case["request"]),
+                )
+                terminal, = [event async for event in session.events()]
+        if release := control.get("touch_after_result"):
+            (self.root / release).touch()
+        self.assertIsInstance(terminal, SessionFinished)
+        self.assertTrue(subset(dataclasses.asdict(terminal.result), expect["result"], {}), terminal.result)
+        self.assert_core(expect.get("core", {}), trace, self.observed())
+        self.assert_first_write(expect.get("sdk_first_write"), trace)
+        if expect.get("provider_launched") is False:
+            for provider in fake:
+                self.assertEqual(launches(self.root, provider), [], provider)
+
     async def run_public(
-        self, request: RunRequest, scenario: dict, control: dict, bound: float, fault: str | None = None
+        self,
+        request: RunRequest,
+        scenario: dict,
+        control: dict,
+        bound: float,
+        fault: str | None = None,
+        worker_type: type[PublicWorker] = PublicWorker,
+        **options,
     ):
         """Run `client.start(request)` in a `PublicWorker` as the control says.
 
@@ -789,7 +1009,8 @@ class _PublicCase(_CoreCase):
         starts once the worker serves and covers the whole context, its exit
         included, which waits for the session's result. The teardown,
         registered before the worker starts, ends it without the case's
-        cooperation.
+        cooperation. `worker_type` lets a fixture test fault the test's side;
+        `options` go into the worker's spec as they are (`hold_bound`).
         """
         spec = {
             "core": str(self.expect_scenario(scenario)),
@@ -803,9 +1024,11 @@ class _PublicCase(_CoreCase):
             "scenario": scenario,
             "control": control,
             "fault": fault,
+            **options,
         }
-        self.worker = PublicWorker(spec)
+        self.worker = worker_type(spec)
         self.addAsyncCleanup(self.abandon, self.worker)
+        self.worker.start()
         await self.worker.receive("started", bound=WORKER_START_BOUND)
         self.case_started = time.monotonic()
         kind, value = await self.worker.receive("case", "failed", bound=bound)
@@ -827,11 +1050,15 @@ class PublicConformanceTest(_PublicCase):
 
     async def check(self, case: dict) -> None:
         control, expect, spec = case.get("control", {}), case["expect"], case["request"]
+        if case["operation"] == "session":
+            await self.check_session_handshake(case)
+            return
         request = RunRequest(
             spec["provider"],
             self.root,
             Prompt.text(spec["prompt"]["text"]),
             deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
+            **session_fields(spec),
         )
         bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
         session, events, result = await self.run_public(request, case["core"]["scenario"], control, bound)
@@ -876,6 +1103,14 @@ class PublicFixtureTest(_PublicCase):
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(self.worker.core_alive(), "the core ended before the teardown")
 
+    async def test_session_handshake_without_a_provider_fixture(self):
+        _, _, original = next(entry for entry in CASES["public"] if entry[2]["operation"] == "session")
+        case = {key: value for key, value in original.items() if key != "fake"}
+        case["expect"] = {key: value for key, value in original["expect"].items() if key != "provider_launched"}
+        [problems] = schema_problems([case])
+        self.assertEqual(admission_problems(case, problems), [])
+        await self.check_session_handshake(case)
+
     async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
         # The regression: the transport settles, the session never publishes.
         await self.fail_within(3.0, "never_publish", {"consume": "after_result"})
@@ -903,6 +1138,383 @@ class PublicFixtureTest(_PublicCase):
         self.assertEqual([problem.split(" with exit code")[0] for problem in problems], ["the public worker ended"])
         self.assertIsNone(error)
         self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    def assert_failed_launch(self, result) -> None:
+        """The worker failed the launch, which the session reports as its own failure."""
+        self.assertEqual((result.status, result.error.code), ("failed", "core_error"), result.error.message)
+
+    async def test_a_launch_held_under_another_pid_fails_and_its_core_is_killed(self):
+        class WrongPid(PublicWorker):
+            reserved = None
+
+            def _send(self, kind, value=None):
+                if kind != "held":
+                    return super()._send(kind, value)
+                super()._send(kind, value + 1)
+                threading.Thread(target=self._answer_late, args=(value,), daemon=True).start()
+
+            def _answer_late(self, pid):
+                # Once the worker gave up and killed the core, its PID must
+                # stay reserved (unreaped) until this answer arrives.
+                gave_up = f"the worker gave up waiting for the test to hold core {pid}"
+                deadline = time.monotonic() + CLOSE_BOUND
+                while time.monotonic() < deadline and not (gave_up in self.problems and self.cores[0].exited()):
+                    time.sleep(0.01)
+                if os.name != "nt":
+                    try:
+                        os.kill(pid, 0)  # succeeds for an unreaped child only
+                        self.reserved = True
+                    except ProcessLookupError:
+                        self.reserved = False
+                super()._send("held", pid)
+
+        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=WrongPid, hold_bound=0.5)
+        self.assert_failed_launch(result)
+        self.assertTrue(self.worker.cores, "no core was launched")
+        self.assertTrue(await wait_until(lambda: not self.worker.core_alive(), CLOSE_BOUND), "the core outlived its launch")
+        if os.name != "nt":
+            self.assertTrue(self.worker.reserved, "the worker reaped the core before the test answered")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        pid = self.worker.cores[0].pid
+        self.assertEqual(problems, [f"the worker gave up waiting for the test to hold core {pid}"])
+        self.assertIsNone(error)
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_core_the_test_cannot_hold_fails_its_launch_at_once(self):
+        class Refusing(PublicWorker):
+            refused_at = None
+
+            def _hold(self, pid):  # as macOS answers for an exited, unreaped child
+                self.refused_at = time.monotonic()
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+
+        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=Refusing)
+        self.assert_failed_launch(result)
+        self.assertIsNotNone(self.worker.refused_at, "no core was reported")
+        self.assertLess(time.monotonic() - self.worker.refused_at, _public_worker.HOLD_BOUND, "the launch waited for its bound")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], r"^the test could not hold core \d+: ")
+        self.assertIsNone(error)
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_worker_that_loses_the_test_during_a_launch_exits_with_its_core(self):
+        class Lost(PublicWorker):
+            def _send(self, kind, value=None):
+                if kind == "held":
+                    self._commands.close()  # as when the test runner dies before answering
+                super()._send(kind, value)
+
+        # A core that never reads stdin outlives its worker unless killed.
+        deaf = {"stdin": "on_demand", "steps": [HELLO, {"wait_for_file": "release", "timeout_ms": 20000}]}
+        with self.assertRaises(AssertionError):  # the worker ended
+            await self.run_public(self.request(), deaf, {}, 5.0, worker_type=Lost)
+        self.assertTrue(self.worker.cores, "no core was launched")
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        self.assertTrue(await wait_until(lambda: not self.worker.core_alive(), CLOSE_BOUND), "the core outlived the test")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual([problem.split(" with exit code")[0] for problem in problems], ["the public worker ended"])
+        self.assertIsNone(error)
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    @unittest.skipIf(os.name == "nt", "Windows reaps no core: its kill goes through the process handle")
+    async def test_a_worker_reaping_a_refused_core_exits_on_eof_without_signalling_it(self):
+        class RefusingThenLost(PublicWorker):
+            def _hold(self, pid):
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+
+            def _read(self):
+                while True:
+                    try:
+                        kind, value = self._reports.recv()
+                    except (EOFError, OSError):
+                        break
+                    if kind == "core":
+                        self._send(self._adopt(value), value)
+                    elif kind == "reaping":
+                        self._commands.close()  # while the worker reaps the core it refused
+                    self._inbox.put((kind, value))
+                self._inbox.put(("gone", None))
+
+        try:
+            await self.run_public(
+                self.request(), self.SCENARIO, {}, 5.0, fault="slow_reap", worker_type=RefusingThenLost
+            )
+        except AssertionError:
+            pass  # the worker ended before it reported the failed launch; either order is fine
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        self.assertIn("reaping", self.worker._messages, "the fault never reaped the core")
+        self.assertNotIn("signalled_reaped", self.worker._messages, "the worker signalled a reaped PID")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertRegex(problems[0], r"^the test could not hold core \d+: ")
+        self.assertEqual(problems[1].split(" with exit code")[0], "the public worker ended")
+        self.assertIsNone(error)
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_core_reported_while_the_worker_ends_is_checked(self):
+        late = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(late.wait)
+        self.addCleanup(late.kill)
+        checked = threading.Event()
+
+        class LateReport(PublicWorker):
+            def _read(self):
+                super()._read()
+                # A report the teardown hears of only once it read the cores'
+                # liveness; waiting for this reader first, it must not pass.
+                checked.wait(CLOSE_BOUND)
+                self._adopt(late.pid)
+
+            def core_alive(self):
+                alive = super().core_alive()
+                checked.set()
+                return alive
+
+        await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=LateReport)
+        problems, error = await self.worker.end(1.0)
+        self.assertEqual(problems, ["the worker's reports never ended"])
+        self.assertIsNone(error)
+        self.assertTrue(await wait_until(lambda: not self.worker._reader.is_alive(), CLOSE_BOUND))
+        self.assertEqual(len(self.worker.cores), 1, "the late core was adopted after the teardown")
+        self.worker._reports.close()
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    @unittest.skipIf(os.name == "nt", "os.kill(pid, 0) is no liveness probe on Windows")
+    async def test_the_teardown_frees_no_pid_while_the_reader_opens_its_handle(self):
+        killing = threading.Event()
+        bound = 2.0
+
+        class SlowHold(PublicWorker):
+            reserved = None
+
+            def _hold(self, pid):
+                # The old teardown ended the worker meanwhile (EOF, as its kill
+                # is refused), which kills the core and frees its PID before
+                # the reader could open it. The new one never releases the
+                # worker before this returns, however late it is.
+                killing.wait(6 * bound)
+                gone_by = time.monotonic() + 1.0
+                self.reserved = True
+                while time.monotonic() < gone_by:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        self.reserved = False
+                        break
+                    time.sleep(0.01)
+                return super()._hold(pid)
+
+        with self.assertRaises(TimeoutError):  # the worker waits for the acknowledgment
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, fault="absorb_cancel", worker_type=SlowHold)
+        refused = OSError(errno.EPERM, "Operation not permitted")
+
+        def refused_kill():
+            killing.set()
+            raise refused
+
+        with patch.object(self.worker._process, "kill", refused_kill):
+            await self.worker.end(bound)  # waits for the reader at most `bound`
+            self.assertTrue(await wait_until(lambda: self.worker.reserved is not None, 8 * bound), "the reader never ran")
+            problems, error = await self.worker.end(bound)
+        self.assertTrue(self.worker.reserved, "the core's PID was freed while the reader opened it")
+        self.assertIn(f"killing the public worker failed: {refused!r}", problems)
+        self.assertIsNone(error)
+        self.assertFalse(self.worker.alive(), "the worker outlived the end of its commands")
+        self.assertFalse(self.worker.core_alive(), "the core outlived its worker")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_teardown_the_reader_holds_up_carries_on_when_called_again(self):
+        writing = threading.Event()
+
+        class Commands:
+            """The commands connection, with an acknowledgment written only once released."""
+
+            def __init__(self, connection):
+                self.connection = connection
+
+            @property
+            def closed(self):
+                return self.connection.closed
+
+            def send(self, message):
+                if message[0] == "held":
+                    writing.wait(CLOSE_BOUND)
+                return self.connection.send(message)
+
+            def close(self):
+                self.connection.close()
+
+        class SlowAnswer(PublicWorker):
+            def __init__(self, spec):
+                super().__init__(spec)
+                self._commands = Commands(self._commands)
+
+        with self.assertRaises(TimeoutError):  # the worker waits for the acknowledgment
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, fault="absorb_cancel", worker_type=SlowAnswer)
+        refused = OSError(errno.EPERM, "Operation not permitted")
+        with patch.object(self.worker._process, "kill", side_effect=refused):
+            problems, _ = await self.worker.end(1.0)
+        self.assertIn(f"killing the public worker failed: {refused!r}", problems)
+        self.assertIn("the reader kept the commands from closing", problems)
+        self.assertTrue(self.worker.alive(), "the worker ended although nothing released it")
+        writing.set()  # the reader finishes its answer; the teardown can go on
+        problems, error = await self.worker.end(2.0)
+        self.assertEqual(problems, ["the public case's task absorbed every cancellation"])
+        self.assertIsNone(error)
+        self.assertFalse(self.worker.alive() or self.worker.core_alive(), "the teardown left a process running")
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_the_commands_close_only_after_the_reader_wrote_its_answer(self):
+        stopping, killed, closing = threading.Event(), threading.Event(), threading.Event()
+        overlaps: list[str] = []
+
+        class Commands:
+            """The commands connection, with an acknowledgment that is slow to write."""
+
+            def __init__(self, connection):
+                self.connection, self.writing = connection, False
+
+            @property
+            def closed(self):
+                return self.connection.closed
+
+            def send(self, message):
+                self.writing = True
+                try:
+                    if message[0] == "stop":
+                        stopping.set()
+                    elif message[0] == "held":
+                        killed.wait(CLOSE_BOUND)  # still writing when the teardown kills
+                        closing.wait(1.0)
+                    return self.connection.send(message)
+                finally:
+                    self.writing = False
+
+            def close(self):
+                closing.set()
+                if self.writing:
+                    overlaps.append("the commands closed while the reader wrote to them")
+                self.connection.close()
+
+        class SlowAnswer(PublicWorker):
+            def __init__(self, spec):
+                super().__init__(spec)
+                self._commands = Commands(self._commands)
+
+            def _send(self, kind, value=None):
+                if kind == "held":
+                    stopping.wait(CLOSE_BOUND)  # the acknowledgment comes once the teardown began
+                super()._send(kind, value)
+
+        with self.assertRaises(TimeoutError):  # the worker waits for the acknowledgment
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, worker_type=SlowAnswer)
+        kill = self.worker._process.kill
+
+        def traced_kill():
+            kill()
+            killed.set()
+
+        with patch.object(self.worker._process, "kill", traced_kill):
+            problems, error = await self.worker.end(3.0)
+        self.assertEqual(overlaps, [])
+        self.assertEqual(problems, ["the public case's task absorbed every cancellation"])
+        self.assertIsNone(error)
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_an_exit_status_the_os_refuses_still_closes_the_connections(self):
+        await self.fail_within(3.0, "absorb_cancel", {})
+        self.worker._commands.close()  # the worker exits on EOF, without reporting "closed"
+        self.assertTrue(await wait_until(lambda: not self.worker.alive(), CLOSE_BOUND), "the worker outlived the test")
+        refused = ValueError("process object is closed")
+        exitcode = PropertyMock(side_effect=refused)
+        with patch.object(type(self.worker._process), "exitcode", new_callable=lambda: exitcode):
+            problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(problems, [f"the public worker ended with exit code unknown ({refused!r})"])
+        self.assertIsNone(error)
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_worker_kill_the_os_refuses_ends_by_eof_and_closes_the_connections(self):
+        await self.fail_within(3.0, "absorb_cancel", {})
+        refused = OSError(errno.EPERM, "Operation not permitted")
+        with patch.object(self.worker._process, "kill", side_effect=refused):
+            problems, error = await self.worker.end(1.0)
+        self.assertEqual(
+            problems,
+            ["the public case's task absorbed every cancellation", f"killing the public worker failed: {refused!r}"],
+        )
+        self.assertIsNone(error)
+        self.assertFalse(self.worker.alive(), "the worker outlived the end of its commands")
+        self.assertFalse(self.worker.core_alive(), "the core outlived its worker")
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+        self.worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_teardown_probes_the_os_refuses_still_close_everything(self):
+        await self.run_public(self.request(), self.SCENARIO, {}, 5.0)
+        worker, core = self.worker, self.worker.cores[0]
+        probe_failure, check_failure = OSError(errno.EIO, "probe failed"), ValueError("handle is closed")
+        alive, exited = worker.alive, core.exited
+        failing = {"alive": True, "exited": True}
+
+        def first_fails(name, real, failure):
+            def probe():
+                if failing[name]:
+                    failing[name] = False
+                    raise failure
+                return real()
+
+            return probe
+
+        with (
+            patch.object(worker, "alive", first_fails("alive", alive, probe_failure)),
+            patch.object(core, "exited", first_fails("exited", exited, check_failure)),
+        ):
+            problems, error = await worker.end(CLOSE_BOUND)
+        self.assertEqual(
+            problems,
+            [
+                f"the public worker did not stop: {probe_failure!r}",
+                f"the public case's core outlived its teardown: {check_failure!r}",
+            ],
+        )
+        self.assertIsNone(error)
+        self.assertTrue(worker._closed, "the worker handle stayed open")
+        self.assertTrue(worker._commands.closed and worker._reports.closed, "a connection stayed open")
+        worker._ended = [], None  # reported above; the registered teardown passes
+
+    async def test_a_teardown_waits_for_a_handle_being_opened_and_carries_on_when_called_again(self):
+        release = threading.Event()
+
+        class Stalled(PublicWorker):
+            def _hold(self, pid):  # a reader that misses the teardown's bound
+                release.wait(CLOSE_BOUND)
+                return super()._hold(pid)
+
+        with self.assertRaises(TimeoutError):
+            await self.run_public(self.request(), self.SCENARIO, {}, 1.0, worker_type=Stalled)
+        problems, _ = await self.worker.end(1.0)
+        self.assertIn("the reader never finished opening a core's handle", problems)
+        self.assertTrue(self.worker.alive(), "the worker was released while the reader opened a handle")
+        release.set()
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(problems, [])
+        self.assertIsNone(error)
+        self.assertEqual(len(self.worker.cores), 1, "the core's handle was not adopted")
+        self.assertFalse(self.worker.alive() or self.worker.core_alive(), "the teardown left a process running")
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
+
+    async def test_a_worker_whose_start_fails_is_still_torn_down(self):
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(RuntimeError):
+                await self.run_public(self.request(), self.SCENARIO, {}, 5.0)
+        self.assertFalse(self.worker.alive(), "the worker started without its reader")
+        problems, error = await self.worker.end(CLOSE_BOUND)
+        self.assertEqual(problems, [])
+        self.assertIsNone(error)
+        self.assertTrue(self.worker._commands.closed and self.worker._reports.closed, "a connection stayed open")
 
 
 class CoreTransportTest(_CoreCase):
@@ -961,7 +1573,7 @@ class CoreTransportTest(_CoreCase):
         executable = json.loads(trace.writes()[0])["executable"]
         self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
-    async def crossing(self, steps, *, deadline, watchdog, past, first_line=False):
+    async def crossing(self, steps, *, watchdog, past, first_line=False):
         """Run `steps` while validation of one line blocks the loop `past` the deadline.
 
         The blocked line is the first one, or else `finished`; the deadline
@@ -971,7 +1583,7 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         transport = self.start(
             core,
-            self.run_operation(run_id, deadline=deadline),
+            self.run_operation(run_id),
             releases=["release"],
             watchdog_seconds=watchdog,
             trace=trace,
@@ -981,6 +1593,7 @@ class CoreTransportTest(_CoreCase):
         async def slow_validation(line):
             if not blocked and (first_line or is_finished(line)):
                 blocked.append(line)
+                self.arm_deadline(transport, EPSILON)
                 time.sleep(max(0.0, transport._facts.deadline + past - transport._loop.time()))
 
         trace.frame = slow_validation
@@ -992,7 +1605,6 @@ class CoreTransportTest(_CoreCase):
         # Both timers are still queued when the frame is accepted.
         result, trace = await self.crossing(
             [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
-            deadline=1,
             watchdog=1,
             past=1.1,
         )
@@ -1004,7 +1616,6 @@ class CoreTransportTest(_CoreCase):
     async def test_finished_validated_past_the_deadline_alone_succeeds(self):
         result, trace = await self.crossing(
             [HELLO, {"read_stdin": {"bytes": 1}}, {"emit": {"type": "finished", "result": READY}}],
-            deadline=1,
             watchdog=30,
             past=0.2,
         )
@@ -1012,8 +1623,7 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("armed")[2]["by"], "deadline")
 
     async def assert_hello_times_out(self, hello: dict) -> None:
-        # The deadline leaves a slow start time to send hello before it.
-        result, trace = await self.crossing([hello], deadline=3, watchdog=30, past=0.2, first_line=True)
+        result, trace = await self.crossing([hello], watchdog=30, past=0.2, first_line=True)
         self.assertEqual(result.error.code, "timeout")
         self.assertEqual(trace.writes(), [], "the SDK wrote after the deadline")
 
@@ -1022,6 +1632,17 @@ class CoreTransportTest(_CoreCase):
 
     async def test_a_malformed_hello_validated_past_the_deadline_times_out(self):
         await self.assert_hello_times_out({"emit": {"type": "hello", "protocol": 2, "core_version": "0.4.0"}})
+
+    async def test_hello_deadline_fixture_reaches_validation_after_a_slow_start(self):
+        start = _core.CoreTransport.__init__
+
+        def after_startup_delay(transport, *args, **kwargs):
+            start(transport, *args, **kwargs)
+            # Model time spent getting a fake core to its first line.
+            transport._started -= 3.1
+
+        with patch.object(_core.CoreTransport, "__init__", after_startup_delay):
+            await self.assert_hello_times_out(HELLO)
 
     async def test_a_failing_sink_settles_once_and_closes(self):
         run_id, core = self.scenario(
@@ -1075,14 +1696,18 @@ class CoreTransportTest(_CoreCase):
         self.assertIsNone(transport._process._popen, "the Popen outlived the exit")
 
     async def test_a_request_still_crossing_the_pipe_at_the_deadline_is_aborted(self):
-        # The core says hello but reads nothing until the SDK aborted stdin,
-        # so the request, larger than any pipe buffer, is pending at the deadline.
-        run_id, core = self.scenario([HELLO, {"wait_for_file": "aborted", "timeout_ms": 20000}, {"read_stdin": {}}])
+        # The core takes one byte, then holds the rest of the write until abort.
+        run_id, core = self.scenario([
+            HELLO, {"read_stdin": {"bytes": 1}}, {"touch": "request-pending"},
+            {"wait_for_file": "aborted", "timeout_ms": 20000}, {"read_stdin": {}},
+        ])
         trace = RunnerTrace(self.root, {"touch_on_sdk_abort": "aborted"})
-        request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=1)
+        request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=RUN_DEADLINE)
         operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"))
-        started = time.monotonic()
         transport = self.start(core, operation, releases=["aborted"], trace=trace)
+        self.assertTrue(await wait_for_path(self.root / "request-pending", REAP_BOUND))
+        self.assertTrue(transport._request_pending)
+        started = self.arm_deadline(transport)
         finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual((finished.result.status, finished.result.error.code), ("timed_out", "timeout"))
         abort, deadline = trace.first("abort"), trace.first("deadline")
@@ -1139,14 +1764,14 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(transport._open_pipes, set())
         self.assertIsNotNone(transport._process.returncode)
 
-    async def refused_kill(self, steps, *, deadline=RUN_DEADLINE, cancel=False):
+    async def refused_kill(self, steps, *, expire=False, cancel=False):
         """Fail a handshake while the OS refuses every kill; return the result and trace."""
         run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
         with patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
             transport = self.start(
                 core,
-                self.run_operation(run_id, deadline=deadline),
+                self.run_operation(run_id),
                 releases=["release"],
                 watchdog_seconds=1,
                 trace=trace,
@@ -1154,6 +1779,10 @@ class CoreTransportTest(_CoreCase):
             if cancel:
                 self.assertTrue(await wait_until((self.root / "ready").exists, CLOSE_BOUND), "never ready")
                 transport.cancel()
+            if expire:
+                running = await wait_until(lambda: transport._facts.process == "running", REAP_BOUND)
+                self.assertTrue(running, "the core never attached")
+                self.arm_deadline(transport)
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         (self.root / "release").touch()
         await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
@@ -1171,7 +1800,7 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
     async def test_a_kill_the_os_refuses_after_the_deadline_expires_as_a_core_error(self):
-        result = await self.refused_kill([], deadline=1)
+        result = await self.refused_kill([], expire=True)
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
     async def test_an_exit_before_hello_with_stdout_held_arms_the_watchdog(self):
@@ -1293,14 +1922,15 @@ class CoreTransportTest(_CoreCase):
         async def stalled(transport):
             launches.append(asyncio.current_task())
             await launch(transport)
+            self.arm_deadline(transport)
             await asyncio.Event().wait()  # connected, but the launch never returns
 
         with patch.object(_core.CoreTransport, "_open", stalled):
             transport = self.start(
                 core,
-                self.run_operation(run_id, deadline=1),
+                self.run_operation(run_id),
                 releases=["release"],
-                watchdog_seconds=1,
+                watchdog_seconds=3,
                 trace=trace,
             )
             finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
@@ -1758,6 +2388,24 @@ class CaseCoverageTest(unittest.TestCase):
         self.assertEqual(schema, [], "the variant must be valid for this check")
         self.assertEqual(admission_problems(case, schema), ["request.prompt.repeat"])
 
+    def test_session_handshake_obligations_do_not_extend_run_cases(self):
+        session = {
+            "scope": "public", "requires": ["interactive"], "operation": "session",
+            "request": {"provider": "claude", "approval_mode": "ask"},
+            "expect": {"result": {"status": "failed"}, "provider_launched": False},
+        }
+        run = {"scope": "public", "requires": ["interactive"], "operation": "run",
+               "request": {"provider": "codex", "prompt": {"repeat": {"text": "x", "count": 2}}}}
+        without = _case_outcomes.SUPPORTED_FEATURES - {"interactive"}
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without):
+            self.assertEqual(unknown_obligations(session), [])
+            self.assertEqual(exclusion(session), _case_outcomes.FEATURE_SKIPPED)
+            self.assertEqual(unknown_obligations(run), ["request.prompt.repeat"])
+            first_write = {**run, "request": {"provider": "codex"}, "expect": {"sdk_first_write": {}}}
+            self.assertEqual(unknown_obligations(first_write), ["expect.sdk_first_write"])
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", without | {"interactive"}):
+            self.assertIsNone(exclusion(session))
+
     def test_every_case_has_a_test_in_the_runner_of_its_scope(self):
         for scope, runner in RUNNERS.items():
             with self.subTest(scope=scope):
@@ -1778,17 +2426,39 @@ class CaseCoverageTest(unittest.TestCase):
         )
 
 
+class FixtureSkipTest(unittest.TestCase):
+    def test_cases_are_routed_without_fake_core_so_each_records_its_skip(self):
+        with patch(f"{__name__}.schema_problems", side_effect=FixtureMissing("set it")):
+            routed = admitted_cases(SDK_CASES)
+        counts = {scope: len(cases) for scope, cases in routed.items()}
+        self.assertEqual(counts, {scope: len(cases) for scope, cases in CASES.items()})
+
+
+def load_tests(loader, tests, pattern):
+    """Mark a whole-module run, which must account for every case."""
+    for outcomes in OUTCOMES.values():
+        outcomes.whole_module = True
+    return tests
+
+
 def tearDownModule():
     """Every case of each scope passed; in required mode even a scope that ran none."""
     for scope in RUNNERS:
-        expected = {path for _, path, _ in CASES[scope]}
-        _case_outcomes.check(f"{scope} SDK conformance", expected, PASSED[scope])
+        OUTCOMES[scope].check({path: exclusion(case) for _, path, case in CASES[scope]})
+
+
+def exclusion(case: dict) -> str | None:
+    """The case's exclusion reason, None when it must pass."""
+    return _case_outcomes.FEATURE_SKIPPED if _case_outcomes.missing_features(case) else None
 
 
 def _case_test(scope: str, path: str, case: dict):
     async def test(self):
-        await self.check(case)
-        PASSED[scope].add(path)
+        if missing := _case_outcomes.missing_features(case):
+            OUTCOMES[scope].skip(
+                _case_outcomes.FEATURE_SKIPPED, path, f"needs features this SDK does not support yet: {', '.join(missing)}"
+            )
+        await OUTCOMES[scope].record(path, self.check(case))
 
     test.__doc__ = case["description"]
     return test

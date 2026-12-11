@@ -1,0 +1,59 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A resume ID that is not a lowercase canonical UUID, such as a path, is refused before launch.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "../0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "invalid_request"
+      },
+      "text": null
+    },
+    "redacted": [
+      "0f8fad5b-d9cb-469f-a165-70867728950e"
+    ],
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

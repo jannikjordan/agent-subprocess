@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A core with interactive refuses a provider whose interactive support is off with unsupported_setting before it launches anything.",
+  "requires": ["interactive"],
+  "operation": "session",
+  "setup": {"host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:interactive"}},
+  "request": {"provider": "codex", "approval_mode": "ask"},
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {"result": {"account": {"type": "chatgpt", "planType": "prolite"}, "requiresOpenaiAuth": true}},
+      "run": {"steps": [{"sleep_ms": 60000}]}
+    }
+  },
+  "script": [],
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}, "native_session_id": null},
+    "events": {"kinds": ["finished"]},
+    "observed": {"codex": {"invocations": []}}
+  }
+}

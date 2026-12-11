@@ -1,22 +1,15 @@
 """Smoke-test the public Python API from the example application."""
 
-import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import agent_subprocess
 from analyze import workspace_prompt
 
-
-# CI and the release smoke set these: there a missing core fails the run.
-CORE_REQUIRED = any(
-    os.environ.get(name) == "1"
-    for name in ("AGENT_SUBPROCESS_REQUIRE_CASES", "AGENT_SUBPROCESS_EXPECT_CORE")
-)
-NO_CORE = "No core: install a platform wheel or set AGENT_SUBPROCESS_CORE_PATH to a built core."
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from _test_support import require_core  # noqa: E402
 
 
 class AnalysisJobTest(unittest.TestCase):
@@ -27,10 +20,7 @@ class AnalysisJobTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        if agent_subprocess._core_path() is None:
-            if CORE_REQUIRED:
-                raise RuntimeError(NO_CORE)
-            raise unittest.SkipTest(NO_CORE)
+        require_core()
 
     def test_minimal_example_runs_outside_the_checkout(self) -> None:
         """The minimal script finds its fixture and prompt beside the script."""

@@ -1,0 +1,198 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import ci_changes  # noqa: E402
+
+NONE = {"node": False, "dotnet": False, "packaging": False}
+SDKS = {"node": True, "dotnet": True, "packaging": False}
+
+# One row per rule of docs/sdk-conformance.md S10: path, then the flags it sets.
+TABLE = (
+    ("README.md", NONE),
+    ("docs/protocol.md", NONE),
+    ("sdks/python/src/agent_subprocess/_client.py", NONE),
+    ("sdks/python/tests/test_wire.py", NONE),
+    ("examples/python/run/main.py", NONE),
+    ("tests/test_package.py", NONE),
+    ("protocol/conformance/cases/argv/codex.json", SDKS),
+    ("core/crates/core/src/lib.rs", SDKS),
+    ("sdks/python/tests/_binaries.py", SDKS),
+    ("sdks/python/tests/public_api_snapshot.json", SDKS),
+    ("scripts/ci_changes.py", SDKS),
+    (".github/workflows/windows-tests.yml", SDKS),
+    ("scripts/package.py", {**SDKS, "packaging": True}),
+    ("scripts/release.py", {**SDKS, "packaging": True}),
+    (".github/workflows/release-checks.yml", {**SDKS, "packaging": True}),
+    (".github/workflows/build-artifacts.yml", {**SDKS, "packaging": True}),
+    (".github/workflows/publish-release.yml", {**SDKS, "packaging": True}),
+    ("core/Cargo.toml", {**SDKS, "packaging": True}),
+    ("core/Cargo.lock", {**SDKS, "packaging": True}),
+    ("core/crates/core/Cargo.toml", SDKS),
+    ("scripts/build-requirements.txt", {**NONE, "packaging": True}),
+    ("sdks/python/pyproject.toml", {**NONE, "packaging": True}),
+    ("sdks/python/supported-features.json", {**NONE, "packaging": True}),
+    ("sdks/node/src/index.ts", {**NONE, "node": True}),
+    ("sdks/node/package.json", {**NONE, "node": True, "packaging": True}),
+    ("sdks/node/package-lock.json", {**NONE, "node": True, "packaging": True}),
+    ("sdks/node/supported-features.json", {**NONE, "node": True, "packaging": True}),
+    ("sdks/node/tsconfig.build.json", {**NONE, "node": True, "packaging": True}),
+    ("package.json", {**NONE, "node": True}),
+    ("examples/node/tsconfig.json", {**NONE, "node": True}),
+    ("examples/node/tsconfig/other.json", NONE),
+    ("sdks/dotnet/src/AgentSubprocess/AgentSubprocess.csproj", {**NONE, "dotnet": True, "packaging": True}),
+    (
+        "sdks/dotnet/src/AgentSubprocess/buildTransitive/a.targets",
+        {**NONE, "dotnet": True, "packaging": True},
+    ),
+    ("sdks/dotnet/global.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("sdks/dotnet/NuGet.Config", {**NONE, "dotnet": True, "packaging": True}),
+    ("sdks/dotnet/Directory.Build.props", {**NONE, "dotnet": True, "packaging": True}),
+    ("sdks/dotnet/src/AgentSubprocess/packages.lock.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("sdks/dotnet/tests/supported-features.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("sdks/dotnet/src/AgentSubprocess/Client.cs", {**NONE, "dotnet": True}),
+    ("global.json", {**NONE, "dotnet": True}),
+    ("examples/dotnet/Directory.Build.targets", {**NONE, "dotnet": True}),
+    ("examples/dotnet/Run.csproj", {**NONE, "dotnet": True}),
+    ("examples/dotnet/Run.csproj.user", NONE),
+)
+
+
+class WorkflowBaseTest(unittest.TestCase):
+    """A pull request cannot steer its own classification."""
+
+    def test_every_classification_diffs_from_the_event_base(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-checks.yml").read_text("utf-8")
+        steps = workflow.split("- name: Classify the changes")[1:]
+        self.assertEqual(len(steps), 2)
+        for step in steps:
+            body = step.split("- name:")[0]
+            with self.subTest(step=body[:60]):
+                self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", body)
+                # The shell never reassigns the base, from a file or otherwise.
+                self.assertNotRegex(body, r"\bBASE_SHA=")
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_every_rule_sets_exactly_its_flags(self):
+        for path, flags in TABLE:
+            with self.subTest(path=path):
+                self.assertEqual(ci_changes.classify([path]), flags)
+
+    def test_flags_combine_over_paths(self):
+        flags = ci_changes.classify(["sdks/node/src/index.ts", "sdks/python/pyproject.toml"])
+        self.assertEqual(flags, {"node": True, "dotnet": False, "packaging": True})
+        self.assertEqual(ci_changes.classify([]), NONE)
+
+    def test_a_star_stays_within_one_name(self):
+        self.assertIsNone(
+            ci_changes.pattern("sdks/node/tsconfig*.json").fullmatch("sdks/node/tsconfig/a.json")
+        )
+        self.assertIsNotNone(ci_changes.pattern("**/package.json").fullmatch("package.json"))
+        self.assertIsNone(ci_changes.pattern("**/package.json").fullmatch("my-package.json"))
+
+
+class GitTest(unittest.TestCase):
+    """The diff from the merge base, without renames, through the command line."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.repository = Path(temporary.name)
+        self.git("init", "--quiet", "--initial-branch", "base")
+        self.commit({"sdks/node/a.ts": "a", "docs/b.md": "b", "core/c.rs": "c"})
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *arguments: str) -> str:
+        identity = (
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        )
+        return subprocess.run(
+            ["git", *identity, *arguments], cwd=self.repository, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def commit(self, files: dict[str, str | None]) -> None:
+        for name, content in files.items():
+            path = self.repository / name
+            if content is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, "utf-8")
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--message", "change")
+
+    def run_script(self, *arguments: str, output: Path | None = None) -> subprocess.CompletedProcess:
+        """Run the script's command line against the test repository."""
+        env = {**os.environ, "GITHUB_OUTPUT": str(output or self.repository / "unused")}
+        script = "import pathlib, sys, ci_changes; ci_changes.ROOT = pathlib.Path(sys.argv.pop(1)); sys.exit(ci_changes.main())"
+        return subprocess.run(
+            [sys.executable, "-c", script, str(self.repository), *arguments],
+            cwd=SCRIPTS, env=env, capture_output=True, text=True, check=False,
+        )  # fmt: skip
+
+    def test_a_move_classifies_its_old_and_new_path(self):
+        self.git("checkout", "--quiet", "-b", "head")
+        self.commit({"sdks/node/a.ts": None, "docs/a.ts": "a"})
+        self.assertEqual(sorted(self.changed()), ["docs/a.ts", "sdks/node/a.ts"])
+
+    def test_names_git_would_quote_classify_as_they_are(self):
+        self.git("checkout", "--quiet", "-b", "head")
+        names = ["core/caf\u00e9.rs"]
+        # Windows file names cannot hold a tab or a newline; Git can on POSIX.
+        if os.name != "nt":
+            names += ["core/tab\there.rs", "core/new\nline.rs"]
+        self.commit(dict.fromkeys(names, "x"))
+        changed = self.changed()
+        self.assertEqual(sorted(changed), sorted(names))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertTrue(ci_changes.classify([name])["node"])
+        self.assertTrue(ci_changes.classify(["sdks/node/a\nb.ts"])["node"])
+
+    def test_a_deletion_classifies_and_the_base_side_is_ignored(self):
+        self.git("checkout", "--quiet", "-b", "head")
+        self.commit({"core/c.rs": None})
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "--quiet", "base")
+        self.commit({"sdks/node/later.ts": "x"})
+        with patch.object(ci_changes, "ROOT", self.repository):
+            self.assertEqual(ci_changes.changed_paths(self.git("rev-parse", "HEAD"), head), ["core/c.rs"])
+
+    def changed(self) -> list[str]:
+        with patch.object(ci_changes, "ROOT", self.repository):
+            return ci_changes.changed_paths(self.base, self.git("rev-parse", "HEAD"))
+
+    def test_the_command_line_prints_and_exports_every_flag(self):
+        self.git("checkout", "--quiet", "-b", "head")
+        self.commit({"docs/b.md": "changed"})
+        output = self.repository.parent / f"{self.repository.name}-output"
+        self.addCleanup(output.unlink, missing_ok=True)
+        run = self.run_script("--base", self.base, "--head", "HEAD", "--github-output", output=output)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        expected = "node=false\ndotnet=false\npackaging=false\n"
+        self.assertEqual(run.stdout, expected)
+        self.assertEqual(output.read_text("utf-8"), expected)
+        manual = self.run_script("--all")
+        self.assertEqual(manual.stdout, "node=true\ndotnet=true\npackaging=true\n")
+
+    def test_a_bad_revision_fails(self):
+        run = self.run_script("--base", "0" * 40, "--head", "HEAD", "--github-output")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Classification failed", run.stderr)
+        self.assertEqual(run.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

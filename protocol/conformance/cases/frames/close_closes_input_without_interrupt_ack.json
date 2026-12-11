@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A provider that withholds interrupt acknowledgement still receives EOF before containment fallback.",
+  "operation":"frames",
+  "requires":["x_test_interactive","x_test_interactive_control"],
+  "request":{"frames":[
+    {"type":"open_session","session_ref":"{session_ref}","provider":"codex","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"work","text":"Synthetic task."},
+    {"await_frame":{"kind":"turn_started"}},
+    {"type":"close","command_id":"close"},
+    {"wait_for_file":{"path":"input-eof"}}
+  ]},
+  "adapter":{"start":[{"report":{}}],"turns":[[
+    {"await_interrupt_request":{}},{"await_close":{}},{"touch":"input-eof"},{"exit":{}}
+  ]]},
+  "expect":{
+    "commands":{"work":{"outcome":"accepted"},"close":{"outcome":"accepted"}},
+    "counts":{"turn_finished":1},
+    "finished":{"type":"finished","session":{"status":"closed","error":null}}
+  }
+}

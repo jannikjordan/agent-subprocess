@@ -130,15 +130,14 @@
             }
           }
         },
+        {"$ref": "fake-cli-scenario.schema.json#/$defs/step_close_stdout"},
         {
-          "description": "Close stdout while the process keeps running.",
+          "description": "Close stdin while the process keeps running.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "close_stdout"
-          ],
+          "required": ["close_stdin"],
           "properties": {
-            "close_stdout": {
+            "close_stdin": {
               "const": true
             }
           }

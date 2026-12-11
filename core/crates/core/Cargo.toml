@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.4.0"
+version = "0.5.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
@@ -31,10 +31,15 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
@@ -42,6 +47,7 @@ windows-sys = { workspace = true, features = [
 fake-cli = { path = "../fake-cli" }
 jsonschema.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

@@ -1,0 +1,780 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Interactive session frames: every session_event kind and the session finished inbound, open_session and every command outbound, with the per-kind approval rules, exact integer tokens, the payload caps and both frame caps on session frames (32 MiB inbound, 8 MiB outbound, line feed included). The run request's 8 MiB pair with its deadline slot is a generic S8 vector.",
+  "context": {"operation": "session", "session_ref": "s1", "provider": "claude"},
+  "vectors": [
+    {
+      "name": "session awaiting attestation",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"session\",\"turn_id\":null,\"data\":{\"native_session_id\":null,\"state\":\"awaiting_attestation\",\"approval_mode\":\"ask\",\"model\":null,\"cwd\":\"/w\",\"title\":null,\"title_source\":\"unknown\"}}",
+      "expect": {"accept": true, "fields": {"data.state": "awaiting_attestation"}}
+    },
+    {
+      "name": "turn_started",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_started\",\"turn_id\":\"t1\",\"data\":{\"command_id\":\"c1\"}}",
+      "expect": {"accept": true, "fields": {"turn_id": "t1", "data.command_id": "c1"}}
+    },
+    {
+      "name": "answer_delta",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "answer_snapshot truncated",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_snapshot\",\"turn_id\":\"t1\",\"data\":{\"text\":\"x\",\"truncated\":true}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "tool call with opaque input of exactly 1 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "\"}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "tool call with opaque input of 1 MiB plus one byte",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool data cap uses the last occurrence of an input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"v\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"",
+        "repeat": "é",
+        "count": 523684,
+        "suffix": "x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]},\"\\u0069nput\":0}}"
+      },
+      "expect": {"accept": true, "fields": {"data.input": "0"}}
+    },
+    {
+      "name": "tool data cap still rejects an oversized final input member",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":0,\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "out-of-range exponent inside opaque tool input",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"values\":[true,1e999999999999999999999]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "field assertion uses the decoded opaque number",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"n\":1.5e0}}}",
+      "expect": {"accept": true, "fields": {"data.input.n": "1.5"}}
+    },
+    {
+      "name": "complete tool approval with opaque input of exactly 1 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"allow\"],\"preview_complete\":true,\"action\":{\"tool\":\"test\",\"paths\":[],\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "\"}}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "complete tool approval with opaque input of 1 MiB plus one byte",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"allow\"],\"preview_complete\":true,\"action\":{\"tool\":\"test\",\"paths\":[],\"input\":{\"v\":\"",
+        "repeat": "é",
+        "count": 524284,
+        "suffix": "x\"}}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval with many individually small diffs exceeding 1 MiB together",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"grant_root\":null,\"changes\":[",
+        "repeat": "{\"path\":\"p\",\"kind\":\"add\",\"diff\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"},",
+        "count": 15887,
+        "suffix": "{\"path\":\"p\",\"kind\":\"add\",\"diff\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}]}}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool paths use the frame bound",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"paths\":[\"",
+        "repeat": "p",
+        "count": 1048577,
+        "suffix": "\"],\"input\":{}}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "opaque tool input nested 600 levels",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":",
+        "repeat": "[",
+        "count": 600,
+        "suffix": "0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "opaque tool input nested 1500 levels",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"nested\":",
+        "repeat": "[",
+        "count": 1500,
+        "suffix": "0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"check\":\"kept\"}}}"
+      },
+      "expect": {"accept": true, "fields": {"data.input.check": "kept"}}
+    },
+    {
+      "name": "error reason paired with the wrong code",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"provider_error\",\"message\":\"x\",\"reason\":\"decision_not_offered\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool_call updated",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"updated\",\"exit_code\":null}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request file_change, complete preview",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"accept_for_session\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"add\",\"diff\":\"+x\"}],\"grant_root\":null}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request incomplete preview offers refusals only",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a2\",\"kind\":\"file_change\",\"decisions\":[\"decline\",\"cancel\"],\"preview_complete\":false,\"action\":{}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request plan_exit",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a3\",\"kind\":\"plan_exit\",\"decisions\":[\"accept\",\"deny\"],\"preview_complete\":true,\"action\":{\"plan\":\"1. Add the test.\",\"next_modes\":[\"ask\",\"accept_edits\"]}}}",
+      "expect": {"accept": true, "fields": {"data.action.next_modes.1": "accept_edits"}}
+    },
+    {
+      "name": "approval_request tool with a session rule",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a4\",\"kind\":\"tool\",\"call_id\":\"k1\",\"decisions\":[\"allow\",\"allow_for_session\",\"deny\",\"cancel\"],\"preview_complete\":true,\"action\":{\"tool\":\"Bash\",\"input\":{\"command\":\"ls\"},\"paths\":[],\"rule\":{\"text\":\"Bash(ls)\",\"scope\":\"session\"}}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request truncated, refusals only",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a5\",\"kind\":\"command\",\"decisions\":[\"decline\",\"cancel\"],\"preview_complete\":false,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"},\"truncated\":true}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_request complete move",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a6\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\",\"move_path\":\"b.txt\"}],\"grant_root\":null}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "integral token 1.0 as sequence",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1.0,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true, "fields": {"sequence": "1"}}
+    },
+    {
+      "name": "unknown count member on another kind",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\",\"count\":1.5}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "escaped spelling of sequence",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"seq\\u0075ence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": true, "fields": {"sequence": "1"}}
+    },
+    {
+      "name": "integral token 1e2 as a count",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":1e2}}}",
+      "expect": {"accept": true, "fields": {"data.usage.output_tokens": "100"}}
+    },
+    {
+      "name": "fractional numbers inside opaque tool input",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k2\",\"tool\":\"calc\",\"category\":\"other\",\"status\":\"started\",\"input\":{\"x\":1.5,\"y\":0.001},\"exit_code\":-1.0}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "-1"}}
+    },
+    {
+      "name": "tool exit code at signed 64-bit minimum",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":-9223372036854775808}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "-9223372036854775808"}}
+    },
+    {
+      "name": "tool exit code at signed 64-bit maximum",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775807}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
+    },
+    {
+      "name": "tool exit code at signed 64-bit maximum as a decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775807.0}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
+    },
+    {
+      "name": "tool exit code at signed 64-bit maximum with an exponent",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9.223372036854775807e18}}",
+      "expect": {"accept": true, "fields": {"data.exit_code": "9223372036854775807"}}
+    },
+    {
+      "name": "tool exit code below signed 64-bit minimum",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":-9223372036854775809}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool exit code above signed 64-bit maximum",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775808}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "compact tool exit code outside the integer range",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":1e100000}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool exit code one above signed 64-bit maximum as a decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9223372036854775808.0}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "tool exit code one above signed 64-bit maximum with an exponent",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"completed\",\"exit_code\":9.223372036854775808e18}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "turn ended for an unread backlog",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"failed\",\"error\":{\"code\":\"cancelled\",\"reason\":\"event_backlog_full\",\"message\":\"The turn was interrupted because its events were not read.\"}}}",
+      "expect": {"accept": true, "fields": {"data.error.reason": "event_backlog_full"}}
+    },
+    {
+      "name": "approval_resolved withdrawn",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_resolved\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"reason\":\"provider_withdrawn\",\"decision\":null}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "plan",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[{\"text\":\"Step\",\"status\":\"in_progress\"}]}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "usage at 2^64-1",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":18446744073709551615}}}",
+      "expect": {"accept": true, "fields": {"data.usage.output_tokens": "18446744073709551615"}}
+    },
+    {
+      "name": "title",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"T\",\"title_source\":\"provider\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "notice events_discarded",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"events_discarded\",\"count\":9007199254740993}}",
+      "expect": {"accept": true, "fields": {"data.count": "9007199254740993"}}
+    },
+    {
+      "name": "notice unsupported_request",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"unsupported_request\",\"method\":\"mcpServer/elicitation/request\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "notice updates_dropped",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":\"t1\",\"data\":{\"reason\":\"updates_dropped\",\"count\":12}}",
+      "expect": {"accept": true, "fields": {"data.count": "12"}}
+    },
+    {
+      "name": "command_result rejected turn_active",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c3\",\"outcome\":\"rejected\",\"error\":{\"code\":\"turn_active\",\"message\":\"A turn is running.\"}}}",
+      "expect": {"accept": true, "fields": {"data.error.code": "turn_active"}}
+    },
+    {
+      "name": "answer_snapshot of exactly 256 KiB, truncated",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_snapshot\",\"turn_id\":\"t1\",\"data\":{\"text\":\"",
+        "repeat": "a",
+        "count": 262144,
+        "suffix": "\",\"truncated\":true}}"
+      },
+      "expect": {"accept": true, "fields": {"data.truncated": "true"}}
+    },
+    {
+      "name": "plan truncated",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[{\"text\":\"Step\",\"status\":\"pending\"}],\"truncated\":true}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "command_result rejected with reason",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"reason\":\"decision_not_offered\",\"message\":\"x\"}}}",
+      "expect": {"accept": true, "fields": {"data.error.reason": "decision_not_offered"}}
+    },
+    {
+      "name": "turn_finished plan_accepted",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"plan_accepted\",\"error\":null,\"next_mode\":\"accept_edits\"}}",
+      "expect": {"accept": true, "fields": {"data.next_mode": "accept_edits"}}
+    },
+    {
+      "name": "unknown member ignored",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\",\"later\":{\"x\":[1]}}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "session finished",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "session finished failed, untrusted workspace",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"failed\",\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"The workspace is not trusted.\"},\"native_session_id\":null}}",
+      "expect": {"accept": true, "fields": {"session.error.reason": "workspace_untrusted"}}
+    },
+    {
+      "name": "unknown kind",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"progress\",\"turn_id\":null,\"data\":{}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown tool status",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"Bash\",\"category\":\"command\",\"status\":\"running\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown decision",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"approve\"],\"preview_complete\":true,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request incomplete preview offering accept",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":false,\"action\":{}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete preview with an empty action",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request decision of another kind",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"accept\",\"deny\"],\"preview_complete\":true,\"action\":{\"tool\":\"Bash\",\"input\":{},\"paths\":[]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request allow_for_session without its rule",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"tool\",\"decisions\":[\"allow\",\"allow_for_session\",\"deny\"],\"preview_complete\":true,\"action\":{\"tool\":\"Bash\",\"input\":{},\"paths\":[]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request accept_for_session with a grant_root",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"accept_for_session\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"add\"}],\"grant_root\":\"/w\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete file_change without its patch",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\",\"cancel\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"update\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete move without its target",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete update with an empty patch",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"update\",\"diff\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request complete move with an empty destination",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"file_change\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"changes\":[{\"path\":\"a.txt\",\"kind\":\"move\",\"diff\":\"\",\"move_path\":\"\"}],\"grant_root\":null}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request truncated but complete",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"},\"truncated\":true}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sequence 1.0000000000000000001",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1.0000000000000000001,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "usage 1e999999999",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":1e999999999}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request plan_exit offering plan",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"plan_exit\",\"decisions\":[\"accept\",\"deny\"],\"preview_complete\":true,\"action\":{\"plan\":\"x\",\"next_modes\":[\"plan\"]}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_request without turn_id",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":null,\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\",\"decline\"],\"preview_complete\":true,\"action\":{\"command\":\"ls\",\"cwd\":\"/w\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_resolved without turn_id",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_resolved\",\"turn_id\":null,\"data\":{\"request_id\":\"a1\",\"reason\":\"answered\",\"decision\":\"accept\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "turn_finished plan_accepted into plan",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"plan_accepted\",\"error\":null,\"next_mode\":\"plan\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "error reason outside its set",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"reason\":\"session_busy\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "unknown error code",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"busy\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sdk-only consumer_stalled from the core",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"rejected\",\"error\":{\"code\":\"consumer_stalled\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sdk-only stream_truncated notice from the core",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"stream_truncated\",\"count\":1}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "usage at 2^64",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":18446744073709551616}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "notice count 1.5",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"updates_dropped\",\"count\":1.5}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "turn_started without turn_id",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_started\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "command_result inside a turn",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":\"t1\",\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "plan_accepted without next_mode",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"turn_finished\",\"turn_id\":\"t1\",\"data\":{\"outcome\":\"plan_accepted\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "foreign session_ref",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s2\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run event in a session",
+      "direction": "inbound",
+      "input": "{\"type\":\"event\",\"run_id\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"started\",\"text\":null,\"activity\":null}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "run result for a session",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"s1\",\"provider\":\"claude\",\"status\":\"succeeded\",\"text\":\"x\",\"error\":null}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "sequence gap, then events after finished",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":3,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"b\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
+    },
+    {
+      "name": "finished ends the session",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {"accept": true}
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":2,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"late\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
+    },
+    {
+      "name": "open_session, every member",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"cwd\":\"/work/é app\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"ask\",\"model\":\"haiku\",\"effort\":\"low\",\"resume_session_id\":\"7d0b3c4e-2f1a-4c55-9a7e-1b2c3d4e5f60\",\"title\":\"Café\",\"startup_timeout_seconds\":120,\"turn_deadline_seconds\":600.5,\"approval_timeout_seconds\":30,\"idle_close_seconds\":900,\"executable\":[\"/opt/claude\",\"\"],\"env_passthrough\":[\"AWS_PROFILE\",\"HTTPS_PROXY\"],\"trust_workspace\":false}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "open_session, an approval mode the core refuses passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"cwd\":\"/w\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"bypassPermissions\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "open_session, a hyphenated mode the core refuses passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"cwd\":\"/w\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"danger-full-access\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "set_mode, a flag spelling the core refuses passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"set_mode\",\"command_id\":\"c7\",\"approval_mode\":\"--dangerously-skip-permissions\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, plan as next mode passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c4\",\"request_id\":\"a3\",\"decision\":\"accept\",\"next_mode\":\"plan\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "open_session, a malformed approval mode",
+      "direction": "outbound",
+      "input": "{\"type\":\"open_session\",\"session_ref\":\"s1\",\"provider\":\"codex\",\"cwd\":\"/w\",\"permissions\":\"user_cli\",\"workspace_trusted\":true,\"approval_mode\":\"ask now\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send with escapes",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u001f/  é😀\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, decline with message",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c2\",\"request_id\":\"a1\",\"decision\":\"decline\",\"message\":\"Not now.\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, answers",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c3\",\"request_id\":\"a2\",\"decision\":\"answer\",\"answers\":{\"q1\":\"Yes\",\"q2\":\"Option B\"}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, plan accept with next mode",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c4\",\"request_id\":\"a3\",\"decision\":\"accept\",\"next_mode\":\"accept_edits\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply, unknown decision passes unchanged",
+      "direction": "outbound",
+      "input": "{\"type\":\"approval_reply\",\"command_id\":\"c5\",\"request_id\":\"a1\",\"decision\":\"maybe\"}",
+      "expect": {"accept": true}
+    },
+    {"name": "interrupt", "direction": "outbound", "input": "{\"type\":\"interrupt\",\"command_id\":\"c6\"}", "expect": {"accept": true}},
+    {
+      "name": "set_mode",
+      "direction": "outbound",
+      "input": "{\"type\":\"set_mode\",\"command_id\":\"c7\",\"approval_mode\":\"plan\"}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "set_title",
+      "direction": "outbound",
+      "input": "{\"type\":\"set_title\",\"command_id\":\"c8\",\"title\":\"Parser tests\"}",
+      "expect": {"accept": true}
+    },
+    {"name": "close", "direction": "outbound", "input": "{\"type\":\"close\",\"command_id\":\"c9\"}", "expect": {"accept": true}},
+    {
+      "name": "send with a lone surrogate",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"\\ud800\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send text of exactly 1 MiB",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "a", "count": 1048576, "suffix": "\"}"},
+      "expect": {"accept": true}
+    },
+    {
+      "name": "send text one byte over 1 MiB",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "a", "count": 1048577, "suffix": "\"}"},
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send text of exactly 1 MiB in two-byte characters",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "é", "count": 524288, "suffix": "\"}"},
+      "expect": {"accept": true}
+    },
+    {
+      "name": "send text over 1 MiB in UTF-8 but not in characters",
+      "direction": "outbound",
+      "generate": {"prefix": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"", "repeat": "é", "count": 524289, "suffix": "\"}"},
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send empty text",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "send text with NUL",
+      "direction": "outbound",
+      "input": "{\"type\":\"send\",\"command_id\":\"c1\",\"text\":\"a\\u0000b\"}",
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "title event of exactly 32 MiB with its line feed",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"",
+        "repeat": "a",
+        "count": 33554279,
+        "suffix": "\",\"title_source\":\"provider\"}}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "title event one byte over 32 MiB",
+      "direction": "inbound",
+      "generate": {
+        "prefix": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"title\",\"turn_id\":null,\"data\":{\"title\":\"",
+        "repeat": "a",
+        "count": 33554280,
+        "suffix": "\",\"title_source\":\"provider\"}}"
+      },
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "approval_reply of exactly 8 MiB with its line feed",
+      "direction": "outbound",
+      "generate": {
+        "prefix": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"decision\":\"deny\",\"message\":\"",
+        "repeat": "a",
+        "count": 8388515,
+        "suffix": "\"}"
+      },
+      "expect": {"accept": true}
+    },
+    {
+      "name": "approval_reply one byte over 8 MiB",
+      "direction": "outbound",
+      "generate": {
+        "prefix": "{\"type\":\"approval_reply\",\"command_id\":\"c1\",\"request_id\":\"a1\",\"decision\":\"deny\",\"message\":\"",
+        "repeat": "a",
+        "count": 8388516,
+        "suffix": "\"}"
+      },
+      "expect": {"accept": false, "code": "invalid_request"}
+    },
+    {
+      "name": "duplicate sequence, the last one wins",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"sequence\":2,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":{\"text\":\"a\"}}",
+          "expect": {"accept": false, "code": "core_error"}
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A provider receives the interrupt and never acknowledges it. The control timeout rejects the pending command and settles the failed session while the provider remains silent.",
+  "operation": "frames",
+  "requires": ["x_test_interactive"],
+  "request": {"frames": [
+    {"type":"open_session","session_ref":"{session_ref}","provider":"claude","cwd":"{cwd}","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"},
+    {"type":"send","command_id":"work","text":"Synthetic task."},
+    {"await_frame":{"kind":"turn_started"}},
+    {"type":"interrupt","command_id":"stop"},
+    {"wait_for_file":{"path":"interrupt-received","timeout_ms":5000}}
+  ]},
+  "adapter": {
+    "start":[{"report":{}}],
+    "turns":[[{"await_interrupt_request":{}},{"touch":"interrupt-received"},{"sleep_ms":120000}]]
+  },
+  "expect": {
+    "timing":{"from_command":"stop","seconds":35},
+    "commands":{"work":{"outcome":"accepted"},"stop":{"outcome":"rejected","code":"provider_error"}},
+    "frames":[{"kind":"turn_finished","data":{"outcome":"failed","error":{"code":"provider_error"}}}],
+    "finished":{"type":"finished","session":{"status":"failed","error":{"code":"provider_error"}}}
+  }
+}

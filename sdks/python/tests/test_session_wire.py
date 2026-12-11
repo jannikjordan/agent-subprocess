@@ -1,0 +1,172 @@
+"""Session codec edge cases and the shared request contract."""
+
+import ast
+import json
+import re
+import unittest
+from dataclasses import fields, replace
+from decimal import Decimal
+from pathlib import Path
+
+from agent_subprocess import Prompt, RunRequest, _protocol_tables
+from agent_subprocess._models import SessionRequest
+from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._wire import WireError, encode_run
+
+_HELLO = b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}'
+_MODULES = Path(_protocol_tables.__file__).parent
+
+
+def provider_literals(source: str) -> list[tuple[int, str]]:
+    """Find provider values in shared source without matching inventory prose."""
+    return [
+        (node.lineno, node.value)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.casefold() in _protocol_tables.PROVIDERS
+    ]
+
+
+class SessionWireTest(unittest.TestCase):
+    def test_session_modules_have_no_provider_literals(self):
+        names = "|".join(sorted(_protocol_tables.PROVIDERS))
+        modules = sorted(_MODULES.glob("_session*.py"))
+        self.assertGreaterEqual(len(modules), 2)
+        for module in modules:
+            with self.subTest(module=module.name):
+                self.assertNotRegex(module.read_text("utf-8"), re.compile(rf"\b({names})\b", re.I))
+
+    def test_shared_client_and_transport_have_no_provider_literals(self):
+        for name in ("_client.py", "_core.py"):
+            with self.subTest(module=name):
+                self.assertEqual(provider_literals((_MODULES / name).read_text("utf-8")), [])
+
+    def test_shared_guard_detects_branches_in_each_session_path(self):
+        for name, anchor, provider in (
+            ("_client.py", "        await session._open()", "claude"),
+            ("_core.py", "        self._send_request(budget)", "codex"),
+        ):
+            with self.subTest(module=name):
+                source = (_MODULES / name).read_text("utf-8")
+                self.assertIn(anchor, source)
+                mutated = source.replace(anchor, f"        if provider == {provider!r}:\n            return\n{anchor}")
+                self.assertEqual([value for _, value in provider_literals(mutated)], [provider])
+
+    def test_shared_provider_model_and_effort_fields_and_errors(self):
+        run = RunRequest("claude", "/work", Prompt.text("test"))
+        session = SessionRequest("claude", "/work", workspace_trusted=True)
+        for field in ("provider", "model", "effort"):
+            with self.subTest(field=field):
+                run_field = next(item for item in fields(run) if item.name == field)
+                session_field = next(item for item in fields(session) if item.name == field)
+                self.assertIs(run_field, session_field)
+                errors = []
+                for encode, request in ((encode_run, run), (encode_open_session, session)):
+                    with self.assertRaises(WireError) as error:
+                        encode("r1", replace(request, **{field: 10}))
+                    errors.append((error.exception.code, error.exception.message))
+                self.assertEqual(errors[0], errors[1])
+
+        for provider in _protocol_tables.PROVIDERS:
+            settings = {"provider": provider, "model": "chosen-model", "effort": "chosen-effort"}
+            for encode, request in ((encode_run, run), (encode_open_session, session)):
+                frame = json.loads(encode("r1", replace(request, **settings)))
+                self.assertEqual({key: frame[key] for key in settings}, settings)
+        self.assertIsNone(run.model)
+        self.assertIsNone(run.effort)
+        self.assertIsNone(session.model)
+        self.assertIsNone(session.effort)
+
+    def test_session_options_validate_wire_shape(self):
+        request = SessionRequest("claude", Path("work"), workspace_trusted=True)
+        invalid = (
+            {"permissions": "prompt_only"}, {"workspace_trusted": 1}, {"trust_workspace": "true"},
+            {"acknowledge_unrestricted": 1},
+            {"approval_mode": "ask now"}, {"resume_session_id": "ABCDEF00-0000-0000-0000-000000000000"},
+            {"title": ""}, {"env_passthrough": "NAME"}, {"env_passthrough": ("*",)},
+            {"env_passthrough": ("NAME", "NAME")}, {"env_passthrough": ("NAME=x",)},
+            {"env_passthrough": tuple(f"VAR_{i}" for i in range(65))},
+            {"startup_timeout_seconds": float("inf")}, {"idle_close_seconds": 0},
+            {"turn_deadline_seconds": True}, {"approval_timeout_seconds": float("nan")},
+        )
+        for options in invalid:
+            with self.subTest(options=options), self.assertRaises(WireError) as error:
+                encode_open_session("s1", replace(request, **options))
+            self.assertEqual(error.exception.code, "invalid_request")
+        frame = json.loads(encode_open_session("s1", request))
+        self.assertEqual(frame["cwd"], "work")
+        self.assertTrue(frame["workspace_trusted"])
+        self.assertEqual(frame["approval_mode"], "ask")
+        self.assertEqual(frame["permissions"], "user_cli")
+        self.assertNotIn("trust_workspace", frame)
+
+    def test_extension_members_are_skipped_even_before_discriminators(self):
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        deep = "[" * 1500 + "0" + "]" * 1500
+        raw = (
+            '{"data":{"text":"ok","extension":' + deep + ',"count":"unknown here"},'
+            '"turn_id":"t1","kind":"answer_delta","session_ref":"s1",'
+            '"provider":"claude","sequence":1,"type":"session_event","ext":' + deep + '}'
+        )
+        self.assertEqual(decoder.accept(raw.encode())["data"], {"text": "ok"})
+
+    def test_structured_tool_input_preserves_opaque_members_and_precise_numbers(self):
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        event = decoder.accept(
+            b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+            b'"kind":"tool_call","turn_id":"t1","data":{"call_id":"k1","tool":"test",'
+            b'"category":"other","status":"completed","input":{"extension":[0.100000000000000000001]}}}'
+        )
+        self.assertEqual(event["data"]["input"], {"extension": [Decimal("0.100000000000000000001")]})
+
+    def test_opaque_json_builds_mixed_containers_below_the_byte_cap_at_depth_1500(self):
+        depth = 1500
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        event = decoder.accept(
+            b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+            b'"kind":"tool_call","turn_id":"t1","data":{"call_id":"k1","tool":"test",'
+            b'"category":"other","status":"completed","input":'
+            + b'{"key":[' * depth + b'0.100000000000000000001' + b']}' * depth + b'}}'
+        )
+        member = event["data"]["input"]
+        for _ in range(depth):
+            member = member["key"][0]
+        self.assertEqual(member, Decimal("0.100000000000000000001"))
+
+    def test_usage_error_omits_untrusted_member_names(self):
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        with self.assertRaises(WireError) as error:
+            decoder.accept(
+                b'{"type":"session_event","session_ref":"s1","provider":"claude","sequence":1,'
+                b'"kind":"usage","turn_id":null,"data":{"usage":{"opaque-name":false}}}'
+            )
+        self.assertEqual(error.exception.code, "core_error")
+        self.assertNotIn("opaque-name", error.exception.message)
+
+    def test_session_handshake_requires_interactive(self):
+        for line, code in (
+            (b'{"type":"hello","protocol":1,"core_version":"0.4.0"}', "unsupported_setting"),
+            (_HELLO.replace(b'"protocol":1', b'"protocol":2'), "core_error"),
+        ):
+            with self.subTest(line=line), self.assertRaises(WireError) as error:
+                SessionFrames("s1", "claude").accept(line)
+            self.assertEqual(error.exception.code, code)
+
+    def test_cancel_reuses_the_common_frame(self):
+        self.assertEqual(encode_command("cancel"), b'{"type":"cancel"}\n')
+
+    def test_unknown_command_extension_does_not_replace_a_known_field(self):
+        self.assertEqual(
+            encode_command("set_mode", "c1", approval_mode="future-mode", kind="extension"),
+            b'{"type":"set_mode","command_id":"c1","approval_mode":"future-mode"}\n',
+        )
+
+    def test_every_event_kind_has_a_data_table(self):
+        from agent_subprocess._session_wire import _DATA
+
+        self.assertEqual(set(_DATA), _protocol_tables.SESSION_EVENT_KINDS)

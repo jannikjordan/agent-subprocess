@@ -33,11 +33,21 @@
         ]
       }
     },
+    "requires": {
+      "description": "Opt-in features the case needs (docs/protocol.md, Versioning). The Rust harness skips a case whose features its build does not ship (protocol/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/feature"
+      }
+    },
     "operation": {
       "enum": [
         "run",
         "list_providers",
-        "discover"
+        "discover",
+        "session",
+        "frames"
       ]
     },
     "setup": {
@@ -64,6 +74,14 @@
     },
     "expect": {
       "type": "object"
+    },
+    "script": {
+      "description": "session only: the steps the runner performs (S14).",
+      "$ref": "session-case.schema.json#/$defs/script"
+    },
+    "adapter": {
+      "description": "session and frames cases of the debug seam (requires x_test_interactive, never interactive): the scripted adapter that stands in for the provider CLI, handed to the debug core as S14 describes.",
+      "$ref": "session-case.schema.json#/$defs/adapter"
     }
   },
   "allOf": [
@@ -147,6 +165,263 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "session"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires",
+          "script"
+        ],
+        "not": {
+          "required": [
+            "control"
+          ]
+        },
+        "properties": {
+          "requires": {
+            "contains": {
+              "enum": [
+                "interactive",
+                "x_test_interactive"
+              ]
+            }
+          },
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/session_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/session_expect"
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "script"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "control"
+              ]
+            },
+            {
+              "required": [
+                "setup"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/frames_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/frames_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "adapter"
+        ]
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "x_test_interactive"
+            },
+            "not": {
+              "contains": {
+                "const": "interactive"
+              }
+            }
+          },
+          "operation": {
+            "enum": [
+              "session",
+              "frames"
+            ]
+          }
+        },
+        "not": {
+          "required": [
+            "fake"
+          ]
+        }
+      }
+    },
+    {
+      "$comment": "A raw seam case drives the session loop: its operation frame is open_session, never a run.",
+      "if": {
+        "required": [
+          "adapter"
+        ],
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "properties": {
+              "frames": {
+                "prefixItems": [
+                  {
+                    "properties": {
+                      "type": {
+                        "const": "open_session"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "output_schema"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "output_schema"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "session"
+                ]
+              },
+              {
+                "required": [
+                  "resume_session_id"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "session"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "reports"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "reports"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "enum": ["x_test_interactive", "x_test_interactive_control"]
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "adapter"
+        ]
+      }
     }
   ],
   "$defs": {
@@ -179,6 +454,10 @@
             "present",
             "missing"
           ]
+        },
+        "resume_store": {
+          "description": "A resume fixture that reaches the session store. Codex requires a debug scratch profile on Windows.",
+          "type": "boolean"
         },
         "codex_config_in_parent": {
           "description": "Create a .codex directory in the workspace's parent.",
@@ -347,6 +626,61 @@
         "deadline_seconds": {
           "description": "Defaults to 10. Invalid values test request validation.",
           "type": "number"
+        },
+        "output_schema": {
+          "description": "Opt-in output_schema: a JSON Schema for the final object.",
+          "type": "object"
+        },
+        "session": {
+          "description": "Opt-in session.",
+          "enum": [
+            "ephemeral",
+            "persistent"
+          ]
+        },
+        "resume_session_id": {
+          "description": "Opt-in session: the provider session to resume. null is sent as is, to test its refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reports": {
+          "description": "Opt-in reports: the report types the run may send.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reports"
+          ],
+          "properties": {
+            "reports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "fields"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "enum": [
+                        "string",
+                        "number",
+                        "integer",
+                        "boolean"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -363,7 +697,8 @@
             "activity",
             "answer_delta",
             "answer_snapshot",
-            "finished"
+            "finished",
+            "report"
           ]
         },
         "text": {
@@ -371,6 +706,23 @@
         },
         "activity": {
           "type": "string"
+        },
+        "report": {
+          "description": "A report event's report: its name and typed fields.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "fields"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object"
+            }
+          }
         }
       }
     },
@@ -458,6 +810,21 @@
         "control_eof": {
           "description": "The account or usage probe saw stdin close after its last answer.",
           "type": "boolean"
+        },
+        "recorded_file": {
+          "description": "What the run invocation recorded for its scenario's record_file_arg.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "json": {
+              "description": "The file's content, parsed as JSON, equals this value."
+            },
+            "absent_after": {
+              "description": "The recorded path no longer exists when the run has finished.",
+              "const": true
+            }
+          }
         }
       }
     },
@@ -533,6 +900,13 @@
             },
             "usage": {
               "$ref": "common.schema.json#/$defs/usage"
+            },
+            "structured_output": {
+              "description": "Opt-in output_schema: the provider-validated object, or null.",
+              "type": [
+                "object",
+                "null"
+              ]
             }
           }
         },
@@ -593,6 +967,9 @@
         },
         "compatible": {
           "type": "boolean"
+        },
+        "features": {
+          "$ref": "#/$defs/strings"
         },
         "auth_status": {
           "enum": [
@@ -749,6 +1126,17 @@
           "$ref": "#/$defs/strings"
         }
       }
+    },
+    "feature": {
+      "enum": [
+        "output_schema",
+        "session",
+        "reports",
+        "interactive",
+        "x_test_interactive",
+        "x_test_interactive_control"
+      ],
+      "description": "Wire features of hello.features. The x_test_interactive and x_test_interactive_control features belong to the debug seam (S6)."
     }
   }
 }

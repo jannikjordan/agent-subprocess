@@ -45,6 +45,17 @@
     },
     "executable": {
       "$ref": "common.schema.json#/$defs/executable"
+    },
+    "session": {
+      "description": "Opt-in feature session. ephemeral (the default) keeps no native session; persistent lets the CLI store it so a later run can resume it.",
+      "enum": [
+        "ephemeral",
+        "persistent"
+      ]
+    },
+    "resume_session_id": {
+      "description": "Opt-in feature session. The native_session_id of an earlier persistent run to continue; needs session persistent. The core accepts only a lowercase canonical UUID.",
+      "type": "string"
     }
   }
 }

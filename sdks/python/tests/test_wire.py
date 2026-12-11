@@ -21,6 +21,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
+from agent_subprocess import _core
 from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
@@ -129,6 +130,26 @@ class OutboundTest(unittest.TestCase):
                 "executable": ["/opt/claude", ""],
             },
         )
+
+    def test_session_fields_are_sent_only_when_set(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        fresh = json.loads(encode_run("r1", request(session="ephemeral")))
+        self.assertNotIn("session", fresh)
+        self.assertNotIn("resume_session_id", fresh)
+        self.assertEqual(encode_run("r1", request(session="ephemeral")), encode_run("r1", request()))
+        resumed = json.loads(encode_run("r1", request(session="persistent", resume_session_id=uuid)))
+        self.assertEqual((resumed["session"], resumed["resume_session_id"]), ("persistent", uuid))
+        # The core judges the ID; the SDK only needs text it can send.
+        self.assertEqual(json.loads(encode_run("r1", request(resume_session_id="x")))["resume_session_id"], "x")
+        for bad in ({"session": "durable"}, {"session": None}, {"resume_session_id": 5}):
+            with self.subTest(**{key: repr(value) for key, value in bad.items()}):
+                with self.assertRaises(WireError) as raised:
+                    encode_run("r1", request(**bad))
+                self.assertEqual(raised.exception.code, "invalid_request")
+
+    def test_the_session_id_stays_out_of_repr(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        self.assertNotIn(uuid, repr(request(session="persistent", resume_session_id=uuid)))
 
     def test_run_frame_omits_the_executable_without_an_override(self):
         self.assertNotIn("executable", json.loads(encode_run("r1", request())))
@@ -389,6 +410,106 @@ class HandshakeTest(unittest.TestCase):
             run_stream().accept(dump(HELLO))
 
 
+class FeatureTest(unittest.TestCase):
+    """hello.features gates opt-in requests; opt-in values need the opt-in."""
+
+    def assert_core_error(self, stream: InboundFrames, frame: dict) -> None:
+        with self.assertRaises(WireError) as caught:
+            stream.accept(dump(frame))
+        self.assertEqual(caught.exception.code, "core_error")
+
+    def test_features_are_read_and_default_to_none(self):
+        self.assertEqual(InboundFrames().accept(dump(HELLO)).features, ())
+        listed = {**HELLO, "features": ["output_schema", "a_future_feature"]}
+        self.assertEqual(
+            InboundFrames().accept(dump(listed)).features,
+            ("output_schema", "a_future_feature"),
+        )
+
+    def test_malformed_features_fail_the_handshake(self):
+        for features in ([1], "output_schema", ["Output"], ["x", "x"], [""], [["x"]], None):
+            with self.subTest(features=features):
+                self.assert_core_error(InboundFrames(), {**HELLO, "features": features})
+
+    def test_a_run_opts_into_exactly_the_session_fields_it_sets(self):
+        uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        cases = (
+            ({}, frozenset()),
+            ({"session": "ephemeral"}, frozenset()),
+            ({"session": "persistent"}, frozenset({"session"})),
+            ({"session": "persistent", "resume_session_id": uuid}, frozenset({"session", "resume_session_id"})),
+        )
+        for fields, expected in cases:
+            with self.subTest(**fields):
+                self.assertEqual(_core.RunOperation("r1", request(**fields)).opt_ins, expected)
+
+    def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
+        for listed in (None, [], ["other_feature"]):
+            hello = HELLO if listed is None else {**HELLO, "features": listed}
+            with self.subTest(listed=listed):
+                stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
+                self.assert_core_error(stream, hello)
+        stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
+        self.assertEqual(
+            stream.accept(dump({**HELLO, "features": ["test_feature"]})).features,
+            ("test_feature",),
+        )
+
+    def test_unsolicited_opt_in_values_are_frame_errors(self):
+        failed = {**RESULT, "status": "failed", "text": None}
+        frames = {
+            "report event": event(1, "report", report={"name": "n", "fields": {}}),
+            "report member": event(1, report={"name": "n", "fields": {}}),
+            "structured output": {
+                "type": "finished",
+                "result": {**RESULT, "structured_output": {"answer": 1}},
+            },
+            "output_invalid": {
+                "type": "finished",
+                "result": {**failed, "error": {"code": "output_invalid", "message": "x"}},
+            },
+            "session_not_found": {
+                "type": "finished",
+                "result": {**failed, "error": {"code": "session_not_found", "message": "x"}},
+            },
+        }
+        for name, frame in frames.items():
+            with self.subTest(name):
+                self.assert_core_error(run_stream(), frame)
+
+    def test_an_inventory_never_carries_an_opt_in_code(self):
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        error = {"code": "session_not_found", "message": "x"}
+        self.assert_core_error(stream, inventory(info("codex", error=error), info("claude")))
+
+    def test_an_opted_in_value_is_not_refused(self):
+        stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+        stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+        frame = {"type": "finished", "result": {**RESULT, "structured_output": {}}}
+        self.assertEqual(stream.accept(dump(frame)).result.text, "Ready.")
+
+    def test_opt_in_fields_need_their_feature_in_hello(self):
+        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        self.assert_core_error(stream, {**HELLO, "features": ["resume_session_id"]})
+        stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
+        self.assertEqual(stream.accept(dump({**HELLO, "features": ["session"]})).features, ("session",))
+
+    def test_resume_errors_need_a_resume_not_just_a_session(self):
+        failed = {**RESULT, "status": "failed", "text": None}
+        hello = {**HELLO, "features": ["session"]}
+        for code in ("session_not_found", "session_busy"):
+            with self.subTest(code=code):
+                error = {"code": code, "message": "x"}
+                frame = {"type": "finished", "result": {**failed, "error": error}}
+                fresh = InboundFrames("r1", "claude", frozenset({"session"}))
+                fresh.accept(dump(hello))
+                self.assert_core_error(fresh, frame)
+                resumed = InboundFrames("r1", "claude", frozenset({"session", "resume_session_id"}))
+                resumed.accept(dump(hello))
+                self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
+
+
 class RunFramesTest(unittest.TestCase):
     def test_events_become_public_events_with_the_wire_sequence(self):
         stream = run_stream()
@@ -559,6 +680,13 @@ class InventoryTest(unittest.TestCase):
         stream = InboundFrames()
         stream.accept(dump(HELLO))
         return stream.accept(dump(frame))
+
+    def test_inventory_exposes_features_and_defaults_to_empty_for_old_cores(self):
+        codex, claude = self.finish(inventory(
+            info("codex"), info("claude", features=["interactive", "interactive_full_access"]),
+        )).result
+        self.assertEqual(codex.features, ())
+        self.assertEqual(claude.features, ("interactive", "interactive_full_access"))
 
     def test_inventory_converts_to_the_0_3_provider_info(self):
         window = {

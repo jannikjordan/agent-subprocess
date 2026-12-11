@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/session-command.schema.json",
+  "title": "Session command",
+  "description": "SDK to core, opt-in feature interactive, only after open_session. Every admitted command carries an SDK-assigned command_id, unique within the session, and gets exactly one command_result. The session accepts up to 16384 command IDs, then rejects the next new ID and settles failed with command_limit. Outside a session each command is a frame error. Enumerated values are open identifiers here: the SDK forwards them unchanged and the core rejects one it did not offer.",
+  "oneOf": [
+    {
+      "title": "send",
+      "description": "Starts a turn with plain user text. Acceptance follows dispatch to a ready adapter. If startup fails or is interrupted first, the command is rejected and creates no turn. Rejected with turn_active while a turn runs.",
+      "type": "object",
+      "required": ["type", "command_id", "text"],
+      "properties": {
+        "type": {"const": "send"},
+        "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "text": {
+          "description": "Nonempty text free of NUL, at most 1 MiB (1,048,576 bytes) in UTF-8. The byte bound is checked by the codec; the schema bounds the characters.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1048576,
+          "pattern": "^[^\\x00]*$"
+        }
+      }
+    },
+    {
+      "title": "approval_reply",
+      "description": "Answers one approval_request with one of its offered decisions. The core rejects review_id in a reply.",
+      "type": "object",
+      "required": ["type", "command_id", "request_id", "decision"],
+      "properties": {
+        "type": {"const": "approval_reply"},
+        "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "request_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "decision": {"$ref": "common.schema.json#/$defs/open_identifier"},
+        "message": {"description": "For deny and decline: the reason the provider sees.", "type": "string"},
+        "answers": {
+          "description": "For answer: the chosen answer per question ID.",
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "next_mode": {
+          "description": "For accept of a plan_exit: one of the request's next_modes (ask or accept_edits). Any other value, plan included, is rejected with invalid_request and reason decision_not_offered.",
+          "$ref": "common.schema.json#/$defs/open_identifier"
+        }
+      },
+      "not": {"required": ["review_id"]}
+    },
+    {
+      "title": "interrupt",
+      "description": "Interrupts the running turn. Before dispatch it rejects a pending send without turn boundaries. With neither a running turn nor a pending send, it is accepted and changes nothing.",
+      "type": "object",
+      "required": ["type", "command_id"],
+      "properties": {"type": {"const": "interrupt"}, "command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}
+    },
+    {
+      "title": "set_mode",
+      "description": "Changes the approval mode between turns by reopening the provider on the same native session. An unavailable mode or missing full-access acknowledgement is rejected before reopen.",
+      "type": "object",
+      "required": ["type", "command_id", "approval_mode"],
+      "properties": {
+        "type": {"const": "set_mode"},
+        "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "approval_mode": {"$ref": "common.schema.json#/$defs/open_identifier"},
+        "acknowledge_unrestricted": {"$ref": "common.schema.json#/$defs/acknowledge_unrestricted"}
+      }
+    },
+    {
+      "title": "set_title",
+      "description": "Sets the session title through the provider's official path; unsupported_operation where none exists.",
+      "type": "object",
+      "required": ["type", "command_id", "title"],
+      "properties": {
+        "type": {"const": "set_title"},
+        "command_id": {"$ref": "common.schema.json#/$defs/wire_id"},
+        "title": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "title": "close",
+      "description": "Closes the session: the core drains and writes finished last.",
+      "type": "object",
+      "required": ["type", "command_id"],
+      "properties": {"type": {"const": "close"}, "command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}
+    }
+  ]
+}

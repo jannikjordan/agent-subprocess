@@ -1,0 +1,480 @@
+use super::rpc::{Message, RequestId};
+use crate::session::approval;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::Path;
+
+const COMMAND: &str = "item/commandExecution/requestApproval";
+const FILE: &str = "item/fileChange/requestApproval";
+const PERMISSIONS: &str = "item/permissions/requestApproval";
+const QUESTION: &str = "item/tool/requestUserInput";
+pub(super) const ELICITATION: &str = "mcpServer/elicitation/request";
+pub(super) const DYNAMIC: &str = "item/tool/call";
+
+pub(super) fn mcp_tool_approval(method: &str, params: &Value) -> bool {
+    method == ELICITATION
+        && params["mode"] == "form"
+        && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+}
+
+pub(super) fn valid_permissions(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            matches!(key.as_str(), "fileSystem" | "network")
+                && (value.is_null() || value.is_object())
+        })
+    })
+}
+
+/// Keep oversized permission requests correlatable without buffering their action.
+pub(super) fn cap_permission_request(message: &mut Message) {
+    if let Message::Request {
+        method,
+        params: Some(params),
+        ..
+    } = message
+        && method == PERMISSIONS
+        && approval::over_preview_cap(params)
+    {
+        let id = |field: &str| {
+            params[field]
+                .as_str()
+                .filter(|id| crate::protocol::is_wire_id(id))
+        };
+        *params = json!({"threadId":id("threadId"),"turnId":id("turnId"),
+            "itemId":id("itemId"),"truncated":true});
+    }
+}
+
+const DECISIONS: &[(&str, &str)] = &[
+    ("accept", "accept"),
+    ("acceptForSession", "accept_for_session"),
+    ("decline", "decline"),
+    ("cancel", "cancel"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Command,
+    File,
+    Permissions,
+    Question,
+}
+
+#[derive(Clone)]
+pub(super) struct Pending {
+    pub id: RequestId,
+    pub item: String,
+    pub kind: Kind,
+}
+
+impl Kind {
+    pub fn from_method(method: &str) -> Option<Self> {
+        match method {
+            COMMAND => Some(Self::Command),
+            FILE => Some(Self::File),
+            PERMISSIONS => Some(Self::Permissions),
+            QUESTION => Some(Self::Question),
+            _ => None,
+        }
+    }
+
+    pub fn refusal(self) -> Value {
+        match self {
+            Self::Command | Self::File => json!({"decision":"decline"}),
+            Self::Permissions => permission_reply(json!({})),
+            Self::Question => json!({"answers":{}}),
+        }
+    }
+
+    pub fn preview(
+        self,
+        params: &Value,
+        patch: Option<&Value>,
+        command_scope_visible: bool,
+    ) -> Value {
+        let local = params["environmentId"].is_null() || params["environmentId"] == "local";
+        let reason = &params["reason"];
+        let (kind, action, decisions, complete) = match self {
+            Self::Command => {
+                let (action, decisions, complete) =
+                    command_preview(params, local && command_scope_visible);
+                ("command", action, decisions, complete)
+            }
+            Self::File => {
+                let root = &params["grantRoot"];
+                (
+                    "file_change",
+                    json!({"changes":patch,"grant_root":root,"reason":reason}),
+                    json!(["accept", "accept_for_session", "decline", "cancel"]),
+                    patch.is_some() && file_request_is_complete(params),
+                )
+            }
+            Self::Permissions => (
+                "permissions",
+                json!({"permissions":params["permissions"],"cwd":params["cwd"],"reason":reason}),
+                json!(["grant", "deny"]),
+                nonempty(&params["cwd"]) && valid_permissions(&params["permissions"]),
+            ),
+            Self::Question => (
+                "question",
+                json!({"questions":questions(&params["questions"])}),
+                json!(["answer", "deny"]),
+                true,
+            ),
+        };
+        json!({
+            "kind":kind,"action":action,"decisions":decisions,
+            "preview_complete":local && complete,
+            "truncated":(self == Self::File && patch == Some(&Value::Null))
+                || (self == Self::Permissions && params["truncated"] == true),
+        })
+    }
+}
+
+impl Pending {
+    pub fn response(&self, reply: &approval::Reply) -> Value {
+        match (self.kind, reply.decision.as_str()) {
+            (Kind::Command | Kind::File, decision) => DECISIONS
+                .iter()
+                .find(|(_, wire)| *wire == decision)
+                .map_or_else(
+                    || self.kind.refusal(),
+                    |(native, _)| json!({"decision":native}),
+                ),
+            (Kind::Permissions, "grant") => reply
+                .fields
+                .get("permissions")
+                .filter(|permissions| permissions.is_object())
+                .map_or_else(
+                    || self.kind.refusal(),
+                    |permissions| permission_reply(permissions.clone()),
+                ),
+            (Kind::Question, "answer") => {
+                let answers = reply.fields["answers"]
+                    .as_object()
+                    .expect("validated answers")
+                    .iter()
+                    .map(|(id, answer)| (id.clone(), json!({"answers":[answer]})))
+                    .collect::<serde_json::Map<_, _>>();
+                json!({"answers":answers})
+            }
+            _ => self.kind.refusal(),
+        }
+    }
+}
+
+fn command_preview(params: &Value, scope_visible: bool) -> (Value, Value, bool) {
+    let action = scope_visible.then(|| command_action(params)).flatten();
+    let offered = params.get("availableDecisions");
+    if let Some(action) = action {
+        let decisions = match offered {
+            // Legacy defaults after removing both kinds of persistent amendment.
+            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/approvals.rs#L366-L397
+            None | Some(Value::Null) if action["network"].is_object() => {
+                Some(json!(["accept", "accept_for_session", "cancel"]))
+            }
+            None | Some(Value::Null) => Some(json!(["accept", "cancel"])),
+            Some(Value::Array(choices)) if choices.iter().all(valid_command_decision) => {
+                Some(json!(
+                    choices
+                        .iter()
+                        .filter_map(|decision| {
+                            DECISIONS
+                                .iter()
+                                .find_map(|(native, wire)| (decision == *native).then_some(*wire))
+                        })
+                        .collect::<Vec<_>>()
+                ))
+            }
+            _ => None,
+        };
+        if let Some(decisions) = decisions {
+            return (action, decisions, true);
+        }
+    }
+
+    let choices = if offered
+        .and_then(Value::as_array)
+        .is_some_and(|choices| choices.iter().any(|choice| choice == "cancel"))
+    {
+        json!(["decline", "cancel"])
+    } else {
+        json!(["decline"])
+    };
+    (json!({}), choices, false)
+}
+
+fn valid_command_decision(decision: &Value) -> bool {
+    if let Some(decision) = decision.as_str() {
+        return DECISIONS.iter().any(|(native, _)| *native == decision);
+    }
+    // Validate the tagged variants before filtering unsupported choices.
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L66-L87
+    decision.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && fields
+                .iter()
+                .all(|(variant, payload)| match variant.as_str() {
+                    "acceptWithExecpolicyAmendment" => {
+                        approval::array(&payload["execpolicy_amendment"], Value::is_string)
+                    }
+                    "applyNetworkPolicyAmendment" => {
+                        valid_network_amendment(&payload["network_policy_amendment"])
+                    }
+                    _ => false,
+                })
+    })
+}
+
+fn valid_network_amendment(value: &Value) -> bool {
+    value["host"].is_string() && matches!(value["action"].as_str(), Some("allow" | "deny"))
+}
+
+fn nullable_string(value: &Value) -> bool {
+    value.is_null() || value.is_string()
+}
+
+fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.iter().all(|(name, value)| valid(name, value)))
+}
+
+fn file_request_is_complete(params: &Value) -> bool {
+    members(params, |key, value| match key {
+        "threadId" | "turnId" | "itemId" => nonempty(value),
+        "startedAtMs" => value.is_i64(),
+        "reason" => nullable_string(value),
+        "grantRoot" => {
+            value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|path| !path.contains('\0') && Path::new(path).is_absolute())
+        }
+        _ => false,
+    })
+}
+
+/// Keep an approval patch only when its whole native envelope is understood.
+pub(super) fn patch_frame<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    let item = &params["item"];
+    match method {
+        "item/started" if item["type"] == "fileChange" => {
+            let complete = item["status"] == "inProgress"
+                && members(params, |key, value| match key {
+                    "item" | "threadId" | "turnId" => true,
+                    "startedAtMs" => value.is_i64(),
+                    _ => false,
+                })
+                && members(item, |key, value| match key {
+                    "id" | "type" | "status" | "changes" => true,
+                    "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
+                    _ => false,
+                });
+            Some((&item["id"], complete.then_some(&item["changes"])))
+        }
+        "item/fileChange/patchUpdated" => {
+            let complete = members(params, |key, _| {
+                matches!(key, "itemId" | "threadId" | "turnId" | "changes")
+            });
+            Some((&params["itemId"], complete.then_some(&params["changes"])))
+        }
+        "item/completed" if item["type"] == "fileChange" => Some((&item["id"], None)),
+        _ => None,
+    }
+}
+
+fn valid_parsed_command_action(value: &Value) -> bool {
+    if !value["command"].is_string() {
+        return false;
+    }
+    match value["type"].as_str() {
+        Some("read") => value["name"].is_string() && value["path"].is_string(),
+        Some("listFiles") => nullable_string(&value["path"]),
+        Some("search") => nullable_string(&value["path"]) && nullable_string(&value["query"]),
+        Some("unknown") => true,
+        _ => false,
+    }
+}
+
+fn command_action(params: &Value) -> Option<Value> {
+    // An unrecognized member may carry authority absent from the preview.
+    let known_members = params
+        .as_object()?
+        .iter()
+        .all(|(name, value)| match name.as_str() {
+            "kind"
+            | "threadId"
+            | "turnId"
+            | "itemId"
+            | "environmentId"
+            | "availableDecisions"
+            | "networkApprovalContext"
+            | "command"
+            | "cwd" => true,
+            "startedAtMs" => value.is_i64(),
+            "approvalId" => {
+                value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
+            }
+            "additionalPermissions" => value.is_null(),
+            "reason" => nullable_string(value),
+            "commandActions" => {
+                value.is_null() || approval::array(value, valid_parsed_command_action)
+            }
+            "proposedExecpolicyAmendment" => {
+                value.is_null() || approval::array(value, Value::is_string)
+            }
+            "proposedNetworkPolicyAmendments" => {
+                value.is_null() || approval::array(value, valid_network_amendment)
+            }
+            _ => false,
+        });
+    if !known_members {
+        return None;
+    }
+
+    let network = &params["networkApprovalContext"];
+    if !network.is_null() {
+        // Codex omits the command fields when a running command requests network access.
+        // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/bespoke_event_handling.rs#L737-L773
+        return (network.as_object().is_some_and(|fields| fields.len() == 2)
+            && approval::valid_network_action(network)
+            && [
+                "command",
+                "cwd",
+                "commandActions",
+                "proposedExecpolicyAmendment",
+            ]
+            .iter()
+            .all(|field| params[field].is_null()))
+        .then(|| json!({"network":network,"reason":params["reason"]}));
+    }
+
+    let cwd = &params["cwd"];
+    if !nonempty(&params["command"])
+        || !nonempty(cwd)
+        || !cwd.as_str().is_some_and(|cwd| Path::new(cwd).is_absolute())
+        || !params["proposedNetworkPolicyAmendments"].is_null()
+    {
+        return None;
+    }
+    let mut action = json!({"command":params["command"], "cwd":cwd, "reason":params["reason"]});
+    if !params["commandActions"].is_null() {
+        action["command_actions"] = params["commandActions"].clone();
+    }
+    Some(action)
+}
+
+fn permission_reply(permissions: Value) -> Value {
+    json!({"permissions":permissions,"scope":"turn"})
+}
+
+fn nonempty(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| !text.is_empty() && !text.contains('\0'))
+}
+
+fn questions(value: &Value) -> Option<Vec<Value>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|question| {
+            // The shared question event cannot mark a response as secret.
+            if !matches!(&question["isSecret"], Value::Null | Value::Bool(false))
+                || !nonempty(&question["id"])
+            {
+                return None;
+            }
+            let options = if question["options"].is_null() {
+                json!([])
+            } else {
+                question["options"].clone()
+            };
+            Some(json!({
+                "id":question["id"], "header":question["header"], "question":question["question"],
+                "options":options, "multi_select":false,
+            }))
+        })
+        .collect()
+}
+
+/// Translate the authoritative patch without accepting or guessing missing fields.
+pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            if entry.as_object()?.len() != 3 {
+                return None;
+            }
+            let path = entry["path"]
+                .as_str()
+                .filter(|_| nonempty(&entry["path"]))?;
+            let diff = entry["diff"].as_str()?;
+            let kind = &entry["kind"];
+            let valid = members(kind, |key, _| {
+                key == "type" || (key == "move_path" && kind["type"] == "update")
+            });
+            if !valid {
+                return None;
+            }
+            match kind["type"].as_str()? {
+                "add" | "delete" => Some(json!({"path":path,"diff":diff,"kind":kind["type"]})),
+                "update" if kind["move_path"].is_null() => {
+                    Some(json!({"path":path,"diff":diff,"kind":"update"}))
+                }
+                "update" if nonempty(&kind["move_path"]) => Some(
+                    json!({"path":path,"diff":diff,"kind":"move","move_path":kind["move_path"]}),
+                ),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct Patches(VecDeque<(String, Option<Value>)>);
+
+impl Patches {
+    pub fn get(&self, item: &str) -> Option<&Value> {
+        self.0
+            .iter()
+            .find(|(id, _)| id == item)
+            .and_then(|(_, patch)| patch.as_ref())
+    }
+
+    pub fn update(&mut self, item: &str, method: &str, changes: Option<&Value>) {
+        let patch = changes
+            .and_then(self::changes)
+            .map(Value::Array)
+            .map(|patch| {
+                if approval::over_preview_cap(&patch) {
+                    Value::Null
+                } else {
+                    patch
+                }
+            });
+        if method == "item/fileChange/patchUpdated" {
+            // Only changes are replaced. An unknown started envelope cannot be repaired.
+            if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| id == item) {
+                *current = patch;
+            }
+            return;
+        }
+        self.0.retain(|(id, _)| id != item);
+        if changes.is_none() {
+            return;
+        }
+        // Tool items without an approval can accumulate throughout a turn.
+        // Eviction makes a later approval incomplete.
+        if self.0.len() == 16 {
+            self.0.pop_front();
+        }
+        self.0.push_back((item.to_owned(), patch));
+    }
+}

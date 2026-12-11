@@ -10,6 +10,7 @@ AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknow
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
 Permission = Literal["prompt_only", "workspace_read"]
+SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "finished"
@@ -41,16 +42,57 @@ class Prompt:
 
 
 @dataclass(frozen=True, slots=True)
-class RunRequest:
-    """Instructions and launch settings for one fresh provider session."""
-
+class _ProviderTarget:
     provider: Provider
     cwd: str | Path = field(repr=False)
-    prompt: Prompt
+
+
+@dataclass(frozen=True)
+class _ModelSelection:
+    # Concrete requests allocate these slots in their own field order.
+    __slots__ = ()
+
     model: str | None = None
     effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RunInput(_ProviderTarget):
+    prompt: Prompt
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest(_ModelSelection, _RunInput):
+    """Instructions and launch settings for one provider run.
+
+    `session="persistent"` lets the CLI keep the session; the result's
+    `native_session_id` names it. `resume_session_id` continues such a
+    session and needs `persistent`. Resume only an ID your application
+    stored for the same provider, account and workspace.
+    """
+
     permissions: Permission = "prompt_only"
     deadline_seconds: float = 120
+    session: SessionMode = "ephemeral"
+    resume_session_id: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionRequest(_ModelSelection, _ProviderTarget):
+    """Settings for opening or resuming an interactive session."""
+
+    workspace_trusted: bool
+    permissions: Literal["user_cli"] = "user_cli"
+    approval_mode: str = "ask"
+    resume_session_id: str | None = field(default=None, repr=False)
+    title: str | None = field(default=None, repr=False)
+    startup_timeout_seconds: float | None = None
+    turn_deadline_seconds: float | None = None
+    approval_timeout_seconds: float | None = None
+    idle_close_seconds: float | None = None
+    env_passthrough: tuple[str, ...] | None = None
+    trust_workspace: bool | None = None
+    acknowledge_unrestricted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +126,7 @@ class ProviderInfo:
     limits: tuple[RateLimitWindow, ...] = ()
     usage_status: UsageStatus = "not_requested"
     error: RunError | None = None
+    features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

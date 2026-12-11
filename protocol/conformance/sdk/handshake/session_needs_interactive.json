@@ -1,0 +1,25 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Opening a session against a core whose hello does not list interactive settles failed with unsupported_setting before the SDK writes a request or anything launches.",
+  "scope": "public",
+  "requires": ["interactive"],
+  "operation": "session",
+  "request": {"provider": "claude", "approval_mode": "ask"},
+  "core": {
+    "scenario": {
+      "stdin": "on_demand",
+      "steps": [
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0", "features": ["session"]}},
+        {"wait_for_file": "release", "timeout_ms": 20000}
+      ]
+    }
+  },
+  "fake": {"claude": {"version": "2.1.339 (Claude Code)"}},
+  "control": {"touch_after_result": "release"},
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}},
+    "core": {"stdin": "untouched", "reaped_by_sdk": true},
+    "sdk_first_write": "none",
+    "provider_launched": false
+  }
+}

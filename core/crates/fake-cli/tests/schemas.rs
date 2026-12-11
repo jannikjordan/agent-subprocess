@@ -4,8 +4,12 @@
 mod common;
 
 use common::{errors, files, read_json, registry, repository, schemas, validator};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 
 /// Lines of every ```jsonl block in a Markdown document.
 fn sample_frames(markdown: &str) -> Vec<String> {
@@ -75,6 +79,50 @@ fn conformance_cases_match_the_schema() {
 }
 
 #[test]
+fn control_gate_requires_an_adapter_backed_interactive_case() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let cases = repository().join("protocol/conformance/cases");
+    let mut run = read_json(&cases.join("argv/codex_inline_prompt.json"));
+    assert!(validator.is_valid(&run));
+    run["requires"] = json!(["x_test_interactive_control"]);
+    assert!(!validator.is_valid(&run));
+    for path in [
+        "frames/full_event_lane_ends_the_turn.json",
+        "session/approval_reply_rejections.json",
+        "session/close_denies_open_approval.json",
+    ] {
+        let mut case = read_json(&cases.join(path));
+        assert!(validator.is_valid(&case), "{path}");
+        case["requires"] = json!(["x_test_interactive_control"]);
+        assert!(!validator.is_valid(&case), "{path}");
+    }
+}
+
+#[test]
+fn interrupt_schema_describes_pending_send_rejection() {
+    let schemas = repository().join("protocol/schema");
+    let commands = read_json(&schemas.join("session-command.schema.json"));
+    let interrupt = commands["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["title"] == "interrupt")
+        .unwrap();
+    let cases = read_json(&schemas.join("session-case.schema.json"));
+    for description in [
+        &interrupt["description"],
+        &cases["$defs"]["step"]["properties"]["interrupt"]["description"],
+    ] {
+        let text = description.as_str().unwrap();
+        assert!(
+            text.contains("rejects a pending send") && text.contains("without turn boundaries"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn protocol_doc_frames_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");
@@ -96,10 +144,33 @@ fn protocol_doc_frames_match_the_schema() {
         "cancel",
         "event",
         "finished",
+        "open_session",
+        "send",
+        "approval_reply",
+        "interrupt",
+        "set_mode",
+        "set_title",
+        "close",
+        "session_event",
     ] {
         assert!(
             types.iter().any(|seen| seen == kind),
             "docs/protocol.md has no {kind} sample"
+        );
+    }
+}
+
+#[test]
+fn protocol_error_reference_lists_session_reasons() {
+    let markdown = fs::read_to_string(repository().join("docs/protocol.md")).unwrap();
+    let reference = markdown.split_once("## Error codes").unwrap().1;
+    let reference = reference.split_once("\n## ").unwrap().0;
+    let schema = read_json(&repository().join("protocol/schema/common.schema.json"));
+    for reason in schema["$defs"]["error_reason"]["enum"].as_array().unwrap() {
+        let reason = reason.as_str().unwrap();
+        assert!(
+            reference.contains(&format!("`{reason}`")),
+            "Undocumented reason: {reason}"
         );
     }
 }
@@ -113,6 +184,9 @@ fn invalid_frames_are_rejected() {
     });
     let invalid = [
         json!({ "type": "hello", "protocol": 2, "core_version": "0.4.0" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": "session" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": [1] }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0", "features": ["a", "a"] }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "finished" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 0, "kind": "started" }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "answer_delta" }),
@@ -154,11 +228,937 @@ fn valid_edge_frames_are_accepted() {
                 "executables": { "claude": ["/opt/launcher", "", "claude"] } }),
         json!({ "type": "event", "run_id": "r1", "provider": "codex", "sequence": 1, "kind": "activity",
                 "activity": "turn_started" }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": [] }),
+        json!({ "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": ["output_schema", "a_future_one"] }),
     ];
     for frame in valid {
         let problems = errors(&validator, &frame);
         assert!(problems.is_empty(), "{frame}\n{}", problems.join("\n"));
     }
+}
+
+/// A session event of `kind` with `data`, outside a turn unless `turn_id` is given.
+fn session_event(kind: &str, turn_id: Value, data: Value) -> Value {
+    json!({ "type": "session_event", "session_ref": "s1", "provider": "claude", "sequence": 1,
+            "kind": kind, "turn_id": turn_id, "data": data })
+}
+
+fn open_session(changes: Value) -> Value {
+    let mut frame = json!({ "type": "open_session", "session_ref": "s1", "provider": "codex", "cwd": "/w",
+                            "permissions": "user_cli", "workspace_trusted": true, "approval_mode": "ask" });
+    for (key, value) in changes.as_object().unwrap() {
+        if value.is_null() {
+            frame.as_object_mut().unwrap().remove(key);
+        } else {
+            frame[key] = value.clone();
+        }
+    }
+    frame
+}
+
+#[test]
+fn session_frames_follow_their_schemas() {
+    let registry = registry();
+    let validator = validator(&registry, "message.schema.json");
+    let t1 = json!("t1");
+    let failed = json!({ "code": "turn_active", "message": "A turn is running." });
+    let snapshot = json!({ "native_session_id": null, "state": "attested", "approval_mode": "ask", "model": null,
+                           "cwd": "/w", "title": null, "title_source": "unknown" });
+    let request = json!({ "request_id": "a1", "kind": "command", "decisions": ["accept", "decline"],
+                          "preview_complete": true, "action": { "command": "ls", "cwd": "/w", "network": null } });
+    let valid = [
+        open_session(
+            json!({ "env_passthrough": ["AWS_PROFILE"], "trust_workspace": true, "startup_timeout_seconds": 1 }),
+        ),
+        // Command values are open identifiers: the core, not the schema, refuses them.
+        open_session(json!({ "approval_mode": "bypassPermissions" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": true })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": false }),
+        json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "maybe" }),
+        json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1", "decision": "answer",
+                "answers": { "q1": "Yes" } }),
+        session_event("session", Value::Null, snapshot.clone()),
+        session_event("approval_request", t1.clone(), request.clone()),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": failed }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "plan_accepted", "error": null, "next_mode": "accept_edits" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "events_discarded", "count": 3 }),
+        ),
+        session_event(
+            "answer_delta",
+            t1.clone(),
+            json!({ "text": "a", "future_member": 1 }),
+        ),
+        json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "closed",
+                "error": null, "native_session_id": null } }),
+    ];
+    for frame in valid {
+        let problems = errors(&validator, &frame);
+        assert!(problems.is_empty(), "{frame}\n{}", problems.join("\n"));
+    }
+    let invalid = [
+        open_session(json!({ "permissions": "workspace_read" })),
+        open_session(json!({ "approval_mode": "full_access", "acknowledge_unrestricted": "true" })),
+        json!({ "type": "set_mode", "command_id": "c1", "approval_mode": "full_access",
+                "acknowledge_unrestricted": null }),
+        session_event(
+            "approval_review_started",
+            t1.clone(),
+            json!({ "request_id": "a1" }),
+        ),
+        session_event(
+            "approval_review_completed",
+            t1.clone(),
+            json!({ "review_id": "r1" }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": {
+                "code": "unsupported_setting", "message": "Refused.", "reason": "unrestricted_ack_required"
+            }}),
+        ),
+        open_session(json!({ "workspace_trusted": null })),
+        open_session(json!({ "env_passthrough": ["AWS_*"] })),
+        open_session(
+            json!({ "env_passthrough": (0..65).map(|n| format!("V{n}")).collect::<Vec<_>>() }),
+        ),
+        open_session(json!({ "idle_close_seconds": 0 })),
+        json!({ "type": "send", "text": "Hi" }),
+        json!({ "type": "approval_reply", "command_id": "c1", "request_id": "a1" }),
+        json!({ "type": "close", "command_id": "" }),
+        session_event("progress", Value::Null, json!({})),
+        session_event("answer_delta", t1.clone(), json!({})),
+        session_event(
+            "tool_call",
+            t1.clone(),
+            json!({ "call_id": "k1", "tool": "Bash", "category": "command", "status": "running" }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "accepted", "error": failed }),
+        ),
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected", "error": null }),
+        ),
+        session_event(
+            "command_result",
+            t1.clone(),
+            json!({ "command_id": "c1", "outcome": "accepted", "error": null }),
+        ),
+        // consumer_stalled is reserved for SDKs.
+        session_event(
+            "command_result",
+            Value::Null,
+            json!({ "command_id": "c1", "outcome": "rejected",
+                      "error": { "code": "consumer_stalled", "message": "x" } }),
+        ),
+        session_event("turn_started", Value::Null, json!({ "command_id": "c1" })),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "failed", "error": null }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "plan_accepted", "error": null }),
+        ),
+        session_event(
+            "turn_finished",
+            t1.clone(),
+            json!({ "outcome": "completed", "error": null, "next_mode": "ask" }),
+        ),
+        // stream_truncated is reserved for the SDK.
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "stream_truncated", "count": 1 }),
+        ),
+        session_event("session", Value::Null, json!({ "state": "attested" })),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command", "decisions": [],
+                      "preview_complete": true, "action": {} }),
+        ),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command",
+                      "decisions": ["approve"], "preview_complete": true, "action": {} }),
+        ),
+        session_event(
+            "approval_request",
+            t1.clone(),
+            json!({ "request_id": "a1", "kind": "command", "decisions": ["accept"],
+                      "preview_complete": true, "action": { "command": ["ls"] } }),
+        ),
+        session_event(
+            "approval_resolved",
+            t1.clone(),
+            json!({ "request_id": "a1", "reason": "answered", "decision": "approve" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "updates_dropped" }),
+        ),
+        session_event(
+            "notice",
+            Value::Null,
+            json!({ "reason": "unsupported_request" }),
+        ),
+        json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "closed",
+                "error": failed, "native_session_id": null } }),
+        json!({ "type": "finished", "session": { "session_ref": "s1", "provider": "codex", "status": "failed",
+                "error": null, "native_session_id": null } }),
+        json!({ "type": "finished", "result": { "run_id": "r1", "provider": "codex", "status": "succeeded",
+                "text": "Ready.", "error": null }, "session": { "session_ref": "s1", "provider": "codex",
+                "status": "closed", "error": null, "native_session_id": null } }),
+    ];
+    for frame in invalid {
+        assert!(!validator.is_valid(&frame), "accepted {frame}");
+    }
+}
+
+/// Whether `text` has no whitespace outside its strings (the compact form).
+fn compact(text: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    text.chars().all(|c| {
+        if inside {
+            (inside, escaped) = (escaped || c != '"', !escaped && c == '\\');
+            true
+        } else {
+            inside = c == '"';
+            !c.is_whitespace()
+        }
+    })
+}
+
+/// The bytes of one vector input: raw text, base64 or a generated frame.
+fn vector_input(step: &Value) -> Vec<u8> {
+    if let Some(text) = step["input"].as_str() {
+        return text.as_bytes().to_vec();
+    }
+    if let Some(encoded) = step["input_base64"].as_str() {
+        return base64(encoded);
+    }
+    let generate = &step["generate"];
+    let count = usize::try_from(generate["count"].as_u64().unwrap()).unwrap();
+    let mut text = generate["prefix"].as_str().unwrap().to_owned();
+    text.push_str(&generate["repeat"].as_str().unwrap().repeat(count));
+    text.push_str(generate["suffix"].as_str().unwrap());
+    text.into_bytes()
+}
+
+fn base64(encoded: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut buffer, mut bits) = (Vec::new(), 0u32, 0);
+    for symbol in encoded.bytes().filter(|&symbol| symbol != b'=') {
+        let value = ALPHABET
+            .iter()
+            .position(|&a| a == symbol)
+            .expect("base64 symbol");
+        buffer = (buffer << 6) | u32::try_from(value).unwrap();
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(u8::try_from((buffer >> bits) & 0xff).unwrap());
+        }
+    }
+    bytes
+}
+
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    while bytes[end] != b'"' {
+        end += if bytes[end] == b'\\' { 2 } else { 1 };
+    }
+    end + 1
+}
+
+fn number_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        i += 1;
+    }
+    i
+}
+
+/// Byte spans of number tokens in valid JSON, with their dotted paths.
+/// A repeated key replaces the earlier member, so the last one wins as in
+/// every decoder the SDKs use.
+fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
+    fn value(
+        bytes: &[u8],
+        mut i: usize,
+        path: &mut Vec<String>,
+        out: &mut Vec<(String, Range<usize>)>,
+    ) -> usize {
+        let skip = |mut i: usize| {
+            while bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let string = |start: usize| {
+            let end = string_end(bytes, start);
+            // Keys compare decoded, so an escaped spelling names the same member.
+            let key = serde_json::from_slice::<String>(&bytes[start..end]).unwrap();
+            (key, end)
+        };
+        i = skip(i);
+        match bytes[i] {
+            b'{' | b'[' => {
+                let object = bytes[i] == b'{';
+                i = skip(i + 1);
+                let mut index = 0;
+                while bytes[i] != b'}' && bytes[i] != b']' {
+                    if object {
+                        let (key, next) = string(i);
+                        path.push(key);
+                        let member = path.join(".");
+                        out.retain(|(found, _)| {
+                            found != &member && !found.starts_with(&format!("{member}."))
+                        });
+                        i = skip(next) + 1;
+                    } else {
+                        path.push(index.to_string());
+                        index += 1;
+                    }
+                    i = skip(value(bytes, i, path, out));
+                    path.pop();
+                    if bytes[i] == b',' {
+                        i = skip(i + 1);
+                    }
+                }
+                i + 1
+            }
+            b'"' => string_end(bytes, i),
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i = number_end(bytes, start);
+                out.push((path.join("."), start..i));
+                i
+            }
+            _ => {
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                i
+            }
+        }
+    }
+    let mut out = Vec::new();
+    value(text.as_bytes(), 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// The exact value of an integral number token such as `1.0` or `1e2`, or
+/// None for a fraction or a value beyond 20 digits.
+fn integral(token: &str) -> Option<i128> {
+    let (negative, token) = token
+        .strip_prefix('-')
+        .map_or((false, token), |rest| (true, rest));
+    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let trimmed = digits.trim_end_matches('0');
+    let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
+    let scale = exponent
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
+        return None;
+    }
+    let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
+    Some(if negative { -value } else { value })
+}
+
+type ExactIntegers = Vec<(String, i128)>;
+
+/// Normalize bounded integer fields before serde or the schema can round them.
+fn normalize_session_integers<'a>(
+    text: Cow<'a, str>,
+    kind: &str,
+) -> Result<(Cow<'a, str>, ExactIntegers), String> {
+    let unsigned = 0..=i128::from(u64::MAX);
+    let mut found = Vec::new();
+    let mut normalized = String::new();
+    let mut offset = 0;
+    for (path, span) in number_tokens(&text) {
+        let range = match (kind, path.as_str()) {
+            (_, "sequence") | ("notice", "data.count") => unsigned.clone(),
+            ("usage", usage) if usage.starts_with("data.usage.") => unsigned.clone(),
+            ("tool_call", "data.exit_code") => i128::from(i64::MIN)..=i128::from(i64::MAX),
+            _ => continue,
+        };
+        let token = &text[span.clone()];
+        let value = integral(token)
+            .filter(|value| range.contains(value))
+            .ok_or_else(|| format!("{path}: {token} is no exact integer in range"))?;
+        normalized.push_str(&text[offset..span.start]);
+        normalized.push_str(&value.to_string());
+        offset = span.end;
+        found.push((path, value));
+    }
+    if offset == 0 {
+        return Ok((text, found));
+    }
+    normalized.push_str(&text[offset..]);
+    Ok((normalized.into(), found))
+}
+
+const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
+const INBOUND_CAP: usize = 32 * 1024 * 1024;
+const SEND_TEXT_CAP: usize = 1024 * 1024;
+
+/// Follow a protocol content path while retaining source byte spans.
+fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
+    let mut nodes = vec![root];
+    for member in path.split('.') {
+        nodes = nodes
+            .into_iter()
+            .flat_map(|node| match node.get().as_bytes()[0] {
+                b'[' => {
+                    let entries: Vec<&RawValue> = serde_json::from_str(node.get()).unwrap();
+                    if member == "*" {
+                        entries
+                    } else {
+                        member
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| entries.get(index).copied())
+                            .into_iter()
+                            .collect()
+                    }
+                }
+                b'{' => serde_json::from_str::<BTreeMap<String, &RawValue>>(node.get())
+                    .ok()
+                    .and_then(|mut entries| entries.remove(member))
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    nodes
+}
+
+fn raw_string(root: &RawValue, path: &str) -> Option<String> {
+    let node = raw_values(root, path).into_iter().next()?;
+    serde_json::from_str(node.get()).ok()
+}
+
+fn opaque_payload_paths(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "tool_call" => &["data.input"],
+        "approval_request" => &[
+            "data.action.input",
+            "data.action.command_actions",
+            "data.action.permissions",
+        ],
+        _ => &[],
+    }
+}
+
+/// Validate the scalars that need decoding within an opaque, syntax-checked value.
+fn validate_opaque_scalars(text: &str) -> Result<(), serde_json::Error> {
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        let start = end;
+        end = match bytes[start] {
+            b'"' => string_end(bytes, start),
+            b'-' | b'0'..=b'9' => number_end(bytes, start),
+            _ => {
+                end += 1;
+                continue;
+            }
+        };
+        serde_json::from_slice::<Value>(&bytes[start..end])?;
+    }
+    Ok(())
+}
+
+/// Project the retained opaque members to their schema-visible types. Each
+/// enclosing object goes through a map so overwritten payloads stay skipped.
+fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>, String> {
+    let text = raw.get();
+    if paths.contains(&"") {
+        validate_opaque_scalars(text).map_err(|error| error.to_string())?;
+        return Ok(match text.as_bytes()[0] {
+            b'[' => "[]",
+            b'{' => "{}",
+            _ => text,
+        }
+        .into());
+    }
+    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
+        return Ok(text.into());
+    };
+    let mut projected = String::from("{");
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index != 0 {
+            projected.push(',');
+        }
+        projected.push_str(&serde_json::to_string(&key).unwrap());
+        projected.push(':');
+        let nested: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let (head, tail) = path.split_once('.').unwrap_or((path, ""));
+                (head == key).then_some(tail)
+            })
+            .collect();
+        if nested.is_empty() {
+            projected.push_str(value.get());
+        } else {
+            projected.push_str(&project_opaque(value, &nested)?);
+        }
+    }
+    projected.push('}');
+    Ok(projected.into())
+}
+
+/// Check the cap on retained source spans before projecting the event for
+/// schema validation. Field assertions can still read the original spans.
+fn project_session_event<'a>(
+    frame: &'a RawValue,
+    kind: &str,
+    spec: &Value,
+) -> Result<Cow<'a, str>, String> {
+    let fields = spec["fields"][kind].as_array().into_iter().flatten();
+    let size: usize = fields
+        .flat_map(|path| raw_values(frame, &format!("data.{}", path.as_str().unwrap())))
+        .map(|value| value.get().len())
+        .sum();
+    if size as u64 > spec["limit_bytes"].as_u64().unwrap() {
+        return Err("over the tool data cap".into());
+    }
+
+    let paths = opaque_payload_paths(kind);
+    if paths.is_empty() {
+        return Ok(frame.get().into());
+    }
+    project_opaque(frame, paths)
+}
+
+/// A reference decoder for the codec vectors: the rules every SDK codec applies,
+/// written once so each vector's expectation is checked, rejections included.
+struct ReferenceCodec<'a> {
+    frames: &'a jsonschema::Validator,
+    tool_data: &'a Value,
+    context: Value,
+    started: bool,
+    sequence: i128,
+    finished: bool,
+    integers: ExactIntegers,
+}
+
+impl ReferenceCodec<'_> {
+    fn decode(&self, bytes: &[u8], cap: usize) -> Result<(Value, ExactIntegers), String> {
+        if bytes.len() + 1 > cap {
+            return Err("over the frame cap".into());
+        }
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            return Err("byte order mark".into());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        let mut projected = Cow::Borrowed(text);
+        let mut integers = Vec::new();
+        if self.context["operation"] == "session" && cap == INBOUND_CAP {
+            let raw: &RawValue = serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if raw_string(raw, "type").as_deref() == Some("session_event") {
+                let kind = raw_string(raw, "kind").unwrap_or_default();
+                (projected, integers) = normalize_session_integers(
+                    project_session_event(raw, &kind, self.tool_data)?,
+                    &kind,
+                )?;
+            }
+        }
+        let frame: Value = serde_json::from_str(&projected).map_err(|error| error.to_string())?;
+        let problems = errors(self.frames, &frame);
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        Ok((frame, integers))
+    }
+
+    fn inbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
+        let (frame, integers) = self.decode(bytes, INBOUND_CAP)?;
+        if self.finished {
+            return Err("frame after finished".into());
+        }
+        let context = &self.context;
+        let kind = frame["type"].as_str().unwrap_or_default();
+        if !self.started {
+            self.started = true;
+            return if kind == "hello" {
+                Ok(frame)
+            } else {
+                Err("first frame is not hello".into())
+            };
+        }
+        let (member, id) = match context["operation"].as_str() {
+            Some("session") => ("session", "session_ref"),
+            Some("run") => ("result", "run_id"),
+            _ => ("providers", ""),
+        };
+        let identity = |node: &Value| {
+            id.is_empty() || (node[id] == context[id] && node["provider"] == context["provider"])
+        };
+        match kind {
+            "finished" if frame.get(member).is_some() && identity(&frame[member]) => {
+                if member == "result"
+                    && matches!(
+                        frame[member]["error"]["code"].as_str(),
+                        Some("session_busy" | "session_not_found")
+                    )
+                {
+                    return Err("resume error without a resume request".into());
+                }
+                self.finished = true;
+                Ok(frame)
+            }
+            "session_event" if member == "session" && identity(&frame) => {
+                self.integers = integers;
+                let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
+                if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
+                    return Err("sequence gap".into());
+                }
+                self.sequence += 1;
+                Ok(frame)
+            }
+            "event" if member == "result" && identity(&frame) => Ok(frame),
+            _ => Err(format!("{kind} does not belong to this operation")),
+        }
+    }
+
+    fn outbound(&mut self, bytes: &[u8]) -> Result<Value, String> {
+        let (frame, _) = self.decode(bytes, OUTBOUND_CAP)?;
+        if frame["type"] == "send"
+            && frame["text"]
+                .as_str()
+                .is_some_and(|text| text.len() > SEND_TEXT_CAP)
+        {
+            return Err("send text over 1 MiB of UTF-8".into());
+        }
+        Ok(frame)
+    }
+}
+
+#[test]
+fn codec_vectors_match_their_schema_and_the_reference_codec() {
+    let registry = registry();
+    let vectors_validator = validator(&registry, "codec-vectors.schema.json");
+    let frames = validator(&registry, "message.schema.json");
+    let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
+    let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
+    assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
+    assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
+    let files = files(&repository().join("protocol/conformance/codec"), "json");
+    assert!(!files.is_empty(), "no codec vectors");
+    for path in &files {
+        let document = read_json(path);
+        let problems = errors(&vectors_validator, &document);
+        assert!(
+            problems.is_empty(),
+            "{}\n{}",
+            path.display(),
+            problems.join("\n")
+        );
+        let context = document["context"].clone();
+        for vector in document["vectors"].as_array().unwrap() {
+            let name = &vector["name"];
+            let outbound = vector["direction"] == "outbound";
+            let mut codec = ReferenceCodec {
+                frames: &frames,
+                tool_data: &session_schema["x-tool-data"],
+                started: context["start"] != "before_hello",
+                context: context.clone(),
+                sequence: 0,
+                finished: false,
+                integers: Vec::new(),
+            };
+            let steps = vector["frames"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| vec![vector.clone()]);
+            for (index, step) in steps.iter().enumerate() {
+                let bytes = vector_input(step);
+                let expect = &step["expect"];
+                let decoded = if outbound {
+                    codec.outbound(&bytes)
+                } else {
+                    codec.inbound(&bytes)
+                };
+                match (decoded, expect["accept"] == true) {
+                    (Ok(_), true) => {
+                        if outbound {
+                            assert!(
+                                compact(std::str::from_utf8(&bytes).unwrap()),
+                                "{name} is not compact"
+                            );
+                        }
+                        for (field, value) in expect["fields"].as_object().into_iter().flatten() {
+                            let raw: &RawValue = serde_json::from_slice(&bytes).unwrap();
+                            let found = raw_values(raw, field)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| panic!("{name}: no {field}"));
+                            let exact = codec.integers.iter().find(|(path, _)| path == field);
+                            let text = exact.map_or_else(
+                                || match serde_json::from_str::<Value>(found.get()).unwrap() {
+                                    Value::String(text) => text,
+                                    value => value.to_string(),
+                                },
+                                |(_, value)| value.to_string(),
+                            );
+                            assert_eq!(json!(text), *value, "{name}: {field}");
+                        }
+                    }
+                    (Err(_), false) => {
+                        let code = if outbound {
+                            "invalid_request"
+                        } else {
+                            "core_error"
+                        };
+                        assert_eq!(expect["code"], code, "{name}: rejection code");
+                        assert_eq!(
+                            index + 1,
+                            steps.len(),
+                            "{name}: a rejected frame ends the vector"
+                        );
+                    }
+                    (Ok(_), false) => panic!("{name}: the reference codec accepts frame {index}"),
+                    (Err(error), true) => {
+                        panic!("{name}: the reference codec rejects frame {index}: {error}")
+                    }
+                }
+            }
+        }
+    }
+    let invalid = [
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}" }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": false } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": true, "code": "core_error" } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "input_base64": "e30=", "expect": { "accept": true } }] }),
+        json!({ "description": "x", "vectors": [{ "name": "n", "direction": "inbound", "input": "{}",
+                "expect": { "accept": true }, "frames": [{ "input": "{}", "expect": { "accept": true } }] }] }),
+        json!({ "description": "x", "context": { "start": "after_hello" },
+                "vectors": [{ "name": "n", "direction": "inbound", "input": "{}", "expect": { "accept": true } }] }),
+    ];
+    for instance in invalid {
+        assert!(
+            !vectors_validator.is_valid(&instance),
+            "accepted {instance}"
+        );
+    }
+    assert_eq!(base64("e30="), b"{}");
+    for (token, value) in [
+        ("1.0", Some(1)),
+        ("1e2", Some(100)),
+        ("5.0", Some(5)),
+        ("1.000000000000000000000", Some(1)),
+        ("-1", Some(-1)),
+        ("0.0e5", Some(0)),
+        ("18446744073709551615", Some(18_446_744_073_709_551_615)),
+        ("1.5", None),
+        ("1.0000000000000000001", None),
+        ("1e999999999", None),
+        ("10e9223372036854775807", None),
+        ("1e-1", None),
+    ] {
+        assert_eq!(integral(token), value, "{token}");
+    }
+    let tokens = |text: &'static str| {
+        number_tokens(text)
+            .into_iter()
+            .map(|(path, span)| (path, &text[span]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        tokens(r#"{"a":[1,{"b":-2.5e3}],"c":"x\"9","d":true}"#),
+        [("a.0".to_owned(), "1"), ("a.1.b".to_owned(), "-2.5e3")]
+    );
+    assert_eq!(
+        tokens(r#"{"a":{"b":1},"\u0061":{"c":2},"s":3,"s":4}"#),
+        [("a.c".to_owned(), "2"), ("s".to_owned(), "4")]
+    );
+}
+
+#[test]
+fn session_cases_follow_the_case_format() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |changes: Value| {
+        let mut case = json!({
+            "description": "Synthetic session case.",
+            "requires": ["x_test_interactive"],
+            "operation": "session",
+            "request": { "provider": "claude", "approval_mode": "ask" },
+            "adapter": { "start": [{ "report": {} }] },
+            "script": [{ "send": "Hi", "as": "first" }, { "close": {} }],
+            "expect": { "result": { "status": "closed", "error": null } },
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            if value.is_null() {
+                case.as_object_mut().unwrap().remove(key);
+            } else {
+                case[key] = value.clone();
+            }
+        }
+        case
+    };
+    let valid = case(json!({}));
+    let problems = errors(&validator, &valid);
+    assert!(problems.is_empty(), "{valid}\n{}", problems.join("\n"));
+    let invalid = [
+        case(json!({ "requires": null })),
+        case(json!({ "requires": ["session"] })),
+        case(json!({ "script": null })),
+        case(json!({ "script": [{ "send": "Hi", "close": {} }] })),
+        case(json!({ "script": [{ "await_event": { "kind": "plan" }, "as": "a" }] })),
+        case(json!({ "script": [{ "touch": "f", "capture": "a" }] })),
+        case(json!({ "script": [{ "reply": { "decision": "allow" } }] })),
+        case(json!({ "adapter": { "turns": [[{ "finish": "completed", "exit": {} }]] } })),
+        case(json!({ "fake": { "claude": {} } })),
+        case(json!({ "requires": ["interactive"] })),
+        case(json!({ "control": { "consume": "stream" } })),
+        case(json!({ "operation": "run" })),
+        // A raw seam case opens a session, never a run.
+        case(
+            json!({ "operation": "frames", "script": null, "expect": { "finished": { "type": "finished" } },
+            "request": { "frames": [{ "type": "run", "run_id": "{run_id}" }] } }),
+        ),
+        // Seam routing: a seam case needs its adapter and never the production feature.
+        case(json!({ "adapter": null })),
+        case(json!({ "requires": ["x_test_interactive", "interactive"] })),
+        // Adapter approvals follow the wire's per-kind rules.
+        case(json!({ "adapter": { "turns": [[{
+            "approval": { "kind": "tool", "preview_complete": true, "decisions": ["accept"], "action": {} }
+        }]] } })),
+        // Outcomes and errors go together.
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "accepted", "code": "turn_active" } } } })),
+        case(json!({ "expect": { "result": { "status": "closed" },
+            "commands": { "a": { "outcome": "rejected" } } } })),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+    let raw_seam = case(json!({ "operation": "frames", "script": null,
+        "expect": { "finished": { "type": "finished" } },
+        "request": { "frames": [{ "type": "open_session", "session_ref": "{session_ref}" }] } }));
+    assert!(
+        validator.is_valid(&raw_seam),
+        "{}",
+        errors(&validator, &raw_seam).join("\n")
+    );
+    let stalled = case(json!({ "expect": { "result": { "status": "failed" },
+        "commands": { "a": { "outcome": "local_error", "code": "consumer_stalled" } },
+        "core_stdin_closed": true } }));
+    assert!(
+        validator.is_valid(&stalled),
+        "{}",
+        errors(&validator, &stalled).join("\n")
+    );
+}
+
+#[test]
+fn frames_cases_need_a_terminal_expectation() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |frames: Value, expect: Value| {
+        json!({
+            "description": "Synthetic frames case.",
+            "operation": "frames",
+            "request": { "frames": frames },
+            "expect": expect,
+        })
+    };
+    let send = json!([{ "type": "send", "command_id": "c1", "text": "Hi" }]);
+    for valid in [
+        case(send.clone(), json!({ "no_output": true, "exit_status": 2 })),
+        case(send.clone(), json!({ "finished": { "type": "finished" } })),
+    ] {
+        assert!(
+            validator.is_valid(&valid),
+            "{}",
+            errors(&validator, &valid).join("\n")
+        );
+    }
+    for invalid in [
+        case(send.clone(), json!({})),
+        case(send.clone(), json!({ "exit_status": 0 })),
+        case(
+            send.clone(),
+            json!({ "no_output": true, "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([{ "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        // Inventory frames are banned at every position, not only first.
+        case(
+            json!([send[0], { "type": "list_providers" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        // The terminal matcher only ever meets a finished frame.
+        case(send.clone(), json!({ "finished": { "type": "run" } })),
+        // No output leaves nothing to count.
+        case(
+            send.clone(),
+            json!({ "no_output": true, "counts": { "turn_started": 1 } }),
+        ),
+        case(
+            json!([{ "touch": "x" }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+        case(
+            json!([send[0], { "touch": "x", "type": "send" }, { "touch": "x", "extra": 1 }]),
+            json!({ "finished": { "type": "finished" } }),
+        ),
+    ] {
+        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn runner_constants_match_their_schema() {
+    let registry = registry();
+    let validator = validator(&registry, "runner.schema.json");
+    let constants = read_json(&repository().join("protocol/conformance/runner.json"));
+    let problems = errors(&validator, &constants);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let mut small_reserve = constants.clone();
+    small_reserve["control_reserve_bytes"] = json!(32 * 1024 * 1024);
+    assert!(
+        !validator.is_valid(&small_reserve),
+        "a reserve below one frame plus 1 MiB"
+    );
 }
 
 #[test]
@@ -191,6 +1191,61 @@ fn invalid_cases_are_rejected() {
             json!({}),
             json!({ "events": { "kinds": ["done"] }, "result": { "status": "failed" } }),
         ),
+    ];
+    for instance in invalid {
+        assert!(!validator.is_valid(&instance), "accepted {instance}");
+    }
+}
+
+#[test]
+fn opt_in_request_fields_need_their_feature_in_requires() {
+    let registry = registry();
+    let validator = validator(&registry, "conformance-case.schema.json");
+    let case = |request: Value, requires: Value| {
+        let mut request_value = json!({ "provider": "codex", "prompt": { "text": "Hi" } });
+        request_value
+            .as_object_mut()
+            .unwrap()
+            .extend(request.as_object().unwrap().clone());
+        json!({
+            "description": "Synthetic opt-in case.",
+            "requires": requires,
+            "operation": "run",
+            "request": request_value,
+            "expect": {
+                "events": { "head": [{ "kind": "report", "report": { "name": "n", "fields": {} } }] },
+                "result": { "status": "succeeded", "structured_output": { "a": 1 } },
+                "observed": { "codex": { "recorded_file": { "json": {}, "absent_after": true } } },
+            },
+        })
+    };
+    let reports = json!({ "reports": [{ "name": "n", "fields": { "done": "boolean" } }] });
+    let valid = [
+        case(json!({}), json!([])),
+        case(json!({ "output_schema": {} }), json!(["output_schema"])),
+        case(
+            json!({ "session": "persistent", "resume_session_id": "x" }),
+            json!(["session"]),
+        ),
+        case(json!({ "reports": reports }), json!(["reports", "session"])),
+    ];
+    for instance in valid {
+        let problems = errors(&validator, &instance);
+        assert!(problems.is_empty(), "{instance}\n{}", problems.join("\n"));
+    }
+    let invalid = [
+        case(json!({ "output_schema": {} }), json!([])),
+        case(
+            json!({ "resume_session_id": "x" }),
+            json!(["output_schema"]),
+        ),
+        case(json!({ "reports": reports }), json!(["session"])),
+        case(json!({ "session": "kept" }), json!(["session"])),
+        case(
+            json!({ "reports": { "reports": [{ "name": "n", "fields": { "a": "date" } }] } }),
+            json!(["reports"]),
+        ),
+        case(json!({}), json!(["telemetry"])),
     ];
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
@@ -235,6 +1290,27 @@ fn fake_core_scenarios_are_validated() {
     for instance in invalid {
         assert!(!validator.is_valid(&instance), "accepted {instance}");
     }
+}
+
+#[test]
+fn fake_core_shares_stdout_close_and_keeps_stdin_close_local() {
+    let schemas = registry();
+    let core_schema = fake_cli::schemas::schema("fake-core-scenario.schema.json").unwrap();
+    let cli = validator(&schemas, "fake-cli-scenario.schema.json");
+    let core = validator(&schemas, "fake-core-scenario.schema.json");
+    let shared = json!({"$ref": "fake-cli-scenario.schema.json#/$defs/step_close_stdout"});
+    assert!(
+        core_schema["$defs"]["step"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .contains(&shared)
+    );
+    let stdout = json!({"close_stdout": true});
+    let stdin = json!({"close_stdin": true});
+    assert!(core.is_valid(&json!({"steps": [stdout]})));
+    assert!(cli.is_valid(&json!({"session": {"script": [stdout]}})));
+    assert!(core.is_valid(&json!({"steps": [stdin]})));
+    assert!(!cli.is_valid(&json!({"session": {"script": [stdin]}})));
 }
 
 /// The `sdk` conformance cases as (path below the area without extension, case).
@@ -360,6 +1436,13 @@ fn invalid_sdk_cases_are_rejected() {
             json!({ "kinds": ["finished"] }),
         ),
         unset(public.clone(), "/expect", "events"),
+        // Only the transport layer has the opt-in test hook.
+        set(
+            public.clone(),
+            "/request",
+            "opt_in",
+            json!(["test_feature"]),
+        ),
         // Neither a failure with a cancel or timeout code nor a success without text.
         set(plain.clone(), result, "error", json!({ "code": "timeout" })),
         set(

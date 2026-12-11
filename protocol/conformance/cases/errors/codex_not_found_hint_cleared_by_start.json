@@ -1,0 +1,76 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A not-found error event before the resumed thread started does not label the later failed turn.",
+  "requires": [
+    "session"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Follow the synthetic instructions."
+    },
+    "session": "persistent",
+    "resume_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+  },
+  "setup": {"resume_store": true},
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {}
+          },
+          {
+            "emit": {
+              "type": "error",
+              "message": "no rollout found for thread id 0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.failed",
+              "error": {
+                "message": "synthetic failure"
+              }
+            }
+          },
+          {
+            "exit": 1
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "error": {
+        "code": "provider_error"
+      },
+      "text": null,
+      "native_session_id": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  }
+}

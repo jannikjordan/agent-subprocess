@@ -13,7 +13,7 @@
 //! the job, and confirms only when every handle has signaled, the job has no
 //! active process and no process joined during the check.
 
-use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
+use super::{Child, ChildOutput, Spec, poll_until};
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
 use std::collections::{HashMap, HashSet};
@@ -25,8 +25,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+#[cfg(debug_assertions)]
+use windows_sys::Win32::Foundation::DuplicateHandle;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_BAD_FORMAT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_BAD_FORMAT,
     ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_EXE_MARKED_INVALID, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_EXE_SIGNATURE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
     ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -46,14 +48,15 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -131,6 +134,7 @@ fn contain_error() -> Error {
 }
 
 fn create_job() -> Result<Owned> {
+    #[cfg(debug_assertions)]
     if hooks::enabled(hooks::FAIL_JOB) {
         return Err(contain_error());
     }
@@ -156,6 +160,7 @@ fn create_job() -> Result<Owned> {
 }
 
 static PIPE_SERIAL: AtomicU64 = AtomicU64::new(0);
+const PIPE_OUTPUT_BUFFER_BYTES: u32 = 65_536;
 
 /// A pipe whose parent end is an overlapped named pipe server and whose
 /// child end is an inheritable synchronous handle.
@@ -175,6 +180,7 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
         .pipe_mode(PipeMode::Byte)
         .access_inbound(!child_reads)
         .access_outbound(child_reads)
+        .out_buffer_size(PIPE_OUTPUT_BUFFER_BYTES)
         .create(&name)?;
     let access = if child_reads {
         GENERIC_READ | FILE_WRITE_ATTRIBUTES
@@ -216,6 +222,17 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
     };
     connected?;
     Ok((server, client))
+}
+
+#[cfg(test)]
+pub(crate) fn stdin_pipe_for_test() -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
+    use std::os::windows::io::FromRawHandle;
+    let (server, mut client) = pipe(true)?;
+    let handle = std::mem::replace(&mut client.0, ptr::null_mut());
+    // SAFETY: the live client handle is now owned exclusively by the file.
+    let client = unsafe { std::fs::File::from_raw_handle(handle) };
+    // The write-only server handle cannot query pipe information.
+    Ok((server, client, PIPE_OUTPUT_BUFFER_BYTES as usize))
 }
 
 /// Append one argument quoted the way the Microsoft C runtime parses it.
@@ -363,6 +380,7 @@ impl Drop for Attributes {
 
 /// A handle to `job` without the right to assign processes, for the
 /// [`hooks::FAIL_ASSIGN`] test hook.
+#[cfg(debug_assertions)]
 fn query_only(job: &Owned) -> Result<Owned> {
     // winnt.h; the only job right this handle keeps.
     const JOB_OBJECT_QUERY: u32 = 0x0004;
@@ -381,6 +399,17 @@ fn query_only(job: &Owned) -> Result<Owned> {
     };
     check(duplicated).map_err(|_| contain_error())?;
     Ok(Owned(limited))
+}
+
+/// Override the job handle when a debug test exercises assignment failure.
+fn assignment_override(
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] job: &Owned,
+) -> Result<Option<Owned>> {
+    #[cfg(debug_assertions)]
+    if hooks::enabled(hooks::FAIL_ASSIGN) {
+        return query_only(job).map(Some);
+    }
+    Ok(None)
 }
 
 /// True when `job` takes a new process through `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
@@ -628,16 +657,12 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let job = create_job()?;
-    let assigned = if hooks::enabled(hooks::FAIL_ASSIGN) {
-        Some(query_only(&job)?)
-    } else {
-        None
-    };
+    let override_handle = assignment_override(&job)?;
     let (stdin_server, stdin_child) = pipe(true)?;
     let (stdout_server, stdout_child) = pipe(false)?;
     let (stderr_server, stderr_child) = pipe(false)?;
     let handles = [stdin_child.0, stdout_child.0, stderr_child.0];
-    let job_handle = assigned.as_ref().unwrap_or(&job).0;
+    let job_handle = override_handle.as_ref().unwrap_or(&job).0;
     let mut attributes = Attributes::new(&job_handle, &handles).map_err(|_| contain_error())?;
 
     // SAFETY: an all-zero startup structure is valid before the fields are set.
@@ -674,13 +699,13 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
         return Err(creation_error(error, program, job_handle));
     }
     drop(attributes);
-    drop(assigned);
+    drop(override_handle);
     // The child holds its own copies; closing ours lets EOF arrive.
     drop((stdin_child, stdout_child, stderr_child));
     drop(Owned(information.hThread));
     let leader = Owned(information.hProcess);
     Ok(Child {
-        stdin: Some(Box::new(stdin_server) as ChildInput),
+        stdin: Some(stdin_server),
         stdout: Some(Box::new(stdout_server) as ChildOutput),
         stderr: Some(Box::new(stderr_server) as ChildOutput),
         tree: Tree {

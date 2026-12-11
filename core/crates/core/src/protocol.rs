@@ -4,15 +4,29 @@
 //! cancellation, deadlines and cleanup never wait on a stalled pipe.
 
 use crate::failure::Failure;
+use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::Instant;
 
 pub const PROTOCOL: u32 = 1;
+/// The opt-in request features this core implements on the wire, sent in
+/// `hello`. An SDK sends an opt-in field only when its feature is listed.
+pub const FEATURES: &[&str] = &[
+    "session",
+    "interactive",
+    "interactive_permission_modes",
+    #[cfg(debug_assertions)]
+    "x_test_interactive",
+    #[cfg(debug_assertions)]
+    "x_test_interactive_control",
+];
 /// Largest SDK frame, newline included.
 pub const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
 /// Largest core frame, newline included.
@@ -27,11 +41,13 @@ pub struct RunFrame {
     pub provider: Provider,
     pub cwd: String,
     pub prompt: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
+    pub selection: ModelSelection,
     pub permissions: String,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
+    /// `session` is `persistent`; the default `ephemeral` is false.
+    pub persistent: bool,
+    pub resume_session_id: Option<String>,
 }
 
 /// A validated `list_providers` frame.
@@ -48,6 +64,10 @@ pub struct InventoryFrame {
 pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
+    OpenSession(RunIdentity, Option<Map<String, Value>>),
+    /// An empty map carries a rejected frame with a usable command ID.
+    Command(String, Map<String, Value>),
+    SessionOverflow,
     Cancel,
     /// A `run` frame that broke its schema but names a valid run and provider.
     InvalidRun {
@@ -61,7 +81,7 @@ pub enum Inbound {
     Eof,
 }
 
-fn is_run_id(value: &str) -> bool {
+pub(crate) fn is_wire_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -76,6 +96,42 @@ fn optional_string(frame: &Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ModelSelection {
+    pub fn parse(frame: &Map<String, Value>) -> Result<Self, ()> {
+        Ok(Self {
+            model: optional_string(frame, "model")?,
+            effort: optional_string(frame, "effort")?,
+        })
+    }
+}
+
+/// A member that, when present, must be a string: unlike `model`, null is
+/// not absence.
+pub(crate) fn string_if_present(
+    frame: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
+    match frame.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+fn persistent(frame: &Map<String, Value>) -> Result<bool, ()> {
+    match frame.get("session").map(Value::as_str) {
+        None | Some(Some("ephemeral")) => Ok(false),
+        Some(Some("persistent")) => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
     match frame.get("deadline_seconds").and_then(Value::as_f64) {
         Some(seconds) if seconds > 0.0 && seconds.is_finite() => Ok(seconds),
@@ -83,7 +139,7 @@ fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
     }
 }
 
-fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
+pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
     let Some(value) = value else { return Ok(None) };
     let items = value.as_array().ok_or(())?;
     let argv = items
@@ -97,20 +153,12 @@ fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
 }
 
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
-    let run_id = frame
-        .get("run_id")
-        .and_then(Value::as_str)
-        .filter(|id| is_run_id(id));
-    let provider = frame
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(Provider::parse);
-    let (Some(run_id), Some(provider)) = (run_id, provider) else {
+    let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
     let parsed = (|| {
         Ok::<_, ()>(RunFrame {
-            run_id: run_id.to_owned(),
+            run_id: run_id.clone(),
             provider,
             cwd: frame
                 .get("cwd")
@@ -122,8 +170,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .and_then(Value::as_str)
                 .ok_or(())?
                 .to_owned(),
-            model: optional_string(frame, "model")?,
-            effort: optional_string(frame, "effort")?,
+            selection: ModelSelection::parse(frame)?,
             permissions: frame
                 .get("permissions")
                 .and_then(Value::as_str)
@@ -131,15 +178,23 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .to_owned(),
             deadline_seconds: deadline(frame)?,
             executable: executable(frame.get("executable"))?,
+            persistent: persistent(frame)?,
+            resume_session_id: string_if_present(frame, "resume_session_id")?,
         })
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
-        Err(()) => Inbound::InvalidRun {
-            run_id: run_id.to_owned(),
-            provider,
-        },
+        Err(()) => Inbound::InvalidRun { run_id, provider },
     }
+}
+
+fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
+    let id = frame.get(key)?.as_str()?.to_owned();
+    let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
+    is_wire_id(&id).then_some(RunIdentity {
+        run_id: id,
+        provider,
+    })
 }
 
 fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
@@ -171,20 +226,45 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
 ///
 /// Other members are skipped without being built, so an unknown field
 /// with deep nesting or an out-of-range number cannot fail the frame.
-struct Members(&'static [Field]);
+struct Members<'a> {
+    fields: &'static [Field],
+    repeated: Option<&'a mut bool>,
+}
 
-/// A known frame member. A `nested` member is an object whose own unknown
-/// members are skipped the same way.
 struct Field {
     name: &'static str,
-    nested: Option<&'static [Field]>,
+    projection: Projection,
+}
+
+enum Projection {
+    Value,
+    Object(&'static [Field]),
+    Payload { unique: bool },
+    Presence,
 }
 
 const fn plain(name: &'static str) -> Field {
-    Field { name, nested: None }
+    Field {
+        name,
+        projection: Projection::Value,
+    }
 }
 
-impl<'de> DeserializeSeed<'de> for Members {
+const fn payload(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload { unique: false },
+    }
+}
+
+const fn consent(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload { unique: true },
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Members<'_> {
     type Value = Map<String, Value>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -192,46 +272,156 @@ impl<'de> DeserializeSeed<'de> for Members {
     }
 }
 
-impl<'de> Visitor<'de> for Members {
+impl<'de> Visitor<'de> for Members<'_> {
     type Value = Map<String, Value>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("a JSON object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut access: A) -> Result<Self::Value, A::Error> {
         let mut members = Map::new();
         while let Some(key) = access.next_key::<String>()? {
-            match self.0.iter().find(|field| field.name == key) {
-                Some(Field {
-                    nested: Some(inner),
-                    ..
-                }) => {
-                    let value = access.next_value_seed(Members(inner))?;
-                    members.insert(key, Value::Object(value));
-                }
-                Some(_) => {
-                    members.insert(key, access.next_value()?);
-                }
-                None => {
-                    access.next_value::<IgnoredAny>()?;
-                }
+            let Some(field) = self.fields.iter().find(|field| field.name == key) else {
+                access.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            if let Some(repeated) = self.repeated.as_deref_mut()
+                && members.contains_key(&key)
+            {
+                *repeated = true;
+                access.next_value::<IgnoredAny>()?;
+                continue;
             }
+            let value = match field.projection {
+                Projection::Value => access.next_value()?,
+                Projection::Object(inner) => Value::Object(access.next_value_seed(Members {
+                    fields: inner,
+                    repeated: None,
+                })?),
+                Projection::Payload { unique } => {
+                    // Keep the command attributable when a value cannot be decoded. Null
+                    // also prevents ambiguous permission or consent fields from being applied.
+                    let raw: &RawValue = access.next_value()?;
+                    if unique && members.contains_key(&key) {
+                        Value::Null
+                    } else {
+                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                    }
+                }
+                Projection::Presence => {
+                    access.next_value::<IgnoredAny>()?;
+                    Value::Null
+                }
+            };
+            members.insert(key, value);
         }
         Ok(members)
     }
 }
 
-/// Parse the members of a frame named by `keys`. `None` for invalid JSON,
-/// a value other than an object, or an invalid known member.
+impl Members<'_> {
+    fn read(self, text: &str) -> Option<Map<String, Value>> {
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        let members = self.deserialize(&mut deserializer).ok()?;
+        deserializer.end().ok()?;
+        Some(members)
+    }
+}
+
 fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let members = Members(fields).deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    Some(members)
+    Members {
+        fields,
+        repeated: None,
+    }
+    .read(text)
 }
 
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
+const OPEN_SESSION: &[Field] = &[
+    plain("cwd"),
+    plain("permissions"),
+    consent("workspace_trusted"),
+    consent("approval_mode"),
+    consent("acknowledge_unrestricted"),
+    plain("model"),
+    plain("effort"),
+    plain("resume_session_id"),
+    plain("title"),
+    plain("startup_timeout_seconds"),
+    plain("turn_deadline_seconds"),
+    plain("idle_close_seconds"),
+    plain("approval_timeout_seconds"),
+    plain("executable"),
+    plain("env_passthrough"),
+    consent("trust_workspace"),
+];
+const TYPE_HEADER: &[Field] = &[payload("type")];
+const COMMAND_ID: Field = payload("command_id");
+const SEND: &[Field] = &[COMMAND_ID, payload("text")];
+const SET_MODE: &[Field] = &[
+    COMMAND_ID,
+    payload("approval_mode"),
+    payload("acknowledge_unrestricted"),
+];
+const SET_TITLE: &[Field] = &[COMMAND_ID, payload("title")];
+const APPROVAL_REPLY: &[Field] = &[
+    COMMAND_ID,
+    payload("request_id"),
+    Field {
+        name: "review_id",
+        projection: Projection::Presence,
+    },
+    payload("decision"),
+    payload("message"),
+    payload("answers"),
+    payload("next_mode"),
+];
+
+fn parse_session_frame(text: &str) -> Inbound {
+    // The frame type decides which fields can affect the operation.
+    let mut repeated = false;
+    let header = Members {
+        fields: TYPE_HEADER,
+        repeated: Some(&mut repeated),
+    };
+    let Some(header) = header.read(text) else {
+        return Inbound::Invalid;
+    };
+    let kind = header
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let fields = match kind {
+        "cancel" if !repeated => return Inbound::Cancel,
+        "send" => SEND,
+        "set_mode" => SET_MODE,
+        "set_title" => SET_TITLE,
+        "approval_reply" => APPROVAL_REPLY,
+        "interrupt" | "close" => &[COMMAND_ID],
+        _ => return Inbound::Invalid,
+    };
+    let command = Members {
+        fields,
+        repeated: Some(&mut repeated),
+    };
+    let Some(mut frame) = command.read(text) else {
+        return Inbound::Invalid;
+    };
+    let Some(Value::String(id)) = frame.remove("command_id") else {
+        return Inbound::Invalid;
+    };
+    if !is_wire_id(&id) {
+        return Inbound::Invalid;
+    }
+    if repeated {
+        frame.clear();
+    } else {
+        frame.insert("type".to_owned(), json!(kind));
+    }
+    Inbound::Command(id, frame)
+}
 const RUN: &[Field] = &[
     plain("type"),
     plain("run_id"),
@@ -243,6 +433,8 @@ const RUN: &[Field] = &[
     plain("permissions"),
     plain("deadline_seconds"),
     plain("executable"),
+    plain("session"),
+    plain("resume_session_id"),
 ];
 const INVENTORY: &[Field] = &[
     plain("type"),
@@ -250,7 +442,7 @@ const INVENTORY: &[Field] = &[
     plain("deadline_seconds"),
     Field {
         name: "executables",
-        nested: Some(&[plain("codex"), plain("claude")]),
+        projection: Projection::Object(&[plain("codex"), plain("claude")]),
     },
 ];
 
@@ -259,9 +451,16 @@ const INVENTORY: &[Field] = &[
 /// The frame type and run identity are read first, so a malformed request
 /// member can still be attributed to its run.
 pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
+    parse_operation_frame(line, first, false)
+}
+
+fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
     let Ok(text) = std::str::from_utf8(line) else {
         return Inbound::Invalid;
     };
+    if session {
+        return parse_session_frame(text);
+    }
     let Some(header) = members(text, HEADER) else {
         return Inbound::Invalid;
     };
@@ -271,6 +470,11 @@ pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
         (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("open_session"), true) => members(text, SESSION_IDENTITY)
+            .and_then(|header| identity(&header, "session_ref"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::OpenSession(id, members(text, OPEN_SESSION))
+            }),
         (Some("cancel"), false) => Inbound::Cancel,
         _ => Inbound::Invalid,
     }
@@ -298,20 +502,66 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
 /// no effect on the operation.
-pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
+pub fn spawn_reader(
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
         .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             let mut first = true;
+            let mut session = false;
+            let mut overflow = false;
             loop {
                 let frame = match read_line(&mut input) {
+                    Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
                     Ok(Some(line)) => parse_frame(&line, first),
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
+                if session {
+                    let reason = match frame {
+                        Inbound::Cancel => Some(StopReason::Cancel),
+                        Inbound::Eof => Some(StopReason::Eof),
+                        Inbound::Invalid => Some(StopReason::Invalid),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        stop.request(reason);
+                        return;
+                    }
+                    if let Inbound::Command(id, command) = &frame
+                        && command.get("type").and_then(Value::as_str) == Some("close")
+                        && close.send_if_modified(|first| {
+                            if first.is_some() {
+                                return false;
+                            }
+                            *first = Some(id.clone());
+                            true
+                        })
+                    {
+                        continue;
+                    }
+                    // This is the sole producer. The final slot is reserved
+                    // for the overflow marker, so neither write can block.
+                    if !overflow {
+                        overflow = sender.capacity() == 1;
+                        let queued = if overflow {
+                            Inbound::SessionOverflow
+                        } else {
+                            frame
+                        };
+                        if sender.try_send(queued).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 first = false;
+                session |= matches!(frame, Inbound::OpenSession(..));
                 let last = matches!(
                     frame,
                     Inbound::Eof
@@ -319,7 +569,7 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
                         | Inbound::InvalidRun { .. }
                         | Inbound::InvalidInventory
                 );
-                if sender.send(frame).is_err() || last {
+                if sender.blocking_send(frame).is_err() || last {
                     return;
                 }
             }
@@ -330,18 +580,41 @@ pub fn spawn_reader(sender: mpsc::UnboundedSender<Inbound>) -> io::Result<()> {
 /// A frame waiting for the writer.
 enum Pending {
     Hello,
+    Session(Value, SessionCapacity),
     Event {
         kind: EventKind,
         value: Option<String>,
     },
 }
 
+pub(crate) enum SessionCapacity {
+    Event,
+    Report,
+    // At saturation one reserved slot carries the latest provider title.
+    TitleUpdate,
+    DrainEvent,
+    Command(Arc<OwnedSemaphorePermit>),
+    // The command's credit covers its confirmation until both frames are written.
+    ConfirmedTitle(Arc<OwnedSemaphorePermit>),
+    // The turn's terminal permit also covers its one start frame.
+    TurnStart,
+    TurnEnd(OwnedSemaphorePermit),
+    ApprovalEnd(OwnedSemaphorePermit),
+}
+
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<Pending>,
+    commands: VecDeque<Pending>,
+    discard_at: Option<Instant>,
+    counts: [u64; 2],
+    notice: Option<Value>,
+    session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
     finished: Option<Value>,
+    #[cfg(debug_assertions)]
+    session_cleanup_complete: Option<bool>,
     truncated: bool,
     /// No `finished` will come; stop after the queued frames.
     closed: bool,
@@ -357,18 +630,82 @@ impl Queue {
     }
 
     fn next(&mut self) -> Option<Pending> {
+        if let Some(command) = self.commands.pop_front() {
+            return Some(command);
+        }
+        if self.discard_at.is_some_and(|at| Instant::now() >= at) {
+            self.discard_at = None;
+            self.discard_after_grace();
+        }
         let frame = self.frames.pop_front();
+        if matches!(frame, Some(Pending::Session(_, SessionCapacity::Event))) {
+            self.session_events -= 1;
+        }
         if self.frames.len() < Self::OPEN
             && let Some(snapshot) = self.snapshot.take()
         {
             self.frames.push_back(snapshot);
         }
-        frame.or_else(|| self.frames.pop_front())
+        frame.or_else(|| self.frames.pop_front()).or_else(|| {
+            let index = self.counts.iter().position(|&count| count > 0)?;
+            let mut frame = self.notice.as_ref()?.clone();
+            let reason = ["events_discarded", "updates_dropped"][index];
+            frame["data"] =
+                json!({"reason": reason, "count": std::mem::take(&mut self.counts[index])});
+            Some(Pending::Session(frame, SessionCapacity::Report))
+        })
+    }
+
+    fn discard_after_grace(&mut self) {
+        // A newer provider title may be in an ordinary slot behind the reserved one.
+        // Keep its position relative to confirmed renames and other protected frames.
+        let latest_title = self.frames.iter().rposition(|pending| {
+            matches!(pending, Pending::Session(frame,
+                SessionCapacity::Event | SessionCapacity::DrainEvent | SessionCapacity::TitleUpdate)
+                if frame["kind"] == "title")
+        });
+        for (index, pending) in std::mem::take(&mut self.frames).into_iter().enumerate() {
+            match pending {
+                Pending::Session(frame, _) if Some(index) == latest_title => {
+                    self.frames
+                        .push_back(Pending::Session(frame, SessionCapacity::TitleUpdate));
+                }
+                Pending::Session(
+                    frame,
+                    SessionCapacity::Event
+                    | SessionCapacity::Report
+                    | SessionCapacity::DrainEvent
+                    | SessionCapacity::TitleUpdate,
+                ) => self.count(&frame, false),
+                pending => self.frames.push_back(pending),
+            }
+        }
+        self.session_events = 0;
+    }
+
+    fn count(&mut self, frame: &Value, updates: bool) {
+        let index = usize::from(updates);
+        self.counts[index] = self.counts[index].saturating_add(1);
+        self.notice.get_or_insert_with(|| {
+            json!({
+                "type": "session_event", "kind": "notice", "turn_id": null,
+                "session_ref": frame["session_ref"], "provider": frame["provider"]
+            })
+        });
     }
 }
 
+fn droppable(frame: &Value) -> bool {
+    droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
+}
+
+pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
+    matches!(kind, "answer_delta" | "approval_review_started")
+        || (kind == "tool_call" && data["status"] == "updated")
+}
+
 /// Run identity echoed in every event frame.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RunIdentity {
     pub run_id: String,
     pub provider: Provider,
@@ -384,21 +721,50 @@ pub struct RunIdentity {
 #[derive(Clone)]
 pub struct Writer {
     shared: Arc<(Mutex<Queue>, Condvar)>,
+    command_slots: Arc<Semaphore>,
+    turn_slots: Arc<Semaphore>,
+    approval_slots: Arc<Semaphore>,
+    close_slot: Arc<Semaphore>,
 }
 
 impl Writer {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            turn_slots: Arc::new(Semaphore::new(1)),
+            approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            close_slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_slots_for_test(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.command_slots).try_acquire_owned().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_session_event(&self) -> Option<Value> {
+        match self.shared.0.lock().unwrap().next()? {
+            Pending::Session(frame, _) => Some(frame),
+            _ => panic!("expected session event"),
+        }
+    }
+
     /// Start the writer thread. The returned handle finishes when
     /// `finished` was written or stdout failed.
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
-        let writer = Self {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
-        };
+        let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
+        let command_slots = Arc::clone(&writer.command_slots);
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
-            .spawn(move || write_frames(&shared, &identity))?;
+            .spawn(move || {
+                write_frames(&shared, &identity);
+                command_slots.close();
+            })?;
         writer.push_hello();
         Ok((writer, thread))
     }
@@ -442,6 +808,95 @@ impl Writer {
         });
     }
 
+    /// Reserve a result slot before reading a command.
+    pub(crate) async fn command_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.command_slots).acquire_owned().await.ok()
+    }
+
+    pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.approval_slots).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn close_slot(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.close_slot)
+            .try_acquire_owned()
+            .expect("only the first close uses this slot")
+    }
+
+    pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
+        let mut delivered = true;
+        self.with_queue(|queue| {
+            let capacity = match capacity {
+                SessionCapacity::TitleUpdate if queue.session_events < WRITER_QUEUE => {
+                    SessionCapacity::Event
+                }
+                capacity => capacity,
+            };
+            match capacity {
+                SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
+                    queue.count(&frame, droppable(&frame));
+                    delivered = droppable(&frame);
+                    return;
+                }
+                SessionCapacity::Event => queue.session_events += 1,
+                SessionCapacity::Report => queue.frames.retain(|pending| {
+                    !matches!(pending, Pending::Session(_, SessionCapacity::Report))
+                }),
+                SessionCapacity::TitleUpdate => {
+                    let reserved = queue.frames.iter().position(|pending| {
+                        matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))
+                    });
+                    if let Some(index) = reserved
+                        && let Some(Pending::Session(previous, _)) = queue.frames.remove(index)
+                    {
+                        queue.count(&previous, false);
+                    }
+                }
+                SessionCapacity::Command(_) => {
+                    queue.commands.push_back(Pending::Session(frame, capacity));
+                    return;
+                }
+                _ => {}
+            }
+            queue.frames.push_back(Pending::Session(frame, capacity));
+        });
+        delivered
+    }
+
+    pub(crate) fn discard_session_events_after(&self, deadline: Instant) {
+        self.with_queue(|queue| queue.discard_at = Some(deadline));
+    }
+
+    pub(crate) fn count_session_discard(&self, frame: &Value) {
+        self.with_queue(|queue| queue.count(frame, droppable(frame)));
+    }
+
+    pub(crate) fn finish_session(&self, result: Value) {
+        self.with_queue(|queue| {
+            let frame = json!({ "type": "finished", "session": result });
+            #[cfg(debug_assertions)]
+            let frame = if let Some(complete) = queue.session_cleanup_complete {
+                // Snapshot at publication. The held reader may see the frame
+                // only after cleanup has completed.
+                let mut frame = frame;
+                frame["x_test_cleanup_complete"] = json!(complete);
+                frame
+            } else {
+                frame
+            };
+            queue.finished = Some(frame);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn observe_session_cleanup(&self, complete: bool) {
+        self.with_queue(|queue| queue.session_cleanup_complete = Some(complete));
+    }
+
     /// Stop after the queued frames without a `finished` frame.
     pub fn close(&self) {
         self.with_queue(|queue| queue.closed = true);
@@ -460,6 +915,7 @@ fn hello() -> Value {
         "type": "hello",
         "protocol": PROTOCOL,
         "core_version": env!("CARGO_PKG_VERSION"),
+        "features": FEATURES,
     })
 }
 
@@ -468,6 +924,8 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
     let stdout = io::stdout();
     let mut output = stdout.lock();
     let mut sequence = 0u64;
+    #[cfg(debug_assertions)]
+    let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
         let (frame, last) = {
             let mut queue = lock
@@ -491,8 +949,24 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
+        let mut reservation = None;
+        let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
+            (Some(Pending::Session(mut frame, capacity)), _) => {
+                match capacity {
+                    SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
+                        command_credit = Some(permit);
+                    }
+                    SessionCapacity::TurnEnd(permit) | SessionCapacity::ApprovalEnd(permit) => {
+                        reservation = Some(permit);
+                    }
+                    _ => {}
+                }
+                sequence += 1;
+                frame["sequence"] = json!(sequence);
+                frame
+            }
             (Some(Pending::Event { kind, value }), _) => {
                 let Some(run) = identity
                     .lock()
@@ -531,6 +1005,15 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
         {
             return;
         }
+        drop(reservation);
+        drop(command_credit);
+        #[cfg(debug_assertions)]
+        if value["kind"] == "turn_started"
+            && let Some(directory) = frame_gate.take()
+            && crate::hooks::writer_gate(&directory).is_err()
+        {
+            return;
+        }
         if value.get("type").and_then(Value::as_str) == Some("finished") {
             return;
         }
@@ -563,15 +1046,182 @@ mod tests {
             kinds.push(match frame {
                 Pending::Hello => "hello",
                 Pending::Event { kind, .. } => kind.name(),
+                Pending::Session(..) => "session_event",
             });
         }
         (kinds, queue.truncated)
     }
 
     fn idle_writer() -> Writer {
-        Writer {
-            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+        Writer::new()
+    }
+
+    #[test]
+    fn session_queue_policy_matches_the_wire_contract() {
+        let runner: Value =
+            serde_json::from_str(include_str!("../../../../protocol/conformance/runner.json"))
+                .unwrap();
+        assert_eq!(
+            runner["close_grace_seconds"].as_f64(),
+            Some(crate::session::CLOSE_GRACE.as_secs_f64())
+        );
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../protocol/schema/session-event.schema.json"
+        ))
+        .unwrap();
+        let statuses = [
+            Value::Null,
+            json!("updated"),
+            json!("started"),
+            json!("completed"),
+            json!("declined"),
+            json!("failed"),
+        ];
+        for kind in schema["properties"]["kind"]["enum"].as_array().unwrap() {
+            for status in &statuses {
+                let allowed = schema["x-droppable"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        &entry["kind"] == kind
+                            && (entry["status"].is_null() || &entry["status"] == status)
+                    });
+                assert_eq!(
+                    droppable_kind(kind.as_str().unwrap(), &json!({"status":status})),
+                    allowed
+                );
+            }
         }
+    }
+
+    #[test]
+    fn provider_titles_use_ordinary_slots_before_replacing_reserved_updates() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for name in ["first", "second"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        for _ in 2..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        for name in ["superseded", "latest"] {
+            assert!(writer.session_event(title(name), SessionCapacity::TitleUpdate));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("first")));
+        assert_eq!(writer.take_session_event(), Some(title("second")));
+        for _ in 2..WRITER_QUEUE {
+            assert_eq!(writer.take_session_event(), Some(Value::Null));
+        }
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":1})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
+    fn close_cutoff_keeps_the_latest_provider_title_in_event_order() {
+        let writer = idle_writer();
+        let title = |name| json!({"kind":"title","data":{"title":name}});
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+        }
+        assert!(writer.session_event(title("older"), SessionCapacity::TitleUpdate));
+        assert_eq!(writer.take_session_event(), Some(Value::Null));
+
+        let credit = Arc::new(writer.command_slots_for_test());
+        let confirmed = title("confirmed");
+        let receipt = json!({"kind":"command_result","data":{"command_id":"rename","outcome":"accepted","error":null}});
+        assert!(writer.session_event(
+            confirmed.clone(),
+            SessionCapacity::ConfirmedTitle(Arc::clone(&credit))
+        ));
+        assert!(writer.session_event(title("latest"), SessionCapacity::TitleUpdate));
+        assert!(writer.session_event(receipt.clone(), SessionCapacity::Command(credit)));
+
+        writer.discard_session_events_after(Instant::now());
+        assert_eq!(writer.take_session_event(), Some(receipt));
+        assert_eq!(writer.take_session_event(), Some(confirmed));
+        assert_eq!(writer.take_session_event(), Some(title("latest")));
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":WRITER_QUEUE})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
+    fn close_counts_protected_and_progress_discards_together() {
+        let writer = idle_writer();
+        for kind in ["answer_delta", "answer_snapshot", "answer_delta"] {
+            writer.session_event(json!({"kind":kind}), SessionCapacity::Event);
+        }
+        writer.discard_session_events_after(Instant::now());
+        let notice = writer.take_session_event().unwrap();
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":3})
+        );
+        assert!(writer.take_session_event().is_none());
+    }
+
+    #[tokio::test]
+    async fn protected_session_frames_have_independent_capacity() {
+        let writer = idle_writer();
+        let terminal = writer.turn_slot().unwrap();
+        for _ in 0..WRITER_QUEUE {
+            assert!(writer.session_event(Value::Null, SessionCapacity::Event));
+            let result = writer.command_slot().await.unwrap();
+            assert!(writer.session_event(Value::Null, SessionCapacity::Command(result.into())));
+        }
+        assert!(!writer.session_event(Value::Null, SessionCapacity::Event));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), writer.command_slot())
+                .await
+                .is_err()
+        );
+        assert!(writer.session_event(Value::Null, SessionCapacity::TurnEnd(terminal)));
+        assert_eq!(kinds(&writer).0.len(), WRITER_QUEUE * 2 + 2);
+        assert!(writer.command_slot().await.is_some());
+        assert_eq!(writer.turn_slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn close_ignores_extensions_owned_by_other_command_variants() {
+        let close = br#"{"type":"close","command_id":"c1","text":1e999,"text":0,"approval_mode":1e999,"provider":1e999}"#;
+        let Inbound::Command(id, frame) = parse_operation_frame(close, false, true) else {
+            panic!("close was refused");
+        };
+        assert_eq!(id, "c1");
+        assert_eq!(Value::Object(frame), json!({"type":"close"}));
+    }
+
+    #[test]
+    fn repeated_command_members_keep_the_first_id_and_no_dispatchable_kind() {
+        for raw in [
+            r#"{"type":"interrupt","command_id":"c1","command_id":"c2"}"#,
+            r#"{"type":"close","command_id":"c1","\u0074ype":"cancel"}"#,
+        ] {
+            let Inbound::Command(id, frame) = parse_operation_frame(raw.as_bytes(), false, true)
+            else {
+                panic!("command was not attributable: {raw}");
+            };
+            assert_eq!(id, "c1", "{raw}");
+            assert!(frame.is_empty(), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn out_of_order_frame_type_cannot_be_attributed_as_a_command() {
+        let raw = br#"{"type":"open_session","command_id":"extension","command_id":"repeated"}"#;
+        assert!(matches!(
+            parse_operation_frame(raw, false, true),
+            Inbound::Invalid
+        ));
     }
 
     #[test]
