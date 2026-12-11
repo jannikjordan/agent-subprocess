@@ -56,8 +56,8 @@ check the OS-specific startup, pipes and process cleanup.
 - Every `exec` launch passes `--ignore-rules`, so user and project
   execpolicy `.rules` files cannot allow a command outside the sandbox. A
   CLI without the option fails the help check.
-- Every Codex launch, including the account probe that reads the user's
-  Codex home, pins the credential-routing endpoints with `--config`:
+- Restricted Codex runs and the account probe that reads the user's
+  Codex home pin the credential-routing endpoints with `--config`:
   `chatgpt_base_url` to Codex's default `https://chatgpt.com/backend-api/`
   and an empty `openai_base_url`, which Codex reads as unset. User and
   profile configuration cannot redirect these endpoints; managed
@@ -97,12 +97,11 @@ check the OS-specific startup, pipes and process cleanup.
   no `command_execution` event in `exec --json`, so the stream cannot show
   a sandbox denial.
 - `exec --json` emits structured work events and completed messages for
-  one-shot runs. Interactive sessions use Codex App Server over private
-  stdio for answer deltas and turn controls. Packaged cores advertise
-  `interactive` and accept the base modes `ask`, `accept_edits` and `plan`.
-  The Codex `auto_review` and `full_access` mappings have fake-CLI coverage.
-  Packaged cores refuse those two modes with `unsupported_setting` pending
-  live verification. [Interactive session contract](session-contract.md#interactive-sessions)
+  `prompt_only` and `workspace_read` runs. Interactive `user_cli` sessions
+  start a private `codex app-server --listen stdio://` with telemetry disabled.
+  The core sends explicit workspace roots, `on-request` approval policy
+  and the `user` reviewer when opening or resuming the thread. It checks
+  effective permissions and locality before sending a turn.
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
@@ -114,8 +113,9 @@ check the OS-specific startup, pipes and process cleanup.
 - Print mode supports text input and `--model` and `--effort`. Available
   effort levels depend on model and CLI version. The final `result` event
   carries the outcome. Inspect it alongside the process exit status.
-- Claude starts in safe and restricted modes with MCP and approval prompts
-  disabled. The adapter checks the capability report at session startup.
+- In `prompt_only` and `workspace_read`, Claude starts in safe and
+  restricted modes with MCP and approval prompts disabled. The adapter
+  checks the capability report at session startup.
   `prompt_only` exposes no built-in tools. `workspace_read`
   selects `Read`, `Glob` and `Grep` within the working directory. The live
   fixture read returned only the approved workspace marker and a fixture
@@ -123,6 +123,11 @@ check the OS-specific startup, pipes and process cleanup.
   `haiku` alias.
 - Stream-json output can contain `keep_alive` lines, which both decoders
   ignore.
+- Interactive `user_cli` sessions use `--print` with `stream-json` for both
+  input and output, `--include-partial-messages`, and the selected
+  `--permission-mode`. The core routes approvals over stdio with
+  `--permission-prompts host --permission-prompt-tool stdio`.
+  The CLI loads normal settings and workspace configuration.
 - In interactive sessions, Claude ends an interrupted turn with
   `aborted_streaming` during text generation or `aborted_tools` during tool
   execution. Both map to `interrupted`.
@@ -140,6 +145,25 @@ check the OS-specific startup, pipes and process cleanup.
 [Programmatic Claude Code](https://code.claude.com/docs/en/headless)
 [CLI reference](https://code.claude.com/docs/en/cli-reference)
 [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
+
+## Interactive compatibility
+
+Compatible Claude Code and Codex installations advertise `interactive`.
+Version 0.5.0 accepts `ask`, `accept_edits` and `plan`. These live checks
+ran on macOS, with fake CLI coverage on macOS, Linux and Windows.
+
+| Provider | CLI version | Live coverage |
+| --- | --- | --- |
+| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
+| Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
+
+Both adapters implement `auto_review` and `full_access` with fake CLI
+coverage. Claude maps them to `auto` and `bypassPermissions`. Codex maps
+them to the `auto_review` reviewer and the `danger-full-access` sandbox,
+respectively. Version 0.5.0 refuses both with `unsupported_setting` and
+omits them from both providers' inventory. The live test host lacked
+authorized controls for per-process credential isolation and confirmation
+of descendant exit. [Verification](verification.md#interactive-release-evidence)
 
 ## Model, permissions and metadata
 
@@ -169,10 +193,7 @@ installation.
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 
 The full Codex CLI provides `codex app-server` for account probes and
-interactive sessions. Interactive threads use a private stdio connection
-with workspace and permission checks before the first turn. Compatible
-installations advertise `interactive` in provider inventory. Live checks
-passed on Codex CLI 0.177.0. One-shot inference uses `codex exec`.
+interactive sessions.
 [Interactive sessions](session-contract.md#interactive-sessions)
 
 [Codex installation](https://learn.chatgpt.com/docs/cli)

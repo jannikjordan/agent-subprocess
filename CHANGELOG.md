@@ -4,22 +4,26 @@
 
 ### Added
 
-- Python can open interactive Claude sessions with `Client.open_session`.
+- Python can open interactive Claude Code and Codex sessions with `Client.open_session`.
   The session exposes typed events and commands for turns, approvals,
   interruption, titles, approval modes, close and resume. See the
   [Python session contract](docs/session-contract.md#interactive-sessions).
 
-- Protocol 1 defines opt-in approval modes `auto_review` and `full_access`, per-request full-access acknowledgement, and approval review events.
-- Claude session candidates map `auto_review` and `full_access`. Release
-  builds withhold both modes pending live verification. Every Claude
-  session resume now requires a matching mode report before the first prompt.
+- Both adapters implement `auto_review` and `full_access` with fake CLI
+  coverage. Version 0.5.0 release cores omit both modes from provider
+  inventory and refuse them with `unsupported_setting`. The live test host
+  lacked authorized controls for per-process credential isolation and
+  confirmation of descendant exit. Protocol 1 defines both modes,
+  per-request full-access acknowledgement, and approval review events.
+- Every Claude session resume requires a matching mode report before the
+  first prompt.
 - Packaged cores support Codex interactive sessions through Python's
   `Client.open_session`. Codex attests local workspace roots and legacy
   permissions before the first turn, drains on settings drift, and offers
-  single-use command acceptance for complete previews.
-- Codex session candidates attest `auto_review` and `full_access` on start,
-  resume and mode changes. Python receives typed auto-review verdicts and
-  warnings. Packaged cores refuse both modes pending live verification.
+  single-use command acceptance for complete previews. The live `ask`
+  cold-resume check passed on Codex CLI 0.177.0.
+- The [console chat example](examples/python/assistant_sidebar/README.md)
+  streams answers and tool activity, shows approval scope, and resumes by ID.
 - Persistent resumes and interactive sessions share a per-user writer claim
   keyed by provider, store directory identity and native session ID.
   A competing library operation receives `session_busy`. Cleanup releases
@@ -34,12 +38,12 @@
   approval rules, a session `finished`, session error codes with a typed
   `reason`, and the backpressure and draining rules in `docs/protocol.md`.
   Run and inventory errors omit `reason`.
-  `protocol/conformance/codec` holds the first common codec vectors (S8
-  format), and `scripts/gen_protocol_tables.py` generates the Python SDK's
+  `protocol/conformance/codec` holds the first common codec vectors, and
+  `scripts/gen_protocol_tables.py` generates the Python SDK's
   wire tables from the schemas, with a drift test.
-- The fake CLI scripts interactive sessions for the coming `interactive`
-  feature: a `session` section runs the Claude stream-json mode or the
-  Codex App Server mode with one engine. Scripts consume frames in wire
+- The fake CLI scripts interactive sessions. A `session` section runs the
+  Claude stream-json mode or the Codex App Server mode with one engine.
+  Scripts consume frames in wire
   order (`expect`, exact matching, `defer` for input a CLI queues),
   capture values, send recorded frame templates (Claude Code 2.1.340,
   codex-cli 0.175.0), and can stop reading for backpressure tests. The fake

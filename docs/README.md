@@ -11,7 +11,7 @@ your Python and core setup before signing in to a provider.
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
-| Embed Claude Code or Codex as an interactive chat | [Interactive session contract](session-contract.md#interactive-sessions), including provider availability and verification limits. |
+| Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
 | Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |

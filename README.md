@@ -24,6 +24,9 @@ Rust does the work, and Python is the one SDK that ships today.
   Stop a run yourself or give it a deadline.
 - Pass instructions from a string or a UTF-8 file. Consume live events, or use
   one final result with a stable error code on failure.
+- Open an interactive Claude Code or Codex chat with multiple turns,
+  streamed answers, tool and diff events, and approval requests. Resume
+  by native session ID. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
 
 ✅ Python 3.11+ on macOS, Linux and Windows with no Python dependencies.
 Check the [provider guide](docs/providers.md) for compatibility checks and
@@ -132,7 +135,9 @@ by a fake CLI. It needs no provider account. The
 [example project](examples/python/analysis_job/README.md) also shows streaming with
 both providers, PowerShell setup and how to opt into a live run. The
 [streaming example](examples/python/stream_run/README.md) prints each event
-as it arrives and handles Ctrl-C.
+as it arrives and handles Ctrl-C. The
+[console chat](examples/python/assistant_sidebar/README.md) shows approvals
+and resume against a fake Codex App Server.
 
 ## Repository layout
 
@@ -146,9 +151,8 @@ as it arrives and handles Ctrl-C.
 ## Roadmap
 
 1. Version 0.4.0 ships the Rust core and the Python SDK.
-2. Next, in 0.5.0: explicit resume and planned interactive sessions
-   (an embeddable chat with approvals). Python gets them first, and each
-   provider's support is on only when its checks pass. JSON Schema output,
+2. Version 0.5.0 adds explicit resume and interactive sessions with
+   approvals in Python. JSON Schema output,
    opt-in live task reports and live Codex text deltas for restricted runs follow
    after 0.5.0.
 3. The C# SDK is planned after that, then Node.js.
@@ -158,7 +162,7 @@ The [architecture plan](docs/architecture.md#delivery-order) has the details.
 
 ## Documentation
 
-- [Integration guide](docs/integration.md) for file-backed jobs, streaming and queues.
+- [Integration guide](docs/integration.md) for embedded chat, file-backed jobs, streaming and queues.
 - [Python API](docs/session-contract.md) for request fields, events and errors.
 - [Provider guide](docs/providers.md) for discovery, permissions and compatibility.
 - [Versions and issues](docs/versioning.md) for release pins and how to report bugs.

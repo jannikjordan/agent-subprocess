@@ -17,7 +17,7 @@ Python is the first SDK. C# and Node.js are planned, in that order.
   chat history and rendering.
 - A script asks a CLI to read and follow `task.md`, or supplies the prompt
   directly. It waits for the final answer and a status it can handle in code.
-- A coding studio embeds the real CLIs as a chat side bar (planned). The user
+- A coding studio embeds the real CLIs as a chat side bar. The user
   talks to Claude Code or Codex in a workspace, the CLI edits files and runs
   commands, and the app shows each approval the CLI asks for. The app owns
   the window, the transcript and the decision. The same session continues in
@@ -35,15 +35,17 @@ Python is the first SDK. C# and Node.js are planned, in that order.
 | Events | Started, available activity or tool status, user-visible answer updates, optional task reports and a terminal outcome. Advertise whether the provider emits text deltas or complete messages. |
 | Result | Terminal status, final text on success, validated structured output when requested, and available metadata such as the native session ID, actual model and usage. Keep diagnostic output distinct from answer text. |
 
-An interactive session (planned) is the second shape of the contract. It
+An interactive session is the second shape of the contract. It
 stays open for many turns instead of ending with one result. The app sends
 one message at a time and receives answer updates, tool calls with diffs and
 command output, plans, usage, the native session ID and a title. When the CLI
 needs a human decision (a tool, a command, a file change, a question or a
 plan exit), the app gets one request with the exact action and answers it.
-Every interactive session is stored in the CLI's own history, so it resumes
-in the CLI by its native ID, and an ID the app already holds resumes through
-the library. The library does not list or read either CLI's history.
+Interactive sessions use the CLI's own history. A fresh Codex thread can
+have an ID before its first turn creates a saved rollout. Offer resume
+after a completed turn and handle `session_not_found` if the native record
+is missing. A saved session can resume by ID in the CLI or through the
+library. The library does not list or read either CLI's history.
 
 Waiting and streaming observe the same run. The event stream ends with one
 terminal outcome, including on timeout or cancellation. Success requires
@@ -91,7 +93,7 @@ The caller validates workspace paths, decides which users can start jobs and
 filters what they can see. Treat user input and model output as data at that
 boundary.
 
-Interactive sessions (planned) need a second access profile, `user_cli`,
+Interactive sessions use a second access profile, `user_cli`,
 only for that operation. The CLI loads the user's own configuration, as it
 does when run in that folder: settings, instruction files, skills, hooks, MCP
 servers and plugins. It acts with the permissions of the chosen approval mode
@@ -100,8 +102,11 @@ person. This is not a sandbox. It differs from a terminal start in
 documented ways: the app, not a trust dialog, acknowledges workspace trust;
 telemetry is off; and the CLI gets only an allowlisted environment plus the
 variable names the app lists. The core checks the effective mode and ends
-the session on a mismatch. Bypass modes are not offered. The restricted
-profiles and one-shot runs stay as they are and stay the default.
+the session on a mismatch. Both providers implement `auto_review` and
+`full_access` with fake CLI coverage. Version 0.5.0 excludes them because
+the test host lacks authorized controls for per-process credential access
+and for confirming that all descendants have exited. Codex cold resume in
+`ask` passed a separate live check of the local workspace and runtime roots.
 
 Later, applications can expose approved web fetch and VM operations through
 provider-supported tool integrations. The app selects and authorizes those
@@ -122,9 +127,9 @@ belong to the consuming orchestrator.
    passes it, with offline fake-CLI tests on all three operating systems and
    live provider checks recorded separately. Move the Python package onto
    the core without changing its public API.
-3. **Assistant and workflow features.** Add explicit resume and interactive
-   sessions (planned), once in the core and exposed in Python first, both in
-   0.5.0. Provider support for interactive sessions is on only when its
+3. **Assistant and workflow features.** Version 0.5.0 adds explicit resume
+   and interactive sessions to the core and Python SDK. Provider support for
+   interactive sessions is on only when its
    checks pass. Final JSON Schema output, opt-in live task reports and live
    Codex text deltas for restricted runs follow after 0.5.0.
    Prove the same package can drive an app's streamed assistant and a

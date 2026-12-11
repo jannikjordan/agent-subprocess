@@ -1,0 +1,67 @@
+# Interactive console chat
+
+[sidebar.py](sidebar.py) opens one Codex session and accepts multiple
+messages. It streams answers and shows tool calls, file diffs, plans and
+the session title. By default it uses a fake App Server in a temporary
+workspace and needs no provider account.
+
+## Run offline
+
+Install the 0.5.0 platform wheel or follow the
+[checkout setup](../analysis_job/README.md#set-up-a-checkout).
+From the repository root, run:
+
+```sh
+python examples/python/assistant_sidebar/sidebar.py chat --title "Review notes"
+```
+
+At `You>`, enter a message such as `Suggest a notes update`. The fake
+streams an answer, shows a plan and asks about a synthetic patch. The
+approval preview includes the exact path and diff. This request also
+includes a grant root, so accepting would allow writes under that path
+for this provider process. Type `accept` to approve the displayed scope,
+or press Enter to decline. The fake records the decision without applying
+the patch. The console offers plain `accept` for complete action
+previews and declines questions, permission grants and incomplete previews.
+
+Send another message, type `/quit` to close, or press Ctrl-C to exit with
+code 130. The async context settles the session on Ctrl-C and the core
+declines pending approvals before ending the provider process.
+The console still reads provider events while it waits for input. If an
+approval expires or is withdrawn, press Enter to clear the old prompt.
+
+After a turn completes, copy the printed session UUID into `--resume`:
+
+```sh
+python examples/python/assistant_sidebar/sidebar.py chat --resume 00000000-0000-4000-8000-000000000001
+```
+
+The fake recognizes this UUID and sends resume metadata. Each offline
+launch uses a fresh fixture workspace. Live Codex resume uses its native
+history with the same account, workspace and store.
+
+## Use an installed Codex CLI
+
+For personal use, select an existing workspace you trust and that Codex
+already trusts. This starts Codex with your configuration and the
+`ask` mode, which permits ordinary writes in the workspace.
+[Workspace and mode contract](../../../docs/session-contract.md#workspace-and-modes)
+
+```sh
+python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
+```
+
+Use the [embedding guide](../../../docs/integration.md#embed-an-interactive-chat)
+to adapt the request and event loop to an app, including Claude Code.
+
+## Tests
+
+With the package and core available, run:
+
+```sh
+python -m unittest discover -s examples/python/assistant_sidebar
+```
+
+The example checks use the fake App Server. They verify native approval
+replies, resume, withdrawal and reporting provider exit while stdin stays
+open. The POSIX Ctrl-C test checks for a native decline and provider exit.

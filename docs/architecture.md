@@ -1,10 +1,9 @@
 # Multi-language architecture plan
 
 Status: phases 1 to 4 of the [delivery order](#delivery-order) are built.
-Version 0.4.0 ships the Rust core and the Python SDK. The C# and Node.js
-SDKs are planned, C# first. Interactive sessions are a planned addition and
-are marked as such below; nothing marked planned has shipped. This page records the design, the trust boundary, failure
-cases and the delivery order. The [vision](../VISION.md) states the goals.
+Version 0.4.0 ships the Rust core and the Python SDK. Version 0.5.0 adds
+interactive sessions and explicit resume. The C# and Node.js SDKs are
+planned, C# first. The [vision](../VISION.md) states the goals.
 
 ## Decision
 
@@ -13,13 +12,12 @@ called `agent-subprocess-core`. Each SDK bundles the core for its platform,
 starts one core process per operation and talks to it over a versioned
 JSON-lines protocol on stdio. The SDKs stay thin and idiomatic.
 
-Interactive sessions (planned) extend this decision and do not change it.
-One more operation, `session`, runs in the same core and lives until the app
+An interactive `session` runs in the same core and lives until the app
 closes it. Each open chat holds one provider process. Claude Code runs as one
 long-lived stream-json process with approvals over its control protocol. Codex
 runs as one App Server process with one thread. Every SDK exposes the same
 operation without provider logic of its own. See
-[Interactive sessions](#interactive-sessions-planned).
+[Interactive sessions](#interactive-sessions).
 
 Rejected options, with reasons:
 
@@ -40,8 +38,8 @@ Rejected options, with reasons:
 
 ## Protocol
 
-One core process handles one operation: a run, a provider inventory or
-(planned) an interactive session.
+One core process handles a run, a provider inventory or an interactive
+session.
 Every line is one UTF-8 JSON object with a `type` field, terminated by
 `\n`. The core writes only protocol lines to stdout. Diagnostics go to
 stderr, which the SDK drains and discards unless a debug option is set.
@@ -93,11 +91,10 @@ Rules:
   `finished`. Public sequence numbers stay contiguous. A conformance case
   overflows both queues in one run.
 
-### Interactive sessions (planned)
+### Interactive sessions
 
-Status: planned for Python 0.5.0, then C# and Node.js. Nothing here is
-shipped. The rules are fixed now so that the protocol, the core and the SDKs
-build against one contract.
+Python exposes interactive sessions in 0.5.0. The future C# and Node.js
+SDKs use the same core contract.
 
 The `session` operation is opt-in. The core advertises `interactive` in
 `hello.features` and, per provider, in the inventory entry's `features` only
@@ -134,25 +131,21 @@ Rules:
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.
   - Codex, before the first prompt: the thread response must show the
-    requested sandbox, approval policy, approvals reviewer and `cwd`. On
-    resume, the stored thread workspace must equal the requested one. A
+    requested sandbox, approval policy, approvals reviewer, `cwd` and
+    runtime roots. On resume, a metadata-only read on the same connection
+    verifies the local environment and its roots. The stored thread
+    workspace must equal the requested one. A
     stored thread workspace that differs on resume is `permission_denied`.
     Any other difference, an effective `cwd` mismatch included, is
     `unsupported_setting`. No turn starts and the provider closes. Codex
     `ask` and `accept_edits` both map to workspace-write with approval on
     request and the user as reviewer, because workspace-write already edits
     inside the workspace without asking. `plan` is read-only.
-  - Claude, late: Claude reports its permission mode only with the first
-    turn. Before that, assurance comes from the declared command-line flag,
-    which beats project and user settings; only managed policy can change it,
-    and managed policy is trusted. The core reads the mode and `cwd` from the
-    first turn's init message before it answers any approval, and on a
-    mismatch denies every open request, interrupts and ends the session.
-    Residual risk, accepted by the owner and documented: the first prompt
-    has already reached the CLI, its hooks and MCP servers have started, and
-    a tool that the effective mode allows without approval can run before the
-    check. If a CLI version reports the mode before the first prompt, the
-    check moves there.
+  - Claude must report the expected mode in `initialize` on resume or
+    reopen. A fresh session in a base mode can proceed if the report is
+    missing. The core checks mode and workspace again in `system/init`
+    before granting approvals. When `system/init` arrives during the first
+    turn, the prompt and hooks can run before that check.
 - **Approvals.** Each request has an opaque, core-assigned ID bound to its
   provider process, turn and item. The core offers only decisions it can
   honor and shows the exact action. Anything outside the supported set
@@ -176,8 +169,11 @@ Rules:
   `turn_finished`) is written before `finished`. On an explicit `close` the
   core may discard queued events it cannot deliver within the grace period;
   it reports the count in an `events_discarded` notice before `finished`.
-- **Persistence and handoff.** Interactive sessions are always written to the
-  native CLI history. A library-side claim allows one library writer per
+- **Persistence and handoff.** Interactive sessions use the native CLI
+  history. A fresh Codex thread can report an ID before its first turn
+  creates a saved rollout. The app can offer Resume after a completed
+  turn and handles `session_not_found` if the stored thread is missing.
+  A library-side claim allows one library writer per
   native session (`session_busy` on contention), and each provider's own
   locking or live-session listing is used where it exists. The library never
   lists sessions and never reads transcript or history files. The app may
@@ -421,7 +417,7 @@ Each phase is one or more PRs into `dev` with independent review.
    core as its parent.
 5. **Explicit resume (0.5.0).** Resume of a persistent native session by ID,
    built once in the core and exposed in Python first.
-6. **Interactive sessions (planned, 0.5.0).** The `session` operation and the
+6. **Interactive sessions (0.5.0).** The `session` operation and the
    `user_cli` profile in the core, public in Python first, released with
    resume. Provider support is on only when its checks pass. C# and Node.js
    inherit them.

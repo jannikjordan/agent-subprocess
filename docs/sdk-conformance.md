@@ -1,25 +1,20 @@
 # SDK runner contract
 
-Status: partial. This page is the shared contract of the SDK runners
-(Python, C#, Node.js) for the [conformance suite](protocol.md#conformance-suite).
-It starts with the parts the interactive session needs: the feature
-vocabulary (S6), the runner constants (S7), the codec vector format (S8)
-and the interactive amendments. The remaining sections of the runner
-contract (fixtures, routing, confinement, outcome accounting, lifecycle
-rows, CI triggers, sizes, API differences, prompt files) move here in a
-later change; until then `docs/protocol.md` "Runners" and
-"SDK cases" are the source. Where this page and `docs/protocol.md`
-disagree, the protocol page wins and this page is fixed.
+The Python SDK uses this runner contract. The planned C# and Node.js
+runners will use it as well. The protocol guide defines fixtures,
+routing, confinement, outcome accounting, run lifecycle checks, CI
+triggers, size limits, API differences and prompt files.
+[Protocol conformance suite](protocol.md#conformance-suite)
 
-## S6 Feature vocabulary
+## Feature vocabulary
 
 - `requires` values are exactly the wire features a core lists in
   `hello.features`: `output_schema`, `session`, `reports` and
-  `interactive`, plus the test-only `x_test_interactive` (below). Provider
+  `interactive`, plus the test-only interactive features below. Provider
   inventory flags are a separate vocabulary and never `requires` values.
 - A runner keeps one supported set, read from
-  `sdks/<sdk>/supported-features.json`; at each merge point it is the set of
-  features whose public API that SDK has merged. A case whose `requires` is
+  `sdks/<sdk>/supported-features.json`, with the features available in the
+  SDK's public API. A case whose `requires` is
   not a subset is `FEATURE_SKIPPED` and named.
 - Test-only features start with `x_test_`. They are never in a
   `supported-features.json`, never compared with a production core's
@@ -40,7 +35,7 @@ disagree, the protocol page wins and this page is fixed.
   scope and operation: the runner still checks every other member of the
   case and refuses one it cannot exercise.
 
-## S7 Runner constants
+## Runner constants
 
 [`protocol/conformance/runner.json`](../protocol/conformance/runner.json),
 schema [`runner.schema.json`](../protocol/schema/runner.schema.json), holds
@@ -54,7 +49,7 @@ Runners read these values and keep no copies; a harness-local budget
 against hangs is not one of them. Barrier timeouts stay case-local. A flaky timing case gets two focused attempts, never a wider
 tolerance for one runner.
 
-## S8 Codec vectors
+## Codec vectors
 
 `protocol/conformance/codec/*.json` follow
 [`codec-vectors.schema.json`](../protocol/schema/codec-vectors.schema.json).
@@ -83,24 +78,24 @@ lower-case `\u00xx`, everything else raw UTF-8); a lone surrogate is
 
 ## Interactive sessions
 
-These amendments make the [interactive session](protocol.md#interactive-sessions)
-part of the runner contract. Python carries them from its interactive
-bundle (I5), C# from D5i, Node.js from N5i.
+Python runs these cases through its interactive API or the named debug
+test seam. The planned C# and Node.js runners will test the same behaviors.
+[Interactive protocol](protocol.md#interactive-sessions)
 
-### S6 additions
+### Interactive features
 
 - `interactive` gates every interactive case on a provider CLI.
   `x_test_interactive` is the seam feature of the session loop: a debug
   core advertises it, so provider-neutral session cases run against a
   scripted adapter instead of a provider CLI. Seam cases require
-  `x_test_interactive` and run before the production feature exists.
+  `x_test_interactive`.
   A raw (`frames`) seam case opens with `open_session`.
-- `x_test_interactive_control` is an additional debug-only requirement
-  turned on by I1b when approvals, draining and control priority land.
+- `x_test_interactive_control` is an additional debug-only requirement for
+  approvals, draining and control priority cases.
 - The Rust harness runs every case whose `requires` its build ships
   (`core-features.json`) and reports the others as skipped by feature.
 
-### S8 additions
+### Session codec vectors
 
 `protocol/conformance/codec/session.json` holds the session vectors:
 every `session_event` kind and the session `finished` (accepted with exact
@@ -113,7 +108,7 @@ bounds in `usage` and notices, unknown enumeration values from the core
 passed through unchanged). The same vectors cover the aggregate tool-data
 limit, deep structured JSON and mismatched error codes and reasons.
 
-### S9 session rows
+### Session lifecycle checks
 
 Each SDK proves these with an open session on the scripted adapter or a
 fake provider tree. The runner is the observer that always survives: it
@@ -139,7 +134,8 @@ from the row's trigger:
   earlier than the watchdog less `epsilon_seconds`, no later than the
   watchdog plus `slack_seconds`); never killed on POSIX.
 
-Timings use `slack_seconds` and `epsilon_seconds` from S7.
+Timings use `slack_seconds` and `epsilon_seconds` from the
+[runner constants](#runner-constants).
 
 | Situation | Trigger | Observable outcome |
 | --- | --- | --- |
@@ -150,7 +146,7 @@ Timings use `slack_seconds` and `epsilon_seconds` from S7.
 | Stalled consumer, watchdog expiry | The reserve fills while a command awaits its result: the SDK fails the await with `consumer_stalled` and closes the core's stdin, which arms the watchdog; the clock starts at that close. The adapter holds cleanup past the watchdog. | No `finished` is read; the session settles `failed` with `core_error` at expiry, no earlier than the watchdog less `epsilon_seconds` and no later than the watchdog plus `slack_seconds`, and (d) shows stdout abandoned then. On POSIX the core is not killed and (b) is checked at (c), whose clock starts when the runner lets the adapter's cleanup finish, after expiry: the core exits on its own within `close_bound_seconds` plus `slack_seconds` of that release, every lock is released and no provider is alive. On Windows the SDK kills the core at expiry and (b) holds at settlement. |
 | Provider exit while draining | The adapter exits after `close`. | No deny is sent to a provider that is gone (adapter records); `finished` is last and the result names the failure; (b) at settlement. |
 
-### S12 additions
+### Public API mapping
 
 The session surface maps one to one; deviations are allowed only in the
 cancellation idiom, as for runs:
@@ -164,16 +160,16 @@ cancellation idiom, as for runs:
 | Close | `await session.close()`, `async with` | `CloseAsync`, `await using` | `close`, `await using` |
 | Cancel | task cancellation | `CancellationToken` | `AbortSignal` |
 
-The C# and Node.js names are planned (D5i, N5i); each SDK's parity map
-confirms them when its interactive surface lands.
+The C# and Node.js APIs are planned. Each SDK's parity map will record
+the public names.
 
-### S14 interactive case format
+### Interactive case format
 
 The debug core advertises `x_test_interactive_control` for approval and
 shutdown cases. The Rust driver can pause wire reads until the adapter
 acknowledges an interrupt or a fake provider releases an OS lock.
-I1d adds wire-byte bounds through settlement and drives reserve and
-discard accounting through the SDK queue before the public API lands.
+The Rust runner checks wire-byte bounds through settlement.
+The Python runner checks reserve and discard accounting in the SDK queue.
 
 Session cases live in `protocol/conformance/cases/session/` (operation
 `session`) and raw wire cases in `protocol/conformance/cases/frames/`
@@ -275,7 +271,7 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `slack_seconds`, measured from the request write; the harness's own
   give-up budget only stops a hung core.
 
-### SI2 session rules in every SDK
+### Session queue rules
 
 - The droppable set and every closed wire enumeration come from the
   schemas through `scripts/gen_protocol_tables.py`, which writes each
@@ -303,9 +299,9 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   watchdog: on POSIX the SDK never kills the core; on Windows it kills the
   core at expiry.
 
-The Python session conformance tests exercise the private queue before the
-public interactive API ships. Unread turns exercise each reserve limit with
-decoded wire frames. The `close_without_consumer` fixture waits for event
+The Python session conformance tests exercise the private queue. Unread
+turns exercise each reserve limit with decoded wire frames.
+The `close_without_consumer` fixture waits for event
 lane overflow before closing. Its wire reader resumes at the debug adapter's
 `cleanup-started` marker, after the discard cutoff. The Rust runner uses
 `held_terminal_max_bytes` to bound the wire bytes through `finished` above

@@ -64,6 +64,12 @@ into `main` also build and smoke test the release artifacts; see
 Review all `Release checks` results before approving a release PR. Signed-in provider checks run on an
 authorized local host.
 
+The [console chat tests](../examples/python/assistant_sidebar/README.md#tests)
+run through `scripts/check_examples.py`. They exercise a fake App Server
+through the example's CLI, covering approval replies, withdrawal,
+provider exit with stdin open and resume. On POSIX they also send Ctrl-C
+at the approval prompt, check the native decline and verify provider exit.
+
 Run the core tests from `core/` with `cargo test --locked`. They build the
 core and the fake CLI and cover:
 
@@ -93,6 +99,23 @@ release PR, check the six **Build artifacts** smoke jobs. After an approved
 version bump reaches `main`, open the **Publish release** run. Verify the
 tag points to the merged commit, the notes match `CHANGELOG.md` and the
 release lists six wheels, the sdist, six cores and `SHA256SUMS`.
+
+## Interactive release evidence
+
+Both adapters implement `auto_review` and `full_access` and cover them
+with fake CLI tests. Version 0.5.0 keeps all four provider/mode pairs out
+of release inventory. The host lacked authorized controls to grant
+credentials to the provider process alone and to track and confirm exit
+of all descendants, including detached ones. The four elevated live
+checks remain unverified. Release conformance checks both providers'
+inventory and `unsupported_setting` refusals using fake executables.
+
+The separate Codex `ask` cold-resume check passed on CLI 0.177.0. A fresh
+App Server resumed the native thread ID. Its resume response included
+`environments`. The core verified the local workspace and exact runtime
+roots with a same-connection metadata read before the first turn,
+which completed. Fake CLI tests cover the fallback when the resume
+response omits `environments`. [Provider versions](providers.md#interactive-compatibility)
 
 ## Live checks
 
@@ -274,9 +297,8 @@ loader.exec_module(live_run)
   directory quoted for the shell; a Bash request that differs from that
   line in any character is denied, so nothing in it can expand.
 - `Matcher.session_grant(label, command)` is the one matcher that answers
-  `allow_for_session`, for one expected command. It accepts only the
-  labels `S1 C2b` and `I5 C2b repeat`, the Claude session grant case and
-  its repeat.
+  `allow_for_session`. It matches one exact command in the Claude session
+  grant case or its repeat.
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
