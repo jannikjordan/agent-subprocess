@@ -164,19 +164,11 @@ installation.
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 
-`codex app-server` is a command on the full Codex CLI. The library uses it to
-read account status and to drive interactive sessions when the provider
-inventory advertises `interactive`. One private stdio App Server holds
-the Codex thread. The core checks the native workspace trust decision,
-legacy sandbox and local execution environment before sending a turn.
-One-shot inference uses `codex exec`. An installation providing a
-standalone App Server component needs the full CLI for this API.
-
-The Codex interactive candidate has fake-CLI coverage for command approvals,
-settings drift and cold resume. Packaged availability depends on live
-verification. Tool, plan and usage events depend on what the CLI reports.
-[Interactive session contract](session-contract.md#interactive-sessions)
-[Codex App Server](https://learn.chatgpt.com/docs/app-server)
+The full Codex CLI provides `codex app-server` for account probes and
+interactive sessions. Interactive threads use a private stdio connection
+with workspace and permission checks before the first turn. Inventory
+advertises support when required live checks pass. One-shot inference
+uses `codex exec`. [Interactive sessions](session-contract.md#interactive-sessions)
 
 [Codex installation](https://learn.chatgpt.com/docs/cli)
 [Claude Code installation](https://code.claude.com/docs/en/setup)

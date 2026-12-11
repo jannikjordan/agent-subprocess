@@ -784,7 +784,7 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
                 json!({"itemId":"item-1","changes":moved,"otherScope":true}),
             ));
         }
-        if case == "patch_update" {
+        if matches!(case, "patch_update" | "item_scope") {
             steps.push(note(
                 "item/fileChange/patchUpdated",
                 json!({"itemId":"item-1","changes":moved}),

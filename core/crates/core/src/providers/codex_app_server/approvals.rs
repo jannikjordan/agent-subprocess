@@ -239,10 +239,9 @@ fn file_request_is_complete(params: &Value) -> bool {
         "reason" => nullable_string(value),
         "grantRoot" => {
             value.is_null()
-                || (nonempty(value)
-                    && value
-                        .as_str()
-                        .is_some_and(|path| Path::new(path).is_absolute()))
+                || value
+                    .as_str()
+                    .is_some_and(|path| !path.contains('\0') && Path::new(path).is_absolute())
         }
         _ => false,
     })
@@ -423,31 +422,43 @@ pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
 }
 
 #[derive(Default)]
-pub(super) struct Patches(VecDeque<(String, Value)>);
+pub(super) struct Patches(VecDeque<(String, Option<Value>)>);
 
 impl Patches {
     pub fn get(&self, item: &str) -> Option<&Value> {
         self.0
             .iter()
             .find(|(id, _)| id == item)
-            .map(|(_, patch)| patch)
+            .and_then(|(_, patch)| patch.as_ref())
     }
 
-    pub fn update(&mut self, item: &str, changes: Option<&Value>) {
-        self.0.retain(|(id, _)| id != item);
-        let Some(patch) = changes.and_then(self::changes).map(Value::Array) else {
+    pub fn update(&mut self, item: &str, method: &str, changes: Option<&Value>) {
+        let patch = changes
+            .and_then(self::changes)
+            .map(Value::Array)
+            .map(|patch| {
+                if approval::over_preview_cap(&patch) {
+                    Value::Null
+                } else {
+                    patch
+                }
+            });
+        if method == "item/fileChange/patchUpdated" {
+            // Only changes are replaced. An unknown started envelope cannot be repaired.
+            if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| id == item) {
+                *current = patch;
+            }
             return;
-        };
+        }
+        self.0.retain(|(id, _)| id != item);
+        if changes.is_none() {
+            return;
+        }
         // Tool items without an approval can accumulate throughout a turn.
         // Eviction makes a later approval incomplete.
         if self.0.len() == 16 {
             self.0.pop_front();
         }
-        let patch = if approval::over_preview_cap(&patch) {
-            Value::Null
-        } else {
-            patch
-        };
         self.0.push_back((item.to_owned(), patch));
     }
 }

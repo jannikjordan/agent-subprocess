@@ -575,13 +575,14 @@ impl<'a> Connection<'a> {
     }
 
     fn observe_settings(&mut self, message: &Message) -> std::result::Result<(), Failure> {
+        let expected = self.settings.resume_id.as_deref().unwrap_or(&self.thread);
         if let Message::Notification {
             method,
             params: Some(params),
         } = message
             && method == SETTINGS_UPDATED
             && let Some(thread) = params["threadId"].as_str().filter(|id| is_session_id(id))
-            && (self.thread.is_empty() || thread == self.thread)
+            && (expected.is_empty() || expected == thread)
             && let Err(error) = self.settings.attest_update(&params["threadSettings"])
         {
             if !self.thread.is_empty() {
@@ -697,6 +698,10 @@ impl<'a> Connection<'a> {
                     }
                     Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
                         turn.as_mut().unwrap().interrupt = true;
+                        #[cfg(debug_assertions)]
+                        if let Some(dir) = crate::hooks::exit_gate_directory("codex-turn-prefix") {
+                            let _ = crate::hooks::touch(&dir.join("interrupt-held"));
+                        }
                     }
                     Some(Control::Interrupt(id)) if self.drifted() && turn.is_none() => {
                         // Drift can stop a send before there is a native turn to interrupt.
@@ -950,7 +955,7 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         }
-        let turn = turn.filter(|turn| !self.drifted() && !turn.interrupt);
+        let turn = turn.filter(|turn| !turn.interrupt);
         let item = params["itemId"]
             .as_str()
             .filter(|id| crate::protocol::is_wire_id(id));
@@ -1013,7 +1018,7 @@ impl<'a> Connection<'a> {
         let Some(id) = id.as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
             return Ok(());
         };
-        turn.patches.update(id, patch);
+        turn.patches.update(id, method, patch);
         // A later patch cannot be authorized by an approval for the old preview.
         let changed = self
             .events

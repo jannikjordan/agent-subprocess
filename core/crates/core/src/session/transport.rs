@@ -87,18 +87,27 @@ pub(crate) struct Writer {
 }
 
 pub(crate) trait Input: AsyncWrite + Unpin + Send + 'static {
-    #[cfg(windows)]
+    fn poll_write_completion(&mut self, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
     fn cancel_write(&mut self) {}
 
-    #[cfg(windows)]
     fn abandon_write(&self) {}
 }
 
 #[cfg(unix)]
-impl<W: AsyncWrite + Unpin + Send + 'static> Input for W {}
+impl Input for crate::process::ChildInput {}
+
+#[cfg(test)]
+impl Input for tokio::io::DuplexStream {}
 
 #[cfg(windows)]
 impl Input for crate::process::ChildInput {
+    fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_write(cx, &[]).map_ok(drop)
+    }
+
     fn cancel_write(&mut self) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::IO::CancelIoEx;
@@ -249,10 +258,20 @@ async fn write_turn_start(
     crate::hooks::pause_at("codex-turn-write").await;
     let mut changes = events.approval_changes();
     let mut offset = 0;
-    let end = line.len() - usize::from(cfg!(windows));
+    #[cfg(debug_assertions)]
+    if crate::hooks::exit_gate_directory("codex-turn-prefix").is_some() {
+        output.write_all(&line[..1]).await?;
+        offset = 1;
+        crate::hooks::pause_at("codex-turn-prefix").await;
+    }
+    let end = line.len() - 1;
     let written = std::future::poll_fn(|cx| {
-        match events.while_active(Some(turn), || {
-            poll_frame(output, cx, line, &mut offset, end)
+        // A regular interrupt after the prefix needs a native turn to interrupt.
+        // Drift closes grants for every turn, including this in-flight write.
+        let cutoff = if offset == 0 { turn } else { u64::MAX };
+        match events.while_active(Some(cutoff), || {
+            ready!(poll_frame(output, cx, line, &mut offset, end))?;
+            output.poll_write_completion(cx)
         }) {
             Some(attempt) => attempt.map(|result| result.map(|()| true)),
             None => Poll::Ready(Ok(false)),
@@ -273,8 +292,8 @@ async fn write_turn_start(
         if offset == 0 {
             return Ok(());
         }
-        // A partial request cannot share the stream with a later refusal.
-        #[cfg(windows)]
+        // Cancel a submitted brace before abandoning the partial byte stream.
+        output.cancel_write();
         output.abandon_write();
         Err(writer_closed())
     }
@@ -446,6 +465,74 @@ pub(crate) fn worker(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[derive(Default)]
+    struct PendingBrace {
+        delivered: Vec<u8>,
+        pending: bool,
+        cancelled: bool,
+    }
+
+    impl AsyncWrite for PendingBrace {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if bytes == b"}" {
+                self.pending = true;
+            } else {
+                self.delivered.extend_from_slice(bytes);
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    impl Input for PendingBrace {
+        fn poll_write_completion(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+        fn cancel_write(&mut self) {
+            self.cancelled = std::mem::take(&mut self.pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_cancels_a_submitted_but_pending_turn_brace() {
+        let mut output = PendingBrace::default();
+        let (events, _) = ProviderEvents::for_test();
+        let (revoked, mut receipt) = oneshot::channel();
+        let line = b"{\"method\":\"turn/start\"}\n";
+        {
+            let mut write = Box::pin(write_turn_start(&mut output, line, &events, 1, revoked));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            events.stop_grants(u64::MAX);
+            assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        }
+        assert!(output.cancelled);
+        assert_eq!(output.delivered, &line[..line.len() - 2]);
+        receipt.try_recv().unwrap();
+    }
 
     #[tokio::test]
     async fn broken_pipe_cannot_acknowledge_a_queued_approval() {

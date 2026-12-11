@@ -62,10 +62,9 @@ default and is not sent, so it works with such a core.
 Use `await client.open_session(SessionRequest(...))` for a conversation with
 more than one turn. Pass the provider, workspace and optional model and
 effort as you would for a run. Check `ProviderInfo.features` for
-`interactive`. Both adapters use this API. Codex is available in the
-test candidate pending the required live checks. When provider support is
-disabled, opening ends with `unsupported_setting` before CLI launch. An
-older core without interactive support returns the same code.
+`interactive`. Both adapters use this API. Codex is available in the test
+candidate pending live checks. A disabled provider or an older core without
+interactive support returns `unsupported_setting` before CLI launch.
 
 ```python
 from agent_subprocess import (
@@ -159,21 +158,17 @@ select its default. If the reopened session becomes ready before the
 `system/init` check, its state is `awaiting_attestation`. An unavailable mode
 or missing acknowledgement leaves the current provider in place.
 
-Codex reports `attested` before the first prompt. The core checks the
-effective sandbox, approval policy, reviewer, workspace and exact runtime
-roots, and requires legacy permissions without a named profile. It also
-requires one local execution environment rooted at the same workspace. On
-resume it verifies that environment with a metadata-only App Server read
-on the same connection. A captured workspace mismatch on resume gives
-`permission_denied`. An unsupported policy or indeterminate locality gives
-`unsupported_setting`. A later settings update that fails these checks
-stops new turns and grants, declines outstanding and arriving approvals
-and interrupts the active turn. Actions Codex already started can still
-have effects.
+Codex reports `attested` before the first prompt. The check covers the
+legacy sandbox, approval policy, reviewer, workspace, exact runtime roots
+and one local execution environment in the same workspace. Resume verifies
+locality with a metadata-only read on the same connection. A captured
+workspace mismatch on resume gives `permission_denied`. Policy and locality
+failures give `unsupported_setting`. Later settings drift stops turn starts
+and grants, declines approvals and interrupts the active turn. Actions
+Codex already started can still have effects.
 
-Codex also reopens the same thread to switch modes. It needs a saved thread
-and a reported effort it can carry forward. Old approval IDs expire and the
-new process repeats the workspace and permission checks before the next turn.
+Codex needs a saved thread and a reported effort to switch modes. Reopening
+expires approval IDs and repeats workspace and permission checks.
 
 ### Turns and approvals
 

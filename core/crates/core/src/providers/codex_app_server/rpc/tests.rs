@@ -4,11 +4,7 @@ use tokio::time::{advance, timeout};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[cfg(windows)]
-impl Input for DuplexStream {}
-#[cfg(windows)]
 impl Input for tokio::io::WriteHalf<DuplexStream> {}
-#[cfg(windows)]
 impl Input for BlockedPipe<DuplexStream> {}
 
 fn outgoing(capacity: usize) -> (Writer, BufReader<DuplexStream>) {

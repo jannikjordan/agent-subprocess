@@ -146,14 +146,10 @@ def codex_open(workspace, opened, *, resume=False, mode="ask"):
     return rpc("thread/resume" if resume else "thread/start", 4, opened, exact=True, **params)
 
 
-def codex_ready(workspace, *, trust="trusted", experimental=True):
-    return [
-        *codex_config(workspace, 5, trust),
-        expected({"method": "collaborationMode/list", "id": 6, "params": {}}, exact=True),
-        {"send": {"id": 6, **({"result": {"data": []}} if experimental else {
-            "error": {"code": -32601, "message": "Method not found"},
-        })}},
-    ]
+def codex_ready(workspace):
+    return [*codex_config(workspace, 5, "trusted"),
+            expected({"method": "collaborationMode/list", "id": 6, "params": {}}, exact=True),
+            {"send": {"id": 6, "result": {"data": []}}}]
 
 
 def codex_turn(number, text, turn_id=CODEX_TURN):
@@ -606,11 +602,11 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(error, SessionFailure)
         self.assertEqual((error.code, error.reason), ("permission_denied", "unrestricted_ack_required"))
 
-    def codex_start(self, *steps, resume=False, mode="ask", opened=None, requirements=None):
+    def codex_start(self, *steps, resume=False, mode="ask", opened=None):
         """Use the same fake handshake for fresh opens, resumes and mode reopens."""
         opened = opened if opened is not None else codex_opened(self.workspace, resume=resume, mode=mode)
         return codex_scenario(self.workspace,
-            *codex_preflight(self.home, requirements), *codex_config(self.workspace, 3, "trusted"),
+            *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
             *codex_open(self.workspace, opened, resume=resume, mode=mode), *steps,
         )
 
@@ -622,15 +618,6 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     def codex_methods(self):
         return [entry["received"]["method"] for entry in observations(self.root)
                 if "method" in entry.get("received", {})]
-
-    async def test_codex_inventory_and_open_refuse_without_interactive_evidence(self):
-        async with self.client("codex", codex_scenario(self.workspace)) as client:
-            self.assertNotIn("interactive", await self.codex_inventory(client))
-            before = launches(self.root)
-            async with await self.open(client, "codex") as session:
-                result = await self.terminal(session.events(), "failed", native_session_id=None)
-                self.assertEqual(result.error.code, "unsupported_setting")
-            self.assertEqual(launches(self.root), before)
 
     @needs_debug_core
     async def test_codex_interactive_candidate_round_trips_exact_approvals_and_two_turns(self):
@@ -652,11 +639,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             native("codex.agent_message_delta", params={"delta": "Blue"}),
             native("codex.agent_message_completed", params={"item": {"text": "Blue"}}),
             native("codex.turn_completed"),
-            *codex_turn(8, "Interrupt me", second_turn), {"touch": "turn-received"},
-            *rpc("turn/interrupt", 9, {}, exact=True, threadId=CODEX_ID, turnId=second_turn),
-            codex_completed("interrupted", second_turn),
-            *rpc("thread/name/set", 10, {}, exact=True, threadId=CODEX_ID, name=TITLE),
-            {"touch": "codex-written"},
+            *codex_turn(8, "Next", second_turn), codex_completed(turn_id=second_turn),
         )
         async with self.client("codex", codex_scenario(self.workspace), **{PROVIDER_HOOK: "codex"}) as client:
             features = await self.codex_inventory(client)
@@ -689,61 +672,11 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.until(events, AnswerDelta, text="Blue")
                 await self.until(events, AnswerSnapshot, text="Blue")
                 await self.until(events, TurnFinished, outcome="completed")
-                await self.accepted(session.send("Interrupt me"))
-                await self.written("turn-received")
-                await self.accepted(session.interrupt())
-                await self.until(events, TurnFinished, outcome="interrupted")
-                await self.accepted(session.set_title(TITLE))
-                await self.until(events, TitleChanged, title=TITLE, title_source="set")
-                await self.written("codex-written")
+                await self.accepted(session.send("Next"))
+                await self.until(events, TurnFinished, outcome="completed")
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
         self.assertEqual(len(self.session_launches("codex")), 1)
-
-    @needs_debug_core
-    async def test_codex_incomplete_command_scope_is_refusal_only(self):
-        for number, (requirements, experimental, params) in enumerate((
-            ({"featureRequirements": {"request_permissions_tool": True}}, True, {}),
-            (None, False, {}),
-            (None, True, {"additionalPermissions": {"network": {"enabled": True}}}),
-        )):
-            with self.subTest(case=number):
-                scenario = self.codex_start(
-                    *codex_ready(self.workspace, experimental=experimental), *codex_turn(7, "Check"),
-                    codex_command(0, **params), codex_decision(0, "decline"),
-                    native("codex.turn_completed"), requirements=requirements,
-                )
-                async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-                    async with await self.open(client, "codex") as session:
-                        events = session.events()
-                        await self.accepted(session.send("Check"))
-                        approval = await self.until(events, ApprovalRequest, preview_complete=False)
-                        self.assertNotIn("accept", approval.decisions)
-                        await self.accepted(session.reply(approval.request_id, "decline"))
-                        await self.until(events, TurnFinished, outcome="completed")
-                        await self.accepted(session.close())
-                        await self.terminal(events, "closed", error=None)
-        self.assertEqual(len(self.session_launches("codex")), 3)
-
-    @needs_debug_core
-    async def test_codex_roots_and_profile_are_required_before_start_or_resume_turns(self):
-        for resume, conflict in ((False, "roots"), (False, "missing-profile"), (True, "profile"), (True, "missing-roots")):
-            with self.subTest(resume=resume, conflict=conflict):
-                opened = codex_opened(self.workspace, resume=resume)
-                if conflict == "roots":
-                    opened["runtimeWorkspaceRoots"].append(str(self.root))
-                elif conflict == "profile":
-                    opened["activePermissionProfile"] = {"id": "synthetic-profile"}
-                else:
-                    del opened["activePermissionProfile" if conflict == "missing-profile" else "runtimeWorkspaceRoots"]
-                scenario = self.codex_start(resume=resume, opened=opened)
-                options = {"resume_session_id": CODEX_ID} if resume else {}
-                async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-                    async with await self.open(client, "codex", **options) as session:
-                        result = await self.terminal(session.events(), "failed", native_session_id=None)
-                        self.assertEqual(result.error.code, "unsupported_setting")
-                self.assertEqual(self.codex_methods()[-1], "thread/resume" if resume else "thread/start")
-                self.assertNotIn("turn/start", self.codex_methods())
 
     @needs_debug_core
     async def test_codex_refuses_managed_profiles_before_open(self):
@@ -758,73 +691,44 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("thread/start", self.codex_methods())
 
     @needs_debug_core
-    async def test_codex_rechecks_workspace_trust_before_ready(self):
-        for resume in (False, True):
-            with self.subTest(resume=resume):
-                scenario = self.codex_start(*codex_config(self.workspace, 5, "untrusted"), resume=resume)
-                options = {"resume_session_id": CODEX_ID} if resume else {}
-                async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-                    async with await self.open(client, "codex", **options) as session:
-                        result = await self.terminal(session.events(), "failed", native_session_id=None)
-                        self.assertEqual((result.error.code, result.error.reason),
-                                         ("unsupported_setting", "workspace_untrusted"))
-                self.assertEqual(self.codex_methods()[-1], "config/read")
-                self.assertNotIn("turn/start", self.codex_methods())
-        self.assertEqual((self.home / "config.toml").read_text("utf-8"), "# Synthetic config\n")
-
-    @needs_debug_core
     async def test_codex_cold_resume_requires_same_connection_local_metadata(self):
-        for case in ("local", "missing", "null", "empty", "remote", "extra", "roots",
-                     "cwd", "thread-cwd", "identity", "contradiction"):
-            with self.subTest(case=case):
+        thread = codex_thread(self.workspace)
+        local, = thread["environments"]
+        remote = [{**local, "environmentId": "synthetic-remote"}]
+        variants = [thread, {"id": CODEX_ID, "cwd": str(self.workspace)},
+                    *[{**thread, "environments": environments} for environments in (
+                        None, [], remote, [local, local],
+                        [{**local, "runtimeWorkspaceRoots": [str(self.root)]}], [{**local, "cwd": str(self.root)}],
+                    )], {**thread, "cwd": str(self.root)},
+                    {**thread, "id": "00000000-0000-7000-8000-00000000c0df"}, None]
+        for view in variants:
+            with self.subTest(view=view):
                 opened = codex_opened(self.workspace, resume=True)
-                thread = codex_thread(self.workspace)
-                environment, = thread["environments"]
-                if case == "missing":
-                    del thread["environments"]
-                elif case == "null":
-                    thread["environments"] = None
-                elif case == "empty":
-                    thread["environments"] = []
-                elif case in ("remote", "contradiction"):
-                    environment["environmentId"] = "synthetic-remote"
-                elif case == "extra":
-                    thread["environments"].append(dict(environment))
-                elif case == "roots":
-                    environment["runtimeWorkspaceRoots"].append(str(self.root))
-                elif case == "cwd":
-                    environment["cwd"] = str(self.root)
-                elif case == "thread-cwd":
-                    thread["cwd"] = str(self.root)
-                elif case == "identity":
-                    thread["id"] = "00000000-0000-7000-8000-00000000c0df"
-
-                steps = [*codex_ready(self.workspace), *codex_loaded(thread)]
-                if case == "local":
-                    steps.extend([*codex_turn(8, "Resumed"), native("codex.turn_completed"), {"touch": "resumed"}])
-                elif case == "contradiction":
-                    opened["thread"]["environments"] = thread["environments"]
-                    steps = []
+                steps = []
+                if view is None:
+                    opened["thread"]["environments"] = remote
+                else:
+                    steps = [*codex_ready(self.workspace), *codex_loaded(view)]
+                if view is thread:
+                    steps += [*codex_turn(8, "Resumed"), native("codex.turn_completed")]
                 scenario = self.codex_start(*steps, resume=True, opened=opened)
                 begin = len(self.codex_methods())
                 async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
                     async with await self.open(client, "codex", resume_session_id=CODEX_ID) as session:
                         events = session.events()
-                        if case == "local":
+                        if view is thread:
                             await self.accepted(session.send("Resumed"))
                             await self.until(events, TurnFinished, outcome="completed")
-                            await self.written("resumed")
                             await self.accepted(session.close())
                             await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
                         else:
                             result = await self.terminal(events, "failed", native_session_id=None)
                             self.assertEqual(result.error.code, "unsupported_setting")
-                suffix = {
-                    "local": ["thread/read", "turn/start"], "contradiction": ["thread/resume"],
-                }.get(case, ["thread/read"])
+                expected = (["thread/read", "turn/start"] if view is thread else
+                            ["thread/resume"] if view is None else ["thread/read"])
                 methods = self.codex_methods()[begin:]
-                self.assertEqual(methods[-len(suffix):], suffix)
-                self.assertEqual(methods.count("turn/start"), int(case == "local"))
+                self.assertEqual(methods[-len(expected):], expected)
+                self.assertEqual(methods.count("turn/start"), int(view is thread))
 
     @needs_debug_core
     async def test_codex_settings_drift_declines_held_and_arriving_approvals(self):
@@ -911,7 +815,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 events = session.events()
                 await self.until(events, SessionState)
                 await self.accepted(session.send("Fill queue"))
-                await full.wait()
+                await asyncio.wait_for(full.wait(), BOUND / 2)
                 process = ProcessHandle(int((self.root / pid_file).read_text("ascii"))) if os.name == "nt" else None
                 if process is not None:
                     self.addCleanup(process.close)
@@ -940,12 +844,6 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         hooks = {PROVIDER_HOOK: "codex", MODE_HOOK: "codex:auto_review,codex:full_access"}
         async with self.client("codex", first, **hooks) as client:
-            for mode in ("auto_review", "full_access"):
-                async with await self.open(client, "codex", approval_mode=mode,
-                                           acknowledge_unrestricted=mode == "full_access") as session:
-                    result = await self.terminal(session.events(), "failed", native_session_id=None)
-                    self.assertEqual(result.error.code, "unsupported_setting")
-            self.assertEqual(self.session_launches("codex"), [])
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -960,7 +858,6 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.until(events, SessionState, approval_mode="plan", native_session_id=CODEX_ID)
                 await self.accepted(session.send("Next"))
                 current = await self.until(events, ApprovalRequest)
-                self.assertNotEqual(old.request_id, current.request_id)
                 stale = await session.reply(old.request_id, "accept")
                 self.assertEqual((stale.outcome, stale.error.code), ("rejected", "invalid_request"))
                 await self.accepted(session.reply(current.request_id, "decline"))

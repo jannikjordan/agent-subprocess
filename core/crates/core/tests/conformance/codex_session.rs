@@ -387,9 +387,19 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         if undecided {
             steps.push(json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG,"replace":trusted}}));
         }
-        steps.push(json!({"send":attested(&work, false)}));
+        let mut reply = attested(&work, false);
+        if !undecided {
+            reply["result"]["thread"]
+                .as_object_mut()
+                .unwrap()
+                .remove("environments");
+        }
+        steps.push(json!({"send":reply}));
         steps.extend(config_read(&work, projects, 5));
         steps.extend(transport_probe(6));
+        if !undecided {
+            steps.extend(loaded_read(local_thread(&work)));
+        }
         steps.push(json!({"touch":"attestation-sent"}));
         let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
@@ -826,38 +836,6 @@ fn codex_close_cuts_off_a_send_during_the_store_check() {
     assert!(!work.methods().iter().any(|name| name == "turn/start"));
 }
 
-#[test]
-fn codex_settings_drift_cuts_off_a_send_during_the_store_check() {
-    if hooks_ignored() {
-        return;
-    }
-    let mut work = Workspace::new();
-    work.env.push((
-        hooks::EXIT_GATE.into(),
-        format!("store-send:{}", work.root.path.display()).into(),
-    ));
-    let mut steps = open_trusted(&work, attested(&work, false));
-    steps.extend([
-        json!({"wait_for_file":"exited"}),
-        json!({"send":{"method":"thread/settings/updated","params":{
-            "threadId":ID,"threadSettings":{"cwd":work.cwd,
-                "approvalPolicy":"on-request","approvalsReviewer":"user",
-                "sandboxPolicy":attested(&work, false)["result"]["sandbox"],
-                "activePermissionProfile":{"id":"synthetic-profile"},
-                "environments":local_thread(&work)["environments"]}
-        }}}),
-    ]);
-    let mut core = work.start(true, &script(steps), json!({}));
-    await_mode(&core, "ask");
-    send(&mut core, "held", "Synthetic prompt");
-    read_until(&core, |frame| frame["kind"] == "turn_started");
-    let turn = read_until(&core, |frame| frame["kind"] == "turn_finished");
-    assert_eq!(turn["data"]["outcome"], "failed");
-    work.touch("resume");
-    finished(core, "failed", Some("unsupported_setting"), None);
-    assert!(!work.methods().iter().any(|name| name == "turn/start"));
-}
-
 fn drift(thread: &str) -> Value {
     json!({"send":{"method":"thread/settings/updated","params":{
         "threadId":thread,"threadSettings":null
@@ -875,25 +853,67 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
 }
 
 #[test]
-fn codex_settings_drift_revokes_a_start_at_the_write_boundary() {
+fn codex_start_revocation_and_partial_write_interrupt() {
     if hooks_ignored() {
         return;
     }
-    let mut work = Workspace::new();
-    work.env.push((
-        hooks::EXIT_GATE.into(),
-        format!("codex-turn-write:{}", work.root.path.display()).into(),
-    ));
-    let mut steps = open_trusted(&work, attested(&work, false));
-    steps.extend([json!({"wait_for_file":"exited"}), drift(ID)]);
-    let mut core = work.start(true, &script(steps), json!({}));
-    await_mode(&core, "ask");
-    send(&mut core, "held", "Synthetic prompt");
-    read_until(&core, |frame| frame["kind"] == "turn_started");
-    work.wait("revoked");
-    work.touch("resume");
-    finished(core, "failed", Some("unsupported_setting"), None);
-    assert!(!work.methods().iter().any(|name| name == "turn/start"));
+    for stage in ["store-send", "codex-turn-write", "codex-turn-prefix"] {
+        let mut work = Workspace::new();
+        work.env.push((
+            hooks::EXIT_GATE.into(),
+            format!("{stage}:{}", work.root.path.display()).into(),
+        ));
+        let mut steps = open_trusted(&work, attested(&work, false));
+        let interrupt = stage == "codex-turn-prefix";
+        if interrupt {
+            steps.extend([
+                turn_start(7, "Held"), json!({"send":{"$template":"codex.turn_response","id":7}}),
+                json!({"expect":{"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true}),
+                json!({"send":{"id":8,"result":{}}}),
+                json!({"send":{"$template":"codex.turn_completed","params":{"turn":{"$template":"codex.turn","status":"interrupted"}}}}),
+                turn_start(9, "Next"), json!({"send":{"$template":"codex.turn_response","id":9}}),
+                json!({"send":{"$template":"codex.turn_completed"}}),
+            ]);
+        } else {
+            steps.extend([json!({"wait_for_file":"exited"}), drift(ID)]);
+        }
+        let mut core = work.start(true, &script(steps), json!({}));
+        await_mode(&core, "ask");
+        send(&mut core, "held", "Held");
+        read_until(&core, |frame| frame["kind"] == "turn_started");
+        work.wait("exited");
+        if interrupt {
+            command(
+                &mut core,
+                json!({"type":"interrupt","command_id":"interrupt"}),
+            );
+            work.wait("interrupt-held");
+            work.touch("resume");
+            result(&core, "interrupt", None);
+            send(&mut core, "next", "Next");
+            read_until(&core, |frame| {
+                frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed"
+            });
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            if stage == "store-send" {
+                read_until(&core, |frame| frame["kind"] == "turn_finished");
+            } else {
+                work.wait("revoked");
+            }
+            work.touch("resume");
+            finished(core, "failed", Some("unsupported_setting"), None);
+            assert!(!work.methods().iter().any(|name| name == "turn/start"));
+        }
+        assert_eq!(
+            work.records()
+                .iter()
+                .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -908,9 +928,13 @@ fn codex_binds_early_settings_to_the_opening_thread() {
             expect_thread(&work, resume, false),
             json!({"touch":"opening"}),
             json!({"wait_for_file":"respond"}),
-            drift(id),
-            json!({"send":attested(&work, false)}),
         ]);
+        if id == OTHER_ID {
+            steps.extend((1..=33).map(|n| drift(&format!("00000000-0000-7000-8000-{n:012x}"))));
+        } else {
+            steps.push(drift(id));
+        }
+        steps.push(json!({"send":attested(&work, false)}));
         if id == OTHER_ID {
             steps.extend(resume_checks(&work));
             steps.extend([
@@ -940,29 +964,6 @@ fn codex_binds_early_settings_to_the_opening_thread() {
             id == OTHER_ID
         );
     }
-}
-
-#[test]
-fn codex_start_reads_locality_when_the_open_response_omits_it() {
-    if hooks_ignored() {
-        return;
-    }
-    let work = Workspace::new();
-    let mut response = attested(&work, false);
-    response["result"]["thread"]
-        .as_object_mut()
-        .unwrap()
-        .remove("environments");
-    let mut steps = open_trusted(&work, response);
-    steps.extend(loaded_read(local_thread(&work)));
-    let mut core = work.start(true, &script(steps), json!({}));
-    await_mode(&core, "ask");
-    core.send(&json!({"type":"close","command_id":"close"}));
-    finished(core, "closed", None, None);
-    assert_eq!(
-        work.methods().last().map(String::as_str),
-        Some("thread/read")
-    );
 }
 
 #[test]
