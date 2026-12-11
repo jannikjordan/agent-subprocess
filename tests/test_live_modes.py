@@ -207,12 +207,15 @@ class InterlockTest(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_codex_scratch_reuses_only_the_marker_validated_git_root(self):
+        self.enterContext(patch.dict(os.environ, {"PATH": os.defpath}))
         workspace = self.run.codex_workspace
         workspace.mkdir(parents=True)
         (workspace / ".git").mkdir()
         with self.assertRaises(harness.HarnessError):
             with self.run.elevated_workspace("codex"):
                 self.fail("An unmarked workspace was accepted")
+        (workspace / ".git").rmdir()
+        harness.seed_workspace(workspace)
         (workspace / harness.MARKER).write_text(harness.MARKER_TEXT)
         with self.run.elevated_workspace("codex") as wrapped:
             self.assertEqual(wrapped.parent, workspace)

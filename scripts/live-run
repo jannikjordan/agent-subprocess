@@ -11,13 +11,14 @@ import shlex
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +54,11 @@ STATE_LOCK = "state.lock"
 ACTIVE_LOCK = "active.lock"
 SPAWN_LOCK = "spawn.lock"
 ELEVATED_LEASE = "elevated-lease"
+ELEVATED_ROWS = {
+    "C-A": ("claude", "auto_review"), "C-F": ("claude", "full_access"),
+    "X-A": ("codex", "auto_review"), "X-F": ("codex", "full_access"),
+}
+SCRIPT = Path(__file__).resolve()
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 # POSIX opens FIFOs nonblocking so the guard can reject them before reading.
 NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -73,6 +79,7 @@ GIT_IDENTITY = {
 # The live test policy's ceilings; a run may choose less.
 MAX_LAUNCHES = 30
 MAX_MINUTES = 240
+MAX_ELEVATED_MINUTES = 15
 DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
@@ -220,7 +227,7 @@ def read_json(path: Path) -> dict:
         return json.load(file)
 
 
-def git(path: Path, *args: str) -> None:
+def git(path: Path, *args: str, capture=False) -> bytes | None:
     """Run Git in a scratch repository, isolated from the caller's Git setup.
 
     Inherited `GIT_*` variables could route the command to another
@@ -233,7 +240,7 @@ def git(path: Path, *args: str) -> None:
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CEILING_DIRECTORIES=str(path.parent),
     )
-    subprocess.run(
+    return subprocess.run(
         # No auto maintenance or gc: a detached background run would outlive
         # the command and write into the repository later.
         ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
@@ -242,9 +249,9 @@ def git(path: Path, *args: str) -> None:
         env=env,
         check=True,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-    )
+    ).stdout
 
 
 def seed_workspace(path: Path) -> None:
@@ -317,14 +324,14 @@ def read_lock() -> dict | None:
     return read_json(lock) if os.path.lexists(lock) else None
 
 
-def take_lock(holder: str, run_path: Path) -> None:
+def take_lock(holder: str, run_path: Path, *, elevated=False) -> None:
     """Take the `live-cli` lock or report its holder.
 
     The record is written in full first and then linked into place, so a
     reader never sees a partial lock.
     """
     lock = control_dir(create=True) / LOCK_FILE
-    partial = stage(lock, json.dumps({"holder": holder, "run": str(run_path)}))
+    partial = stage(lock, json.dumps({"holder": holder, "run": str(run_path), "elevated": elevated}))
     try:
         os.link(partial, lock)
     except FileExistsError:
@@ -370,7 +377,7 @@ def file_lock(path: Path, mode: int):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, mode)
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -404,6 +411,10 @@ class ConfigGuard:
         self._before: tuple | None = None
         self.unchanged: bool | None = None
 
+    def matches(self) -> bool:
+        """Check the current state against the snapshot held by this guard."""
+        return self._digests() == self._before
+
     def _digests(self) -> tuple:
         digests = []
         for path in self.paths:
@@ -425,7 +436,7 @@ class ConfigGuard:
 
     def __exit__(self, *exc) -> None:
         try:
-            self.unchanged = self._digests() == self._before
+            self.unchanged = self.matches()
         finally:
             self._before = None
 
@@ -699,7 +710,9 @@ class Run:
             write_atomic(control_dir() / STATE_FILE, json.dumps(data))
 
     @classmethod
-    def create(cls, path: Path, holder: str, launches: int, minutes: int) -> "Run":
+    def create(
+        cls, path: Path, holder: str, launches: int, minutes: int, *, elevated: bool = False,
+    ) -> "Run":
         state = {
             "run": str(path),
             "holder": holder,
@@ -710,7 +723,10 @@ class Run:
             "config_changes": 0,
             "timeouts": 0,
             "codex_threads": [],
+            "elevated": elevated,
         }
+        if elevated:
+            state.update(generations=[], scratch=[], deadline=time.monotonic() + minutes * 60)
         write_atomic(control_dir(create=True) / STATE_FILE, json.dumps(state))
         return cls(path)
 
@@ -725,24 +741,68 @@ class Run:
             raise HarnessError("The control state belongs to another run.")
         return run
 
-    def launch(self, workspace: Path, env: dict[str, str], *, mode: str = "ask"):
+    def launch(
+        self, workspace: Path, env: dict[str, str], *, mode: str = "ask",
+        row: str | None = None, fixture: live_boundary.ElevatedFixture | None = None, capture=False,
+    ):
         """Count one authenticated launch within the budget, guard its settings, bound its time.
 
         Yields a `Launch`; start providers with `Launch.start`. `finish`
         refuses to run while any launch block is open.
         """
-        if mode not in {"ask", "accept_edits", "plan"}:
+        if row is not None:
+            if row not in ELEVATED_ROWS or mode not in ("ask", ELEVATED_ROWS[row][1]):
+                raise HarnessError("The launch mode is outside the elevated row.")
+            if not isinstance(fixture, live_boundary.ElevatedFixture):
+                raise HarnessError("The elevated row requires a credential-free boundary fixture.")
+            return self._launch_elevated(workspace, row, fixture, capture)
+        if fixture is not None or capture or mode not in {"ask", "accept_edits", "plan"}:
             raise HarnessError("The requested live mode has no established host controls.")
         return self._launch(workspace, env)
 
-    def elevated_probe(self, workspace: Path, env: dict[str, str], probe, *, extra_config=()):
-        """Run a credential-free boundary probe under the exclusive launch lease."""
-        guard = ConfigGuard(workspace, env, extra_config)
+    @contextmanager
+    def _launch_elevated(self, workspace, row, fixture, capture):
+        control = control_dir()
+        with file_lock(control / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as lease_lock:
+            check_launch_interlock()
+            data = self.state()
+            if not data.get("elevated") or data["run"] != str(self.path):
+                raise HarnessError("Start a dedicated elevated campaign before opening a row.")
+            if data["max_minutes"] > MAX_ELEVATED_MINUTES:
+                raise HarnessError("The elevated campaign exceeds its time budget.")
+            wall_remaining = data["started"] + data["max_minutes"] * 60 - time.time()
+            deadline = min(data["deadline"], time.monotonic() + wall_remaining)
+            if time.monotonic() >= deadline:
+                raise HarnessError("The elevated campaign reached its deadline.")
+            unavailable = live_boundary.preflight()
+            if unavailable is not None:
+                raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
+            provider = ELEVATED_ROWS[row][0]
+            root = workspace.parent
+            parent = self._elevated_codex_root() if provider == "codex" else self.path
+            if workspace.name != "ws" or root.parent != parent or str(root) not in data["scratch"]:
+                raise HarnessError("The elevated workspace is outside designated scratch.")
+            if not (root / "home").is_dir() or not (root / "tmp").is_dir():
+                raise HarnessError("The elevated fixture lacks private home or temp directories.")
+            guard = ConfigGuard(workspace, {"HOME": str(root / "home")}, fixture.extra_config)
+            inventory = self._elevated_inventory(root, guard, {}, fixture.state)
+            supervisor = ElevatedLaunch(self, row, deadline, inventory, fixture, capture)
+            with supervisor.watch(lease_lock):
+                yield supervisor
+
+    def _elevated_inventory(self, root, guard, env, state=()):
         homes = (Path.home(), Path(env.get("HOME") or Path.home()))
         protected = (
             *protected_homes().values(), *config_homes(env), control_dir(),
             *(home / "Library" / "Keychains" for home in homes),
         )
+        inventory = live_boundary.PathInventory(root, guard.paths, protected, state)
+        inventory.validate()
+        return inventory
+
+    def elevated_probe(self, workspace: Path, env: dict[str, str], probe, *, extra_config=()):
+        """Run a credential-free boundary probe under the exclusive launch lease."""
+        guard = ConfigGuard(workspace, env, extra_config)
         with self._launch(workspace, env, fixture=True, guard=guard) as launch:
             unavailable = live_boundary.preflight()
             if unavailable is not None:
@@ -755,10 +815,7 @@ class Run:
                     or not RUN_NAME.fullmatch(root.name)
                 ):
                     raise HarnessError("The elevated workspace is outside designated scratch.")
-            if any(overlaps(root, path) for path in protected):
-                raise HarnessError("Scratch overlaps protected state.")
-            inventory = live_boundary.PathInventory(root, guard.paths, protected)
-            inventory.validate()
+            inventory = self._elevated_inventory(root, guard, env)
             settled = probe(launch.deadline, inventory)
             if launch.remaining() <= 0:
                 launch.timed_out = True
@@ -780,12 +837,31 @@ class Run:
             raise HarnessError("Unknown fixture provider.")
         check_private(parent)
         root = parent / f"run-{secrets.token_hex(4)}"
-        root.mkdir(mode=0o700)
-        for name in ("ws", "outside", "tmp", "home"):
-            (root / name).mkdir(mode=0o700)
-        yield root
-        check_launch_interlock()
-        shutil.rmtree(root)
+        reserved = False
+        try:
+            with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX):
+                with self._update() as data:
+                    if os.path.lexists(root):
+                        raise HarnessError("The elevated scratch name is already in use.")
+                    if data.get("elevated"):
+                        data["scratch"].append(str(root))
+                reserved = True
+                root.mkdir(mode=0o700)
+                for name in ("ws", "outside", "tmp", "home"):
+                    (root / name).mkdir(mode=0o700)
+            yield root
+        finally:
+            if reserved and not keeps_scratch(root):
+                with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX):
+                    if not keeps_scratch(root):
+                        self._discard_elevated_workspace(root)
+
+    def _discard_elevated_workspace(self, root):
+        if os.path.lexists(root):
+            shutil.rmtree(root)
+        with self._update() as data:
+            if str(root) in data.get("scratch", ()):
+                data["scratch"].remove(str(root))
 
     def _elevated_codex_root(self) -> Path:
         parent = self.codex_workspace
@@ -795,6 +871,9 @@ class Run:
             or not (parent / ".git").is_dir()
         ):
             raise HarnessError("The designated Codex scratch Git root is unavailable.")
+        check_private(parent)
+        if git(parent, "rev-parse", "--show-toplevel", capture=True) != os.fsencode(parent) + b"\n":
+            raise HarnessError("The designated Codex scratch is not its own Git root.")
         return parent
 
     @contextmanager
@@ -806,6 +885,8 @@ class Run:
         with file_lock(control_dir() / ACTIVE_LOCK, lock_mode):
             check_launch_interlock()
             with self._update() as data:
+                if data.get("elevated"):
+                    raise HarnessError("An elevated campaign requires a row-bound launcher.")
                 deadline = data["started"] + data["max_minutes"] * 60
                 if data["launches"] >= data["max_launches"]:
                     raise HarnessError(f"The run used all {data['max_launches']} launches.")
@@ -834,6 +915,383 @@ class Run:
                 if launch.timed_out:
                     raise HarnessError("The elevated boundary missed the settlement deadline.")
                 lease.unlink()
+
+
+def internal_command(role, *args) -> tuple[str, ...]:
+    """Run a trusted harness helper in an isolated Python interpreter."""
+    return (sys.executable, "-I", "-B", str(SCRIPT), role, *map(str, args))
+
+
+def publish_lease(status, ticket, root):
+    write_atomic(control_dir() / ELEVATED_LEASE, json.dumps({
+        "status": status, "ticket": ticket.name, "root": str(root),
+    }))
+
+
+def keeps_scratch(root):
+    try:
+        return read_json(control_dir() / ELEVATED_LEASE)["root"] == str(root)
+    except FileNotFoundError:
+        return False
+    except (OSError, KeyError, ValueError):
+        return True
+
+
+class ElevatedLaunch:
+    """Override for every SDK invocation belonging to one elevated row."""
+
+    def __init__(self, run, row, deadline, inventory, fixture, capture):
+        self.run = run
+        self.row = row
+        self.deadline = deadline
+        self.inventory = inventory
+        self.fixture = fixture
+        self.capture = capture
+        self.ticket = control_dir() / f"e-{secrets.token_hex(8)}"
+        self._frames = []
+        self._trace_failed = False
+
+    @property
+    def executable(self) -> tuple[str, ...]:
+        """Public SDK executable override, reused on every generation and resume."""
+        return internal_command("_elevated_provider", self.ticket / "provider.sock")
+
+    def generations(self) -> list[dict]:
+        """The wrapped-generation receipts owned by this row launch."""
+        return [entry for entry in self.run.state()["generations"] if entry["ticket"] == self.ticket.name]
+
+    def invoke(self, args: list[str], *, read_stdout=False) -> subprocess.CompletedProcess:
+        """Route an explicit version, auth, or archive helper through the same gate."""
+        return run_cli([*self.executable, *args], read_stdout=read_stdout, cwd=self.inventory.run / "ws")
+
+    def frames(self) -> tuple[dict, ...]:
+        """Snapshot in-memory native frames stamped by the registered launcher."""
+        if not self.capture or self._trace_failed:
+            raise HarnessError("The launch has no complete native capture.")
+        return tuple(self._frames)
+
+    def _collect(self, receiver):
+        size = 0
+        try:
+            with receiver, receiver.makefile("rb") as wire:
+                while line := wire.readline(6 * live_boundary.WIRE_LIMIT + 512):
+                    size += len(line)
+                    if size > 4 * 1024 * 1024 or len(self._frames) >= 4096:
+                        self._trace_failed = True
+                    if not self._trace_failed:
+                        self._frames.append(json.loads(line))
+        except (OSError, ValueError):
+            self._trace_failed = True
+
+    def _description(self):
+        return {
+            "run": str(self.run.path), "row": self.row, "deadline": self.deadline,
+            "root": str(self.inventory.run), "config": list(map(str, self.inventory.config)),
+            "protected": list(map(str, self.inventory.protected)),
+            "state": list(map(str, self.inventory.state)), "argv": self.fixture.argv,
+            "hosts": self.fixture.hosts, "reads": list(map(str, self.fixture.reads)),
+        }
+
+    @contextmanager
+    def watch(self, lease_lock):
+        """Hold the lease in a child that survives the driver and takes over on EOF."""
+        self.ticket.mkdir(mode=0o700)
+        config = self.ticket / "fixture.json"
+        lease = control_dir() / ELEVATED_LEASE
+        publish_lease("starting", self.ticket, self.inventory.run)
+        write_atomic(config, json.dumps(self._description()))
+        with ExitStack() as driver, ExitStack() as inherited:
+            live_read, live_write = os.pipe()
+            inherited.callback(os.close, live_read)
+            driver.callback(os.close, live_write)
+            ready_read, ready_write = os.pipe()
+            driver.callback(os.close, ready_read)
+            inherited.callback(os.close, ready_write)
+            trace_worker = None
+            trace_fds = ()
+            if self.capture:
+                receiver, sender = socket.socketpair()
+                driver.callback(receiver.close)
+                inherited.callback(sender.close)
+                trace_fds = (sender.fileno(),)
+            try:
+                watcher = subprocess.Popen(
+                    internal_command("_elevated_watchdog", live_read, ready_write, *trace_fds),
+                    cwd=self.ticket, start_new_session=True,
+                    env={"HOME": str(Path.home()), "TMPDIR": str(temp_root()), "PATH": "/usr/bin:/bin"},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    pass_fds=(live_read, ready_write, lease_lock, *trace_fds),
+                )
+            except OSError:
+                publish_lease("failed", self.ticket, self.inventory.run)
+                raise HarnessError("The elevated watchdog did not start.") from None
+            inherited.close()
+            if self.capture:
+                trace_worker = threading.Thread(target=self._collect, args=(receiver,), daemon=True)
+                trace_worker.start()
+            started = False
+            try:
+                ready, _, _ = select.select([ready_read], [], [], 5)
+                started = bool(ready and os.read(ready_read, 1) == b"+")
+                if started:
+                    yield
+            finally:
+                with suppress(BrokenPipeError):
+                    os.write(live_write, b"+")
+                try:
+                    code = watcher.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    if not started:
+                        publish_lease("failed", self.ticket, self.inventory.run)
+                    raise HarnessError("The elevated watchdog has not settled.") from None
+                if not started:
+                    publish_lease("failed", self.ticket, self.inventory.run)
+                    raise HarnessError("The elevated watchdog did not start.")
+                if trace_worker is not None:
+                    trace_worker.join(timeout=2)
+                    self._trace_failed |= trace_worker.is_alive()
+                if code == 124 and not os.path.lexists(lease):
+                    raise HarnessError("The elevated campaign reached its deadline.")
+                if code != 0 or os.path.lexists(lease):
+                    raise HarnessError("The elevated watchdog could not confirm settlement.")
+
+
+def invocation_kind(args):
+    """Record the purpose without retaining arguments or provider streams."""
+    if args == ["--version"]:
+        return "version"
+    if args and args[-1] == "--help":
+        return "help"
+    if args[:2] in (["auth", "status"], ["login", "status"]):
+        return "auth"
+    if args[:2] == ["--no-daemon", "archive"] or args[:1] == ["archive"]:
+        return "archive"
+    if "--resume" in args:
+        return "resume"
+    return "session"
+
+
+class ElevatedWatchdog:
+    """Own the proxy and provider groups until every generation has settled."""
+
+    def __init__(self, ticket: Path, liveness: int, data, trace_fd: int = -1):
+        self.ticket = ticket
+        self.liveness = liveness
+        self.lease = control_dir() / ELEVATED_LEASE
+        self.run = Run(Path(data["run"]))
+        self.row = data["row"]
+        self.deadline = data["deadline"]
+        root = Path(data["root"])
+        config, protected, state = (tuple(map(Path, data[key])) for key in ("config", "protected", "state"))
+        self.inventory = live_boundary.PathInventory(root, config, protected, state)
+        self.guard = ConfigGuard(root / "ws", {"HOME": str(root / "home")})
+        self.guard.paths = config
+        self.argv = data["argv"]
+        self.hosts = tuple(data["hosts"])
+        self.reads = tuple(map(Path, data["reads"]))
+        self.lock = threading.Lock()
+        self.trace_lock = threading.Lock()
+        self.trace = socket.socket(fileno=trace_fd) if trace_fd >= 0 else None
+        if self.trace is not None:
+            self.trace.settimeout(2)
+        self.stopped = threading.Event()
+        self.failed = False
+        self.config_changed = False
+
+    def _publish(self, status):
+        publish_lease(status, self.ticket, self.inventory.run)
+
+    def _admitting(self):
+        return (
+            not self.stopped.is_set() and time.monotonic() < self.deadline
+            and not select.select([self.liveness], [], [], 0)[0]
+        )
+
+    def _reserve(self, args, port):
+        with self.run._update() as data:
+            if data["launches"] >= data["max_launches"]:
+                return None
+            if any(record["proxy_port"] == port for record in data["generations"]):
+                raise HarnessError("The proxy endpoint has already been used by this campaign.")
+            data["launches"] += 1
+            receipt = {
+                "generation": data["launches"], "ticket": self.ticket.name,
+                "row": self.row, "kind": invocation_kind(args), "status": "reserved",
+                "proxy_port": port,
+            }
+            data["generations"].append(receipt)
+            return receipt
+
+    def _record(self, receipt, status, **fields):
+        receipt.update(fields, status=status)
+        with self.run._update() as data:
+            record = data["generations"][receipt["generation"] - 1]
+            if record["ticket"] != self.ticket.name or record["generation"] != receipt["generation"]:
+                raise HarnessError("The wrapped generation has no matching receipt.")
+            record.update(receipt)
+
+    def _check_guard(self):
+        matched = False
+        try:
+            matched = self.guard.matches()
+            if not matched:
+                raise HarnessError("The elevated configuration guard changed.")
+        finally:
+            if not matched:
+                self.config_changed = True
+                self.stopped.set()
+
+    def _observe(self, generation, direction, frame):
+        with self.trace_lock:
+            data = {
+                "row": self.row, "generation": generation, "direction": direction,
+                "time_ns": time.monotonic_ns(), "frame": frame,
+            }
+            # Driver death closes the observation channel and independently wakes
+            # the watchdog. It does not make an otherwise settled group ambiguous.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.trace.sendall(json.dumps(data, ensure_ascii=False).encode() + b"\n")
+
+    def _provider(self, conn, invocation, streams):
+        if not self._admitting():
+            return 126
+        group = proxy = receipt = profile = None
+        code = 126
+        released = False
+        try:
+            proxy = live_boundary.ConnectProxy(self.hosts)
+            profile = self.ticket / f"profile-{secrets.token_hex(8)}.sb"
+            command = live_boundary.wrapped_command(
+                profile, [*self.argv, *invocation], self.inventory, port=proxy.port, reads=self.reads, startup=True,
+            )
+            with self.lock:
+                if not self._admitting():
+                    return code
+                self._check_guard()
+                receipt = self._reserve(invocation, proxy.port)
+                if receipt is None:
+                    return code
+                env = live_boundary.fixture_env(self.inventory.run, proxy.port)
+                capture = self.trace is not None and receipt["kind"] in {"session", "resume"}
+                group = live_boundary.ProviderGroup(
+                    command, streams, self.inventory.run / "ws", env, capture=capture,
+                )
+                self._record(receipt, "registered", pgid=group.leader.pid)
+                flows = ()
+                if capture:
+                    generation = receipt["generation"]
+                    flows = (
+                        live_boundary.WireFlow(
+                            streams[0], group.leader.stdin.fileno(),
+                            lambda frame: self._observe(generation, "send", frame), group.leader.stdin.close,
+                        ),
+                        live_boundary.WireFlow(
+                            group.leader.stdout.fileno(), streams[1],
+                            lambda frame: self._observe(generation, "receive", frame),
+                        ),
+                    )
+                if self._admitting():
+                    group.start()
+                    released = True
+            code = group.result(conn, self.stopped, flows)
+            return code
+        except Exception:
+            self.stopped.set()
+            raise
+        finally:
+            group_stopped = False
+            try:
+                if proxy is not None:
+                    proxy.revoke()
+            finally:
+                try:
+                    group_stopped = group is None or group.stop()
+                finally:
+                    if not group_stopped:
+                        self.stopped.set()
+                    proxy_closed = proxy is None or proxy.join()
+            if group is not None and group.startup == "rejected":
+                self._record(receipt, "boundary_failed", exec_released=True)
+                raise HarnessError("Seatbelt did not reach provider startup.")
+            if not (proxy_closed and group_stopped):
+                raise HarnessError("The elevated generation has not settled.")
+            self._check_guard()
+            if receipt is not None:
+                self._record(
+                    receipt, "settled" if group is not None else "failed", exec_released=released,
+                    startup=group.startup if released else "not_released",
+                )
+            if profile is not None:
+                profile.unlink(missing_ok=True)
+
+    def _serve(self, conn):
+        with conn, ExitStack() as stack:
+            try:
+                conn.settimeout(2)
+                cwd, args, streams = live_boundary.receive_provider(conn, stack)
+                if cwd != str(self.inventory.run / "ws"):
+                    raise HarnessError("The SDK invocation is outside its row workspace.")
+                code = self._provider(conn, args, streams)
+            except Exception:
+                self.stopped.set()
+                self.failed = True
+                code = 126
+            with suppress(OSError):
+                conn.sendall(f"{code if code >= 0 else 128 - code}\n".encode())
+
+    def watch(self, ready):
+        """Stop on driver EOF or deadline, then publish the final guard result."""
+        workers = []
+        driver_lost = timed_out = False
+        try:
+            with self.guard, socket.socket(socket.AF_UNIX) as listener:
+                listener.bind("provider.sock")
+                listener.listen(8)
+                self._publish("active")
+                os.write(ready, b"+")
+                os.close(ready)
+                try:
+                    while not self.stopped.is_set():
+                        remaining = max(0, self.deadline - time.monotonic())
+                        readable, _, _ = select.select([self.liveness, listener], [], [], min(0.1, remaining))
+                        if self.liveness in readable:
+                            driver_lost = not os.read(self.liveness, 1)
+                            timed_out = time.monotonic() >= self.deadline
+                            break
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        if listener in readable:
+                            conn, _ = listener.accept()
+                            worker = threading.Thread(target=self._serve, args=(conn,))
+                            workers.append(worker)
+                            worker.start()
+                finally:
+                    self.stopped.set()
+                    listener.close()
+                    for worker in workers:
+                        worker.join()
+        except Exception:
+            self.failed = True
+        settings_changed = self.config_changed or self.guard.unchanged is not True
+        if settings_changed or timed_out:
+            with self.run._update() as data:
+                data["config_changes"] += settings_changed
+                data["timeouts"] += timed_out
+        if self.failed or settings_changed:
+            self._publish("failed")
+            return 1
+        try:
+            if read_json(self.lease)["status"] == "failed":
+                return 1
+            if driver_lost:
+                self.run._discard_elevated_workspace(self.inventory.run)
+            shutil.rmtree(self.ticket)
+            self.lease.unlink()
+        except OSError:
+            self._publish("failed")
+            return 1
+        return 124 if timed_out else 0
 
 
 @dataclass(frozen=True)
@@ -1278,7 +1736,7 @@ def _extra_fields(params: dict, allowed: set[str]) -> tuple[str, ...]:
 
 
 def run_cli(
-    argv: list[str], env: dict[str, str] | None = None, read_stdout: bool = False
+    argv: list[str], env: dict[str, str] | None = None, read_stdout: bool = False, *, cwd: Path | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a CLI without input; standard output is read as bytes only when asked for.
 
@@ -1288,6 +1746,7 @@ def run_cli(
     return subprocess.run(
         argv,
         env=env,
+        cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if read_stdout else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1327,13 +1786,17 @@ def yes_no(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def start(holder: str, launches: int, minutes: int, dry_run: bool) -> None:
-    """Take the lock, create the run directory and reset the Codex workspace."""
+def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=False) -> None:
+    """Take the lock and prepare scratch for a base or elevated campaign."""
+    if elevated and minutes > MAX_ELEVATED_MINUTES:
+        raise HarnessError(f"An elevated campaign may run for at most {MAX_ELEVATED_MINUTES} minutes.")
     check_control_apart(writable_roots(dict(os.environ)))
     check_launch_interlock()
     state = state_dir()
     workspace = codex_workspace()
     check_codex_workspace(workspace)
+    if elevated:
+        Run(state)._elevated_codex_root()
     lock = read_lock()
     if lock is not None:
         raise HarnessError(f"The live-cli lock is held by {lock['holder']}.")
@@ -1341,27 +1804,43 @@ def start(holder: str, launches: int, minutes: int, dry_run: bool) -> None:
     if dry_run:
         print(f"Would take the live-cli lock for {holder}.")
         print(f"Would create {label(path)} with ws/ and outside/.")
-        print(f"Would reset {label(workspace)}.")
+        if not elevated:
+            print(f"Would reset {label(workspace)}.")
         print(f"Budget: {launches} launches, {minutes} minutes.")
         return
-    take_lock(holder, path)
+    take_lock(holder, path, elevated=elevated)
     try:
         if not workspace.exists():
             workspace.mkdir(mode=0o700, parents=True)
             (workspace / MARKER).write_text(MARKER_TEXT, encoding="utf-8")
         private_dir(state)
         private_dir(path)
-        run = Run.create(path, holder, launches, minutes)
+        run = Run.create(path, holder, launches, minutes, elevated=elevated)
         run.ws.mkdir(mode=0o700)
         seed_workspace(run.ws)
         run.outside.mkdir(mode=0o700)
-        reset_codex_workspace(workspace)
+        if not elevated:
+            reset_codex_workspace(workspace)
     except BaseException:
         shutil.rmtree(path, ignore_errors=True)
         release_lock()
         raise
     print(f"Run {label(path)} started for {holder}: {launches} launches, {minutes} minutes.")
     print(f"Workspaces: {label(run.ws)} and {label(workspace)}; outside: {label(run.outside)}.")
+
+
+def elevated_status() -> str:
+    """Distinguish a held lease from an abandoned or failed stop record."""
+    control = control_dir()
+    lease = control / ELEVATED_LEASE
+    with suppress(OSError, ValueError):
+        if read_json(lease).get("status") == "failed":
+            return "failed"
+    try:
+        with file_lock(control / ACTIVE_LOCK, fcntl.LOCK_SH | fcntl.LOCK_NB):
+            return "stale" if os.path.lexists(lease) else "idle"
+    except BlockingIOError:
+        return "active"
 
 
 def status(dry_run: bool) -> None:
@@ -1374,6 +1853,7 @@ def status(dry_run: bool) -> None:
         print("Lock: free")
     else:
         print(f"Lock: held by {lock['holder']}")
+        elevated = lock.get("elevated", False)
         try:
             data = Run(run_dir(lock)).state()
         except HarnessError as error:
@@ -1386,12 +1866,19 @@ def status(dry_run: bool) -> None:
             print(f"Minutes: {minutes:.0f} of {data['max_minutes']}")
             print(f"Launches that changed settings: {data['config_changes']}")
             print(f"Launches stopped at the deadline: {data['timeouts']}")
+            elevated |= data.get("elevated", False)
+        if elevated:
+            print(f"Elevated lease: {elevated_status()}")
+            return
     control = control_dir(create=True)
     with (
         file_lock(control / ACTIVE_LOCK, fcntl.LOCK_SH),
         file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX),
     ):
         check_launch_interlock()
+        lock = read_lock()
+        if lock is not None and lock.get("elevated"):
+            return
         print(f"Claude Code signed in: {yes_no(claude_signed_in())}")
         print(f"Codex signed in: {yes_no(codex_signed_in())}")
 
@@ -1406,7 +1893,8 @@ def finish(holder: str, dry_run: bool) -> None:
     Each step is recorded before the next, so a failed `finish` can run
     again: archived threads are skipped and the lock stays until the end.
     """
-    run = Run(run_dir(held_lock(holder)))
+    lock = held_lock(holder)
+    run = Run(run_dir(lock))
     state_file = control_dir() / STATE_FILE
     data = run.state() if os.path.lexists(state_file) else None
     if dry_run:
@@ -1422,7 +1910,19 @@ def finish(holder: str, dry_run: bool) -> None:
             data = run.state() if os.path.lexists(state_file) else None
             if data and data["run"] != str(run.path):
                 raise HarnessError("The control state belongs to another run.")
-            archive_pending(run, data)
+            elevated = lock.get("elevated") or (data and data.get("elevated"))
+            if elevated and data is None:
+                raise HarnessError("The elevated campaign control state is missing.")
+            if not elevated:
+                archive_pending(run, data)
+            else:
+                for scratch in data["scratch"]:
+                    path = Path(scratch)
+                    if not RUN_NAME.fullmatch(path.name) or (
+                        path.parent != run.path and path.parent != run._elevated_codex_root()
+                    ):
+                        raise HarnessError("The recorded elevated scratch has an invalid path.")
+                    run._discard_elevated_workspace(path)
             if run.path.exists():
                 try:
                     shutil.rmtree(run.path)
@@ -1484,10 +1984,22 @@ def bounded(limit: int):
 
 def main() -> int:
     """Run one harness command and return a CLI exit code."""
+    if len(sys.argv) > 1 and sys.argv[1] in {"_elevated_provider", "_elevated_watchdog"}:
+        try:
+            if sys.argv[1] == "_elevated_provider":
+                return live_boundary.forward_provider(Path(sys.argv[2]), sys.argv[3:])
+            liveness, ready, *trace = map(int, sys.argv[2:])
+            ticket = Path.cwd()
+            return ElevatedWatchdog(ticket, liveness, read_json(ticket / "fixture.json"), *trace).watch(ready)
+        except Exception:
+            return 126
     parser = ArgumentParser(prog="live-run")
     commands = parser.add_subparsers(dest="command", required=True)
     start_parser = commands.add_parser("start", help="take the lock and prepare a run")
     start_parser.add_argument("--holder", required=True, help="session that owns the run")
+    start_parser.add_argument(
+        "--elevated", action="store_true", help="reuse the trusted Git root and require row-bound launches",
+    )
     start_parser.add_argument(
         "--launches",
         type=bounded(MAX_LAUNCHES),
@@ -1497,8 +2009,7 @@ def main() -> int:
     start_parser.add_argument(
         "--minutes",
         type=bounded(MAX_MINUTES),
-        default=DEFAULT_MINUTES,
-        help=f"minutes allowed (default {DEFAULT_MINUTES}, at most {MAX_MINUTES})",
+        help=f"minutes allowed (base default {DEFAULT_MINUTES}, elevated default {MAX_ELEVATED_MINUTES})",
     )
     status_parser = commands.add_parser("status", help="show the lock, budget and sign-in")
     finish_parser = commands.add_parser("finish", help="archive, clean up and release")
@@ -1510,13 +2021,21 @@ def main() -> int:
         if fcntl is None and not args.dry_run:
             raise HarnessError("Live CLI checks require POSIX file locks and process groups.")
         if args.command == "start":
-            start(args.holder, args.launches, args.minutes, args.dry_run)
+            minutes = args.minutes or (MAX_ELEVATED_MINUTES if args.elevated else DEFAULT_MINUTES)
+            if args.elevated and not args.dry_run:
+                with file_lock(control_dir(create=True) / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                    start(args.holder, args.launches, minutes, args.dry_run, elevated=True)
+            else:
+                start(args.holder, args.launches, minutes, args.dry_run, elevated=args.elevated)
         elif args.command == "status":
             status(args.dry_run)
         else:
             finish(args.holder, args.dry_run)
     except (HarnessError, subprocess.CalledProcessError) as error:
         print(f"live-run: {error}", file=sys.stderr)
+        return 1
+    except BlockingIOError:
+        print("live-run: A launch or status check is active.", file=sys.stderr)
         return 1
     except OSError as error:
         # The message of a filesystem error names absolute paths; print a label instead.
