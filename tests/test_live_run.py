@@ -1017,6 +1017,20 @@ class ConfigGuardTest(unittest.TestCase):
     def test_unchanged_launch(self):
         self.assertTrue(self.guarded(lambda: (self.ws / "notes.txt").write_text("edit")))
 
+    def test_guard_detects_changes_without_o_nonblock(self):
+        with (
+            patch.dict(vars(os)),
+            patch.dict(sys.modules, {"fcntl": None}),
+            patch.object(sys, "path", sys.path.copy()),
+        ):
+            vars(os).pop("O_NONBLOCK", None)
+            vars(os).pop("O_NOFOLLOW", None)
+            portable = importlib.util.module_from_spec(SPEC)
+            LOADER.exec_module(portable)
+            with portable.ConfigGuard(self.ws, self.env) as guard:
+                (self.config / "settings.json").write_text("edited")
+        self.assertFalse(guard.unchanged)
+
     def test_the_forwarded_claude_config_dir_is_guarded(self):
         self.assertFalse(
             self.guarded(lambda: (self.config / "settings.json").write_text("edited"))

@@ -53,6 +53,8 @@ ACTIVE_LOCK = "active.lock"
 SPAWN_LOCK = "spawn.lock"
 ELEVATED_LEASE = "elevated-lease"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# POSIX opens FIFOs nonblocking so the guard can reject them before reading.
+NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # A sandboxed Codex may write /tmp besides its workspace and $TMPDIR.
 SHARED_TEMP = Path("/tmp")
 # The only cases that may answer a request for the whole session.
@@ -405,7 +407,7 @@ class ConfigGuard:
         digests = []
         for path in self.paths:
             try:
-                fd = os.open(path, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(path, os.O_RDONLY | NOFOLLOW | NONBLOCK)
                 with os.fdopen(fd, "rb") as file:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         raise HarnessError("The settings guard could not read a regular file.")
@@ -1302,6 +1304,8 @@ def main() -> int:
         command.add_argument("--dry-run", action="store_true", help="print the steps only")
     args = parser.parse_args()
     try:
+        if fcntl is None and not args.dry_run:
+            raise HarnessError("Live CLI checks require POSIX file locks and process groups.")
         if args.command == "start":
             start(args.holder, args.launches, args.minutes, args.dry_run)
         elif args.command == "status":
