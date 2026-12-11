@@ -253,8 +253,11 @@ loader.exec_module(live_run)
 - Give attestation reports and native frames positions on the same
   capture timeline. For Codex auto review, use one turn for the in-root
   control and a second for the outside marker. Check the control bytes
-  before starting the second turn and correlate the sole native review
-  with the public verdict from the same session.
+  before starting the second turn. Match the public attestation to the
+  captured open request and native thread before checking the verdict.
+  For Codex full access, run the narrowed control on the reopened
+  connection. For cold resume, send the fixture text and thread ID as the
+  only turn parameters.
 - Unknown, incomplete, duplicate and changed requests are denied and
   counted. `unasked()` lists expectations the provider never asked about.
   An unasked expectation leaves the row unestablished.

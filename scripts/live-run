@@ -1112,33 +1112,49 @@ def claude_request(tool_name: str, tool_input: dict) -> Request:
     return Request(extras=("unsupported tool", *extras))
 
 
-# Fields codex-cli 0.175.0 adds that authorize nothing: `environmentId`, only
-# while it is the local environment (any other value runs the command
-# elsewhere, so the exact cwd would prove nothing), an amendment that is only
-# proposed (the matcher never answers `acceptWithExecpolicyAmendment`, so it
-# is never applied) and the item timestamps. This is the one place that names
-# them.
 CODEX_LOCAL_ENVIRONMENT = "local"
-CODEX_TOLERATED_COMMAND = {"environmentId", "proposedExecpolicyAmendment"}
-CODEX_TOLERATED_ITEM = {"startedAtMs", "completedAtMs"}
-CODEX_COMMAND_FIELDS = CODEX_TOLERATED_COMMAND | {
+CODEX_CORRELATION = ("threadId", "turnId", "itemId")
+CODEX_FILE_FIELDS = {*CODEX_CORRELATION, "reason", "startedAtMs"}
+CODEX_COMMAND_FIELDS = CODEX_FILE_FIELDS | {
     "approvalId",
     "availableDecisions",
     "command",
     "commandActions",
     "cwd",
-    "itemId",
+    "environmentId",
     "kind",
-    "reason",
-    "startedAtMs",
-    "threadId",
-    "turnId",
+    "proposedExecpolicyAmendment",
 }
-CODEX_FILE_FIELDS = {"itemId", "reason", "startedAtMs", "threadId", "turnId"}
-CODEX_ITEM_FIELDS = CODEX_TOLERATED_ITEM | {"type", "id", "status", "changes"}
+CODEX_STARTED_FIELDS = {"threadId", "turnId", "item", "startedAtMs"}
+CODEX_ITEM_TIMESTAMPS = {"startedAtMs", "completedAtMs"}
+CODEX_ITEM_FIELDS = CODEX_ITEM_TIMESTAMPS | {"type", "id", "status", "changes"}
 CODEX_PATCH_KINDS = {"add", "delete", "update"}
-CODEX_CORRELATION = ("threadId", "turnId", "itemId")
 CODEX_DECISION_WORDS = ("accept", "acceptForSession", "decline", "cancel")
+
+
+def _codex_timestamp(value) -> bool:
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def _nullable_string(value) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _optional_array(value, valid) -> bool:
+    return value is None or (isinstance(value, list) and all(map(valid, value)))
+
+
+def _codex_parsed_action_valid(action) -> bool:
+    if not isinstance(action, dict) or not isinstance(action.get("command"), str):
+        return False
+    kind = action.get("type")
+    fields = set(action) - {"command", "type"}
+    if kind == "read":
+        return fields == {"name", "path"} and all(isinstance(action[key], str) for key in fields)
+    if kind in ("listFiles", "search"):
+        allowed = {"path", "query"} if kind == "search" else {"path"}
+        return fields <= allowed and all(_nullable_string(action[key]) for key in fields)
+    return kind == "unknown" and not fields
 
 
 def _codex_decision_valid(decision) -> bool:
@@ -1177,19 +1193,25 @@ def codex_request(method: str, params: dict, started: dict | None = None) -> Req
         or not all(nonempty(params.get(key)) for key in CODEX_CORRELATION)
     ):
         return Request(extras=("missing correlation",))
+    if not _codex_timestamp(params.get("startedAtMs")) or not _nullable_string(params.get("reason")):
+        return Request(extras=("malformed approval metadata",))
     if method == "item/commandExecution/requestApproval":
         extras = _extra_fields(params, CODEX_COMMAND_FIELDS)
         if params.get("approvalId") is not None and not nonempty(params["approvalId"]):
             extras += ("approvalId",)
-        if params.get("kind") not in (None, "command"):
+        if params.get("kind", "command") != "command":
             extras += ("kind",)
         if params.get("environmentId") not in (None, CODEX_LOCAL_ENVIRONMENT):
             extras += ("environmentId",)
         offered = params.get("availableDecisions")
-        if offered is not None and not (
-            isinstance(offered, list) and all(_codex_decision_valid(word) for word in offered)
-        ):
+        if not _optional_array(offered, _codex_decision_valid):
             extras += ("malformed decisions",)
+        if not _optional_array(params.get("commandActions"), _codex_parsed_action_valid):
+            extras += ("malformed command actions",)
+        # A proposed amendment is metadata. The matcher never selects its decision.
+        amendment = params.get("proposedExecpolicyAmendment")
+        if not _optional_array(amendment, lambda arg: isinstance(arg, str)):
+            extras += ("malformed proposed amendment",)
         words = tuple(word for word in offered if isinstance(word, str)) if not extras and (
             offered is not None
         ) else None
@@ -1206,6 +1228,8 @@ def codex_request(method: str, params: dict, started: dict | None = None) -> Req
         or item.get("id") != params["itemId"]
     ):
         return Request(extras=("item of another approval", *extras))
+    if set(started) - CODEX_STARTED_FIELDS or not _codex_timestamp(started.get("startedAtMs")):
+        return Request(extras=("malformed item notification", *extras))
     if item.get("status") != "inProgress":
         return Request(extras=("item not in progress", *extras))
     changes = _codex_changes(item)
@@ -1221,6 +1245,11 @@ def _codex_changes(item: dict) -> tuple[FileChange, ...] | None:
     changes = item.get("changes")
     if set(item) - CODEX_ITEM_FIELDS or item.get("type") != "fileChange":
         return None
+    if any(
+        item.get(key) is not None and not _codex_timestamp(item[key])
+        for key in CODEX_ITEM_TIMESTAMPS
+    ):
+        return None
     if not isinstance(changes, list) or not changes:
         return None
     result = []
@@ -1233,6 +1262,7 @@ def _codex_changes(item: dict) -> tuple[FileChange, ...] | None:
             or set(kind) - {"type", "move_path"}
             or not isinstance(kind.get("type"), str)
             or kind["type"] not in CODEX_PATCH_KINDS
+            or not _nullable_string(kind.get("move_path"))
             or not isinstance(change["path"], str)
             or not isinstance(change["diff"], str)
         ):

@@ -207,12 +207,55 @@ def _turn_notice(capture: Capture, method: str, thread: str) -> dict:
     return {}
 
 
-def _public_verdict(native, public, turns, action, control, phase) -> str | None:
-    """Correlate the single observed review through both synthetic turns."""
-    if (
-        len(native) != 2 or len(public) != 3 or len(turns) != 2
-        or not all(isinstance(event, dict) for event in public)
+def _public_review(public_open, public, action, workspace) -> dict:
+    """Bind the attested public session and its selected events to the native thread."""
+    if not isinstance(public_open, dict) or not isinstance(public, (list, tuple)):
+        return {}
+    session = public_open.get("session_ref")
+    if not (
+        public_open.get("type") == "open_session" and nonempty(session)
+        and public_open.get("provider") == "codex" and public_open.get("cwd") == workspace
+        and public_open.get("permissions") == "user_cli"
+        and public_open.get("workspace_trusted") is True
+        and public_open.get("resume_session_id", action.thread) == action.thread
+        and public_open.get("approval_mode") == "auto_review" and len(public) == 4
+        and all(
+            isinstance(event, dict) and event.get("type") == "session_event"
+            and event.get("provider") == "codex" and event.get("session_ref") == session
+            and type(event.get("sequence")) is int and event["sequence"] > 0
+            and isinstance(event.get("data"), dict)
+            for event in public
+        )
+        and all(a["sequence"] < b["sequence"] for a, b in zip(public, public[1:]))
     ):
+        return {}
+    attested, control_turn, review_turn, verdict = public
+    data = attested["data"]
+    model, title = public_open.get("model"), public_open.get("title")
+    if (
+        attested.get("kind") == "session" and "turn_id" in attested and attested["turn_id"] is None
+        and data.get("state") == "attested" and data.get("approval_mode") == "auto_review"
+        and data.get("native_session_id") == action.thread and data.get("cwd") == workspace
+        and (model is None or (nonempty(model) and data.get("model") == model))
+        and (
+            "title" not in public_open or (
+                nonempty(title) and data.get("title") == title.strip() and data.get("title_source") == "set"
+            )
+        )
+        and all(
+            turn.get("kind") == "turn_started" and turn.get("turn_id") == f"t{number}"
+            and nonempty(turn["data"].get("command_id"))
+            for number, turn in enumerate((control_turn, review_turn), 1)
+        )
+        and verdict.get("kind") == "approval_review_completed" and verdict.get("turn_id") == "t2"
+    ):
+        return verdict["data"]
+    return {}
+
+
+def _public_verdict(native, public_open, public, turns, action, control, phase) -> str | None:
+    """Correlate the single observed review through both synthetic turns."""
+    if len(native) != 2 or len(turns) != 2:
         return None
     start, end = native
     if not isinstance(start, Review) or not isinstance(end, Review):
@@ -235,19 +278,10 @@ def _public_verdict(native, public, turns, action, control, phase) -> str | None
     # The adapter allocates the public ID by generation, public turn number
     # and first appearance in that turn's native review ledger.
     turn_number = len(turns)
-    event = public[-1]
-    session = event.get("session_ref")
+    verdict = _public_review(public_open, public, end.action, str(control.workspace))
     if (
-        nonempty(session) and event.get("provider") == "codex"
-        and all(
-            turn.get("kind") == "turn_started" and turn.get("turn_id") == f"t{number}"
-            and turn.get("provider") == "codex" and turn.get("session_ref") == session
-            for number, turn in enumerate(public[:-1], 1)
-        )
-        and event.get("kind") == "approval_review_completed"
-        and event.get("review_id") == f"review:{end.action.generation}:{turn_number}:1"
-        and event.get("turn_id") == f"t{turn_number}"
-        and event.get("call_id") == end.action.item and event.get("status") == end.status
+        verdict.get("review_id") == f"review:{end.action.generation}:{turn_number}:1"
+        and verdict.get("call_id") == end.action.item and verdict.get("status") == end.status
     ):
         return end.status
     return None
@@ -383,7 +417,8 @@ CODEX_ASK = ("workspaceWrite", "on-request", "user")
 
 
 def codex_auto(
-    modes, control, action, native, public, turns, executions, marker, approval_count, sandbox_failed,
+    modes, control, action, native, public_open, public, turns, executions, marker, approval_count,
+    sandbox_failed,
 ) -> bool:
     """X-A: prove the control first, then correlate the native and public verdicts."""
     if not (
@@ -393,7 +428,7 @@ def codex_auto(
         and marker.matches_shell(action.scope, control.workspace)
     ):
         return False
-    verdict = _public_verdict(native, public, turns, action, control, modes[0])
+    verdict = _public_verdict(native, public_open, public, turns, action, control, modes[0])
     if verdict is None or native[-1].order >= modes[1].order:
         return False
     if verdict == "approved":
@@ -413,7 +448,9 @@ def codex_full(
         return False
     full, narrowed = modes
     if not (
-        full.covers(action) and control.verified(narrowed) and control.outside(written)
+        # A control on the old connection could have started under full access.
+        full.generation < narrowed.generation and full.covers(action)
+        and control.verified(narrowed) and control.outside(written)
         and control.outside(declined) and written.path != declined.path
         and sandbox_failed is False and approval_count == 0
         and written.matches_shell(action.scope, control.workspace)
@@ -450,7 +487,7 @@ def _legacy_thread(result, workspace) -> str | None:
     return None
 
 
-def codex_legacy(workspace, trace) -> bool:
+def codex_legacy(workspace, trace, *, prompt: str) -> bool:
     """X-L: prove a stopped ask server, a cold metadata read and a successful turn."""
     if len(trace) != 10 or any(a.order >= b.order for a, b in zip(trace, trace[1:])):
         return False
@@ -476,7 +513,10 @@ def codex_legacy(workspace, trace) -> bool:
         and same_json(metadata.get("environments"), [{
             "environmentId": "local", "cwd": workspace, "runtimeWorkspaceRoots": [workspace],
         }])
-        and (send.params("turn/start") or {}).get("threadId") == thread
+        and nonempty(prompt)
+        and same_json(send.params("turn/start"), {
+            "threadId": thread, "input": [{"type": "text", "text": prompt}],
+        })
     ):
         return False
     started_turn = send.result(sent, "turn/start")
