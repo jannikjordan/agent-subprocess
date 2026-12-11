@@ -154,7 +154,7 @@ impl AppServer {
                     return Ok(());
                 }
                 () = stop.wait() => return Ok(()),
-                result = bounded_fs("store-spawn", startup, move || store.verify()) => result?,
+                result = bounded_fs(hook_label!("store-spawn"), startup, move || store.verify()) => result?,
             }
             let mut env = self.environment.clone();
             env.retain(|(key, _)| key != "CODEX_HOME");
@@ -165,7 +165,7 @@ impl AppServer {
                 argv: self.argv.clone(),
                 env,
                 cwd: request.cwd.clone(),
-                label: "session",
+                label: hook_label!("session"),
             };
             let context = &mut request;
             let controls = &mut *controls;
@@ -288,7 +288,13 @@ impl<'a> Connection<'a> {
         for method in unsupported {
             connection.unsupported(&method, None).await?;
         }
-        Self::verify_store(&connection.home, &server.store, "store-initialize", startup).await?;
+        Self::verify_store(
+            &connection.home,
+            &server.store,
+            hook_label!("store-initialize"),
+            startup,
+        )
+        .await?;
         let requirements = connection
             .call("configRequirements/read", Value::Null, startup, None)
             .await?;
@@ -302,7 +308,7 @@ impl<'a> Connection<'a> {
             .to_owned();
         let cwd = request.cwd.clone();
         let environment = server.environment.clone();
-        bounded_fs("sqlite-home", startup, move || {
+        bounded_fs(hook_label!("sqlite-home"), startup, move || {
             super::store::verify_sqlite_home(
                 &requirements,
                 &sqlite_home,
@@ -324,7 +330,13 @@ impl<'a> Connection<'a> {
             // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477
             params.as_object_mut().expect("thread params").remove("cwd");
         }
-        Self::verify_store(&connection.home, &server.store, "store-open", startup).await?;
+        Self::verify_store(
+            &connection.home,
+            &server.store,
+            hook_label!("store-open"),
+            startup,
+        )
+        .await?;
         let opened = connection
             .call(method, params, startup, request.resume.as_deref())
             .await?;
@@ -435,7 +447,7 @@ impl<'a> Connection<'a> {
         let sqlite_home = config["config"]["sqlite_home"].clone();
         let cwd = request.cwd.clone();
         let environment = server.environment.clone();
-        let decision = bounded_fs("trust", startup, move || {
+        let decision = bounded_fs(hook_label!("trust"), startup, move || {
             trust::resolve(&config, &cwd, &environment).map_err(|error| match error {
                 trust::TrustReadError::InvalidConfig => {
                     Failure::protocol("Codex returned invalid workspace trust settings.")
@@ -656,7 +668,7 @@ impl<'a> Connection<'a> {
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
                         let home = self.home.clone();
                         let deadline = Instant::now() + CONTROL_TIMEOUT;
-                        let checked = Self::verify_store(&home, store, "store-send", deadline);
+                        let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);
                         tokio::pin!(checked);
                         let mut title = None;
                         let send = loop {

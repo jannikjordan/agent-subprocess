@@ -75,7 +75,7 @@ async fn active(
         input: Vec::new(),
         interactive: false,
         blank_records: true,
-        label: "claude-agents",
+        label: hook_label!("claude-agents"),
     };
     let output = Mutex::new(Vec::new());
     process::run_child_in(

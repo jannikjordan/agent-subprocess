@@ -273,11 +273,11 @@ impl<'a> Installation<'a> {
             input: Vec::new(),
             interactive: false,
             blank_records: true,
-            label: if args == ["--version"] {
+            label: hook_label!(if args == ["--version"] {
                 "version"
             } else {
                 "help"
-            },
+            }),
         };
         let exit = run_child(invocation, &mut collect, self.stop, deadline, None).await;
         match exit.and_then(Exit::complete) {

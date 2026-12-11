@@ -17,7 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use agent_subprocess_core::hooks;
+#[path = "../../src/hooks/names.rs"]
+pub mod hooks;
 
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.

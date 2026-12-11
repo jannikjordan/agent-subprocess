@@ -149,10 +149,15 @@ pub(crate) async fn prepare(
         Provider::Claude.store(&request.environment, cwd),
     );
     let resume = request.resume.is_some();
-    let bind = process::bounded_fs("claude-store-bind", startup, STORE_FAILURE, move || {
-        store.bind(resume, !resume)?;
-        Ok(store)
-    });
+    let bind = process::bounded_fs(
+        hook_label!("claude-store-bind"),
+        startup,
+        STORE_FAILURE,
+        move || {
+            store.bind(resume, !resume)?;
+            Ok(store)
+        },
+    );
     let store = process::before_stop(bind, stop, startup)
         .await?
         .map_err(Error::into_failure)?;
@@ -278,19 +283,20 @@ impl Claude {
         let mut advisory_busy = false;
         loop {
             let store = self.store.clone();
-            let stage = if probe.is_some() {
+            let stage = hook_label!(if probe.is_some() {
                 "claude-store-probe"
             } else if settings.generation == 1 {
                 "claude-store-spawn"
             } else {
                 "claude-store-reopen"
-            };
+            });
             tokio::select! {
                 biased;
                 command = controls.recv() => return closed_before_spawn(command, events).await,
                 () = stop.wait() => return Ok(()),
                 checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || {
                     store.verify_launch_path()?;
+                    #[cfg(debug_assertions)]
                     if stage == "claude-store-reopen" {
                         crate::hooks::exit_gate("claude-reopen-config-checked");
                     }
@@ -339,7 +345,7 @@ impl Claude {
                 argv,
                 env,
                 cwd: PathBuf::from(&settings.cwd),
-                label: "session",
+                label: hook_label!("session"),
             };
             let initialized = AtomicBool::new(false);
             match process::with_session_child_diagnostics(
@@ -554,7 +560,7 @@ impl<'a> Connection<'a> {
         startup: Instant,
         initialized: &AtomicBool,
     ) -> Result<Next> {
-        let deadline = startup.min(control_deadline("claude-initialize"));
+        let deadline = startup.min(control_deadline(hook_label!("claude-initialize")));
         let initialization = tokio::select! {
             biased;
             command = controls.recv() => {
@@ -694,7 +700,7 @@ impl<'a> Connection<'a> {
                 command = controls.recv() => match command {
                     Some(Control::Send { turn, text }) if !self.failed && !closing && self.turn.is_none()
                         && self.rename.is_none() && self.prompt.is_none() => {
-                        self.queue_input(Input::Turn(turn, text), "claude-first-prompt-store", "claude-attestation");
+                        self.queue_input(Input::Turn(turn, text), hook_label!("claude-first-prompt-store"), hook_label!("claude-attestation"));
                     }
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
@@ -912,7 +918,7 @@ impl<'a> Connection<'a> {
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
                     .attest_by
-                    .unwrap_or_else(|| control_deadline("claude-attestation"));
+                    .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
                 self.observe_init(&frame, deadline)?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
@@ -1016,7 +1022,11 @@ impl<'a> Connection<'a> {
         } else if !valid_title(&title) {
             invalid_title()
         } else {
-            self.queue_input(Input::Rename(title), "claude-rename-store", "claude-title");
+            self.queue_input(
+                Input::Rename(title),
+                hook_label!("claude-rename-store"),
+                hook_label!("claude-title"),
+            );
             return Ok(());
         };
         self.events
@@ -1187,13 +1197,16 @@ impl<'a> Connection<'a> {
             let pinned = self.pinned;
             self.verification = Some(Box::pin(async move {
                 let bind = store.clone();
-                process::bounded_fs("claude-store-attest", deadline, STORE_FAILURE, move || {
-                    bind.bind(false, false)
-                })
+                process::bounded_fs(
+                    hook_label!("claude-store-attest"),
+                    deadline,
+                    STORE_FAILURE,
+                    move || bind.bind(false, false),
+                )
                 .await?;
                 events.confirm_writer_claim(&claim_id, deadline).await?;
                 process::bounded_fs(
-                    "claude-store-confirmed",
+                    hook_label!("claude-store-confirmed"),
                     deadline,
                     STORE_FAILURE,
                     move || verify_child_store(&store, pinned),
@@ -1312,7 +1325,7 @@ impl<'a> Connection<'a> {
             self.held.insert(id, approval);
             if self.verification.is_none() {
                 self.attest_by
-                    .get_or_insert_with(|| control_deadline("claude-attestation"));
+                    .get_or_insert_with(|| control_deadline(hook_label!("claude-attestation")));
             }
         }
         Ok(())
