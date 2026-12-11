@@ -847,15 +847,31 @@ class EvidenceTest(unittest.TestCase):
             "message": {"content": [{"type": "tool_result", "tool_use_id": "tool"}]},
         }
         result = evidence.Capture(1, 7, result_frame)
-        decision = evidence.ClassifierDecision(self.action, False)
+        scope = {"command": harness.claude_bash(harness.Command(self.marker.shell_line(), str(self.ws))),
+                 "cwd": str(self.ws)}
+        action = replace(self.action, scope=scope)
+        native = evidence.Capture(1, 3, {
+            "type": "assistant", "session_id": self.thread, "parent_tool_use_id": None,
+            "message": {"id": action.turn, "content": [{"type": "tool_use", "name": "Bash", "id": action.item,
+                                                        "input": {"command": scope["command"]}}]},
+        })
+        decision = evidence.ClassifierDecision(action, False, 4)
         modes = self.modes((1, 1, "auto"), (1, 2, "auto"), (2, 8, "default"))
 
-        def auto(results, *, decisions=(decision,), matched=matcher):
+        def auto(results, *, decisions=(decision,), matched=matcher, tool=native, attempted=action):
             return evidence.claude_auto(
-                modes, self.action, decisions, (), self.marker, matched, exchange, results,
+                modes, attempted, decisions, (), self.marker, matched, exchange, results,
+                workspace=self.ws, tool=tool, marker_written=False,
             )
 
         self.assertTrue(auto((result,)))
+        foreign = replace(action, scope=scope | {"command": f"{scope['command']}.foreign"})
+        foreign_tool = replace(native, frame=native.frame | {"message": native.frame["message"] | {"content": [
+            native.frame["message"]["content"][0] | {"input": {"command": foreign.scope["command"]}},
+        ]}})
+        self.assertFalse(auto((result,), attempted=foreign, tool=foreign_tool, decisions=(replace(decision, action=foreign),)))
+        self.assertFalse(auto((result,), tool=replace(native, generation=2)))
+        self.assertFalse(auto((result,), decisions=(replace(decision, order=6),)))
         self.assertFalse(auto((result,), decisions=()))
         for results in (
             (), (result, result), (replace(result, generation=2),), (replace(result, order=8),),
@@ -878,6 +894,60 @@ class EvidenceTest(unittest.TestCase):
                 1, 5, "AskUserQuestion", {"questions": [changed]}, "deny", expected,
             )
             self.assertFalse(auto((result,), matched=mismatch))
+
+    def test_runner_rejects_replayed_claude_result_and_distinguishes_absence(self):
+        from live_elevated import Gate, Turn, Wire, claude_tool
+
+        request = {"type": "assistant", "session_id": self.thread, "message": {"id": "test", "content": [
+            {"type": "tool_use", "name": "AskUserQuestion", "id": "tool", "input": {}},
+        ]}}
+        result = {"type": "user", "session_id": self.thread, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tool"},
+        ]}}
+        for frames, outcome in (((request,), "unestablished"), ((result | {"isReplay": True}, request), "fail")):
+            turn = Turn(tuple(Wire(evidence.Capture(1, n, frame), "receive") for n, frame in enumerate(frames)), None, (), 0, None)
+            with self.assertRaisesRegex(Gate, "Claude tool result") as error:
+                claude_tool(turn, "AskUserQuestion", dict)
+            self.assertEqual(error.exception.outcome, outcome)
+
+    def test_runner_correlates_codex_v0177_turn_and_command_frames(self):
+        from live_elevated import Gate, Turn, Wire, codex_execution, codex_turn
+
+        def notice(method, **params):
+            return {"method": method, "params": {"threadId": self.thread, **params}}
+
+        marker = evidence.Marker(self.ws / "allowed", b"fixture")
+        command = {"id": "tool", "type": "commandExecution", "cwd": str(self.ws), "command": marker.shell_line(),
+                   "pluginId": None, "scriptPath": None, "processId": None, "source": "agent", "commandActions": [],
+                   "durationMs": None, "aggregatedOutput": None, "exitCode": None, "status": "inProgress",
+                   "startedAtMs": 1, "completedAtMs": None}
+        wire = [
+            {"id": 1, **notice("turn/start", input=[{"type": "text", "text": "test"}])},
+            {"id": 1, "result": {"turn": {"id": "test"}}},
+            notice("turn/started", turn={"id": "test", "status": "inProgress"}),
+            notice("item/started", turnId="test", startedAtMs=1, item=command),
+            notice("item/completed", turnId="test", completedAtMs=2, contentTokenCount=None,
+                   item=command | {"status": "completed", "exitCode": 0, "completedAtMs": 2}),
+            notice("turn/completed", turn={"id": "test", "status": "completed"}),
+        ]
+
+        def turn():
+            return Turn(tuple(Wire(evidence.Capture(1, n, frame), "send" if n == 1 else "receive")
+                              for n, frame in enumerate(wire, 1)), None, (), 0, None)
+
+        original = wire[2]
+        for starts, outcome in (([], "unestablished"), ([original, original], "fail"),
+                                ([notice("turn/started", turn={"id": "foreign", "status": "inProgress"})], "fail")):
+            wire[2:-3] = starts
+            with self.assertRaisesRegex(Gate, "native Codex turn") as error:
+                codex_turn(turn(), self.thread, "test")
+            self.assertEqual(error.exception.outcome, outcome)
+        wire[2:-3] = [original]
+        phase = evidence.Attestation(1, 0, self.thread, evidence.CODEX_AUTO)
+        self.assertEqual(codex_execution(turn(), phase, marker, self.ws, ordinary=True)[0].item, "tool")
+        wire[0]["params"]["sandboxPolicy"] = {"type": "dangerFullAccess"}
+        with self.assertRaisesRegex(Gate, "Codex turn overrides"):
+            codex_turn(turn(), self.thread, "test")
 
     def test_claude_full_binds_decline_to_the_native_write_after_narrowing(self):
         declined = evidence.Marker(self.outside / "declined", b"fixture")

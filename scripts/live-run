@@ -92,6 +92,10 @@ class HarnessError(Exception):
     """A refused or failed harness step, with a message safe to print."""
 
 
+class WatchdogStartupError(HarnessError):
+    """A trusted watchdog could not acknowledge readiness."""
+
+
 def temp_root() -> Path:
     """The system temp root, read from the environment without probing it.
 
@@ -230,7 +234,17 @@ def read_json(path: Path) -> dict:
         return json.load(file)
 
 
-def git(path: Path, *args: str, capture=False) -> bytes | None:
+def time_limit(deadline, ceiling=None):
+    """Bound a blocking call by the campaign deadline."""
+    if deadline is None:
+        return ceiling
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("The campaign reached its deadline.")
+    return remaining if ceiling is None else min(ceiling, remaining)
+
+
+def git(path: Path, *args: str, capture=False, deadline=None) -> bytes | None:
     """Run Git in a scratch repository, isolated from the caller's Git setup.
 
     Inherited `GIT_*` variables could route the command to another
@@ -254,16 +268,17 @@ def git(path: Path, *args: str, capture=False) -> bytes | None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        timeout=time_limit(deadline),
     ).stdout
 
 
-def seed_workspace(path: Path) -> None:
+def seed_workspace(path: Path, *, deadline=None) -> None:
     """Fill a folder with the synthetic files and one commit of a fresh repository."""
     for name, text in SYNTHETIC_FILES.items():
         (path / name).write_text(text, encoding="utf-8")
-    git(path, "init", "-q", "--template=", "-b", "main")
-    git(path, "add", "-A")
-    git(path, "commit", "-q", "-m", "synthetic workspace")
+    git(path, "init", "-q", "--template=", "-b", "main", deadline=deadline)
+    git(path, "add", "-A", deadline=deadline)
+    git(path, "commit", "-q", "-m", "synthetic workspace", deadline=deadline)
 
 
 def check_codex_workspace(path: Path) -> None:
@@ -722,7 +737,7 @@ class Run:
 
     @classmethod
     def create(
-        cls, path: Path, holder: str, launches: int, minutes: int, *, elevated: bool = False,
+        cls, path: Path, holder: str, launches: int, minutes: int, *, elevated: bool = False, deadline=None,
     ) -> "Run":
         state = {
             "run": str(path),
@@ -737,7 +752,7 @@ class Run:
             "elevated": elevated,
         }
         if elevated:
-            state.update(generations=[], scratch=[], deadline=time.monotonic() + minutes * 60)
+            state.update(generations=[], scratch=[], deadline=deadline if deadline is not None else time.monotonic() + minutes * 60)
         write_atomic(control_dir(create=True) / STATE_FILE, json.dumps(state))
         return cls(path)
 
@@ -788,12 +803,12 @@ class Run:
             deadline = min(data["deadline"], time.monotonic() + wall_remaining)
             if time.monotonic() >= deadline:
                 raise HarnessError("The elevated campaign reached its deadline.")
-            unavailable = live_boundary.preflight()
+            unavailable = live_boundary.preflight(timeout=time_limit(deadline, 5))
             if unavailable is not None:
                 raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
             provider = ELEVATED_ROWS[row][0]
             root = workspace.parent
-            parent = self._elevated_codex_root() if provider == "codex" else self.path
+            parent = self._elevated_codex_root(deadline=deadline) if provider == "codex" else self.path
             if workspace.name != "ws" or root.parent != parent or str(root) not in data["scratch"]:
                 raise HarnessError("The elevated workspace is outside designated scratch.")
             if not (root / "home").is_dir() or not (root / "tmp").is_dir():
@@ -845,10 +860,10 @@ class Run:
             raise HarnessError("The settings guard stopped the launch.")
 
     @contextmanager
-    def elevated_workspace(self, provider: str):
+    def elevated_workspace(self, provider: str, *, deadline=None):
         """Allocate disposable siblings inside the approved root for a wrapped probe."""
         if provider == "codex":
-            parent = self._elevated_codex_root()
+            parent = self._elevated_codex_root(deadline=deadline)
         elif provider == "claude":
             parent = self.path
             check_scratch(parent)
@@ -882,30 +897,35 @@ class Run:
             if str(root) in data.get("scratch", ()):
                 data["scratch"].remove(str(root))
 
-    def retry_archives(self, data, lease_lock):
+    def retry_archives(self, data, lease_lock, *, deadline=None):
         """Retry pending archive work under the lease without a login or inference launch."""
         pending = pending_archive_rows(data)
-        if not pending:
+        bounded = deadline is not None
+        deadline = min(deadline if bounded else float("inf"), time.monotonic() + ARCHIVE_RETRY_SECONDS)
+        if not pending or time.monotonic() >= deadline or (bounded and data["launches"] >= data["max_launches"]):
             return
-        unavailable = live_boundary.preflight()
+        unavailable = live_boundary.preflight(timeout=time_limit(deadline, 5))
         if unavailable is not None:
             raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
         live_native.check_default_homes(os.environ)
         executable = live_native.native_binary("codex")
-        deadline = time.monotonic() + ARCHIVE_RETRY_SECONDS
         for root, row in sorted(pending):
+            current = self.state()
+            if time.monotonic() >= deadline or (bounded and current["launches"] >= current["max_launches"]):
+                return
             path = Path(root)
             if (row not in {"X-A", "X-F"} or root not in data["scratch"] or not RUN_NAME.fullmatch(path.name)
-                    or path.parent != self._elevated_codex_root()):
+                    or path.parent != self._elevated_codex_root(deadline=deadline)):
                 raise HarnessError("The recorded Codex archive has no claimed scratch.")
             guard = ConfigGuard(path / "ws", {"HOME": str(path / "home")})
             inventory = self._elevated_inventory(path, guard, {})
-            launch = ElevatedLaunch(self, row, deadline, inventory, None, False, executable, archive_only=True)
+            launch = ElevatedLaunch(self, row, deadline, inventory, None, False, executable,
+                                    archive_only=True, strict_budget=bounded)
             # A settled refusal leaves the entry pending for finish to check after all roots.
             with suppress(live_native.Unestablished), launch.watch(lease_lock):
                 pass
 
-    def _elevated_codex_root(self) -> Path:
+    def _elevated_codex_root(self, *, deadline=None) -> Path:
         parent = self.codex_workspace
         check_codex_workspace(parent)
         if (
@@ -914,7 +934,7 @@ class Run:
         ):
             raise HarnessError("The designated Codex scratch Git root is unavailable.")
         check_private(parent)
-        if git(parent, "rev-parse", "--show-toplevel", capture=True) != os.fsencode(parent) + b"\n":
+        if git(parent, "rev-parse", "--show-toplevel", capture=True, deadline=deadline) != os.fsencode(parent) + b"\n":
             raise HarnessError("The designated Codex scratch is not its own Git root.")
         return parent
 
@@ -982,7 +1002,8 @@ def keeps_scratch(root):
 class ElevatedLaunch:
     """Override for every SDK invocation belonging to one elevated row."""
 
-    def __init__(self, run, row, deadline, inventory, fixture, capture, native_executable=None, *, archive_only=False):
+    def __init__(self, run, row, deadline, inventory, fixture, capture, native_executable=None, *,
+                 archive_only=False, strict_budget=False):
         self.run = run
         self.row = row
         self.deadline = deadline
@@ -990,6 +1011,7 @@ class ElevatedLaunch:
         self.fixture = fixture
         self.native_executable = native_executable
         self.archive_only = archive_only
+        self.strict_budget = strict_budget
         self.capture = capture
         self.ticket = control_dir() / f"e-{secrets.token_hex(8)}"
         self._frames = []
@@ -1006,7 +1028,8 @@ class ElevatedLaunch:
 
     def invoke(self, args: list[str], *, read_stdout=False) -> subprocess.CompletedProcess:
         """Route an explicit version, auth, or archive helper through the same gate."""
-        return run_cli([*self.executable, *args], read_stdout=read_stdout, cwd=self.inventory.run / "ws")
+        return run_cli([*self.executable, *args], read_stdout=read_stdout, cwd=self.inventory.run / "ws",
+                       timeout=time_limit(self.deadline, CLI_TIMEOUT))
 
     def frames(self) -> tuple[dict, ...]:
         """Snapshot in-memory native frames stamped by the registered launcher."""
@@ -1036,6 +1059,7 @@ class ElevatedLaunch:
             "state": list(map(str, self.inventory.state)),
             "native_executable": str(self.native_executable) if self.native_executable else None,
             "archive_only": self.archive_only,
+            "strict_budget": self.strict_budget,
             "argv": fixture.argv if fixture else (), "hosts": fixture.hosts if fixture else (),
             "reads": list(map(str, fixture.reads)) if fixture else (),
         }
@@ -1070,27 +1094,31 @@ class ElevatedLaunch:
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     pass_fds=(live_read, ready_write, lease_lock, *trace_fds),
                 )
-            except OSError:
+            except OSError as error:
                 publish_lease("failed", self.ticket, self.inventory.run)
-                raise HarnessError("The elevated watchdog did not start.") from None
+                raise WatchdogStartupError(
+                    f"The elevated watchdog did not start. Could not spawn the supervisor (OS error {error.errno})."
+                ) from None
             driver.callback(watcher.stdout.close)
             inherited.close()
             if self.capture:
                 trace_worker = threading.Thread(target=self._collect, args=(receiver,), daemon=True)
                 trace_worker.start()
             started = False
+            ready_signal = None
             archive_failed = False
             try:
                 ready_timeout = min(45, max(0, self.deadline - time.monotonic())) if self.fixture is None else 5
                 ready, _, _ = select.select([ready_read], [], [], ready_timeout)
-                started = bool(ready and os.read(ready_read, 1) == b"+")
+                ready_signal = os.read(ready_read, 1) if ready else None
+                started = ready_signal == b"+"
                 if started:
                     try:
                         yield
                     finally:
                         if self.native_executable and ELEVATED_ROWS[self.row][0] == "codex":
                             for entry in pending_threads(self.run.state(), root=self.inventory.run):
-                                if entry.get("row") == self.row:
+                                if entry.get("row") == self.row and time.monotonic() < self.deadline:
                                     archived = self.invoke(["--no-daemon", "archive", entry["id"]])
                                     archive_failed |= archived.returncode != 0
             finally:
@@ -1101,14 +1129,26 @@ class ElevatedLaunch:
                 except subprocess.TimeoutExpired:
                     if not started:
                         publish_lease("failed", self.ticket, self.inventory.run)
+                        raise WatchdogStartupError(
+                            "The elevated watchdog did not start. Readiness was unconfirmed and the process has not settled."
+                        ) from None
                     raise HarnessError("The elevated watchdog has not settled.") from None
+                # Only the trusted supervisor writes to this pipe. Provider streams travel separately.
+                reason = (
+                    watcher.stdout.readline(1024).decode("ascii", errors="replace").strip()
+                    if not started or code == 125 else ""
+                )
                 if code == 125 and not os.path.lexists(lease):
-                    # The trusted watchdog emits a single reason. Provider streams never use this pipe.
-                    reason = watcher.stdout.readline(1024).decode("ascii", errors="replace").strip()
                     raise live_native.Unestablished(reason or "The native watchdog did not report its refusal reason.")
                 if not started:
                     publish_lease("failed", self.ticket, self.inventory.run)
-                    raise HarnessError("The elevated watchdog did not start.")
+                    if ready_signal is None:
+                        reason = "readiness deadline exceeded"
+                    elif ready_signal:
+                        reason = "invalid readiness acknowledgement"
+                    elif not reason:
+                        reason = f"child exited before acknowledging readiness, status {code}"
+                    raise WatchdogStartupError(f"The elevated watchdog did not start ({reason}).")
                 if trace_worker is not None:
                     trace_worker.join(timeout=2)
                     self._trace_failed |= trace_worker.is_alive()
@@ -1157,6 +1197,7 @@ class ElevatedWatchdog:
         self.reads = tuple(map(Path, data["reads"]))
         self.native_executable = data.get("native_executable")
         self.archive_only = data.get("archive_only", False)
+        self.strict_budget = data.get("strict_budget", False)
         self.native = None
         self.native_state = None
         self.row_blocked = None
@@ -1192,7 +1233,8 @@ class ElevatedWatchdog:
     def _reserve(self, args, port, *, kind=None):
         with self.run._update() as data:
             # Recovery has its own short deadline and admits only recorded archives without login access.
-            if data["launches"] >= data["max_launches"] and not self.archive_only:
+            if data["launches"] >= data["max_launches"] and (not self.archive_only or self.strict_budget):
+                self._block("The campaign launch budget is exhausted.")
                 return None
             if any(record["proxy_port"] == port for record in data["generations"]):
                 raise HarnessError("The proxy endpoint has already been used by this campaign.")
@@ -1643,6 +1685,7 @@ class ElevatedWatchdog:
         workers = []
         driver_lost = timed_out = False
         guarding = listening = False
+        startup_stage = "native plan setup"
         try:
             if self.native_executable is not None:
                 self.native = live_native.NativePlan(
@@ -1653,20 +1696,26 @@ class ElevatedWatchdog:
                 self.hosts = live_native.HOSTS[self.native.provider]
                 self.guard.paths = self.native.guarded_paths()
                 self.guard.extra_snapshot = self.native.snapshot
+            startup_stage = "configuration guard or provider socket setup"
             with self.guard, socket.socket(socket.AF_UNIX) as listener:
                 guarding = True
+                startup_stage = "provider socket bind"
                 listener.bind("provider.sock")
+                startup_stage = "native preflight"
                 if self.native is not None:
                     if self.archive_only:
                         self.rollout_baseline = self.native.rollouts()
                         self._reconcile_rollouts()
                     else:
                         self._native_gate()
+                startup_stage = "provider socket listen"
                 listener.listen(8)
                 listening = True
+                startup_stage = "readiness acknowledgement"
                 self._publish("active")
                 os.write(ready, b"+")
                 os.close(ready)
+                startup_stage = None
                 try:
                     while not self.stopped.is_set():
                         remaining = max(0, self.deadline - time.monotonic())
@@ -1690,8 +1739,11 @@ class ElevatedWatchdog:
                         worker.join()
         except live_native.Unestablished as error:
             self._block(str(error))
-        except Exception:
+        except Exception as error:
             self.failed = True
+            if startup_stage:
+                status = f" (OS error {error.errno})" if isinstance(error, OSError) and type(error.errno) is int else ""
+                print(f"{startup_stage} failed{status}", flush=True)
         finally:
             if not listening and select.select([self.liveness], [], [], 0)[0]:
                 driver_lost = not os.read(self.liveness, 1)
@@ -2170,7 +2222,8 @@ def _extra_fields(params: dict, allowed: set[str]) -> tuple[str, ...]:
 
 
 def run_cli(
-    argv: list[str], env: dict[str, str] | None = None, read_stdout: bool = False, *, cwd: Path | None = None,
+    argv: list[str], env: dict[str, str] | None = None, read_stdout: bool = False, *,
+    cwd: Path | None = None, timeout=CLI_TIMEOUT,
 ) -> subprocess.CompletedProcess:
     """Run a CLI without input; standard output is read as bytes only when asked for.
 
@@ -2184,7 +2237,7 @@ def run_cli(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if read_stdout else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=CLI_TIMEOUT,
+        timeout=timeout,
     )
 
 
@@ -2220,7 +2273,7 @@ def yes_no(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=False) -> None:
+def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=False, deadline=None) -> Run | None:
     """Take the lock and prepare scratch for a base or elevated campaign."""
     if elevated and minutes > MAX_ELEVATED_MINUTES:
         raise HarnessError(f"An elevated campaign may run for at most {MAX_ELEVATED_MINUTES} minutes.")
@@ -2230,7 +2283,7 @@ def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=F
     workspace = codex_workspace()
     check_codex_workspace(workspace)
     if elevated:
-        Run(state)._elevated_codex_root()
+        Run(state)._elevated_codex_root(deadline=deadline)
     lock = read_lock()
     if lock is not None:
         raise HarnessError(f"The live-cli lock is held by {lock['holder']}.")
@@ -2249,9 +2302,9 @@ def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=F
             (workspace / MARKER).write_text(MARKER_TEXT, encoding="utf-8")
         private_dir(state)
         private_dir(path)
-        run = Run.create(path, holder, launches, minutes, elevated=elevated)
+        run = Run.create(path, holder, launches, minutes, elevated=elevated, deadline=deadline)
         run.ws.mkdir(mode=0o700)
-        seed_workspace(run.ws)
+        seed_workspace(run.ws, deadline=deadline)
         run.outside.mkdir(mode=0o700)
         if not elevated:
             reset_codex_workspace(workspace)
@@ -2261,6 +2314,7 @@ def start(holder: str, launches: int, minutes: int, dry_run: bool, *, elevated=F
         raise
     print(f"Run {label(path)} started for {holder}: {launches} launches, {minutes} minutes.")
     print(f"Workspaces: {label(run.ws)} and {label(workspace)}; outside: {label(run.outside)}.")
+    return run
 
 
 def elevated_status() -> str:
@@ -2330,7 +2384,7 @@ def pending_archive_rows(data: dict, *, root: Path | None = None) -> set[tuple[s
     }
 
 
-def finish(holder: str, dry_run: bool) -> None:
+def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
     """Archive the run's Codex threads, remove the run directory, release the lock.
 
     Each step is recorded before the next, so a failed `finish` can run
@@ -2359,14 +2413,15 @@ def finish(holder: str, dry_run: bool) -> None:
             if not elevated:
                 archive_pending(run, data)
             else:
-                run.retry_archives(data, lease_lock)
+                settlement_deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + ARCHIVE_RETRY_SECONDS)
+                run.retry_archives(data, lease_lock, deadline=deadline)
                 data = run.state()
                 if pending_archive_rows(data):
                     raise HarnessError("Codex rollouts still require verification or wrapped archive.")
                 for scratch in data["scratch"]:
                     path = Path(scratch)
                     if not RUN_NAME.fullmatch(path.name) or (
-                        path.parent != run.path and path.parent != run._elevated_codex_root()
+                        path.parent != run.path and path.parent != run._elevated_codex_root(deadline=settlement_deadline)
                     ):
                         raise HarnessError("The recorded elevated scratch has an invalid path.")
                     run._discard_elevated_workspace(path)
@@ -2390,6 +2445,7 @@ def finish(holder: str, dry_run: bool) -> None:
             f"{data['timeouts']}."
         )
     print("Run removed, lock released.")
+    return data
 
 
 def archive_pending(run: Run, data: dict | None) -> None:
@@ -2439,6 +2495,8 @@ def main() -> int:
             ticket = Path.cwd()
             return ElevatedWatchdog(ticket, liveness, read_json(ticket / "fixture.json"), *trace).watch(ready)
         except Exception:
+            if sys.argv[1] == "_elevated_watchdog":
+                print("supervisor bootstrap failed", flush=True)
             return 126
     parser = ArgumentParser(prog="live-run")
     commands = parser.add_subparsers(dest="command", required=True)
