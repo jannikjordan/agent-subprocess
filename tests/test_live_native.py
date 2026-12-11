@@ -1,14 +1,16 @@
 """Regression tests for the native elevated launch interlock."""
 
+import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import threading
 import time
 import unittest
 import uuid
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -67,6 +69,138 @@ class SyntheticPlan(native.NativePlan):
 
 
 @unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
+class ClaudeProbeDiagnosticTest(unittest.TestCase):
+    def test_diagnostic_reports_only_this_probe_and_redacts_private_targets(self):
+        script = runpy.run_path(str(base.SCRIPT.with_name("live-claude-probe")))
+        window = Mock(marker="probe-fixture", start="start")
+        sender = "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox"
+        prefix = "Sandbox: claude(123) System Policy: deny(1) "
+        allowed = "/usr/share/icu/icudt78l.dat"
+        denial = prefix + "file-read-metadata " + allowed
+        other_known_targets = (
+            "/usr/share/icu/icudt79b.dat",
+            "/System/Cryptexes/OS",
+            "/System/Cryptexes/Rosetta",
+            "/dev/dtracehelper",
+            "/dev/tty",
+            "/private/var/select/sh",
+        )
+
+        def kernel(message):
+            return {"processID": 0, "senderImagePath": sender, "eventMessage": message}
+
+        private_targets = (
+            "/Users/example/private",
+            "/System/Library/Caches/x",
+            "/usr/share/snmp/x",
+            "/usr/share-other/private",
+            "/usr/share/../../Users/example/private",
+            "/System/Volumes/Data/Users/example/private",
+            "/usr/share/icu/standard.dat extra log data",
+            "/usr/share/icu/standard.dat",
+            "/usr/share/icu/nested/icudt78l.dat",
+            "/usr/share/icu/./icudt78l.dat",
+            "/System/Cryptexes/OS/x",
+            "/dev/tty-other",
+        )
+        events = [
+            kernel(denial),
+            {"eventMessage": "probe-fixture:start"},
+            kernel(denial.replace("(123)", "(456)")),
+            kernel(f"Sandbox: other(456) deny(1) file-read-data /tmp/{denial}"),
+            kernel(denial) | {"processID": 123},
+            kernel(denial) | {"senderImagePath": "/usr/lib/OtherSender"},
+            kernel(denial + "\nextra log data"),
+            *(kernel(prefix + "file-read-data " + path) for path in other_known_targets),
+            *(kernel(prefix + "file-read-data " + path) for path in private_targets),
+            kernel(prefix + "mach-lookup com.example.private"),
+            kernel(prefix + "dynamic-code-generation"),
+            {"eventMessage": "probe-fixture:end"},
+            kernel(denial),
+        ]
+        output = io.StringIO()
+        with patch.object(probe, "log_events", return_value=events) as query, redirect_stdout(output):
+            script["show_denials"](window, 123)
+        self.assertIn('processID == 0 AND sender == "Sandbox"', query.call_args.args[3])
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"file-read-metadata {allowed}",
+            *(f"file-read-data {path}" for path in other_known_targets),
+            *(["file-read-data <redacted>"] * len(private_targets)),
+            "mach-lookup <redacted>",
+            "dynamic-code-generation",
+        ])
+
+    def test_diagnostic_help_uses_the_summary_first_header(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        with (
+            patch.object(sys, "argv", [script, "--help"]),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(output.getvalue().startswith(
+            "Diagnose a credential-free Claude help or version probe on a macOS host.\n\nUsage: live-claude-probe"
+        ))
+        self.assertNotIn("--no-sandbox", output.getvalue())
+
+    def test_diagnostic_rejects_an_unsandboxed_run(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        with (
+            patch.object(sys, "argv", [script, "help", "--no-sandbox"]),
+            patch.object(native, "native_binary") as find_binary,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 2)
+        find_binary.assert_not_called()
+
+    def test_diagnostic_compares_modes_and_closes_each_proxy(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        executable = Path(sys.executable).resolve()
+        command = [str(executable), "-I", "-B", "-c",
+                   "import sys; print('help'); print('private stderr', file=sys.stderr)"]
+        server = Mock(server_address=(boundary.LOOPBACK, 49152))
+        server.close.return_value = True
+        window = Mock(marker="probe-fixture", start="start")
+        events = [{"eventMessage": f"probe-fixture:{edge}"} for edge in ("start", "end")]
+        output = io.StringIO()
+
+        def fake_sandbox(_profile, argv, _inventory, **_options):
+            return boundary.acknowledged_command(argv)
+
+        with (
+            patch.object(sys, "argv", [script, "help", "--all"]),
+            patch.object(native, "native_binary", return_value=executable),
+            patch.object(native.NativePlan, "argv", return_value=command),
+            patch.object(native, "begin_ipc", return_value=window),
+            patch.object(probe, "log_events", return_value=events),
+            patch.object(boundary, "LocalServer", return_value=server) as listener,
+            patch.object(boundary, "wrapped_command", side_effect=fake_sandbox) as wrap,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn,
+            redirect_stdout(output),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(listener.call_count, 2)
+        self.assertTrue(all(call.args[0] == (boundary.LOOPBACK, 0) for call in listener.call_args_list))
+        self.assertEqual(server.close.call_count, 2)
+        self.assertEqual(wrap.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"port": server.server_address[1], "startup": True}
+                            for call in wrap.call_args_list))
+        self.assertEqual(spawn.call_count, 2)
+        self.assertTrue(all(call.args[0] == boundary.acknowledged_command(command) for call in spawn.call_args_list))
+        baseline, bare = [call.kwargs["env"] for call in spawn.call_args_list]
+        self.assertEqual(baseline["HTTPS_PROXY"], "http://127.0.0.1:49152")
+        self.assertEqual(set(bare), {"HOME", "PATH", "TMPDIR", "LIVE_START_FD"})
+        self.assertEqual(output.getvalue(), "".join(
+            f"mode={mode}\nexit code=0\nstdout bytes=5\n" for mode in ("baseline", "bare-env")
+        ))
+
+
+@unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
 class NativeInventoryTest(unittest.TestCase):
     def setUp(self):
         root = base.scratch_root(self)
@@ -97,6 +231,38 @@ class NativeInventoryTest(unittest.TestCase):
             with patch.object(native.platform, "machine", return_value="x86_64"):
                 with self.assertRaisesRegex(native.Unestablished, "architecture is unsupported"):
                     native.native_binary("codex")
+
+    def test_native_claude_profiles_grant_only_icu_data_and_metadata(self):
+        executable = self.home / ".local/share/claude/versions/2.1.345"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"\xcf\xfa\xed\xfe")
+        executable.chmod(0o700)
+        shim = self.home / ".local/bin/claude"
+        shim.parent.mkdir()
+        shim.symlink_to(executable)
+        with patch.object(native.shutil, "which", return_value=str(shim)):
+            plan = replace(self.plan, executable=native.native_binary("claude"))
+        self.assertEqual(plan.executable, executable)
+
+        grant = '(allow file-read-metadata file-read-data (subpath "/usr/share/icu"))'
+        for kind, args in (
+            ("help", ["--help"]), ("version", ["--version"]), ("session", native.CLAUDE_SDK_ARGS),
+        ):
+            with self.subTest(kind=kind):
+                profile = self.root / f"{kind}.sb"
+                auth = (plan.credential,) if kind == "session" else ()
+                inventory = plan.inventory((plan.store,), auth=auth, signed_in=bool(auth))
+                boundary.wrapped_command(
+                    profile, plan.argv(args, kind), inventory, port=49152, startup=True,
+                )
+                rules = [line for line in profile.read_text().splitlines() if '"/usr/share/icu"' in line]
+                self.assertEqual(rules, [grant])
+
+        profile = self.root / "helper.sb"
+        boundary.wrapped_command(
+            profile, [str(self.executable)], plan.inventory((plan.store,)), port=49152, startup=True,
+        )
+        self.assertNotIn('"/usr/share/icu"', profile.read_text())
 
     def test_inventory_allows_exact_auth_and_config_and_only_reserved_state(self):
         config = self.home / ".claude.json"

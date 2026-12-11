@@ -144,6 +144,7 @@ class PathInventory:
     mach: tuple[str, ...] = ()
     probe_scratch: Path | None = None
     installation_id: Path | None = None
+    icu_executable: Path | None = None
 
     def protects(self, path: Path) -> bool:
         """Check overlaps in either direction before admitting a read or write grant."""
@@ -243,6 +244,10 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         exact_reads += (inventory.installation_id,)
     for path in (executable, *exact_reads):
         rule("allow file-read*", path)
+    if executable == inventory.icu_executable:
+        # Claude Code 2.1.345 trapped in --help after Seatbelt denied
+        # file-read-metadata on /usr/share/icu/icudt78l.dat.
+        rules.append('(allow file-read-metadata file-read-data (subpath "/usr/share/icu"))')
     for path in runtime:
         rule("allow file-read*", path, "subpath")
     ancestors = {

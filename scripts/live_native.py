@@ -610,6 +610,7 @@ class NativePlan:
             self.run, config, protected, config_reads=reads, auth=auth, runtime=runtime,
             state_roots=state, state_store=self.store, keychains=keychains,
             shared_state=dirs, state_files=files, mach=tuple(sorted(ipc)), installation_id=installation_id,
+            icu_executable=self.executable if self.provider == "claude" else None,
         )
 
     def environment(self, port, *, native=False):

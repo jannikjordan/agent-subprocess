@@ -206,6 +206,19 @@ other path.
   `start`. Claude test transcripts stay in the user's history under the
   scratch project folder and age out by Claude's retention.
 
+Run the Claude help diagnostic from the checkout on the macOS host.
+
+```sh
+python3 -B scripts/live-claude-probe help --all
+```
+
+Both modes run under Seatbelt with a disposable home. `--all` compares the
+harness environment with one that passes just `HOME`, `PATH`, and `TMPDIR`.
+The diagnostic prints the exit code, stdout byte count, and any kernel
+Seatbelt denials for the probe. It shows each denied operation and reveals
+paths only for ICU data files and a fixed list of system targets. Use
+`version` to probe `--version`.
+
 #### Stopped launch interlock
 
 The harness keeps the elevated launch record in
