@@ -106,6 +106,7 @@ SUPPORTED = {
         control=keys(
             "touch_after_result", "watchdog_seconds", "touch_on_sdk_abort",
             cancel=CANCEL, touch_on_sdk_write=keys("first"), hold_frame_until_exit=keys("held"),
+            deadline_after_started=keys("seconds", "touch_on_deadline"),
         ),
         expect=keys(
             "sdk_first_write", "provider_launched", "transport_events",
@@ -304,6 +305,7 @@ class RunnerTrace:
         self._first_write = control.get("touch_on_sdk_write", {}).get("first")
         self._held = control.get("hold_frame_until_exit", {}).get("held")
         self._aborted = control.get("touch_on_sdk_abort")
+        self._deadline_release = control.get("deadline_after_started", {}).get("touch_on_deadline")
         self.exited = asyncio.Event()
 
     def record(self, event: str, **detail: object) -> None:
@@ -312,6 +314,8 @@ class RunnerTrace:
             self._observe(detail.pop("stdin"))
         elif event == "exit":
             self.exited.set()
+        elif event == "deadline" and self._deadline_release:
+            (self._root / self._deadline_release).touch()
 
     def _observe(self, pipe) -> None:
         write, abort = pipe.write, pipe.abort
@@ -482,6 +486,14 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
+    @staticmethod
+    def arm_deadline(transport, remaining: float = 1.0) -> float:
+        """Set the short test deadline after the fixture reaches the stage under test."""
+        started = transport._loop.time()
+        transport._facts.deadline = started + remaining
+        transport._evaluate()
+        return started
+
     def fake_records(self) -> list[dict]:
         path = self.root / CORE_OBSERVATIONS
         return read_observations(path) if path.exists() else []
@@ -518,7 +530,8 @@ class TransportConformanceTest(_CoreCase):
         watchdog = control.get("watchdog_seconds", _core.WATCHDOG_SECONDS)
         operation = self.operation(case, run_id, executables)
         releases = [name for name in (control.get("touch_after_result"),) if name]
-        started = time.monotonic()
+        budget = operation.budget
+        deadline_at = time.monotonic() + budget
         delivered: list = []
         transport = self.start(
             self.install_core(case["core"], run_id),
@@ -532,8 +545,15 @@ class TransportConformanceTest(_CoreCase):
         # before the barriers open.
         controller = asyncio.create_task(self.cancel_when(transport, trace, control.get("cancel")))
         self.addAsyncCleanup(self.join, controller)
+        if deadline := control.get("deadline_after_started"):
+            acknowledged = await wait_until(
+                lambda: any(kind_of(event) == "started" for event in delivered), REAP_BOUND,
+            )
+            self.assertTrue(acknowledged, "the core never acknowledged the request")
+            budget = deadline["seconds"]
+            deadline_at = self.arm_deadline(transport, budget) + budget
         reaped = expect.get("core", {}).get("reaped_by_sdk")
-        bound = REAP_BOUND if reaped else operation.budget + watchdog + SLACK
+        bound = REAP_BOUND if reaped else budget + watchdog + SLACK
         finished = await asyncio.wait_for(transport.result(), bound)
         if settle_expect.get("late_reply") == "refused" and os.name == "nt":
             # The barrier is still closed, so only the SDK's kill can end it.
@@ -553,7 +573,7 @@ class TransportConformanceTest(_CoreCase):
         if expect.get("provider_launched") is False:
             for provider in case["fake"]:
                 self.assertEqual(launches(self.root, provider), [], provider)
-        self.assert_settle(settle_expect, trace, observed, watchdog, started, operation)
+        self.assert_settle(settle_expect, trace, observed, watchdog, deadline_at)
         if control.get("hold_frame_until_exit"):
             order = [trace.first(event) for event in ("held", "exit", "released", "settle")]
             self.assertTrue(all(order), f"missing hold records: {order}")
@@ -627,14 +647,14 @@ class TransportConformanceTest(_CoreCase):
         else:
             self.assert_result(case["expect"]["result"], result)
 
-    def assert_settle(self, expect, trace, observed, watchdog, started, operation) -> None:
+    def assert_settle(self, expect, trace, observed, watchdog, deadline_at) -> None:
         if not expect:
             return
         index, settled_at, settle = trace.first("settle")
         armed = trace.records_of("armed")
         if "armed_by" in expect:
             self.assertEqual(len(armed), 1, "the watchdog was armed exactly once")
-            self.assert_trigger(expect["armed_by"], armed[0], trace, started, operation)
+            self.assert_trigger(expect["armed_by"], armed[0], trace, deadline_at)
         if "at" in expect:
             self.assertEqual(settle["at"], expect["at"])
             if expect["at"] == "eof_and_exit":
@@ -664,7 +684,7 @@ class TransportConformanceTest(_CoreCase):
                     [("emit", "BrokenPipe")],
                 )
 
-    def assert_trigger(self, cause: str, armed, trace: RunnerTrace, started: float, operation) -> None:
+    def assert_trigger(self, cause: str, armed, trace: RunnerTrace, deadline_at: float) -> None:
         """The arm is at the instant of its trigger, which was recorded first."""
         index, _, detail = armed
         self.assertEqual(detail["by"], cause)
@@ -674,7 +694,7 @@ class TransportConformanceTest(_CoreCase):
         offset = trace.instant(armed) - trace.instant(trigger[0])
         self.assertLessEqual(abs(offset), EPSILON, f"armed {offset:.3f} s from {name}")
         if cause == "deadline":
-            self.assertGreaterEqual(trace.instant(armed) - started, operation.budget, "armed before the deadline")
+            self.assertGreaterEqual(trace.instant(armed), deadline_at, "armed before the deadline")
 
     def assert_expiry(self, trace: RunnerTrace, armed, watchdog: float) -> None:
         """Arm, then expiry one watchdog period later, then settlement.
@@ -1503,14 +1523,6 @@ class CoreTransportTest(_CoreCase):
     def scenario(self, steps: list[dict]) -> tuple[str, Path]:
         run_id = uuid.uuid4().hex
         return run_id, self.install_scenario({"stdin": "on_demand", "steps": with_run_id(steps, run_id)})
-
-    @staticmethod
-    def arm_deadline(transport, remaining: float = 1.0) -> float:
-        """Set the short test deadline after the fixture reaches the stage under test."""
-        started = transport._loop.time()
-        transport._facts.deadline = started + remaining
-        transport._evaluate()
-        return started
 
     @unittest.skipIf(os.name == "nt", "a process group is a POSIX notion")
     async def test_the_core_leads_its_own_process_group(self):
