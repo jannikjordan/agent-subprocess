@@ -1173,7 +1173,10 @@ else:
                 clock = Mock(monotonic=Mock(side_effect=[0, 0, 1, 5]))
 
                 def killpg(pgid, sig):
-                    return real_killpg(pgid, sig) if sig else probe(pgid)
+                    if sig:
+                        return real_killpg(pgid, sig)
+                    self.assertIsNotNone(group.leader.returncode, "group probed before reaping its leader")
+                    return probe(pgid)
 
                 with (
                     patch.object(boundary, "sys", Mock(platform="darwin")),
