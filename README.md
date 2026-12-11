@@ -28,7 +28,9 @@ Rust does the work, and Python is the one SDK that ships today.
   streamed answers, tool and diff events, and approval requests. Resume
   by native session ID. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
 
-✅ Python 3.11+ on macOS, Linux and Windows with no Python dependencies.
+✅ Python 3.11+ on macOS (Apple Silicon), Linux and Windows with no Python dependencies.
+CI and release smoke tests use macOS 26. Older macOS versions from 11.0
+may work without test coverage.
 Check the [provider guide](docs/providers.md) for compatibility checks and
 platform-specific permissions.
 

@@ -81,6 +81,23 @@ class NativeInventoryTest(unittest.TestCase):
         self.plan.credential.write_bytes(b"synthetic credential")
         self.plan.credential.chmod(0o600)
 
+    def test_codex_npm_shim_resolves_only_arm64_payload(self):
+        shim = self.root / "bin" / "codex.js"
+        shim.parent.mkdir()
+        shim.touch()
+        payload = (self.root / "node_modules" / "@openai" / "codex-darwin-arm64"
+                   / "vendor" / "aarch64-apple-darwin" / "bin" / "codex")
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b"\xcf\xfa\xed\xfe")
+        payload.chmod(0o700)
+
+        with patch.object(native.shutil, "which", return_value=str(shim)):
+            with patch.object(native.platform, "machine", return_value="arm64"):
+                self.assertEqual(native.native_binary("codex"), payload)
+            with patch.object(native.platform, "machine", return_value="x86_64"):
+                with self.assertRaisesRegex(native.Unestablished, "architecture is unsupported"):
+                    native.native_binary("codex")
+
     def test_inventory_allows_exact_auth_and_config_and_only_reserved_state(self):
         config = self.home / ".claude.json"
         config.write_bytes(b"{}")

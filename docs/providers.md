@@ -188,7 +188,7 @@ installation.
 
 | OS | Known layouts |
 | --- | --- |
-| macOS | Native user installs, Apple Silicon and Intel Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
+| macOS | Native user installs, Apple Silicon Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 

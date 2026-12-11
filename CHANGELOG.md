@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- macOS CI and release smoke tests run only on macOS 26 (Apple Silicon).
+
+### Removed
+
+- macOS Intel (x86_64) core builds and Python wheels are no longer published.
+  macOS releases support Apple Silicon only.
+
 ## 0.5.0
 
 ### Release scope

@@ -233,12 +233,10 @@ def native_binary(provider):
         raise Unestablished("The installed CLI is unavailable.")
     path = Path(binary).resolve()
     if provider == "codex" and path.name == "codex.js" and path.parent.name == "bin":
-        arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
-        if arch is None:
+        if platform.machine() != "arm64":
             raise Unestablished("The installed Codex architecture is unsupported.")
-        triple = f"{platform.machine()}-apple-darwin"
-        path = (path.parent.parent / "node_modules" / "@openai" / f"codex-darwin-{arch}"
-                / "vendor" / triple / "bin" / "codex").resolve()
+        path = (path.parent.parent / "node_modules" / "@openai" / "codex-darwin-arm64"
+                / "vendor" / "aarch64-apple-darwin" / "bin" / "codex").resolve()
     boundary.plain(path)
     if not path.is_file() or not os.access(path, os.X_OK):
         raise Unestablished("A canonical installed CLI is unavailable.")
