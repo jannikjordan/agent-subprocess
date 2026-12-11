@@ -308,7 +308,7 @@ impl WriterClaim {
             return held.verify_id(id);
         }
         if let Some(id) = id {
-            let budget = crate::hooks::session_control_timeout("session-writer-claim")
+            let budget = crate::hooks::session_control_timeout(hook_label!("session-writer-claim"))
                 .unwrap_or(CONTROL_TIMEOUT);
             let claim_by = Instant::now() + budget;
             let claim = self

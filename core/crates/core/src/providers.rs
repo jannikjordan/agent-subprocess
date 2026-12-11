@@ -83,8 +83,11 @@ impl Provider {
         // Codex uses the profile folder even when USERPROFILE is overridden.
         let home = match self {
             Self::Claude => get("USERPROFILE").map(PathBuf::from),
+            #[cfg(debug_assertions)]
             Self::Codex => crate::hooks::get(crate::hooks::CONFINE)
                 .map(|root| PathBuf::from(root).join("elsewhere")),
+            #[cfg(not(debug_assertions))]
+            Self::Codex => None,
         };
         home.or_else(|| platform::known_folder(&FOLDERID_Profile))
     }

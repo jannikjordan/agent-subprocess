@@ -7,13 +7,31 @@
 //! the design. The library target exists so tests can reach discovery
 //! directly; the binary is the supported interface.
 
+/// Keep hook labels at their call sites without embedding them in release binaries.
+macro_rules! hook_label {
+    ($label:expr) => {{
+        #[cfg(debug_assertions)]
+        {
+            $label
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            ""
+        }
+    }};
+}
+
 mod auth;
 mod claims;
 mod compat;
 pub mod discovery;
 mod evidence;
 mod failure;
+#[cfg(debug_assertions)]
 pub mod hooks;
+#[cfg(not(debug_assertions))]
+#[path = "hooks/disabled.rs"]
+mod hooks;
 mod operation;
 pub mod platform;
 mod process;
