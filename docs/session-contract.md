@@ -122,8 +122,8 @@ servers need in `env_passthrough`, up to 64 distinct names.
 | `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
 | `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
 | `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
-| `auto_review` | Use Claude's `auto` when the provider inventory lists `interactive_auto_review`. Selecting this mode opts in. | Unavailable. |
-| `full_access` | Use Claude's `bypassPermissions` when the provider inventory lists `interactive_full_access`. The app must send `acknowledge_unrestricted=True` each time it opens, resumes or switches into this mode. | Unavailable. |
+| `auto_review` | Use Claude's `auto` when the provider inventory lists `interactive_auto_review`. Selecting this mode opts in. | `workspace-write` with `on-request` and the `auto_review` reviewer. The mapping has fake-CLI coverage and is unavailable in packaged cores pending live verification. |
+| `full_access` | Use Claude's `bypassPermissions` when the provider inventory lists `interactive_full_access`. The app must send `acknowledge_unrestricted=True` each time it opens, resumes or switches into this mode. | `danger-full-access` with `never` and the `user` reviewer. The same acknowledgement applies. The mapping has fake-CLI coverage and is unavailable in packaged cores pending live verification. |
 
 Claude runs without a workspace trust dialog. Codex also checks its own
 trust configuration, using the workspace entry before the repository root.
@@ -159,9 +159,10 @@ select its default. If the reopened session becomes ready before the
 or missing acknowledgement leaves the current provider in place.
 
 Codex reports `attested` before the first prompt. The check covers the
-legacy sandbox, approval policy, reviewer, workspace, exact runtime roots
-and one local execution environment in the same workspace. Resume verifies
-locality with a metadata-only read on the same connection. In the live X-L
+legacy sandbox, explicit null permission profile, approval policy, reviewer,
+workspace, exact runtime roots and one local execution environment in the
+same workspace. Resume verifies locality with a metadata-only read on the
+same connection. In the live X-L
 check, Codex CLI 0.177.0 returned environments on cold resume and the core
 verified locality with that read. Fake-CLI tests cover resumes that omit
 environments. A captured workspace mismatch on resume gives
@@ -172,6 +173,18 @@ Codex already started can still have effects.
 
 Codex needs a saved thread and a reported effort to switch modes. Reopening
 expires approval IDs and repeats workspace and permission checks.
+
+In `auto_review`, Codex can send approval requests to the app. The usual
+preview rules apply to those requests. `ApprovalReviewStarted` and
+`ApprovalReviewCompleted` report Codex's own reviews. A completion can
+arrive on its own, and several reviews can refer to the same `call_id`.
+Only IDs from `ApprovalRequest` can be used with `reply()`. Codex review
+warnings appear as `SessionNotice` with reason `guardian_warning` and
+a message capped at 4096 UTF-8 bytes.
+
+In `full_access`, the app can answer questions. If Codex requests an action
+approval for the active turn, the core declines it and ends the session with
+`unsupported_setting`.
 
 ### Turns and approvals
 

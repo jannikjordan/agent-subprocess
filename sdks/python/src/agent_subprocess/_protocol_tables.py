@@ -34,8 +34,8 @@ RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "p
 NETWORK_APPROVAL_PROTOCOLS = frozenset({"http", "https", "socks5Tcp", "socks5Udp"})
 FILE_CHANGE_KINDS = frozenset({"add", "delete", "move", "update"})
 PLAN_STATUSES = frozenset({"completed", "in_progress", "pending"})
-NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "unsupported_request",
-    "updates_dropped"})
+NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "guardian_warning",
+    "unsupported_request", "updates_dropped"})
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})

@@ -1,6 +1,6 @@
 use super::{
-    AttestationRefusal, SETTINGS_UPDATED, Sandbox, ThreadSettings, approvals, attest_requirements,
-    events, launch, matches_cwd, rpc, trust,
+    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, approvals,
+    attest_requirements, events, launch, matches_cwd, reviews, rpc, trust,
 };
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
@@ -100,6 +100,10 @@ enum Next {
 }
 
 impl Adapter for AppServer {
+    fn permission_modes(&self) -> &'static [&'static str] {
+        PermissionMode::ELEVATED
+    }
+
     fn store(&self, _provider: Provider, _cwd: &Path) -> Store {
         self.store.clone()
     }
@@ -243,12 +247,8 @@ impl<'a> Connection<'a> {
         events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
-        let sandbox = if request.mode == "plan" {
-            Sandbox::ReadOnly
-        } else {
-            Sandbox::WorkspaceWrite
-        };
-        let settings = ThreadSettings::new(&request.cwd, sandbox, request.resume.as_deref())?;
+        let mode = PermissionMode::parse(&request.mode)?;
+        let settings = ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?;
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
@@ -799,7 +799,14 @@ impl<'a> Connection<'a> {
                     method,
                     params: Some(params),
                 } if params["threadId"] == self.thread
-                    && !matches!(method.as_str(), "thread/name/updated" | SETTINGS_UPDATED) =>
+                    && !matches!(
+                        method.as_str(),
+                        "thread/name/updated" | SETTINGS_UPDATED | reviews::WARNING
+                    )
+                    && reviews::Phase::from_method(method).is_none_or(|phase| {
+                        self.settings.mode == PermissionMode::AutoReview
+                            && phase.keep_early(params, &turn.early)
+                    }) =>
                 {
                     Some(params.to_string().len() + method.len())
                 }
@@ -859,6 +866,15 @@ impl<'a> Connection<'a> {
             } if params["threadId"] == self.thread => {
                 match method.as_str() {
                     SETTINGS_UPDATED => {}
+                    reviews::WARNING
+                        if self.settings.mode == PermissionMode::AutoReview && !self.drifted() =>
+                    {
+                        if let Some(data) = reviews::warning(&params) {
+                            self.events
+                                .send(ProviderEvent::SessionEvent("notice", data))
+                                .await?;
+                        }
+                    }
                     "serverRequest/resolved" => {
                         if let Some(id) = RequestId::decode(params["requestId"].clone()) {
                             self.withdraw(&request_key(&id)).await?;
@@ -913,6 +929,17 @@ impl<'a> Connection<'a> {
                 self.events.stop_grants(turn.id);
             }
         } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
+            if self.settings.mode == PermissionMode::AutoReview
+                && let Some(phase) = reviews::Phase::from_method(method)
+            {
+                if let Some(event) = turn
+                    .reviews
+                    .project(self.generation, turn.id, phase, &params)
+                {
+                    self.events.send(event).await?;
+                }
+                return Ok(());
+            }
             self.patch_notification(turn, method, &params).await?;
             turn.events
                 .notification(turn.id, method, &params, self.events)
@@ -928,28 +955,44 @@ impl<'a> Connection<'a> {
         params: Value,
         turn: Option<&Turn>,
     ) -> Result<()> {
+        let kind = Kind::from_method(method);
         let key = request_key(&id);
+        let Some(turn) = turn.filter(|turn| {
+            params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
+        }) else {
+            // A response containing only a recycled ID can settle the live
+            // request. Leave that ID under the confirmed turn's control.
+            if self.pending.contains_key(&key) {
+                return Ok(());
+            }
+            return self.refuse_request(&id, method, kind, None).await;
+        };
+        let full_access_drift = self.settings.mode == PermissionMode::FullAccess
+            && (kind.is_some_and(|kind| kind != Kind::Question)
+                || approvals::mcp_tool_approval(method, &params));
+        if full_access_drift {
+            // Revoke before waiting for a recycled RPC ID's pending write.
+            self.events.stop_grants(u64::MAX);
+        }
         let old = self.events.replace_request(self.generation, &key).await?;
         self.pending.remove(&key);
-        let turn = turn.filter(|turn| {
-            params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
-        });
-        let Some(kind) = Kind::from_method(method) else {
-            match method {
-                approvals::ELICITATION => self.writer.respond(&id, json!({"action":"decline"})),
-                approvals::DYNAMIC => self
-                    .writer
-                    .respond(&id, json!({"contentItems":[],"success":false})),
-                _ => self.writer.method_not_found(&id),
-            }
-            .map_err(write_failure)?;
-            return self.unsupported(method, turn).await;
+        if full_access_drift {
+            self.refuse_request(&id, method, kind, Some(turn)).await?;
+            self.events
+                .send(ProviderEvent::Failed(
+                    AttestationRefusal::ActionApproval.failure(),
+                ))
+                .await?;
+            return Ok(());
+        }
+        let Some(kind) = kind else {
+            return self.refuse_request(&id, method, None, Some(turn)).await;
         };
         if kind == Kind::Command && params.get("kind").is_some_and(|kind| kind != "command") {
             self.writer
                 .respond(&id, kind.refusal())
                 .map_err(write_failure)?;
-            return self.unsupported(method, turn).await;
+            return self.unsupported(method, Some(turn)).await;
         }
         if old != crate::session::Replacement::Vacant {
             // A duplicate RPC identity cannot safely refer to either action.
@@ -958,11 +1001,10 @@ impl<'a> Connection<'a> {
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         }
-        let turn = turn.filter(|turn| !turn.interrupt);
         let item = params["itemId"]
             .as_str()
             .filter(|id| crate::protocol::is_wire_id(id));
-        let (Some(turn), Some(item)) = (turn, item) else {
+        let Some(item) = item.filter(|_| !turn.interrupt) else {
             return self
                 .writer
                 .respond(&id, kind.refusal())
@@ -986,6 +1028,30 @@ impl<'a> Connection<'a> {
         self.pending.insert(key, Pending { id, item, kind });
         self.events.send(ProviderEvent::Approval(request)).await?;
         Ok(())
+    }
+
+    async fn refuse_request(
+        &mut self,
+        id: &RequestId,
+        method: &str,
+        kind: Option<Kind>,
+        turn: Option<&Turn>,
+    ) -> Result<()> {
+        if let Some(kind) = kind {
+            return self
+                .writer
+                .respond(id, kind.refusal())
+                .map_err(write_failure);
+        }
+        match method {
+            approvals::ELICITATION => self.writer.respond(id, json!({"action":"decline"})),
+            approvals::DYNAMIC => self
+                .writer
+                .respond(id, json!({"contentItems":[],"success":false})),
+            _ => self.writer.method_not_found(id),
+        }
+        .map_err(write_failure)?;
+        self.unsupported(method, turn).await
     }
 
     async fn withdraw(&mut self, key: &str) -> Result<bool> {
@@ -1068,6 +1134,7 @@ struct Turn {
     interrupt_ack: bool,
     patches: approvals::Patches,
     events: events::TurnEvents,
+    reviews: reviews::Reviews,
     early: Vec<Message>,
     early_bytes: usize,
 }

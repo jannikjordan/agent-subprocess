@@ -596,7 +596,8 @@ that carry capped provider content (`answer_snapshot`, `tool_call`,
 `approval_request`, `plan`) say `truncated: true` when a field hit its cap.
 `answer_delta` is never truncated: the core splits a longer text into
 consecutive deltas, and the turn's `answer_snapshot` carries the marker.
-Identifiers, paths, titles and messages are bounded by the frame cap only.
+Frame limits apply to identifiers, paths, titles and messages. The core caps
+a `guardian_warning` notice's `message` at 4096 UTF-8 bytes.
 The aggregate cap sums the UTF-8 bytes of the JSON values listed in
 `x-tool-data` in the [session event schema](../protocol/schema/session-event.schema.json).
 Count JSON syntax inside each value and omit its enclosing member name
@@ -618,7 +619,7 @@ it carries `truncated: true`.
 | `plan` | no | entries with `pending`, `in_progress` or `completed` |
 | `usage` | no | token counts |
 | `title` | no | title and `title_source` |
-| `notice` | no | `reason` and `count` or `method` |
+| `notice` | no | `reason`, with `count` for accounting, `method` for unsupported requests, or `message` for `guardian_warning` |
 | `command_result` | no | `command_id`, `outcome`, `error` |
 | `turn_finished` | no | `outcome`, `error`, `next_mode` |
 
@@ -627,9 +628,13 @@ generates its table from it with `scripts/gen_protocol_tables.py`.
 
 Review events report provider verdicts in an `auto_review` session.
 A completion can arrive without a start or a correlated tool call.
-Several reviews can refer to the same call. The core issues opaque review
-IDs in the reserved `review:` namespace. An approval request ID cannot
-use that prefix. An `approval_reply` carrying a review ID is rejected.
+A completion for a known review must match its action and target. Several
+reviews can refer to the same call. The core issues opaque review IDs in
+the reserved `review:` namespace. An approval request ID cannot use that
+prefix. An `approval_reply` carrying a review ID is rejected.
+When a verdict exceeds the per-turn history limit, the core interrupts the
+turn and counts distinct discarded verdicts while draining. Exhausting the
+drain reserve ends the session with reason `event_backlog_full`.
 
 ### Approvals
 

@@ -9,6 +9,7 @@ use std::path::Path;
 mod adapter;
 mod approvals;
 mod events;
+mod reviews;
 #[allow(
     dead_code,
     reason = "The transport retains wire fields and reply methods for approval handlers."
@@ -18,8 +19,6 @@ mod store;
 pub(crate) mod trust;
 pub(crate) use adapter::prepare;
 
-const APPROVAL_POLICY: &str = "on-request";
-const APPROVALS_REVIEWER: &str = "user";
 const SETTINGS_UPDATED: &str = "thread/settings/updated";
 
 /// Run the App Server over stdio with the common launch overrides.
@@ -31,9 +30,10 @@ pub(crate) fn launch() -> Launch {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Sandbox {
+enum Sandbox {
     WorkspaceWrite,
     ReadOnly,
+    FullAccess,
 }
 
 impl Sandbox {
@@ -41,6 +41,7 @@ impl Sandbox {
         match self {
             Self::WorkspaceWrite => "workspace-write",
             Self::ReadOnly => "read-only",
+            Self::FullAccess => "danger-full-access",
         }
     }
 
@@ -48,6 +49,7 @@ impl Sandbox {
         match self {
             Self::WorkspaceWrite => "workspaceWrite",
             Self::ReadOnly => "readOnly",
+            Self::FullAccess => "dangerFullAccess",
         }
     }
 
@@ -60,6 +62,9 @@ impl Sandbox {
                 && policy["excludeTmpdirEnvVar"].as_bool() != Some(true))
         {
             return false;
+        }
+        if self == Self::FullAccess {
+            return fields.len() == 1;
         }
         // Codex grants implicit workspace writes and may include fixed /tmp.
         // Requiring the TMPDIR exclusion keeps environment paths out of that policy.
@@ -76,6 +81,40 @@ impl Sandbox {
             "excludeSlashTmp" => self == Self::WorkspaceWrite && value.is_boolean(),
             _ => false,
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionMode {
+    Ask,
+    Plan,
+    AutoReview,
+    FullAccess,
+}
+
+impl PermissionMode {
+    const ELEVATED: &[&str] = &["auto_review", "full_access"];
+
+    fn parse(mode: &str) -> Result<Self, Failure> {
+        match mode {
+            "ask" | "accept_edits" => Ok(Self::Ask),
+            "plan" => Ok(Self::Plan),
+            "auto_review" => Ok(Self::AutoReview),
+            "full_access" => Ok(Self::FullAccess),
+            _ => Err(Failure::new(
+                "unsupported_setting",
+                "Unsupported Codex approval mode.",
+            )),
+        }
+    }
+
+    fn policy(self) -> (&'static str, &'static str, Sandbox) {
+        match self {
+            Self::Ask => ("on-request", "user", Sandbox::WorkspaceWrite),
+            Self::Plan => ("on-request", "user", Sandbox::ReadOnly),
+            Self::AutoReview => ("on-request", "auto_review", Sandbox::WorkspaceWrite),
+            Self::FullAccess => ("never", "user", Sandbox::FullAccess),
+        }
     }
 }
 
@@ -115,6 +154,7 @@ pub(crate) enum AttestationRefusal {
     Roots,
     Profile,
     Locality,
+    ActionApproval,
 }
 
 impl AttestationRefusal {
@@ -153,15 +193,19 @@ impl AttestationRefusal {
                 "unsupported_setting",
                 "Codex did not attest one local workspace environment.",
             ),
+            Self::ActionApproval => (
+                "unsupported_setting",
+                "Codex requested an action approval in full access mode.",
+            ),
         };
         Failure::new(code, message)
     }
 }
 
 /// The expected settings come from the same data used to open the thread.
-pub(crate) struct ThreadSettings {
+struct ThreadSettings {
     cwd: String,
-    sandbox: Sandbox,
+    mode: PermissionMode,
     resume_id: Option<String>,
 }
 
@@ -169,12 +213,12 @@ impl ThreadSettings {
     /// Bind the sandbox to the canonical working directory selected by the core.
     pub(crate) fn new(
         canonical_cwd: &Path,
-        sandbox: Sandbox,
+        mode: PermissionMode,
         resume_id: Option<&str>,
     ) -> Result<Self, Failure> {
         Ok(Self {
             cwd: config_path(canonical_cwd)?.to_owned(),
-            sandbox,
+            mode,
             resume_id: resume_id.map(str::to_owned),
         })
     }
@@ -185,12 +229,13 @@ impl ThreadSettings {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> (&'static str, Value) {
+        let (policy, reviewer, sandbox) = self.mode.policy();
         let mut params = json!({
-            "approvalPolicy": APPROVAL_POLICY,
-            "approvalsReviewer": APPROVALS_REVIEWER,
+            "approvalPolicy": policy,
+            "approvalsReviewer": reviewer,
             "cwd": self.cwd,
             "runtimeWorkspaceRoots": [self.cwd],
-            "sandbox": self.sandbox.request_name(),
+            "sandbox": sandbox.request_name(),
         });
         if let Some(model) = model {
             params["model"] = json!(model);
@@ -198,7 +243,7 @@ impl ThreadSettings {
         if let Some(effort) = effort {
             params["config"]["model_reasoning_effort"] = json!(effort);
         }
-        if self.sandbox == Sandbox::WorkspaceWrite {
+        if sandbox == Sandbox::WorkspaceWrite {
             // Override the single setting so Codex preserves other restrictions.
             params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = json!(true);
         }
@@ -234,16 +279,17 @@ impl ThreadSettings {
         sandbox_field: &str,
     ) -> Result<(), AttestationRefusal> {
         let cwd = Path::new(&self.cwd);
+        let (policy, reviewer, sandbox) = self.mode.policy();
         if !matches_cwd(&settings["cwd"], cwd) {
             return Err(AttestationRefusal::EffectiveCwd);
         }
-        if settings["approvalPolicy"].as_str() != Some(APPROVAL_POLICY) {
+        if settings["approvalPolicy"].as_str() != Some(policy) {
             return Err(AttestationRefusal::ApprovalPolicy);
         }
-        if settings["approvalsReviewer"].as_str() != Some(APPROVALS_REVIEWER) {
+        if settings["approvalsReviewer"].as_str() != Some(reviewer) {
             return Err(AttestationRefusal::ApprovalsReviewer);
         }
-        if !self.sandbox.attests(&settings[sandbox_field], cwd) {
+        if !sandbox.attests(&settings[sandbox_field], cwd) {
             return Err(AttestationRefusal::Sandbox);
         }
         if settings.get("activePermissionProfile") != Some(&Value::Null) {
