@@ -9,13 +9,16 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import tomllib
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import live_boundary as boundary
+from live_probe import KEYCHAIN_IPC as KEYCHAIN_IPC, TRUST_IPC as TRUST_IPC, auth_issue as auth_issue
 
 # Account and classifier traffic must work through the inference host alone.
 # Login, OAuth refresh, redirects, connectors and updates fail closed.
@@ -23,6 +26,7 @@ import live_boundary as boundary
 # https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway
 # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/login/src/auth/manager.rs
 HOSTS = {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)}
+PROBE_SCRIPT = Path(__file__).with_name("live_probe.py").resolve()
 CLAUDE_FLAGS = (
     "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
@@ -43,15 +47,11 @@ CLAUDE_ENV = {
 # SecurityServer can invoke SecurityAgent. An IPC grant does not restrict its
 # API to item reads, nor does denying the database prevent daemon-side writes.
 # https://developer.apple.com/library/archive/documentation/Security/Conceptual/Security_Overview/Architecture/Architecture.html
-KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
-TRUST_IPC = frozenset({
-    "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd",
-    "com.apple.securityd.systemkeychain",
-})
 KEYCHAIN_LOCK = threading.Lock()
 CODEX_DIRS = ("sessions", "archived_sessions", "thread-writer-locks")
 CODEX_DBS = ("state_5", "logs_2", "goals_1", "memories_1", "queue_1")
 CONFIG_LIMIT = 2 * 1024 * 1024
+ACCOUNT_SECONDS = 6
 
 
 class Unestablished(boundary.BoundaryError):
@@ -134,56 +134,46 @@ def keychain_dates(security, item):
         security.SecKeychainItemFreeContent(ctypes.byref(attrs), None)
 
 
-def denied_ipc(output, pid):
-    """Reduce PID-scoped sandbox diagnostics to exact Keychain and trust service names."""
-    names = re.findall(
-        rb"\(" + str(pid).encode() + rb"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)", output,
-    )
-    return frozenset(name.decode("ascii") for name in names) & (KEYCHAIN_IPC | TRUST_IPC)
+@dataclass(frozen=True)
+class IpcWindow:
+    """Bracket one generation with observable, credential-free log messages."""
+
+    start: str
+    marker: str
+
+    def emit(self, edge):
+        subprocess.run(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live", f"{self.marker}:{edge}"],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=2,
+        )
 
 
-def observe_ipc(pid, *, auth=False):
-    """Read only matching native kernel sandbox diagnostics for a probe process."""
-    predicate = (
-        f'(eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid}) deny("'
-        ' AND eventMessage CONTAINS "mach-lookup ")'
-        ' OR ((process == "SecurityAgent" OR process == "securityd")'
-        f' AND eventMessage MATCHES[c] ".*pid[ :]+{pid}([^0-9].*|$)")'
-    )
-    output = log_events(predicate)
-    services = denied_ipc(output, pid)
-    if not auth:
-        return services
-    # log(1) documents PID filtering in shorthand syntax.
-    return services, auth_issue(output) or auth_issue(log_events(f"pid = {pid}"))
+def begin_ipc():
+    """Emit the first witness before the provider group may exec."""
+    audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}")
+    audit.emit("start")
+    return audit
 
 
-def log_events(predicate):
-    """Keep process diagnostics in memory and discard raw output after classification."""
+def observe_ipc(window, pid, *, auth=False):
+    """Return only exact IPC names and the auth-activity verdict for the full window."""
+    window.emit("end")
+    end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     result = subprocess.run(
-        ["/usr/bin/log", "show", "--last", "30s", "--info", "--predicate", predicate],
-        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+        [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
+         window.start, end, window.marker, str(pid), "auth" if auth else "fixture"],
+        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
     )
-    if result.returncode or len(result.stdout) > 65536:
-        raise Unestablished("The Keychain or trust IPC diagnostics were unavailable.")
-    return result.stdout
-
-
-def auth_issue(value):
-    """Recognize native auth requests or diagnostics without retaining their text."""
-    if isinstance(value, dict):
-        if value.get("method") == "account/chatgptAuthTokens/refresh":
-            return True
-        if value.get("is_error") is not True:
-            return False
-        value = str(value.get("result", "")).encode()
-    return re.search(
-        rb"keychain (access prompt|prompt|dialog)|securityagent.{0,80}(prompt|dialog)"
-        rb"|user interaction is not allowed|(?:refresh|fallback) login"
-        rb"|refresh token (requested|expired|failed)|token refresh (requested|failed|started)"
-        rb"|refreshing (?:oauth |access )?token|please (?:run /login|sign in)|not logged in",
-        value, re.IGNORECASE,
-    ) is not None
+    try:
+        services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
+        if type(issue) is bool and isinstance(services, list) and all(
+            isinstance(name, str) and name in (KEYCHAIN_IPC | TRUST_IPC) for name in services
+        ):
+            return frozenset(services), issue
+    except (TypeError, ValueError):
+        pass
+    raise Unestablished("The Keychain or trust IPC diagnostics were incomplete.")
 
 
 def native_binary(provider):
@@ -315,11 +305,27 @@ class NativePlan:
                 ws / ".claude" / "settings.local.json", self.managed / "managed-settings.json",
                 self.managed / "managed-mcp.json",
             )
-        # Ancestor config can apply from the existing trusted scratch Git root.
+        # Codex loads the CWD config for a trusted workspace in addition to
+        # ancestor .codex overrides.
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/loader/mod.rs
         return (
             self.store / "config.toml", self.managed / "config.toml", self.managed / "requirements.toml",
+            ws / "config.toml",
             *(parent / ".codex" / "config.toml" for parent in (ws, *ws.parents)),
         )
+
+    def installation_id(self):
+        """Require the existing Codex ID before granting access to the default home."""
+        path = self.store / "installation_id"
+        boundary.plain(path)
+        if not path.is_file():
+            raise Unestablished("The existing Codex installation ID is unavailable.")
+        return path
+
+    def guarded_paths(self):
+        """Include the ID in digest checks without treating it as read-only config."""
+        paths = self.config_paths()
+        return (*paths, self.installation_id()) if self.provider == "codex" else paths
 
     def config_dirs(self):
         """Guard directory-based config of both the installation and the workspace."""
@@ -417,7 +423,9 @@ class NativePlan:
         login_config = self.home / ".claude.json" if self.provider == "claude" else self.store / "config.toml"
         reads = (login_config,) if signed_in and not missing(login_config) else ()
         dirs = files = ()
+        installation_id = None
         if signed_in and self.provider == "codex":
+            installation_id = self.installation_id()
             dirs = tuple(self.store / name for name in CODEX_DIRS)
             # https://learn.chatgpt.com/docs/config-file/config-reference#sqlite_home
             dbs = set(CODEX_DBS) | {
@@ -433,7 +441,7 @@ class NativePlan:
         return boundary.PathInventory(
             self.run, config, protected, config_reads=reads, auth=auth, runtime=runtime,
             state_roots=state, state_store=self.store, keychains=keychains,
-            shared_state=dirs, state_files=files, mach=tuple(sorted(ipc)),
+            shared_state=dirs, state_files=files, mach=tuple(sorted(ipc)), installation_id=installation_id,
         )
 
     def environment(self, port, *, native=False):
@@ -476,6 +484,31 @@ class NativePlan:
         if kind == "session":
             args += ["--session-id", self.session]
         return [*args, *invocation]
+
+    def account_argv(self, backend, scratch=None):
+        """Build the private Codex reader with the selected credential backend."""
+        diagnostics = json.dumps(str(scratch or self.run / "tmp"))
+        return [
+            str(self.executable), "app-server", "--listen", "stdio://",
+            "-c", f"cli_auth_credentials_store={json.dumps(backend)}",
+            "-c", "features.api_key_model_discovery=false", "-c", "features.shell_tool=false",
+            "-c", "analytics.enabled=false", "-c", "feedback.enabled=false",
+            "-c", "otel.exporter='none'", "-c", "otel.trace_exporter='none'", "-c", "otel.metrics_exporter='none'",
+            # The App Server's SQLite tracing layer is separate from stderr.
+            # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L714-L734
+            "-c", f"sqlite_home={diagnostics}", "-c", f"log_dir={diagnostics}",
+        ]
+
+    def tls_argv(self, port):
+        """Check TLS to the fixed inference host without a login or inference request."""
+        command = [
+            "/usr/bin/curl", "--disable", "--silent", "--head", "--max-time", "5",
+            "--output", "/dev/null", "--noproxy", "",
+            "--proxy", f"http://{boundary.LOOPBACK}:{port}",
+        ]
+        if Path("/etc/ssl/cert.pem").is_file():
+            command.extend(("--cacert", str(Path("/etc/ssl/cert.pem").resolve())))
+        return [*command, f"https://{HOSTS[self.provider][0]}/"]
 
     def permits(self, invocation, kind, row):
         """Accept only SDK discovery, advisory lookup and the two gated Claude modes."""
@@ -525,8 +558,8 @@ def valid_claude_auth(info, store):
 def valid_auth(provider, output, store):
     """Confirm the installed CLI's status without exposing its output."""
     if provider == "codex":
-        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/cli/src/login.rs
-        return output.strip() == b"Logged in using ChatGPT"
+        # The private account reader reports the verdict via its exit code.
+        return not output
     try:
         return valid_claude_auth(json.loads(output), store)
     except ValueError:

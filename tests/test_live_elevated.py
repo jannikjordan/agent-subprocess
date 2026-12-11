@@ -1,6 +1,8 @@
 """Credential-free checks for the row launcher and independent watchdog."""
 
 import asyncio
+import hashlib
+import io
 import json
 import os
 import select
@@ -11,7 +13,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -307,6 +309,176 @@ class CampaignTest(base.ScratchTest):
             receipt, = run.state()["generations"]
             self.assertEqual((receipt["status"], receipt["rejected"], receipt["tunnels"]), ("settled", 1, 0))
 
+    def test_fixture_auth_status_forwards_stdout_and_settles(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            proxy = Mock(port=12345)
+            proxy.join.return_value = True
+            command = fixture_exec('print(\'{"fixture": "auth"}\')')
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy),
+                patch.object(boundary, "wrapped_command", return_value=command),
+            ):
+                self.assertEqual(self.forward(watcher, ["auth", "status"], b""), (0, {"fixture": "auth"}))
+            receipt, = run.state()["generations"]
+            self.assertEqual((receipt["kind"], receipt["status"]), ("auth", "settled"))
+            self.assertFalse(watcher.stopped.is_set())
+
+    def test_codex_preflight_keeps_api_key_bytes_out_of_supervisor_output(self):
+        self.assert_codex_preflight_no_persistence(native=False)
+
+    def test_native_codex_preflight_contains_account_artifacts(self):
+        require_seatbelt(self)
+        self.assert_codex_preflight_no_persistence(native=True)
+
+    def assert_codex_preflight_no_persistence(self, *, native):
+        run = self.begin()
+        credential = hashlib.sha256(b"synthetic credential fixture").hexdigest().encode()
+        fragments = (credential, credential[:12], credential[-12:])
+        provider = self.root / "fake-account-provider"
+        provider.write_text(r"""
+import hashlib, json, os, pathlib, sqlite3, sys, time
+key = hashlib.sha256(b"synthetic credential fixture").hexdigest()
+if "--help" in sys.argv:
+    print("--config --listen")
+elif sys.argv[1:3] == ["login", "status"]:
+    print(key[:12] + "..." + key[-12:], file=sys.stderr)
+else:
+    message = json.loads(input())
+    assert message["method"] == "initialize"
+    print(json.dumps({"id": message["id"], "result": {}}), flush=True)
+    assert json.loads(input())["method"] == "initialized"
+    message = json.loads(input())
+    assert message["method"] == "account/read" and message["params"] == {"refreshToken": False}
+    account = None
+    store = pathlib.Path(os.environ["HOME"]) / ".codex"
+    if (store / "auth.json").exists():
+        installation_id = store / "installation_id"
+        with open(os.open(installation_id, os.O_CREAT | os.O_RDWR, 0o644), "r+b") as file:
+            value = file.read()
+            assert value == b"12345678-1234-1234-1234-123456789abc"
+            file.seek(0)
+            file.write(value)
+        settings = {arg.split("=", 1)[0]: json.loads(arg.split("=", 1)[1])
+                    for arg in sys.argv if arg.startswith(("log_dir=", "sqlite_home="))}
+        diagnostics = pathlib.Path(settings["log_dir"])
+        state = pathlib.Path(settings["sqlite_home"])
+        with sqlite3.connect(state / "logs_2.sqlite") as db:
+            db.execute("create table logs (value text)")
+            db.execute("insert into logs values (?)", (key,))
+        (diagnostics / "diagnostic.log").write_text(key)
+        (diagnostics / "provider.pid").write_text(str(os.getpid()))
+        if pathlib.Path("check-seatbelt").exists():
+            try:
+                installation_id.unlink()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("the account probe could unlink the installation ID")
+            for path in (pathlib.Path("unconfined.log"), diagnostics.parent / "unconfined.sqlite"):
+                try:
+                    path.write_text(key)
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("diagnostics escaped the account probe directory")
+        assert {os.environ[name] for name in ("TMPDIR", "TMP", "TEMP")} == {str(diagnostics)}
+        print(key, file=sys.stderr)
+        case = pathlib.Path("account-case").read_text()
+        if case == "malformed":
+            print('{"broken":' + key, flush=True)
+            sys.exit(0)
+        kind = "apiKey" if case == "api-key" else "chatgpt"
+        account = {"type": kind, "extra": key}
+    print(json.dumps({"id": message["id"], "result": {
+        "requiresOpenaiAuth": True, "account": account,
+    }}), flush=True)
+    if account is not None and case == "timeout":
+        time.sleep(15)
+""")
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("codex", root, self.home, provider)
+            watcher.row = "X-F"
+            watcher.native.credential.parent.mkdir(exist_ok=True)
+            watcher.native.credential.write_bytes(b"synthetic fixture")
+            watcher.native.credential.chmod(0o600)
+            installation_id = watcher.native.store / "installation_id"
+            installation_id.write_bytes(b"12345678-1234-1234-1234-123456789abc")
+            watcher.guard.paths = watcher.native.guarded_paths()
+            watcher.guard.__enter__()
+            proxy = Mock(port=12345)
+            proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
+            proxy.join.return_value = True
+            captured = []
+            seen_accounts = []
+            console = io.StringIO()
+            probe = watcher._probe_call
+            render_profile = boundary.wrapped_command
+            if native:
+                (root / "ws" / "check-seatbelt").touch()
+
+            def observe(*args):
+                if args[1] == "tls_probe":
+                    return 0, b""
+                result = probe(*args)
+                captured.append(bytes(result[1]))
+                return result
+
+            def wrapped(profile, argv, inventory, **settings):
+                # The real CLI is a Mach-O executable. This fixture needs an explicit
+                # interpreter so the assembled profile grants its Python runtime.
+                target = argv.index(str(provider))
+                argv = [*argv[:target], str(PYTHON), "-I", "-B", *argv[target:]]
+                settings["reads"] = tuple(dict.fromkeys((*settings["reads"], provider)))
+                command = render_profile(profile, argv, inventory, **settings)
+                if inventory.probe_scratch is not None:
+                    self.assertFalse(any((inventory.state, inventory.state_roots,
+                                          inventory.state_files, inventory.shared_state)))
+                    self.assertTrue(inventory.probe_scratch.is_relative_to(root / "tmp"))
+                    self.assertEqual(inventory.installation_id, installation_id)
+                return command if native else boundary.acknowledged_command(argv)
+
+            def audit(_window, pid, *, auth):
+                if auth:
+                    scratch, = (root / "tmp").glob("account-*")
+                    self.assertEqual(pid, int((scratch / "provider.pid").read_text()))
+                    self.assertEqual((scratch / "diagnostic.log").read_bytes(), credential)
+                    self.assertTrue((scratch / "logs_2.sqlite").is_file())
+                    seen_accounts.append(pid)
+                return frozenset(), False
+
+            with (
+                patch.object(native_plan.NativePlan, "backend", return_value="file"),
+                patch.object(native_plan, "ACCOUNT_SECONDS", 1.5),
+                patch.object(watcher, "_native_sentinel"),
+                patch.object(watcher, "_probe_call", side_effect=observe),
+                patch.object(boundary, "ConnectProxy", side_effect=lambda hosts: Mock(
+                    port=12345 + run.state()["launches"], counts=proxy.counts, join=proxy.join,
+                )),
+                patch.object(boundary, "wrapped_command", side_effect=wrapped),
+                patch.object(native_plan, "observe_ipc", side_effect=audit),
+                redirect_stdout(console), redirect_stderr(console),
+            ):
+                for case in ("api-key", "healthy", "malformed", "timeout"):
+                    with self.subTest(case=case):
+                        (root / "ws" / "account-case").write_text(case)
+                        if case == "healthy":
+                            watcher._native_gate()
+                        else:
+                            with self.assertRaises(native_plan.Unestablished):
+                                watcher._native_gate()
+                        self.assertEqual(list((root / "tmp").glob("account-*")), [])
+                        for file in self.root.rglob("*"):
+                            if file.is_file():
+                                contents = file.read_bytes()
+                                self.assertFalse(any(fragment in contents for fragment in fragments),
+                                                 "credential reached a persistent file")
+            self.assertEqual(len(seen_accounts), 4)
+            for output in (*captured, console.getvalue().encode(), json.dumps(watcher.observed).encode()):
+                self.assertFalse(any(fragment in output for fragment in fragments), "credential reached the supervisor")
+
     def test_native_archive_accepts_only_the_thread_created_by_the_row(self):
         run = self.begin()
         with run.elevated_workspace("codex") as root:
@@ -333,6 +505,24 @@ class CampaignTest(base.ScratchTest):
                 self.assertEqual(self.forward(watcher, command, b""), (0, None))
                 connect.assert_called_once_with(())
             self.assertTrue(run.state()["codex_threads"][0]["archived"])
+
+    def test_native_generation_refuses_missing_ipc_evidence(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("claude", root, self.home, PYTHON)
+            proxy = Mock(port=12345)
+            proxy.counts.return_value = {"tunnels": 1, "rejected": 0}
+            proxy.join.return_value = True
+            command = [*native_plan.CLAUDE_SDK_ARGS, "--permission-mode", "auto", "--model", "haiku"]
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy),
+                patch.object(boundary, "wrapped_command", return_value=fixture_exec("pass")),
+                patch.object(native_plan, "observe_ipc", side_effect=native_plan.Unestablished("missing evidence")),
+            ):
+                code, _ = self.forward(watcher, command, b"")
+                self.assertEqual(code, 125)
+                self.assertTrue(watcher.row_blocked)
 
     def test_failed_registration_never_opens_exec_gate(self):
         run = self.begin()
@@ -436,6 +626,7 @@ class CampaignTest(base.ScratchTest):
         self.addCleanup(g.guard.__exit__)
         g.observed = []
         self.enterContext(patch.object(g, "_observe", side_effect=lambda *frame: g.observed.append(frame)))
+        self.enterContext(patch.object(native_plan, "begin_ipc", return_value=Mock()))
         return g
 
     def forward(self, watchdog, args, content, *, cwd=None):

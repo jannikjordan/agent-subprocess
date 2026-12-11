@@ -15,6 +15,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1225,6 +1226,7 @@ class ElevatedWatchdog:
 
     def _probe_call(self, invocation, kind):
         output = bytearray()
+        codex_account = self.native.provider == "codex" and kind == "auth"
 
         def drain(reader):
             with reader:
@@ -1234,14 +1236,23 @@ class ElevatedWatchdog:
         read, write = os.pipe()
         worker = threading.Thread(target=drain, args=(os.fdopen(read, "rb"),), daemon=True)
         worker.start()
-        budget = min(8, max(0, self.deadline - time.monotonic()))
+        budget = min(16, max(0, self.deadline - time.monotonic()))
         timer = threading.Timer(budget, self.stopped.set)
         timer.start()
         try:
-            with os.fdopen(write, "wb") as writer, open(os.devnull, "rb+") as null:
+            with ExitStack() as cleanup:
+                writer = cleanup.enter_context(os.fdopen(write, "wb"))
+                null = cleanup.enter_context(open(os.devnull, "rb+"))
+                scratch = None
+                if codex_account:
+                    scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                        prefix="account-", dir=self.inventory.run / "tmp",
+                    )))
                 code = self._provider(
-                    self.liveness, invocation, [null.fileno(), writer.fileno(),
-                                                writer.fileno() if kind == "auth" else null.fileno()], probe=kind,
+                    self.liveness, invocation, [
+                        null.fileno(), null.fileno() if codex_account else writer.fileno(),
+                        writer.fileno() if kind == "auth" and not codex_account else null.fileno(),
+                    ], probe=kind, probe_scratch=scratch,
                 )
         finally:
             timer.cancel()
@@ -1271,20 +1282,29 @@ class ElevatedWatchdog:
         if code or not live_native.check_help(options, plan.provider):
             raise live_native.Unestablished("Installed CLI help did not establish the launch flags.")
         backend = self.backend = plan.backend()
-        args = ["auth", "status"] if plan.provider == "claude" else ["login", "status"]
+        args = ["auth", "status"] if plan.provider == "claude" else []
+        if backend not in {"file", "keychain"}:
+            raise live_native.Unestablished("The default login is unavailable.")
+        code, _ = self._probe_call(args, "ipc_probe")
+        if code != 1 or self.row_blocked:
+            raise live_native.Unestablished("The credential-free backend probe did not attest signed-out status.")
         if backend == "keychain":
-            self._probe_call(args, "ipc_probe")
-            if plan.provider == "claude" and not set(self.ipc or ()) & live_native.KEYCHAIN_IPC:
-                # Claude can delegate lookup to the system security executable.
+            if not self.row_blocked and not self.ipc & live_native.KEYCHAIN_IPC:
+                # The platform keyring may delegate to the system security executable.
                 self._probe_call(
                     ["find-generic-password", "-s", f"agent-subprocess-{secrets.token_hex(16)}"],
                     "security_probe",
                 )
+            if self.row_blocked or not self.ipc & live_native.KEYCHAIN_IPC:
+                raise live_native.Unestablished("The selected backend did not establish its Keychain IPC.")
             self.keychain_before = live_native.keychain_item(*plan.keychain_key(), stamp=True)
             if not self.keychain_before:
                 raise live_native.Unestablished("The Keychain item disappeared during preflight.")
-        elif backend != "file":
-            raise live_native.Unestablished("The default login is unavailable.")
+        code, _ = self._probe_call([], "tls_probe")
+        if code and not self.row_blocked and self.ipc & live_native.TRUST_IPC:
+            code, _ = self._probe_call([], "tls_probe")
+        if code or self.row_blocked:
+            raise live_native.Unestablished("The credential-free provider TLS probe failed.")
         self.native_state = plan.state()
         try:
             if self.native_state is not None:
@@ -1293,7 +1313,8 @@ class ElevatedWatchdog:
             raise live_native.Unestablished("The native state could not be reserved.") from None
         self.inventory = plan.inventory(
             self.inventory.protected, self.native_state.paths if self.native_state else (),
-            (plan.credential,) if backend == "file" else (), signed_in=True, ipc=self.ipc or (),
+            (plan.credential,) if backend == "file" else (), signed_in=True,
+            ipc=self.ipc if backend == "keychain" else self.ipc & live_native.TRUST_IPC,
         )
         self.inventory.validate()
         self._native_sentinel()
@@ -1328,7 +1349,7 @@ class ElevatedWatchdog:
                     marker.unlink(missing_ok=True)
                 shutil.rmtree(scratch)
 
-    def _provider(self, conn, invocation, streams, *, probe=None):
+    def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None):
         kind = probe or invocation_kind(invocation)
         if not self._admitting() or (self.row_blocked and kind != "archive"):
             return 126
@@ -1336,6 +1357,11 @@ class ElevatedWatchdog:
         code = 126
         released = False
         native = self.native is not None
+        signed_in = native and kind in {"session", "resume", "archive", "auth"}
+        codex_account = native and self.native.provider == "codex" and kind in {"auth", "ipc_probe"}
+        audit_needed = signed_in or kind in {"ipc_probe", "security_probe", "tls_probe"}
+        audit = None
+        probe_pids = []
         if native and not probe and not self.native.permits(invocation, kind, self.row):
             self.row_blocked = True
             return 126
@@ -1345,20 +1371,36 @@ class ElevatedWatchdog:
         ):
             return 126
         try:
-            signed_in = native and kind in {"session", "resume", "archive", "auth"}
             inventory, reads = self.inventory, self.reads
             if native and not signed_in and kind != "boundary_probe":
-                inventory = self.native.inventory(self.inventory.protected)
+                trust = self.ipc & live_native.TRUST_IPC if kind == "tls_probe" else ()
+                inventory = self.native.inventory(self.inventory.protected, ipc=trust)
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     reads = (*reads, Path("/usr/bin/security").resolve())
-            hosts = self.hosts if not native or kind in {"session", "resume"} else ()
+            hosts = self.hosts if not native or kind in {"session", "resume", "tls_probe"} else ()
             proxy = live_boundary.ConnectProxy(hosts)
             profile = self.ticket / f"profile-{secrets.token_hex(8)}.sb"
             argv = [*self.argv, *invocation]
             if native:
                 argv = self.native.argv(invocation, kind)
-                if kind == "security_probe":
+                if codex_account:
+                    backend = "keyring" if self.backend == "keychain" else "file"
+                    if kind == "auth":
+                        if probe_scratch is None:
+                            raise live_native.Unestablished("The account probe has no private diagnostics directory.")
+                        inventory = replace(inventory, probe_scratch=probe_scratch, state=(),
+                                            state_roots=(), shared_state=(), state_files=())
+                    argv = [
+                        str(Path(sys.executable).resolve()), "-I", "-B", str(live_native.PROBE_SCRIPT),
+                        "backend" if kind == "ipc_probe" else "account",
+                        str(min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS)),
+                        *self.native.account_argv(backend, probe_scratch),
+                    ]
+                    reads = (*reads, live_native.PROBE_SCRIPT, self.native.executable)
+                elif kind == "security_probe":
                     argv = ["/usr/bin/security", *invocation]
+                elif kind == "tls_probe":
+                    argv = self.native.tls_argv(proxy.port)
                 elif kind == "boundary_probe":
                     argv, reads = self._sentinel_command(proxy.port)
                     inventory = replace(inventory, auth=reads, config_reads=(), mach=())
@@ -1370,6 +1412,12 @@ class ElevatedWatchdog:
                 if not self._admitting():
                     return code
                 self._check_guard()
+                if audit_needed:
+                    try:
+                        audit = live_native.begin_ipc()
+                    except (OSError, subprocess.SubprocessError, live_native.Unestablished):
+                        self.row_blocked = True
+                        return 125
                 receipt = self._reserve(invocation, proxy.port, kind=kind)
                 if receipt is None:
                     return code
@@ -1377,13 +1425,23 @@ class ElevatedWatchdog:
                     self.native.environment(proxy.port, native=signed_in) if native
                     else live_boundary.fixture_env(self.inventory.run, proxy.port)
                 )
-                capture = (self.trace is not None or native) and receipt["kind"] in {"session", "resume"}
+                if kind == "ipc_probe" and self.native.provider == "claude":
+                    env["CLAUDE_CONFIG_DIR"] = str(self.inventory.run / "tmp" / "ipc-claude")
+                if probe_scratch is not None:
+                    env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(probe_scratch)))
+                capture = codex_account or ((self.trace is not None or native) and kind in {"session", "resume"})
                 group = live_boundary.ProviderGroup(
                     command, streams, self.inventory.run / "ws", env, capture=capture,
                 )
                 self._record(receipt, "registered", pgid=group.leader.pid)
                 flows = ()
-                if capture:
+                if codex_account:
+                    group.leader.stdin.close()
+                    flows = (live_boundary.WireFlow(
+                        group.leader.stdout.fileno(), None,
+                        lambda frame: probe_pids.append(frame.get("pid") if set(frame) == {"pid"} else None),
+                    ),)
+                elif capture:
                     generation = receipt["generation"]
                     flows = (
                         live_boundary.WireFlow(
@@ -1435,21 +1493,23 @@ class ElevatedWatchdog:
                 counts = proxy.counts()
                 if kind != "boundary_probe" and counts["rejected"]:
                     self.row_blocked = True
-            observe_ipc = kind in {"ipc_probe", "security_probe"} or signed_in
-            if native and observe_ipc and group is not None and group.provider_pid:
+            observed = None
+            if audit is not None and released:
                 try:
-                    observed, issue = live_native.observe_ipc(group.provider_pid, auth=True) if signed_in else (
-                        live_native.observe_ipc(group.provider_pid), False,
-                    )
-                    self.row_blocked |= issue
+                    pid = group.provider_pid
+                    if codex_account:
+                        pid, = probe_pids
+                    if type(pid) is not int or pid <= 0:
+                        raise live_native.Unestablished("The native evidence has no provider PID.")
+                    observed, issue = live_native.observe_ipc(audit, pid, auth=signed_in)
+                    self.row_blocked |= issue or (signed_in and bool(observed - self.ipc))
                     if not signed_in:
-                        self.ipc = frozenset(self.ipc or ()) | observed
-                except (OSError, subprocess.SubprocessError, live_native.Unestablished):
-                    observed = None
-            else:
-                observed = None
+                        expected = live_native.TRUST_IPC if kind == "tls_probe" else live_native.KEYCHAIN_IPC
+                        self.ipc = self.ipc | (observed & expected)
+                except (OSError, subprocess.SubprocessError, ValueError, live_native.Unestablished):
+                    self.row_blocked = True
             if receipt is not None:
-                if observe_ipc:
+                if audit_needed:
                     counts["ipc"] = None if observed is None else sorted(observed)
                 if native and kind in {"ipc_probe", "security_probe", "auth"}:
                     counts["backend"] = self.backend
@@ -1461,6 +1521,8 @@ class ElevatedWatchdog:
                 profile.unlink(missing_ok=True)
         if kind == "boundary_probe" and counts != {"tunnels": 0, "rejected": 2}:
             raise HarnessError("The boundary probe did not observe both descendant proxy denials.")
+        if kind == "tls_probe" and not counts["tunnels"]:
+            return 125
         return 125 if self.row_blocked and kind != "archive" else code
 
     def _serve(self, conn):
@@ -1491,7 +1553,7 @@ class ElevatedWatchdog:
                 )
                 self.native.reject_managed()
                 self.hosts = live_native.HOSTS[self.native.provider]
-                self.guard.paths = self.native.config_paths()
+                self.guard.paths = self.native.guarded_paths()
                 self.guard.extra_snapshot = self.native.snapshot
             with self.guard, socket.socket(socket.AF_UNIX) as listener:
                 guarding = True

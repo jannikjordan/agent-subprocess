@@ -130,6 +130,8 @@ class PathInventory:
     shared_state: tuple[Path, ...] = ()
     state_files: tuple[Path, ...] = ()
     mach: tuple[str, ...] = ()
+    probe_scratch: Path | None = None
+    installation_id: Path | None = None
 
     def protects(self, path: Path) -> bool:
         """Check overlaps in either direction before admitting a read or write grant."""
@@ -161,6 +163,25 @@ class PathInventory:
                 raise BoundaryError("A runtime read is not a canonical system file")
         if any(not re.fullmatch(r"[a-zA-Z0-9._-]+", name) for name in self.mach):
             raise BoundaryError("Invalid Mach service name")
+        if self.installation_id is not None:
+            path = self.installation_id
+            plain(path)
+            if (
+                self.state_store is None or path != self.state_store / "installation_id" or not path.is_file()
+                or any(overlaps(path, other) for other in (self.run, *self.config, *self.auth, *self.keychains,
+                                                         *self.state_roots, *self.shared_state, *self.state_files))
+            ):
+                raise BoundaryError("The Codex installation ID must be an existing file in the claimed store")
+        if self.probe_scratch is not None:
+            path = self.probe_scratch
+            plain(path)
+            if (
+                path.parent != self.run / "tmp" or not path.is_dir()
+                or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
+                or any((self.state, self.state_roots, self.shared_state, self.state_files))
+                or any(overlaps(path, protected) for protected in (*self.config, *self.auth, *self.keychains))
+            ):
+                raise BoundaryError("A private account probe requires an isolated writable directory")
         for root in (*self.state_roots, *self.shared_state, *self.state_files):
             plain(root, tree=root in self.state_roots)
             if (
@@ -205,6 +226,8 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         rules.append(f"({operations} {selector(path, kind)})")
 
     exact_reads = (*reads, *inventory.runtime, *inventory.config_reads, *inventory.auth)
+    if inventory.installation_id is not None:
+        exact_reads += (inventory.installation_id,)
     for path in (executable, *exact_reads):
         rule("allow file-read*", path)
     for path in runtime:
@@ -217,7 +240,12 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     }
     for path in sorted(ancestors):
         rule("allow file-read-metadata", path)
-    rule("allow file-read* file-write*", run, "subpath")
+    if inventory.probe_scratch is None:
+        rule("allow file-read* file-write*", run, "subpath")
+    else:
+        rule("allow file-read*", run, "subpath")
+        rule("allow file-write*", inventory.probe_scratch, "subpath")
+        rule("deny file-write-create file-write-unlink", inventory.probe_scratch)
     rule("deny file-write*", run / "state", "subpath")
     for path in inventory.state:
         rule("allow file-write*", path)
@@ -226,6 +254,11 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         rule("deny file-write-unlink", root)
     for path in inventory.state_files:
         rule("allow file-read* file-write*", path)
+    if inventory.installation_id is not None:
+        # Codex passes O_CREAT when opening the existing ID for in-place access.
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/runtime-agent-instance/src/installation_id.rs#L15-L27
+        rule("allow file-write-data", inventory.installation_id)
+        rule("deny file-write-create file-write-unlink", inventory.installation_id)
     for path in (*inventory.config, *inventory.auth, run / "ws" / ".claude",
                  run / "ws" / ".codex", run / "ws" / ".git"):
         rule("deny file-write*", path, "subpath")
@@ -444,13 +477,15 @@ class ProviderGroup:
 
 
 class WireFlow:
-    """Relay one SDK stream while observing complete native JSON records."""
+    """Observe complete JSON records and optionally relay the original stream."""
 
     def __init__(self, source, destination, observe, close=None):
-        if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (source, destination)):
+        pipes = (source,) if destination is None else (source, destination)
+        if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in pipes):
             raise BoundaryError("Native capture requires private pipes")
         # Only the trusted relay uses this end of each pipe.
-        os.set_blocking(destination, False)
+        if destination is not None:
+            os.set_blocking(destination, False)
         self.source = source
         self.destination = destination
         self.observe = observe
@@ -468,12 +503,13 @@ class WireFlow:
         return self.eof and not self.pending
 
     def read(self):
-        """Bound inspection and forward the original stream bytes."""
+        """Bound inspection and queue bytes only when a relay was requested."""
         chunk = os.read(self.source, 8192)
         if not chunk:
             self.eof = True
             return
-        self.pending = chunk
+        if self.destination is not None:
+            self.pending = chunk
         records = (self.partial + chunk).split(b"\n")
         self.partial = records.pop()
         if len(self.partial) > WIRE_LIMIT:
