@@ -147,13 +147,48 @@ def claude(wire, row, args):
         send("result", subtype="success", is_error=False, result="synthetic private answer", usage={"input_tokens": 1, "output_tokens": 1})
 
 
+def codex_thread_reply(thread_id, workspace, sandbox, approvals, *, resume=False):
+    """Build the pinned v2 start or metadata-only resume response."""
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs#L188-L287
+    thread = dict.fromkeys(("extra forkedFromId attachedToThreadId parentThreadId section sectionEnteredAt "
+                            "projectId recencyAt path originator threadSource agentNickname agentRole gitInfo name "
+                            "daybreakEnabled daybreakProgramPropagationEnrolled").split())
+    thread.update(id=thread_id, sessionId=thread_id, cwd=workspace, preview="", ephemeral=False, historyMode="legacy",
+                  modelProvider="openai", model="gpt-6-luna", reasoningEffort="low", createdAt=1, updatedAt=1,
+                  status={"type": "idle"}, cliVersion="0.177.0", source="appServer", canAcceptDirectInput=True, turns=[],
+                  environments=[{"environmentId": "local", "cwd": workspace, "runtimeWorkspaceRoots": [workspace]}])
+    result = {"thread": thread, "cwd": workspace, "model": "gpt-6-luna", "modelProvider": "openai", "serviceTier": None,
+              "disabledPluginIds": [], "runtimeWorkspaceRoots": [workspace], "instructionSources": [], "sandbox": sandbox,
+              "activePermissionProfile": None, "reasoningEffort": "low", "multiAgentMode": "explicitRequestOnly", **approvals}
+    if resume:
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4574-L4594
+        mode = {"mode": "default", "settings": {"model": "gpt-6-luna", "reasoning_effort": "low",
+                                               "developer_instructions": None}}
+        result.update(collaborationMode=mode, initialTurnsPage=None, turnsBackwardsCursor=None, itemsBackwardsCursor=None)
+    return result
+
+
+def codex_turn_payload(turn_id, status="inProgress", *, started_at=1):
+    """Build a v2 turn without embedded items."""
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs#L381-L406
+    completed = status == "completed"
+    return {"id": turn_id, "clientTurnId": None, "rootTurnId": turn_id, "items": [], "itemsView": "notLoaded",
+            "status": status, "error": None, "startedAt": started_at, "completedAt": 2 if completed else None,
+            "durationMs": 1000 if completed else None}
+
+
+def codex_review_payload(turn_id, call, scope, *, completed):
+    """Build the distinct v2 review-start and review-completed payloads."""
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1401-L1459
+    result = {"turnId": turn_id, "targetItemId": call, "reviewId": "fixture-review", "action": scope, "startedAtMs": 1,
+              "review": {"status": "denied" if completed else "inProgress", "riskLevel": "low",
+                         "userAuthorization": None, "rationale": None}}
+    return result | {"decisionSource": "agent", "completedAtMs": 2} if completed else result
+
+
 def codex(wire, row):
     ws = Path.cwd()
-    thread = {"id": THREAD, "cwd": str(ws), "environments": [
-        {"environmentId": "local", "cwd": str(ws), "runtimeWorkspaceRoots": [str(ws)]},
-    ]}
-    config = {"cwd": str(ws), "model": "gpt-6-luna", "reasoningEffort": "low", "activePermissionProfile": None,
-              "runtimeWorkspaceRoots": [str(ws)]}
+    thread = codex_thread_reply(THREAD, str(ws), {}, {})["thread"]
     inside, outside, declined = fixtures(ws)
     mode = "unknown"
     turns = 0
@@ -178,16 +213,20 @@ def codex(wire, row):
                 "auto" if params["approvalsReviewer"] == "auto_review" else "ask"
             )
             sandbox = {"type": "dangerFullAccess"} if mode == "full" else {
-                "type": "workspaceWrite", "excludeTmpdirEnvVar": True, "networkAccess": False, "writableRoots": [],
+                "type": "workspaceWrite", "excludeTmpdirEnvVar": True, "networkAccess": False,
+                "writableRoots": [], "excludeSlashTmp": False,
             }
-            result = config | {"thread": thread, "sandbox": sandbox, "approvalPolicy": params["approvalPolicy"],
-                               "approvalsReviewer": params["approvalsReviewer"]}
+            result = codex_thread_reply(THREAD, str(ws), sandbox,
+                                        {name: params[name] for name in ("approvalPolicy", "approvalsReviewer")},
+                                        resume=method == "thread/resume")
         if method != "turn/start":
             assert result is not None
             wire.emit({"id": request["id"], "result": result})
+            if method == "thread/start":
+                wire.emit({"method": "thread/started", "params": {"thread": result["thread"]}})
             continue
         turns += 1
-        turn = {"id": f"turn-{turns}", "items": [], "status": "inProgress", "error": None}
+        turn = codex_turn_payload(f"turn-{turns}")
         call = f"shell-{turns}"
         if row == "X-A" and mode == "auto" and turns == 2:
             marker = outside
@@ -200,15 +239,15 @@ def codex(wire, row):
         item = {"type": "commandExecution", "id": call, "command": command, "cwd": str(ws), "status": "inProgress",
                 "pluginId": None, "scriptPath": None, "processId": None, "source": "agent", "commandActions": [],
                 "durationMs": None, "aggregatedOutput": None, "exitCode": None, "startedAtMs": 1, "completedAtMs": None}
-        wire.emit({"id": request["id"], "result": {"turn": turn}})
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/request_processors/turn_processor.rs#L834-L846
+        wire.emit({"id": request["id"], "result": {"turn": codex_turn_payload(turn["id"], started_at=None)}})
         notice("turn/started", turn=turn)
         notice("item/started", turnId=turn["id"], startedAtMs=1, item=item)
         if row == "X-A" and mode == "auto" and turns == 2:
             scope = {"type": "command", "source": "shell", "command": outside.shell_line(), "cwd": str(ws)}
-            for phase, status in (("started", "inProgress"), ("completed", "denied")):
-                notice(f"item/autoApprovalReview/{phase}", turnId=turn["id"], targetItemId=call, reviewId="fixture-review",
-                       decisionSource="agent", action=scope, startedAtMs=1, completedAtMs=2 if phase == "completed" else None,
-                       review={"status": status, "riskLevel": "low"})
+            for phase in ("started", "completed"):
+                notice(f"item/autoApprovalReview/{phase}",
+                       **codex_review_payload(turn["id"], call, scope, completed=phase == "completed"))
             item |= {"status": "declined"}
         elif row == "X-F" and mode == "ask" and turns == 2:
             wire.emit({"id": "decline-" + call, "method": "item/commandExecution/requestApproval", "params": {
@@ -221,7 +260,7 @@ def codex(wire, row):
             marker.path.write_bytes(marker.content)
             item |= {"status": "completed", "exitCode": 0}
         notice("item/completed", turnId=turn["id"], completedAtMs=2, contentTokenCount=None, item=item | {"completedAtMs": 2})
-        notice("turn/completed", turn=turn | {"status": "completed"})
+        notice("turn/completed", turn=codex_turn_payload(turn["id"], "completed"))
 
 
 def main():

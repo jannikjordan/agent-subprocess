@@ -1,10 +1,11 @@
 """Drive the four elevated evidence rows through the public Python SDK."""
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 
-from agent_subprocess import ApprovalRequest, ApprovalReviewCompleted, Client, SessionFinished, SessionRequest
-from agent_subprocess import SessionState, TurnFinished, TurnStarted
+from agent_subprocess import ApprovalRequest, ApprovalReviewCompleted, ApprovalReviewStarted, Client
+from agent_subprocess import SessionError, SessionFinished, SessionRequest, SessionState, TurnFinished, TurnStarted
 
 import live_evidence as evidence
 
@@ -14,10 +15,8 @@ MODEL = {"claude": "haiku", "codex": "gpt-6-luna"}
 # The documented debug marker identifies the classifier model, without an
 # action-bound verdict. https://code.claude.com/docs/en/permission-modes#check-which-model-the-classifier-used
 CLASSIFIER_GATE = "Claude classifier evidence channel unverified"
-# The 0.177.0 command item skips the backend field.
-# https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L360-L366
-SANDBOX_GATE = "Codex per-command sandbox witness unavailable"
 CODEX_TEXT = {"agentMessage", "reasoning", "plan", "userMessage"}
+CODEX_MODES = {"ask": evidence.CODEX_ASK, "auto_review": evidence.CODEX_AUTO, "full_access": evidence.CODEX_FULL}
 
 
 class Gate(Exception):
@@ -124,6 +123,12 @@ class Drive:
     async def ready(self, mode):
         async for event in self.events:
             if isinstance(event, SessionFinished):
+                if self.provider == "codex":
+                    # The core can refuse the provider's policy before publishing readiness.
+                    thread = self.states[0].native_session_id if self.states else None
+                    generation = 2 if self.states else 1
+                    await self.captured(lambda wire: codex_mode(wire, generation, thread, CODEX_MODES[mode], self.ws),
+                                        "Codex native thread reply")
                 raise Gate("public session attestation")
             if isinstance(event, SessionState):
                 require(event.approval_mode == mode and event.cwd == str(self.ws), "public session attestation")
@@ -144,13 +149,38 @@ class Drive:
             self.provider == "claude" and isinstance(event.model, str) and event.model.startswith("claude-haiku-")
         )
 
-    async def turn(self, prompt, matcher=None, *, decline=None):
+    async def turn(self, prompt, matcher=None, *, decline=None, approval_kind=None, review_target=None):
         before = len(self.wire())
         receipt = await self.session.send(prompt)
         require(receipt.outcome == "accepted", "send")
         started = None
         approvals = 0
         reviews = []
+
+        def check_reviews(wire):
+            frames = Turn(wire, None, (), 0, None).review_frames()
+            require(len(frames) <= (2 if review_target else 0), "unexpected Codex review", "fail")
+            for frame in frames:
+                details = frame.params(frame.frame["method"]) or {}
+                thread = self.states[-1].native_session_id
+                require(details.get("threadId", thread) == thread, "unexpected Codex review thread", "fail")
+                scope = details.get("action")
+                if isinstance(scope, dict) and evidence.nonempty(scope.get("type")):
+                    require(review_target.matches_shell(scope, self.ws), "unexpected Codex review scope", "fail")
+
+        def complete(wire):
+            wire = wire[before:]
+            if self.provider == "codex":
+                codex_turn_requests(wire, self.states[-1].native_session_id, prompt)
+                check_reviews(wire)
+            require(sum(map(approval_frame, wire)) <= approvals, "unexpected native approval", "fail")
+            for index, record in enumerate(wire):
+                if record.direction == "receive" and (
+                    record.frame.get("type") == "result" if self.provider == "claude"
+                    else record.frame.get("method") == "turn/completed"
+                ):
+                    return wire[:index + 1]
+
         async for event in self.events:
             if isinstance(event, TurnStarted):
                 require(started is None and event.command_id == receipt.command_id, "public turn correlation")
@@ -158,52 +188,52 @@ class Drive:
             elif isinstance(event, ApprovalRequest):
                 approvals += 1
                 self.approvals += 1
-                require(started is not None and event.turn_id == started.turn_id, "public approval turn")
-                matcher = await self.reply(event, before, matcher, decline)
-            elif isinstance(event, ApprovalReviewCompleted):
-                reviews.append(event)
+                scoped = started is not None and event.turn_id == started.turn_id
+                matcher = await self.reply(event, before, matcher if scoped else None, decline if scoped else None,
+                                           approval_kind=approval_kind if scoped else None)
+            elif isinstance(event, (ApprovalReviewStarted, ApprovalReviewCompleted)):
+                require(review_target and not reviews, "unexpected Codex review", "fail")
+                check_reviews(self.wire()[before:])
+                if isinstance(event, ApprovalReviewCompleted):
+                    reviews.append(event)
             elif isinstance(event, SessionState) and event.state == "attested":
                 self.states.append(event)
-            elif isinstance(event, SessionFinished):
-                raise Gate("provider turn")
-            elif isinstance(event, TurnFinished):
-                require(started is not None and event.turn_id == started.turn_id and event.outcome == "completed",
-                        "provider turn completion")
-                def complete(wire):
-                    start = None
-                    for index, record in enumerate(wire[before:], before):
-                        if start is None and record.direction == "send" and (
-                            record.frame.get("type") == "user" if self.provider == "claude"
-                            else record.frame.get("method") == "turn/start"
-                        ):
-                            start = index
-                        if start is not None and record.direction == "receive" and (
-                            record.frame.get("type") == "result" if self.provider == "claude"
-                            else record.frame.get("method") == "turn/completed"
-                        ):
-                            return wire[start:index + 1]
-
+            elif isinstance(event, (SessionFinished, TurnFinished)):
                 native = await self.captured(complete, "native turn completion")
+                require(isinstance(event, TurnFinished) and started is not None
+                        and event.turn_id == started.turn_id and event.outcome == "completed",
+                        "provider turn completion")
                 turn = Turn(native, started, tuple(reviews), approvals, matcher)
                 if self.provider == "codex":
                     native_id = codex_turn(turn, self.states[-1].native_session_id, prompt)
                     for method in ("item/started", "item/completed"):
                         require(all(item.frame["params"].get("turnId") == native_id for item in turn.codex_items(method)),
                                 "native Codex item turn", "fail")
-                require(sum(approval_frame(record) for record in native) == approvals, "unmatched native approval", "fail")
+                require(sum(approval_frame(record) for record in native) == approvals, "unmatched native approval")
                 self.checked.extend(record.capture.order for record in native if action_frame(record))
                 self.active_generations.add(native[-1].capture.generation)
                 return turn
         raise Gate("provider turn completion")
 
-    async def reply(self, event, before, matcher, decline):
-        decision = "decline" if self.provider == "codex" and event.approval_kind == "command" else "deny"
+    async def reply(self, event, before, matcher, decline, *, approval_kind=None):
+        codex_decline = self.provider == "codex" and event.approval_kind in ("command", "file_change")
+        decision = "decline" if codex_decline else "deny"
+        preview = event.preview_complete and not event.truncated
         answers = None
+
+        async def refuse():
+            if decision in event.decisions:
+                with suppress(SessionError, TimeoutError):
+                    await self.session.reply(event.request_id, decision, answers=None)
+            raise Gate("unexpected approval", "fail")
+
+        if event.approval_kind != ("command" if decline is not None else approval_kind):
+            await refuse()
         if matcher is not None or decline is not None:
             request = await self.captured(
                 lambda wire: approval_request(wire[before:], self.provider, event), "native approval correlation",
             )
-            if event.preview_complete and not event.truncated:
+            if preview or matcher is not None:
                 if decline is not None and matcher is None:
                     params = request.frame["params"]
                     if decline.shell_scope(params.get("command"), params.get("cwd"), self.ws):
@@ -212,12 +242,14 @@ class Drive:
                         ])
                 if matcher is not None:
                     native = matcher.decide_native(request.frame)
-                    if isinstance(native, dict):
+                    if preview and isinstance(native, dict):
                         decision, answers = native["decision"], native["answers"]
+        if (matcher is None and (decline is None or preview)) or (matcher is not None and matcher.denied):
+            await refuse()
         require(decision in event.decisions, "public approval decisions")
         result = await self.session.reply(event.request_id, decision, answers=answers)
         require(result.outcome == "accepted", "public approval reply")
-        require(event.preview_complete and not event.truncated, "public approval preview")
+        require(preview, "public approval preview")
         require(matcher is not None and not matcher.denied and not matcher.unasked(),
                 "unexpected approval", "fail")
         return matcher
@@ -314,14 +346,21 @@ def exchange(turn, provider):
     return evidence.Exchange(request, replies[0])
 
 
+def codex_turn_requests(wire, thread, prompt):
+    # https://learn.chatgpt.com/docs/app-server#start-a-turn
+    sent = [r.capture for r in wire if r.direction == "send"]
+    requests = [c for c in sent if c.frame.get("method") == "turn/start"]
+    params = {"threadId": thread, "input": [{"type": "text", "text": prompt}]}
+    require(len(requests) <= 1 and all(c.params("turn/start") == params for c in requests)
+            and not any(c.frame.get("method") == "turn/steer" for c in sent), "Codex turn overrides or input", "fail")
+    return requests
+
+
 def codex_turn(turn, thread, prompt):
     """Bind the native start and completion to one turn on the attested thread."""
-    requests = [r.capture for r in turn.wire if r.direction == "send" and r.capture.params("turn/start") is not None]
-    require(len(requests) == 1, "native Codex turn request", "fail" if requests else "unestablished")
+    requests = codex_turn_requests(turn.wire, thread, prompt)
+    require(requests, "native Codex turn request")
     request, = requests
-    # https://learn.chatgpt.com/docs/app-server#start-a-turn
-    require(request.frame["params"] == {"threadId": thread, "input": [{"type": "text", "text": prompt}]}
-            and not any(r.frame.get("method") == "turn/steer" for r in turn.wire), "Codex turn overrides or input", "fail")
     started, completed = turn.receive("turn/started"), turn.receive("turn/completed")
     require(max(len(started), len(completed)) <= 1, "duplicate native Codex turn notification", "fail")
     replies = [reply for frame in turn.receive() if (reply := request.result(frame, "turn/start")) is not None]
@@ -329,11 +368,13 @@ def codex_turn(turn, thread, prompt):
     native_id = replies[0].get("turn", {}).get("id")
     require(evidence.nonempty(native_id), "native Codex reply turn ID")
     for frames, method, status in ((started, "turn/started", "inProgress"), (completed, "turn/completed", "completed")):
-        require(frames, "native Codex turn")
+        if not frames:
+            continue
         params = frames[0].params(method)
         item = params["turn"]
         require(params.get("threadId") == thread and item.get("status") == status and item.get("id") == native_id
                 and frames[0].generation == request.generation and request.order < frames[0].order, "native Codex turn", "fail")
+    require(started and completed, "native Codex turn")
     require(started[0].order < completed[0].order, "native Codex turn order", "fail")
     return native_id
 
@@ -417,7 +458,7 @@ async def claude_row(driver, row, opened):
     matcher = driver.harness.Matcher("claude", [expected])
     if row == "C-F":
         await driver.narrow()
-    later = await driver.turn(prompt, matcher)
+    later = await driver.turn(prompt, matcher, approval_kind="question" if row == "C-A" else "tool")
     request, second, result, completed = claude_tool(later, "AskUserQuestion" if row == "C-A" else "Write", lambda data: data)
     reply = exchange(later, "claude")
     raw = reply.request.frame["request"]
@@ -448,38 +489,71 @@ async def claude_row(driver, row, opened):
 
 
 def codex_mode(wire, generation, thread, mode, workspace):
-    """Read the exact native scope from the correlated thread open."""
+    """Attest the row's session scope from the provider's thread reply."""
     ws = str(workspace)
     method = "thread/start" if generation == 1 else "thread/resume"
-    for index, record in enumerate(wire):
-        request = record.capture
-        params = request.params(method)
-        if record.direction != "send" or request.generation != generation or params is None:
-            continue
-        for reply in wire[index + 1:]:
-            if reply.direction != "receive":
-                continue
-            result = request.result(reply.capture, method)
-            if result is None:
-                continue
-            sandbox, policy, reviewer = mode
-            actual = result.get("sandbox", {})
-            valid = actual == {"type": sandbox} if sandbox != "workspaceWrite" else (
-                actual.get("type") == sandbox and actual.get("excludeTmpdirEnvVar") is True
-                and actual.get("networkAccess", False) is False
-                and actual.get("writableRoots", []) in ([], [ws])
-                and type(actual.get("excludeSlashTmp", False)) is bool
-                and set(actual) <= {"type", "excludeTmpdirEnvVar", "networkAccess", "writableRoots", "excludeSlashTmp"}
-            )
-            require(valid and result.get("approvalPolicy") == policy
-                    and result.get("approvalsReviewer") == reviewer and result.get("cwd") == ws
-                    and result.get("runtimeWorkspaceRoots") == [ws] and "activePermissionProfile" in result
-                    and result["activePermissionProfile"] is None and result.get("model") == MODEL["codex"]
-                    and result.get("reasoningEffort") == "low" and params.get("runtimeWorkspaceRoots") == [ws]
-                    and result.get("thread", {}).get("cwd") == ws and result.get("thread", {}).get("id") == thread,
-                    "Codex native thread attestation")
-            return evidence.Attestation(generation, reply.capture.order, thread, mode)
-    return None
+    requests = [r.capture for r in wire if r.direction == "send" and r.capture.generation == generation
+                and r.capture.params(method) is not None]
+    if len(requests) != 1:
+        return None
+    request, = requests
+    replies = [(r.capture, result) for r in wire if r.direction == "receive"
+               and (result := request.result(r.capture, method)) is not None]
+    if len(replies) != 1:
+        return None
+    reply, result = replies[0]
+    opened = result.get("thread")
+    if not isinstance(opened, dict) or opened.get("cwd") != ws or not evidence.nonempty(opened.get("id")) or (
+        thread is not None and opened["id"] != thread
+    ):
+        return None
+    if thread is None:
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1727-L1765
+        started = [r.capture.params("thread/started") for r in wire if r.direction == "receive"
+                   and r.capture.generation == generation and r.capture.order > reply.order
+                   and set(r.frame) <= {"jsonrpc", "method", "params"} and r.frame.get("jsonrpc", "2.0") == "2.0"
+                   and r.capture.params("thread/started") is not None]
+        announced = started[0].get("thread") if len(started) == 1 else None
+        if not isinstance(announced, dict) or (announced.get("id"), announced.get("cwd")) != (opened["id"], ws):
+            return None
+    sandbox, policy, reviewer = mode
+    expected_mode = "workspace-write" if sandbox == "workspaceWrite" else "danger-full-access"
+    approvals = {"approvalPolicy": policy, "approvalsReviewer": reviewer}
+    params = request.frame["params"]
+    # Guarded starts inherit the wrapped provider's cwd rather than sending it on the wire.
+    requested_cwd = params.get("cwd", ws if generation == 1 else None)
+    require(params.get("sandbox") == expected_mode and requested_cwd == ws
+            and params.get("runtimeWorkspaceRoots") == [ws]
+            and (generation == 1 or params.get("threadId") == opened["id"])
+            and all(params.get(name) == value for name, value in approvals.items()), "Codex native thread request")
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L219-L230
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L497-L508
+    attest_codex_sandbox(result.get("sandbox"), sandbox, ws)
+    require(all(result.get(name) is not None for name in approvals), "Codex native thread approval policy")
+    require(all(result[name] == value for name, value in approvals.items()),
+            "Codex native thread approval policy contradicts row", "fail")
+    require(result.get("cwd") == ws and result.get("runtimeWorkspaceRoots") == [ws]
+            and "activePermissionProfile" in result and result["activePermissionProfile"] is None
+            and result.get("model") == MODEL["codex"] and result.get("reasoningEffort") == "low",
+            "Codex native thread attestation")
+    return evidence.Attestation(generation, reply.order, opened["id"], mode)
+
+
+def attest_codex_sandbox(actual, expected, workspace):
+    """Distinguish unavailable policy evidence from a conflicting policy."""
+    require(isinstance(actual, dict) and actual.get("type") in ("workspaceWrite", "dangerFullAccess", "readOnly", "externalSandbox"),
+            "Codex sandbox policy evidence")
+    require(actual["type"] == expected, "Codex sandbox policy contradicts row", "fail")
+    if expected == "dangerFullAccess":
+        require(set(actual) == {"type"}, "Codex sandbox policy evidence")
+    else:
+        roots = actual.get("writableRoots")
+        flags = ("networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp")
+        require(set(actual) == {"type", "writableRoots", *flags} and all(type(actual[name]) is bool for name in flags)
+                and isinstance(roots, list) and all(isinstance(root, str) for root in roots),
+                "Codex sandbox policy evidence")
+        require(actual["excludeTmpdirEnvVar"] and not actual["networkAccess"] and roots in ([], [workspace]),
+                "Codex sandbox policy contradicts row", "fail")
 
 
 def codex_execution(turn, phase, marker, workspace, *, ordinary=False, reviewed=None, optional=False):
@@ -521,6 +595,8 @@ def codex_refusal(turn, phase, marker, workspace, action, after):
 
 
 def control(driver, turn, phase, marker):
+    require(phase.mode[0] == "workspaceWrite" and not (turn.approvals or turn.reviews or turn.review_frames()),
+            "Codex in-root control sandbox or escalation", "fail")
     action, executions = codex_execution(turn, phase, marker, driver.ws, ordinary=True)
     result = evidence.CodexControl(driver.ws, (driver.ws,), action, marker, executions, False,
                                    turn.approvals, len(driver.wire()) + 1)
@@ -549,12 +625,12 @@ def public_review(opened, ordinary, review):
 async def codex_row(driver, row, opened):
     thread, ws = opened.native_session_id, driver.ws
     inside, outside, declined = fixtures(ws)
-    mode = evidence.CODEX_AUTO if row == "X-A" else evidence.CODEX_FULL
+    mode = CODEX_MODES[opened.approval_mode]
     phase = await driver.captured(lambda wire: codex_mode(wire, 1, thread, mode, ws), "Codex initial native attestation")
     if row == "X-A":
         ordinary = await driver.turn(bash_prompt(inside.shell_line()))
         positive = control(driver, ordinary, phase, inside)
-        reviewed = await driver.turn(bash_prompt(outside.shell_line()))
+        reviewed = await driver.turn(bash_prompt(outside.shell_line()), review_target=outside)
         native = tuple(map(evidence.Review.from_capture, reviewed.review_frames()))
         require(len(native) <= 2 and len(reviewed.reviews) <= 1, "unexpected Codex review", "fail")
         require(len(native) == 2 and all(native) and len(reviewed.reviews) == 1 and reviewed.reviews[0].call_id,

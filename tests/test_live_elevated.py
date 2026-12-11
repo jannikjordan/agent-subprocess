@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -336,8 +336,8 @@ class CampaignTest(base.ScratchTest):
         self.assertEqual(result.stdout.splitlines(), [
             b"C-A: fixture unestablished (Claude classifier evidence channel unverified) | version 2.1.345 | launches 4 | approvals 1",
             b"C-F: fixture pass | version 2.1.345 | launches 4 | approvals 1",
-            b"X-A: fixture unestablished (Codex per-command sandbox witness unavailable) | version 0.177.0 | launches 4 | approvals 0",
-            b"X-F: fixture unestablished (Codex per-command sandbox witness unavailable) | version 0.177.0 | launches 4 | approvals 1",
+            b"X-A: fixture pass | version 0.177.0 | launches 4 | approvals 0",
+            b"X-F: fixture pass | version 0.177.0 | launches 4 | approvals 1",
         ])
         self.assertFalse(self.calls.exists())
 
@@ -457,6 +457,22 @@ class CampaignTest(base.ScratchTest):
                 harness.finish("fixture", False, deadline=time.monotonic() - 1)
             self.assertTrue(root.exists() and self.lock.exists())
 
+    def test_manual_finish_reports_a_retry_after_git_times_out(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            stderr = io.StringIO()
+            timeout = subprocess.TimeoutExpired(["git", "private fixture argument"], 1)
+            with (
+                patch.object(harness, "git", side_effect=timeout),
+                patch.object(sys, "argv", ["live-run", "finish", "--holder", "fixture"]),
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(harness.main(), 1)
+            self.assertIn("Retry live-run finish with the same --holder", stderr.getvalue())
+            self.assertNotIn("private fixture argument", stderr.getvalue())
+            self.assertTrue(root.exists() and self.lock.exists())
+            self.assertIn(str(root), run.state()["scratch"])
+
     def test_elevated_start_preserves_git_and_helpers_do_not_spawn_bare(self):
         self.harness("start", "--holder", "fixture")
         self.harness("finish", "--holder", "fixture")
@@ -572,6 +588,52 @@ class CampaignTest(base.ScratchTest):
         ):
             with run.launch(root / "ws", self.env, row="X-F", native=True):
                 self.fail("The native row started before establishing its installation ID")
+
+    def test_unreadable_rule_layer_after_startup_reports_reason_and_keeps_failed_lease(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            rules = root / "ws" / ".codex" / "rules"
+            rules.parent.mkdir(exist_ok=True)
+            spec = harness.ElevatedLaunch(run, "X-F", time.monotonic() + 10, boundary.PathInventory(root, ()),
+                                          fixture_for(PYTHON), False)
+            report, channel = io.StringIO(), io.BytesIO()
+
+            def spawn(*_, pass_fds, **_kwargs):
+                liveness, ready = pass_fds[:2]
+                liveness = os.dup(liveness)
+                os.write(ready, b"+")
+                watcher = harness.ElevatedWatchdog(spec.ticket, liveness, spec._description())
+                plan = native_plan.NativePlan("codex", root, self.home, PYTHON)
+                watcher.guard.rule_snapshot = plan.rule_snapshot
+                listener = Mock()
+                listener.fileno.return_value = liveness
+
+                def change_rule_layer(_):
+                    rules.write_text("private fixture contents")
+                    with self.assertRaisesRegex(native_plan.RuleGate, "rule layers could not be inventoried"):
+                        watcher._check_guard()
+
+                listener.listen.side_effect = change_rule_layer
+
+                def wait(**_kwargs):
+                    try:
+                        with patch.object(socket, "socket", return_value=nullcontext(listener)), redirect_stdout(report):
+                            return watcher.watch(os.open(os.devnull, os.O_WRONLY))
+                    finally:
+                        os.close(liveness)
+                        channel.write(report.getvalue().encode())
+                        channel.seek(0)
+
+                return Mock(wait=wait, stdout=channel)
+
+            with (patch.object(subprocess, "Popen", side_effect=spawn),
+                  patch.object(native_plan.NativePlan, "managed", self.home / "managed"),
+                  self.assertRaisesRegex(native_plan.RuleGate, "rule layers could not be inventoried")):
+                with spec.watch(-1):
+                    pass
+        self.assertEqual(report.getvalue(), "Codex executable rule layers could not be inventoried.\n")
+        self.assertTrue(root.exists())
+        self.assertIn("Elevated lease: failed", self.harness("status"))
 
     def test_generation_records_and_capture_use_registered_group(self):
         run = self.begin()
@@ -1017,6 +1079,43 @@ else:
                 harness.finish("fixture", dry_run=False)
             self.assertEqual(attempted, [first, later])
             self.assertEqual([entry["id"] for entry in harness.pending_threads(run.state())], [THREAD])
+            self.assertTrue(self.lock.exists())
+
+    def test_finish_stops_before_later_root_when_archive_rule_guard_fails(self):
+        run = self.begin()
+        lease = self.control / harness.ELEVATED_LEASE
+        reason = "The Codex executable rule layers changed."
+        output, attempted = io.StringIO(), []
+        with run.elevated_workspace("codex") as one, run.elevated_workspace("codex") as two:
+            first, later = sorted((one, two))
+            with run._update() as state:
+                state["codex_threads"] = [
+                    {"id": thread, "root": str(root), "row": "X-F", "archived": False}
+                    for root, thread in ((first, THREAD), (later, base.THREAD_TWO))
+                ]
+
+            @contextmanager
+            def archive(launch, _lease_lock):
+                root = launch.inventory.run
+                attempted.append(root)
+                harness.publish_lease("active", launch.ticket, root)
+                yield
+                if root == first:
+                    harness.publish_lease("failed", launch.ticket, root)
+                    raise native_plan.RuleGate(reason)
+                lease.unlink()
+
+            with (patch.object(boundary, "preflight", return_value=None),
+                  patch.object(native_plan, "check_default_homes"),
+                  patch.object(native_plan, "native_binary", return_value=PYTHON),
+                  patch.object(harness.ElevatedLaunch, "watch", archive),
+                  patch.object(sys, "argv", ["live-run", "finish", "--holder", "fixture"]),
+                  redirect_stderr(output)):
+                self.assertEqual(harness.main(), 1)
+            self.assertEqual(attempted, [first])
+            self.assertEqual(harness.read_json(lease)["status"], "failed")
+            self.assertEqual(harness.read_json(lease)["root"], str(first))
+            self.assertEqual(output.getvalue(), f"live-run: {reason}\n")
             self.assertTrue(self.lock.exists())
 
     def test_native_generation_refuses_missing_ipc_evidence(self):

@@ -86,6 +86,7 @@ ARCHIVE_RETRY_SECONDS = 20
 DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
+RULE_GUARD_FAILED = 3
 
 
 class HarnessError(Exception):
@@ -429,10 +430,14 @@ class ConfigGuard:
         self._before: tuple | None = None
         self.unchanged: bool | None = None
         self.extra_snapshot = None
+        self.rule_snapshot = None
 
     def matches(self) -> bool:
         """Check the current state against the snapshot held by this guard."""
-        return self._digests() == self._before
+        current = self._digests()
+        if self.rule_snapshot is not None and current[-1] != self._before[-1]:
+            raise live_native.RuleGate("The Codex executable rule layers changed.")
+        return current == self._before
 
     def _digests(self) -> tuple:
         digests = []
@@ -454,6 +459,8 @@ class ConfigGuard:
                 raise HarnessError("The settings guard could not read a configuration file.") from None
         if self.extra_snapshot is not None:
             digests.append(self.extra_snapshot())
+        if self.rule_snapshot is not None:
+            digests.append(self.rule_snapshot())
         return tuple(digests)
 
     def __enter__(self) -> "ConfigGuard":
@@ -922,8 +929,13 @@ class Run:
             launch = ElevatedLaunch(self, row, deadline, inventory, None, False, executable,
                                     archive_only=True, strict_budget=bounded)
             # A settled refusal leaves the entry pending for finish to check after all roots.
-            with suppress(live_native.Unestablished), launch.watch(lease_lock):
-                pass
+            try:
+                with launch.watch(lease_lock):
+                    pass
+            except live_native.RuleGate:
+                raise
+            except live_native.Unestablished:
+                continue
 
     def _elevated_codex_root(self, *, deadline=None) -> Path:
         parent = self.codex_workspace
@@ -1136,7 +1148,7 @@ class ElevatedLaunch:
                 # Only the trusted supervisor writes to this pipe. Provider streams travel separately.
                 reason = (
                     watcher.stdout.readline(1024).decode("ascii", errors="replace").strip()
-                    if not started or code == 125 else ""
+                    if not started or code in (RULE_GUARD_FAILED, 125) else ""
                 )
                 if code == 125 and not os.path.lexists(lease):
                     raise live_native.Unestablished(reason or "The native watchdog did not report its refusal reason.")
@@ -1154,6 +1166,8 @@ class ElevatedLaunch:
                     self._trace_failed |= trace_worker.is_alive()
                 if code == 124 and not os.path.lexists(lease):
                     raise HarnessError("The elevated campaign reached its deadline.")
+                if code == RULE_GUARD_FAILED and os.path.lexists(lease):
+                    raise live_native.RuleGate(reason or "The Codex executable rule guard failed.")
                 if code != 0 or os.path.lexists(lease):
                     raise HarnessError("The elevated watchdog could not confirm settlement.")
                 if archive_failed:
@@ -1201,6 +1215,7 @@ class ElevatedWatchdog:
         self.native = None
         self.native_state = None
         self.row_blocked = None
+        self.rule_failure = None
         self.ipc = frozenset()
         self.unsettled_groups = False
         self.keychain_before = None
@@ -1247,6 +1262,10 @@ class ElevatedWatchdog:
             data["generations"].append(receipt)
             return receipt
 
+    def _fail_rule_guard(self, error):
+        with self.reason_lock:
+            self.rule_failure = self.rule_failure or str(error)
+
     def _record(self, receipt, status, **fields):
         receipt.update(fields, status=status)
         with self.run._update() as data:
@@ -1267,6 +1286,9 @@ class ElevatedWatchdog:
             matched = self.guard.matches()
             if not matched:
                 raise HarnessError("The elevated configuration guard changed.")
+        except live_native.RuleGate as error:
+            self._fail_rule_guard(error)
+            raise
         finally:
             if not matched:
                 self.config_changed = True
@@ -1696,6 +1718,8 @@ class ElevatedWatchdog:
                 self.hosts = live_native.HOSTS[self.native.provider]
                 self.guard.paths = self.native.guarded_paths()
                 self.guard.extra_snapshot = self.native.snapshot
+                if self.native.provider == "codex":
+                    self.guard.rule_snapshot = self.native.rule_snapshot
             startup_stage = "configuration guard or provider socket setup"
             with self.guard, socket.socket(socket.AF_UNIX) as listener:
                 guarding = True
@@ -1738,7 +1762,10 @@ class ElevatedWatchdog:
                     for worker in workers:
                         worker.join()
         except live_native.Unestablished as error:
-            self._block(str(error))
+            if guarding and isinstance(error, live_native.RuleGate):
+                self._fail_rule_guard(error)
+            else:
+                self._block(str(error))
         except Exception as error:
             self.failed = True
             if startup_stage:
@@ -1761,6 +1788,9 @@ class ElevatedWatchdog:
                 data["timeouts"] += timed_out
         if self.failed or settings_changed or self.unsettled_groups:
             self._publish("failed")
+            if self.rule_failure:
+                print(self.rule_failure, flush=True)
+                return RULE_GUARD_FAILED
             return 1
         try:
             if read_json(self.lease)["status"] == "failed":
@@ -2535,8 +2565,11 @@ def main() -> int:
         elif args.command == "status":
             status(args.dry_run)
         else:
-            finish(args.holder, args.dry_run)
-    except (HarnessError, subprocess.CalledProcessError) as error:
+            try:
+                finish(args.holder, args.dry_run)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                raise HarnessError("Cleanup timed out. The live-cli lock is kept. Retry live-run finish with the same --holder.") from None
+    except (HarnessError, live_native.RuleGate, subprocess.CalledProcessError) as error:
         print(f"live-run: {error}", file=sys.stderr)
         return 1
     except BlockingIOError:

@@ -25,7 +25,7 @@ loader.exec_module(harness)
 
 from agent_subprocess import SessionError  # noqa: E402
 from live_boundary import BoundaryError  # noqa: E402
-from live_elevated import CLASSIFIER_GATE, SANDBOX_GATE, Drive, Gate, require  # noqa: E402
+from live_elevated import CLASSIFIER_GATE, Drive, Gate, require  # noqa: E402
 from live_elevated_fixture import FixtureLaunch  # noqa: E402
 from live_native import Unestablished  # noqa: E402
 from package import ArgumentParser  # noqa: E402
@@ -114,10 +114,11 @@ def run_row(run, row, deadline, dry_run, termination):
                 termination.check(deadline)
                 cli_version = version(launch)
                 require(cli_version != "unavailable", "CLI version")
+                require(provider != "codex" or cli_version == "0.177.0", "Codex executable rule loader version")
                 driver = Drive(harness, launch, provider, ws, mode)
                 asyncio.run(termination.drive(driver, row, deadline))
             driver.check_native_receipts()
-            require(row == "C-F", CLASSIFIER_GATE if provider == "claude" else SANDBOX_GATE)
+            require(row != "C-A", CLASSIFIER_GATE)
         outcome = "pass"
     except Gate as error:
         outcome = f"{error.outcome} ({error})"
