@@ -1279,7 +1279,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1350,6 +1350,13 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }

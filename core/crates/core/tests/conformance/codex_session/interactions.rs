@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "fidelity.rs"]
 mod fidelity;
+#[path = "reviews.rs"]
+mod reviews;
 
 const TEXT: &str = "Inspect notes";
 const COMMAND: &str = "item/commandExecution/requestApproval";

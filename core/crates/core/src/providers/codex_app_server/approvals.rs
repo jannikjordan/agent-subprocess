@@ -11,6 +11,21 @@ const QUESTION: &str = "item/tool/requestUserInput";
 pub(super) const ELICITATION: &str = "mcpServer/elicitation/request";
 pub(super) const DYNAMIC: &str = "item/tool/call";
 
+pub(super) fn mcp_tool_approval(method: &str, params: &Value) -> bool {
+    method == ELICITATION
+        && params["mode"] == "form"
+        && params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+}
+
+pub(super) fn valid_permissions(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            matches!(key.as_str(), "fileSystem" | "network")
+                && (value.is_null() || value.is_object())
+        })
+    })
+}
+
 /// Keep oversized permission requests correlatable without buffering their action.
 pub(super) fn cap_permission_request(message: &mut Message) {
     if let Message::Request {
@@ -99,13 +114,7 @@ impl Kind {
                 "permissions",
                 json!({"permissions":params["permissions"],"cwd":params["cwd"],"reason":reason}),
                 json!(["grant", "deny"]),
-                nonempty(&params["cwd"])
-                    && params["permissions"].as_object().is_some_and(|fields| {
-                        fields.iter().all(|(key, value)| {
-                            matches!(key.as_str(), "fileSystem" | "network")
-                                && (value.is_null() || value.is_object())
-                        })
-                    }),
+                nonempty(&params["cwd"]) && valid_permissions(&params["permissions"]),
             ),
             Self::Question => (
                 "question",
