@@ -158,11 +158,11 @@ impl Store {
         let id = id.to_owned();
         let worker_stop = stop.clone();
         let (worker, waiting) = tokio::sync::oneshot::channel::<()>();
-        let stage = if resume {
+        let stage = hook_label!(if resume {
             "session-resume-claim"
         } else {
             "session-writer-claim"
-        };
+        });
         let task = process::bounded_fs(
             stage,
             deadline,
@@ -206,6 +206,7 @@ impl Store {
         };
         let key = claim_key(self.provider, &binding.identity, id);
         let file = open_claim(&key).map_err(|_| claim_error())?;
+        #[cfg(debug_assertions)]
         crate::hooks::exit_gate("session-claim-file-open");
         lock_claim(file, id, check)
     }
@@ -279,12 +280,11 @@ fn claim_error() -> Failure {
 }
 
 fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
-    crate::hooks::get(crate::hooks::CONFINE)
-        .map(|path| {
-            let path = PathBuf::from(path);
-            (path.clone(), path)
-        })
-        .or_else(Namespace::account_paths)
+    #[cfg(debug_assertions)]
+    if let Some(path) = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from) {
+        return Some((path.clone(), path));
+    }
+    Namespace::account_paths()
 }
 
 fn open_claim(key: &str) -> io::Result<File> {
@@ -348,13 +348,15 @@ mod tests {
     fn production_namespace_ignores_environment() {
         let fixture = platform::TemporaryDirectory::new().unwrap();
         let probe = |home: &std::path::Path| {
-            let output = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            #[cfg(debug_assertions)]
+            command.env_remove(crate::hooks::CONFINE);
+            let output = command
                 .args([
                     "--exact",
                     "claims::tests::production_namespace_probe",
                     "--nocapture",
                 ])
-                .env_remove(crate::hooks::CONFINE)
                 .env("WRITER_CLAIM_PROBE", "1")
                 .envs(
                     ["HOME", "XDG_STATE_HOME", "USERPROFILE", "LOCALAPPDATA"]

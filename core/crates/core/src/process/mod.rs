@@ -186,8 +186,10 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
         .spawn(move || {
             let _context = runtime.enter();
             for (spec, reply) in receiver {
+                #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
                 let started = sys::spawn(&spec);
+                #[cfg(debug_assertions)]
                 if let (Ok(_), Some(delay)) = (&started, delay) {
                     std::thread::sleep(delay);
                 }
@@ -283,12 +285,13 @@ pub fn check_deadline(deadline: Instant) -> std::result::Result<(), Failure> {
 
 /// Run filesystem work off the session runtime, within the caller's budget.
 pub(crate) async fn bounded_fs<T: Send + 'static>(
-    stage: &'static str,
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))] stage: &'static str,
     deadline: Instant,
     failure_message: &'static str,
     check: impl FnOnce() -> std::result::Result<T, Failure> + Send + 'static,
 ) -> Result<T> {
     let task = tokio::task::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
         crate::hooks::exit_gate(stage);
         check()
     });
@@ -522,6 +525,7 @@ async fn interact(
         check_deadline(deadline)?;
         match exited {
             Some(code) => {
+                #[cfg(debug_assertions)]
                 hooks::exit_gate(invocation.label);
                 (
                     code,
@@ -575,6 +579,7 @@ async fn drain_after_exit(
             }
             () = stop.wait() => return Err(Failure::cancelled().into()),
             () = sleep_until(deadline) => {
+                #[cfg(debug_assertions)]
                 if test_grace.is_some() {
                     eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
                 }
@@ -731,6 +736,7 @@ async fn cleanup(child: &mut Child) {
 /// child left. Like tree cleanup it retries without limit. Elsewhere it
 /// has nothing to do.
 pub async fn settle_orphans() {
+    #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
         tokio::time::sleep(hold).await;

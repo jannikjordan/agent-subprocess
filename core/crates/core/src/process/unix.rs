@@ -250,7 +250,7 @@ pub struct Tree {
     /// True once the gate may have opened: the group exists and the CLI
     /// may run, so only a confirmed group cleanup ends the tree.
     gated: bool,
-    /// The [`hooks::GATE_DELAY`] hold for this invocation.
+    /// The debug-only hold before opening this invocation's exec gate.
     gate_delay: Option<Duration>,
     /// The leader's exit code, observed without reaping it.
     code: Option<i32>,

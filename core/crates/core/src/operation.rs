@@ -173,6 +173,7 @@ impl RunState<'_> {
         let Some((kind, value)) = self.decoder.decode(record)? else {
             return Ok(Reply::Nothing);
         };
+        #[cfg(debug_assertions)]
         if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
             panic!("test hook: panic during a run");
         }
@@ -267,7 +268,7 @@ async fn execute(
         input: prompt.as_bytes().to_vec(),
         interactive: false,
         blank_records: false,
-        label: "run",
+        label: hook_label!("run"),
     };
     let exit = run_child(
         invocation,
