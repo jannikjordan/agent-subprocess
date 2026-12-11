@@ -5,9 +5,12 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
+import uuid
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +21,38 @@ import live_native as native
 import live_probe as probe
 
 harness = base.live_run
+
+
+def require_unified_log(test):
+    """Check that the host can read a marker from a fresh unified log window."""
+    if sys.platform != "darwin":
+        test.skipTest("macOS unified log is unavailable on this platform")
+    marker = f"agent-subprocess-log-canary-{uuid.uuid4()}"
+    start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        subprocess.run(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live", marker],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        test.skipTest("macOS logger could not write the test marker")
+    end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        for _ in range(3):
+            query = subprocess.run(
+                ["/usr/bin/log", "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+                 "--style", "ndjson", "--predicate", f'eventMessage == "{marker}"'],
+                env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=True, timeout=3,
+            )
+            events = map(json.loads, query.stdout.splitlines())
+            if any(isinstance(event, dict) and event.get("eventMessage") == marker for event in events):
+                return
+            time.sleep(0.1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        test.skipTest("macOS unified log query is unavailable")
+    test.skipTest("macOS unified log did not deliver the test marker within its window")
 
 
 class SyntheticPlan(native.NativePlan):
@@ -494,6 +529,17 @@ assert sys.stdin.read() == ""
             resolve.assert_called_once_with(allowed[0])
 
     def test_native_keychain_gate_accepts_healthy_login_and_refuses_observed_auth_activity(self):
+        system_security = Path("/usr/bin/security")
+        security = self.root / "security"
+        security.touch()
+        build_inventory = self.plan.inventory
+
+        def inventory_with_fixture_security(*args, **kwargs):
+            inventory = build_inventory(*args, **kwargs)
+            runtime = tuple(security if path == system_security else path for path in inventory.runtime)
+            return replace(inventory, runtime=runtime)
+
+        self.enterContext(patch.object(self.plan, "inventory", side_effect=inventory_with_fixture_security))
         healthy = {
             "loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai",
             "configDirectory": str(self.plan.store), "subscriptionType": "max",
@@ -513,12 +559,13 @@ assert sys.stdin.read() == ""
                 try:
                     with patch.object(native, "keychain_item", side_effect=[True, (b"creation", b"modified")]):
                         if observation:
-                            with self.assertRaises(native.Unestablished):
+                            with self.assertRaisesRegex(native.Unestablished, "subscription login was not attested"):
                                 watch._native_gate()
                         else:
                             watch._native_gate()
                     self.assertEqual(watch.inventory.mach, ("com.apple.securityd",))
                     self.assertEqual(watch.inventory.auth, ())
+                    self.assertIn(security, watch.inventory.runtime)
                     self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
                                      ["help", "ipc_probe", "tls_probe", "auth"])
                 finally:
@@ -566,17 +613,13 @@ assert sys.stdin.read() == ""
                          ["help", "ipc_probe", "tls_probe"])
 
     def test_native_ipc_window_observes_both_witnesses(self):
-        from test_live_modes import require_seatbelt
-
-        require_seatbelt(self)
+        require_unified_log(self)
         window = native.begin_ipc()
         services, issue = native.observe_ipc(window, os.getpid())
         self.assertEqual((services, issue), (frozenset(), False))
 
     def test_native_log_queries_collect_denial_and_refresh(self):
-        from test_live_modes import require_seatbelt
-
-        require_seatbelt(self)
+        require_unified_log(self)
         window = native.begin_ipc()
         with subprocess.Popen(
             ["/usr/bin/logger", "-t", "agent-subprocess-live"],
@@ -624,6 +667,49 @@ assert sys.stdin.read() == ""
         watch._native_sentinel()
         self.assertEqual(list(state.paths[0].iterdir()), [])
 
+
+class NativeIpcFixtureTest(unittest.TestCase):
+    def test_native_ipc_window_requires_both_witnesses(self):
+        pid = os.getpid()
+        cases = (
+            (None, False, (frozenset(), False)),
+            (None, True, (frozenset({"com.apple.securityd"}), True)),
+            ("start", False, None),
+            ("end", False, None),
+        )
+        for missing_witness, auth, expected in cases:
+            with self.subTest(missing_witness=missing_witness, auth=auth):
+                events = []
+
+                # The host can drop or withhold unified log records even when Seatbelt works.
+                def run(command, **_):
+                    if command[:3] == ["/usr/bin/logger", "-t", "agent-subprocess-live"]:
+                        message = command[3]
+                        if message.rsplit(":", 1)[-1] != missing_witness:
+                            events.append({"eventMessage": message})
+                        return subprocess.CompletedProcess(command, 0)
+                    self.assertEqual(command[:5], [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), "ipc"])
+                    start, _, marker, child_pid, mode = command[5:]
+                    self.assertEqual((start, marker, child_pid, mode),
+                                     (window.start, window.marker, str(pid), "auth" if auth else "fixture"))
+                    try:
+                        verdict = probe.ipc_from_events(events, marker, pid, auth)
+                    except ValueError:
+                        return subprocess.CompletedProcess(command, 125)
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(verdict).encode())
+
+                with patch.object(native.subprocess, "run", side_effect=run):
+                    window = native.begin_ipc()
+                    if auth:
+                        events.extend([
+                            {"eventMessage": f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd"},
+                            {"processID": pid, "eventMessage": "refresh token requested"},
+                        ])
+                    if missing_witness:
+                        with self.assertRaisesRegex(native.Unestablished, "IPC diagnostics were incomplete"):
+                            native.observe_ipc(window, pid, auth=auth)
+                    else:
+                        self.assertEqual(native.observe_ipc(window, pid, auth=auth), expected)
 
 if __name__ == "__main__":
     unittest.main()
