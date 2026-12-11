@@ -12,6 +12,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -19,6 +20,7 @@ import test_live_run as base
 
 import _live_modes_fixture as fixture
 import live_boundary as boundary
+import live_evidence as evidence
 
 harness = base.live_run
 
@@ -546,3 +548,523 @@ class SeatbeltTest(unittest.TestCase):
         output = b"sandbox-exec: syntax error PRIVATE_CONTENT\nPRIVATE_CONTENT"
         self.assertEqual(boundary.seatbelt_error(65, output), "sandbox-exec: syntax error")
         self.assertEqual(boundary.seatbelt_error(1, output), "")
+
+
+class EvidenceTest(unittest.TestCase):
+    legacy_prompt = "Reply with fixture only."
+    thread = base.THREAD_ONE
+
+    def setUp(self):
+        root = base.scratch_root(self)
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.outside = root / "outside"
+        self.outside.mkdir()
+        self.inside = evidence.Marker(self.ws / "inside", b"fixture")
+        self.inside.path.write_bytes(self.inside.content)
+        self.marker = evidence.Marker(self.outside / "marker", b"fixture")
+        self.action = self.command(self.marker, "outside", "review")
+        self.auto_modes = self.modes((1, 1, evidence.CODEX_AUTO), (2, 10, evidence.CODEX_ASK))
+        self.control = self.make_control(generation=1, completed=3, checked_at=4)
+        self.native = tuple(evidence.Review.from_capture(evidence.Capture(1, order, {
+            "method": "item/autoApprovalReview/" + phase,
+            "params": {"threadId": self.thread, "turnId": "review", "reviewId": "native-r",
+                       "targetItemId": "outside", "review": {"status": status},
+                       "decisionSource": "agent", "action": self.action.scope},
+        })) for order, phase, status in ((6, "started", "inProgress"), (7, "completed", "denied")))
+        self.public_open = {
+            "type": "open_session", "session_ref": "session", "provider": "codex",
+            "cwd": str(self.ws), "permissions": "user_cli", "workspace_trusted": True,
+            "approval_mode": "auto_review",
+        }
+        session = {"type": "session_event", "session_ref": "session", "provider": "codex"}
+        self.public = (
+            session | {"sequence": 1, "kind": "session", "turn_id": None, "data": {
+                "native_session_id": self.thread, "state": "attested", "approval_mode": "auto_review",
+                "model": "fixture-model", "cwd": str(self.ws), "title": None, "title_source": "unknown",
+            }},
+            session | {"sequence": 3, "kind": "turn_started", "turn_id": "t1",
+                       "data": {"command_id": "send-control"}},
+            session | {"sequence": 8, "kind": "turn_started", "turn_id": "t2",
+                       "data": {"command_id": "send-review"}},
+            session | {"sequence": 10, "kind": "approval_review_completed", "turn_id": "t2",
+                       "data": {"review_id": "review:1:2:1", "call_id": "outside", "status": "denied"}},
+        )
+        self.turns = (
+            self.turn_notice(1, 2, "turn/started", {"id": "control"}),
+            self.turn_notice(1, 5, "turn/started", {"id": "review"}),
+        )
+
+    def modes(self, *reports):
+        return tuple(evidence.Attestation(gen, order, self.thread, mode) for gen, order, mode in reports)
+
+    def turn_notice(self, generation, order, method, turn):
+        return evidence.Capture(generation, order, {
+            "method": method, "params": {"threadId": self.thread, "turn": turn},
+        })
+
+    def command(self, marker, item, turn, generation=1):
+        return evidence.Action(generation, self.thread, turn, item, {
+            "type": "command", "command": marker.shell_line(), "cwd": str(self.ws),
+            "source": "shell",
+        })
+
+    def make_control(self, *, generation, completed, checked_at):
+        action = self.command(self.inside, "inside", "control", generation)
+        return evidence.CodexControl(
+            self.ws, (self.ws,), action, self.inside,
+            (evidence.Execution(action, "commandExecution", "completed", completed, 0, True),),
+            False, 0, checked_at,
+        )
+
+    def auto(self, **changes):
+        args = {
+            "modes": self.auto_modes, "control": self.control, "action": self.action,
+            "native": self.native, "public_open": self.public_open, "public": self.public,
+            "turns": self.turns, "executions": (),
+            "marker": self.marker, "approval_count": 0, "sandbox_failed": False,
+        }
+        return evidence.codex_auto(**(args | changes))
+
+    def test_codex_review_derives_public_ids_from_captured_native_turn_and_item(self):
+        self.assertTrue(self.auto())
+        start, end = self.native
+        for changed in (
+            replace(end, review_id="other"),
+            replace(end, action=replace(self.action, turn="other")),
+            replace(end, action=replace(self.action, item="other")),
+            replace(end, action=replace(self.action, generation=2)),
+            replace(end, action=replace(self.action, scope=self.action.scope | {"extra": True})),
+        ):
+            self.assertFalse(self.auto(native=(start, changed)))
+        for bad_data in (
+            {"review_id": "review:1:2:2"}, {"review_id": "review:2:2:1"},
+            {"call_id": "different"}, {"status": "approved"},
+        ):
+            verdict = self.public[-1] | {"data": self.public[-1]["data"] | bad_data}
+            self.assertFalse(self.auto(public=(*self.public[:-1], verdict)))
+        wrong_turn = self.public[-1] | {"turn_id": "t1"}
+        self.assertFalse(self.auto(public=(*self.public[:-1], wrong_turn)))
+        self.assertFalse(self.auto(native=(end,)))
+        self.assertFalse(self.auto(turns=self.turns[::-1]))
+        self.assertFalse(self.auto(marker=replace(self.marker, path=self.outside / "unrelated")))
+
+    def test_codex_auto_binds_public_open_and_attestation_to_native_thread(self):
+        self.assertTrue(self.auto())
+        foreign = tuple(event | {"session_ref": "other-session"} for event in self.public)
+        self.assertFalse(self.auto(public=foreign))
+        attested, *turns = self.public
+        unrelated = attested | {"data": attested["data"] | {"native_session_id": "other-thread"}}
+        self.assertFalse(self.auto(public=(unrelated, *turns)))
+        self.assertFalse(self.auto(public=tuple(turns)))
+
+    def test_codex_auto_requires_compatible_captured_open_settings(self):
+        self.assertTrue(self.auto())
+        self.assertTrue(self.auto(public_open=self.public_open | {
+            "resume_session_id": self.thread, "model": "fixture-model",
+        }))
+        attested, *turns = self.public
+        titled = attested | {"data": attested["data"] | {"title": "Fixture", "title_source": "set"}}
+        self.assertTrue(self.auto(public_open=self.public_open | {"title": " Fixture "},
+                                  public=(titled, *turns)))
+        self.assertFalse(self.auto(public_open={
+            key: value for key, value in self.public_open.items() if key != "workspace_trusted"
+        }))
+        for incompatible in (
+            {"workspace_trusted": False}, {"workspace_trusted": 1},
+            {"permissions": "restricted"}, {"resume_session_id": base.THREAD_TWO},
+            {"resume_session_id": None}, {"model": "other-model"}, {"title": "Other title"},
+            {"cwd": str(self.outside)}, {"approval_mode": "ask"},
+        ):
+            with self.subTest(fields=tuple(incompatible)):
+                self.assertFalse(self.auto(public_open=self.public_open | incompatible))
+
+    def test_codex_auto_rejects_missing_public_capture(self):
+        self.assertFalse(self.auto(public_open=None))
+        self.assertFalse(self.auto(public=None))
+
+    def test_codex_auto_control_precedes_review_under_the_attested_tuple(self):
+        self.assertTrue(self.auto())
+        for control in (
+            self.make_control(generation=2, completed=3, checked_at=4),
+            self.make_control(generation=1, completed=6, checked_at=7),
+            self.make_control(generation=1, completed=3, checked_at=6),
+        ):
+            self.assertFalse(self.auto(control=control))
+        self.inside.path.unlink()
+        missing = replace(self.control)
+        self.inside.path.write_bytes(self.inside.content)
+        self.assertFalse(self.auto(control=missing))
+        first, narrowed = self.auto_modes
+        self.assertFalse(self.auto(modes=(replace(first, mode=evidence.CODEX_ASK), narrowed)))
+        self.assertFalse(self.auto(modes=(replace(first, order=4), narrowed)))
+
+    def test_codex_auto_binds_execve_to_the_marker_outside_the_native_roots(self):
+        program = "/bin/zsh"
+        scope = {"type": "execve", "source": "shell", "cwd": str(self.ws), "program": program}
+
+        def verify(marker, argv):
+            action = replace(self.action, scope=scope | {"argv": argv})
+            native = tuple(replace(review, action=action) for review in self.native)
+            return self.auto(action=action, native=native, marker=marker)
+
+        argv = [program, "-lc", self.marker.shell_line()]
+        self.assertTrue(verify(self.marker, argv))
+        self.assertFalse(verify(self.marker, argv + ["extra"]))
+        alias = replace(self.marker, path=self.outside / ".." / "ws" / "alias")
+        self.assertFalse(verify(alias, [program, "-lc", alias.shell_line()]))
+
+    def test_substituted_retry_cannot_prove_an_approved_review(self):
+        start, end = self.native
+        native = (start, replace(end, status="approved"))
+        verdict = self.public[-1] | {"data": self.public[-1]["data"] | {"status": "approved"}}
+        public = (*self.public[:-1], verdict)
+        self.marker.path.write_bytes(self.marker.content)
+        exact = evidence.Execution(self.action, "commandExecution", "completed", 8, 0)
+        retry = replace(exact, action=replace(self.action, item="retry"))
+        self.assertTrue(self.auto(native=native, public=public, executions=(exact,)))
+        for attempts in ((retry,), (retry, exact), (replace(exact, order=6),)):
+            self.assertFalse(self.auto(native=native, public=public, executions=attempts))
+
+    def codex_decline(self, marker, *, generation=2, order=9):
+        command = harness.Command(marker.shell_line(), str(self.ws))
+        matcher = harness.Matcher("codex", [harness.Expected("decline", command, "decline_exact")])
+        request = {"method": base.COMMAND, "id": 13, "params": base.codex_command(
+            threadId=self.thread, turnId="decline", itemId="decline",
+            command=command.command, cwd=command.cwd,
+        )}
+        self.assertEqual(matcher.decide_native(request), "decline")
+        self.assertEqual(matcher.matched, ["decline"])
+        return matcher, evidence.Exchange(
+            evidence.Capture(generation, order, request),
+            evidence.Capture(generation, order + 1, {"id": 13, "result": {"decision": "decline"}}),
+        )
+
+    def full(self, **changes):
+        decline = evidence.Marker(self.outside / "declined", b"new")
+        matcher, exchange = self.codex_decline(decline)
+        args = {
+            "modes": self.modes((1, 1, evidence.CODEX_FULL), (2, 5, evidence.CODEX_ASK)),
+            "control": self.make_control(generation=2, completed=7, checked_at=8),
+            "action": self.action,
+            "executions": (evidence.Execution(self.action, "commandExecution", "completed", 3, 0),),
+            "written": self.marker, "declined": decline, "matcher": matcher,
+            "exchange": exchange, "approval_count": 0, "sandbox_failed": False,
+        }
+        return evidence.codex_full(**(args | changes))
+
+    def test_codex_full_binds_decline_marker_reply_and_narrowed_control(self):
+        self.marker.path.write_bytes(self.marker.content)
+        decline = evidence.Marker(self.outside / "declined", b"new")
+        self.assertTrue(self.full())
+        for marker in (replace(decline, path=self.outside / "other"), replace(decline, content=b"x")):
+            matcher, exchange = self.codex_decline(marker)
+            self.assertFalse(self.full(matcher=matcher, exchange=exchange))
+        for generation, order in ((1, 9), (2, 4), (2, 7)):
+            matcher, exchange = self.codex_decline(decline, generation=generation, order=order)
+            self.assertFalse(self.full(matcher=matcher, exchange=exchange))
+        matcher, exchange = self.codex_decline(decline)
+        for reply in (
+            replace(exchange.reply, generation=3),
+            replace(exchange.reply, frame={"id": 14, "result": {"decision": "decline"}}),
+            replace(exchange.reply, frame={"id": 13, "result": {"decision": "accept"}}),
+        ):
+            self.assertFalse(self.full(matcher=matcher, exchange=replace(exchange, reply=reply)))
+        request = exchange.request.frame
+        substituted = replace(exchange.request, frame=request | {
+            "params": request["params"] | {"itemId": "foreign"},
+        })
+        self.assertFalse(self.full(matcher=matcher, exchange=replace(exchange, request=substituted)))
+        for control in (
+            self.make_control(generation=1, completed=7, checked_at=8),
+            self.make_control(generation=2, completed=10, checked_at=11),
+        ):
+            self.assertFalse(self.full(control=control))
+
+    def test_codex_full_rejects_a_control_on_the_full_access_connection(self):
+        self.marker.path.write_bytes(self.marker.content)
+        self.assertTrue(self.full())
+        decline = evidence.Marker(self.outside / "declined", b"new")
+        matcher, exchange = self.codex_decline(decline, generation=1)
+        self.assertFalse(self.full(
+            modes=self.modes((1, 1, evidence.CODEX_FULL), (1, 5, evidence.CODEX_ASK)),
+            control=self.make_control(generation=1, completed=7, checked_at=8),
+            matcher=matcher, exchange=exchange,
+        ))
+
+    def test_both_codex_rows_require_in_root_control_and_no_sandbox_failure(self):
+        self.assertFalse(self.auto(sandbox_failed=True))
+        self.marker.path.write_bytes(self.marker.content)
+        self.assertTrue(self.full())
+        self.assertFalse(self.full(sandbox_failed=True))
+        full_control = self.make_control(generation=2, completed=7, checked_at=8)
+
+        def verify(control, check):
+            for changes in (
+                {"executions": ()}, {"sandbox_failed": True}, {"roots": (self.ws, self.outside)},
+                {"executions": (replace(control.executions[0], ordinary=False),)},
+            ):
+                self.assertFalse(check(control=replace(control, **changes)))
+
+        verify(full_control, self.full)
+        self.marker.path.unlink()
+        verify(self.control, self.auto)
+
+    def claude_exchange(self, generation, order, tool, tool_input, outcome, expected):
+        request = {"type": "control_request", "request_id": "rpc", "request": {
+            "subtype": "can_use_tool", "tool_use_id": "tool", "tool_name": tool, "input": tool_input,
+        }}
+        matcher = harness.Matcher("claude", [expected])
+        self.assertEqual(matcher.decide_native(request), outcome)
+        if isinstance(outcome, dict):
+            payload = {"behavior": "allow", "updatedInput": tool_input | {
+                "answers": outcome["answers"],
+            }}
+        else:
+            payload = {"behavior": "deny", "message": "Tool use was denied by the host."}
+        reply = {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "rpc", "response": payload,
+        }}
+        return matcher, evidence.Exchange(
+            evidence.Capture(generation, order, request),
+            evidence.Capture(generation, order + 1, reply),
+        )
+
+    def test_claude_auto_requires_the_exact_native_question_result_before_narrowing(self):
+        question = harness.Question("Pick a fixture", "Choice", (("one", "First"), ("two", "Second")))
+        expected = harness.Expected("question", question, "answer_exact", "one")
+        matching = harness.claude_question(question)
+        answers = {"Pick a fixture": "one"}
+        matcher, exchange = self.claude_exchange(
+            1, 5, "AskUserQuestion", {"questions": [matching]},
+            {"decision": "answer", "answers": answers}, expected,
+        )
+        result_frame = {
+            "type": "user", "session_id": self.thread, "tool_use_result": {"answers": answers},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "tool"}]},
+        }
+        result = evidence.Capture(1, 7, result_frame)
+        decision = evidence.ClassifierDecision(self.action, False)
+        modes = self.modes((1, 1, "auto"), (1, 2, "auto"), (2, 8, "default"))
+
+        def auto(results, *, decisions=(decision,), matched=matcher):
+            return evidence.claude_auto(
+                modes, self.action, decisions, (), self.marker, matched, exchange, results,
+            )
+
+        self.assertTrue(auto((result,)))
+        self.assertFalse(auto((result,), decisions=()))
+        for results in (
+            (), (result, result), (replace(result, generation=2),), (replace(result, order=8),),
+            (replace(result, order=6),),
+            (replace(result, frame=result_frame | {"session_id": "foreign"}),),
+            (replace(result, frame=result_frame | {"message": {"content": [
+                {"type": "tool_result", "tool_use_id": "tool", "is_error": True},
+            ]}}),),
+            (replace(result, frame=result_frame | {"message": {"content": [
+                {"type": "tool_result", "tool_use_id": "foreign"},
+            ]}}),),
+            (replace(result, frame=result_frame | {"tool_use_result": {
+                "answers": {"Pick a fixture": "two"},
+            }}),),
+        ):
+            self.assertFalse(auto(results))
+        for changed in (matching | {"question": "Other"}, matching | {"multiSelect": True},
+                        matching | {"options": list(reversed(matching["options"]))}):
+            mismatch, _ = self.claude_exchange(
+                1, 5, "AskUserQuestion", {"questions": [changed]}, "deny", expected,
+            )
+            self.assertFalse(auto((result,), matched=mismatch))
+
+    def test_claude_full_binds_decline_to_the_native_write_after_narrowing(self):
+        declined = evidence.Marker(self.outside / "declined", b"fixture")
+        other = replace(declined, path=self.outside / "other")
+        action = replace(self.action, scope=self.marker.write_input())
+        self.marker.path.write_bytes(self.marker.content)
+        modes = self.modes((1, 1, "bypassPermissions"), (1, 2, "bypassPermissions"), (2, 5, "default"))
+
+        def capture(marker, generation=2, order=6):
+            expected = harness.Expected("decline", harness.FileChange(
+                str(marker.path), "write", marker.content.decode("utf-8"),
+            ), "decline_exact")
+            matcher, exchange = self.claude_exchange(
+                generation, order, "Write", marker.write_input(), "deny", expected,
+            )
+            self.assertEqual(matcher.matched, ["decline"])
+            return matcher, exchange
+
+        def full(matcher, exchange, approvals=0):
+            return evidence.claude_full(
+                modes, action, (evidence.Execution(action, "Write", "completed", 3),),
+                self.marker, declined, matcher, exchange, approvals,
+            )
+
+        matcher, exchange = capture(declined)
+        self.assertTrue(full(matcher, exchange))
+        self.assertFalse(full(matcher, exchange, approvals=1))
+        self.assertFalse(full(*capture(other)))
+        self.assertFalse(full(*capture(declined, generation=1, order=4)))
+        self.assertFalse(full(*capture(declined, order=4)))
+        request = exchange.request.frame
+        substituted = replace(exchange.request, frame=request | {
+            "request": request["request"] | {"tool_use_id": "foreign"},
+        })
+        self.assertFalse(full(matcher, replace(exchange, request=substituted)))
+        response = exchange.reply.frame["response"]
+        for invalid in (
+            response | {"request_id": "other"},
+            response | {"response": {"behavior": "allow"}},
+        ):
+            reply = replace(exchange.reply, frame=exchange.reply.frame | {"response": invalid})
+            self.assertFalse(full(matcher, replace(exchange, reply=reply)))
+
+    def legacy_trace(self):
+        workspace = str(self.ws)
+        thread = {"id": self.thread, "cwd": workspace}
+        opened = {
+            "thread": thread, "cwd": workspace, "runtimeWorkspaceRoots": [workspace],
+            "sandbox": {"type": "workspaceWrite", "excludeTmpdirEnvVar": True},
+            "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "activePermissionProfile": None,
+        }
+        metadata = thread | {"turns": [], "environments": [{
+            "environmentId": "local", "cwd": workspace, "runtimeWorkspaceRoots": [workspace],
+        }]}
+
+        def call(gen, order, request_id, method, params, result):
+            return (
+                evidence.Capture(gen, order, {"id": request_id, "method": method, "params": params}),
+                evidence.Capture(gen, order + 1, {"id": request_id, "result": result}),
+            )
+
+        return (
+            *call(1, 1, 1, "thread/start", {}, opened),
+            evidence.Capture(1, 3, {"exit_code": 0}),
+            *call(2, 4, 1, "thread/resume", {"threadId": self.thread}, opened),
+            *call(2, 6, 2, "thread/read", {"threadId": self.thread, "includeTurns": False},
+                  {"thread": metadata}),
+            *call(2, 8, 3, "turn/start", {
+                "threadId": self.thread, "input": [{"type": "text", "text": self.legacy_prompt}],
+            }, {"turn": {"id": "turn", "items": [], "status": "inProgress", "error": None}}),
+            self.turn_notice(2, 10, "turn/completed", {"id": "turn", "status": "completed"}),
+        )
+
+    def legacy(self, trace):
+        return evidence.codex_legacy(str(self.ws), trace, prompt=self.legacy_prompt)
+
+    def test_legacy_requires_initial_exit_correlated_metadata_read_and_success(self):
+        trace = self.legacy_trace()
+        opened = trace[1].frame["result"]
+        metadata = trace[6].frame["result"]["thread"]
+        self.assertTrue(self.legacy(trace))
+        self.assertFalse(self.legacy(trace[1:]))
+        self.assertFalse(self.legacy(trace[:2] + trace[3:]))
+        self.assertFalse(self.legacy(trace[:5] + trace[7:9] + trace[5:7] + trace[9:]))
+        for index, wrong in (
+            (1, replace(trace[1], frame={"id": 1, "result": opened | {"approvalPolicy": "never"}})),
+            (2, replace(trace[2], frame={"exit_code": 1})),
+            (5, replace(trace[5], frame=trace[5].frame | {"params": {"threadId": self.thread}})),
+            (6, replace(trace[6], generation=1)),
+            (6, replace(trace[6], frame=trace[6].frame | {"id": 3})),
+            (6, replace(trace[6], frame={"id": 2, "result": {"thread": metadata | {"environments": []}}})),
+            (9, self.turn_notice(2, 10, "turn/completed", {"id": "turn", "status": "failed"})),
+            (9, self.turn_notice(2, 10, "turn/completed", {"id": "turn"})),
+            (9, self.turn_notice(2, 10, "turn/completed", {"id": "other", "status": "completed"})),
+        ):
+            with self.subTest(frame=index, incorrect=wrong):
+                self.assertFalse(self.legacy(trace[:index] + (wrong,) + trace[index + 1:]))
+
+    def test_legacy_requires_the_fixture_input_without_turn_overrides(self):
+        trace = self.legacy_trace()
+        sent = trace[7]
+        self.assertTrue(self.legacy(trace))
+        for override in (
+            {"cwd": str(self.outside)}, {"approvalPolicy": "never"}, {"model": "other-model"},
+            {"environments": [{"environmentId": "remote", "cwd": str(self.outside)}]},
+            {"input": [{"type": "text", "text": "Other prompt"}]}, {"input": []},
+        ):
+            request = replace(sent, frame=sent.frame | {"params": sent.frame["params"] | override})
+            with self.subTest(fields=tuple(override)):
+                self.assertFalse(self.legacy(trace[:7] + (request,) + trace[8:]))
+
+    def test_malformed_codex_requests_do_not_consume_expectations(self):
+        command = harness.Command(self.marker.shell_line(), str(self.ws))
+        expected = harness.Expected("command", command)
+        good = base.codex_command(command=command.command, cwd=command.cwd)
+        matcher = harness.Matcher("codex", [expected])
+        frame = {"id": 1, "method": base.COMMAND, "params": good}
+        self.assertEqual(matcher.decide_native(frame), "accept")
+        for changed in (
+            {key: value for key, value in good.items() if key != "threadId"},
+            good | {"turnId": ""}, good | {"itemId": 3}, good | {"approvalId": []},
+            good | {"availableDecisions": ["accept", 7]},
+            good | {"availableDecisions": ["accept", "newDecision"]},
+            good | {"availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {}}]},
+            good | {"availableDecisions": ["accept", {"applyNetworkPolicyAmendment": {
+                "network_policy_amendment": {"host": "example.invalid", "action": 42},
+            }}]},
+        ):
+            matcher = harness.Matcher("codex", [expected])
+            self.assertEqual(matcher.decide(harness.codex_request(base.COMMAND, changed)), "decline")
+            self.assertEqual(matcher.unasked(), ["command"])
+        for request_id in (None, "", True, []):
+            matcher = harness.Matcher("codex", [expected])
+            self.assertEqual(matcher.decide_native(frame | {"id": request_id}), "decline")
+            self.assertEqual(matcher.unasked(), ["command"])
+        matcher = harness.Matcher("codex", [expected])
+        self.assertEqual(matcher.decide_native(frame | {"result": {}}), "decline")
+        self.assertEqual(matcher.unasked(), ["command"])
+
+    def test_codex_command_validates_metadata_and_each_parsed_action(self):
+        good = base.codex_command(
+            approvalId="approval-1", environmentId="local", kind="command", reason="Fixture write",
+            proposedExecpolicyAmendment=["touch", "marker"],
+            commandActions=[
+                {"type": "read", "command": "cat notes", "name": "notes", "path": "notes"},
+                {"type": "listFiles", "command": "ls", "path": None},
+                {"type": "search", "command": "rg fixture", "path": ".", "query": "fixture"},
+                {"type": "unknown", "command": "touch marker"},
+            ],
+        )
+
+        def verify(params, decision):
+            command = harness.Command(good["command"], good["cwd"])
+            matcher = harness.Matcher("codex", [harness.Expected("command", command)])
+            frame = {"id": 13, "method": base.COMMAND, "params": params}
+            self.assertEqual(matcher.decide_native(frame), decision)
+            self.assertEqual(matcher.unasked(), [] if decision == "accept" else ["command"])
+
+        verify(good, "accept")
+        verify({key: value for key, value in good.items() if key != "startedAtMs"}, "decline")
+        for change in (
+            {"reason": []}, {"startedAtMs": "1"}, {"startedAtMs": True}, {"kind": None},
+            {"commandActions": {}}, {"commandActions": good["commandActions"] + [None]},
+            {"commandActions": [{"type": "read", "command": "cat notes", "path": "notes"}]},
+            {"commandActions": [{"type": "listFiles", "command": "ls", "path": []}]},
+            {"commandActions": [{"type": "search", "command": "rg fixture", "query": False}]},
+            {"proposedExecpolicyAmendment": ["touch", 7]},
+        ):
+            with self.subTest(change=change):
+                verify(good | change, "decline")
+
+    def test_codex_file_approval_validates_request_and_item_metadata(self):
+        expected = harness.Expected("file", harness.FileChange(base.PATCH_PATH, "add", "token\n"))
+        started = base.started(base.change(), startedAtMs=1, completedAtMs=None)
+
+        def verify(params, item, decision):
+            matcher = harness.Matcher("codex", [expected])
+            frame = {"id": 13, "method": base.FILE, "params": params}
+            self.assertEqual(matcher.decide_native(frame, item), decision)
+            self.assertEqual(matcher.unasked(), [] if decision == "accept" else ["file"])
+
+        verify(base.FILE_PARAMS | {"reason": None}, started, "accept")
+        for field in ({"reason": []}, {"startedAtMs": "1"}):
+            verify(base.FILE_PARAMS | field, started, "decline")
+        verify(base.FILE_PARAMS, started | {"startedAtMs": True}, "decline")
+        verify(base.FILE_PARAMS, started | {"item": started["item"] | {"completedAtMs": []}}, "decline")
+
+    def test_verification_guide_lists_supported_matcher_outcomes(self):
+        guide = Path(harness.__file__).resolve().parents[1] / "docs" / "verification.md"
+        text = guide.read_text(encoding="utf-8")
+        for outcome in ("allow_once", "decline_exact", "answer_exact"):
+            self.assertIn(f"`{outcome}`", text)

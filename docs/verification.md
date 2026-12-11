@@ -238,23 +238,36 @@ loader.exec_module(live_run)
   created, so `finish` archives it in that launch's Codex home. Only a
   lowercase UUID is accepted, because `codex archive` also takes session
   names, which could select one of the user's own sessions.
-- `Matcher(provider, expected)` answers approvals. Each `Expected` names a
-  distinct synthetic action: a `Command` (exact command string and exact
-  `cwd`) or one `FileChange` (exact path, kind and content; Claude `Write`
-  has kind `write`, Codex changes use their patch kind and diff).
-  `claude_request` and `codex_request` reduce a provider request to
-  everything an approval would authorize. `decide` allows a request only
-  when it equals an expected action in full, and each action once. It
-  answers `allow` or `accept`, and denies and counts everything else
-  (`deny` or `decline`). `unasked()` lists expected actions that never
-  asked. A row with such an action is unestablished, for example because
-  the user's own rules allowed it first.
-- A second file, a different content or `cwd`, a `grantRoot`, a permission
+- `Matcher(provider, expected)` consumes each `Expected` once, when a
+  request matches the entire synthetic action. The default `allow_once`
+  outcome answers `allow` for Claude or `accept` for Codex. A `Command`
+  matches the exact command and `cwd`. A `FileChange` matches the path,
+  kind and content. Claude `Write` has kind `write`. Codex changes use
+  their patch kind and diff.
+- `decline_exact` consumes the matched expectation and sends `deny` or
+  `decline`. `answer_exact` matches a Claude `AskUserQuestion` including
+  its header, prompt and ordered option labels and descriptions. It sends
+  the one option selected by the fixture. Use `decide_native` for evidence
+  rows that need `verified` to check the captured request and correlated
+  reply. The question row also requires Claude's matching tool result.
+- Give attestation reports and native frames positions on the same
+  capture timeline. For Codex auto review, use one turn for the in-root
+  control and a second for the outside marker. Check the control bytes
+  before starting the second turn. Match the public attestation to the
+  captured open request and native thread before checking the verdict.
+  For Codex full access, run the narrowed control on the reopened
+  connection. For cold resume, send the fixture text and thread ID as the
+  only turn parameters.
+- Unknown, incomplete, duplicate and changed requests are denied and
+  counted. `unasked()` lists expectations the provider never asked about.
+  An unasked expectation leaves the row unestablished.
+- A second file, different content or `cwd`, a `grantRoot`, a permission
   request, additional permissions, network context, a policy amendment, a
-  move, an unknown or malformed field, or offered decisions without
-  `accept` reject a request. A Codex file change matches only with the
-  `item/started` notification of the same thread, turn and item, with
-  non-empty IDs and the item still in progress.
+  move or an unknown or malformed field rejects a request. Codex requires
+  non-empty thread, turn and item IDs and a valid decision array when one
+  is offered. The array must include the matcher's intended reply. A
+  Codex file change also needs the in-progress `item/started` notification
+  for the same thread, turn and item.
 - Claude keeps a directory change between Bash calls, so its session
   directory does not say where a command runs. A Claude row asks for the
   line `claude_bash(command)` returns, `cd <cwd> && <command>` with the
