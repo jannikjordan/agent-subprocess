@@ -18,7 +18,6 @@ from agent_subprocess._session_queue import SessionQueue
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 MODE_HOOK = HOOK_PREFIX + "PERMISSION_MODE_CANDIDATE"
-PROVIDER_HOOK = HOOK_PREFIX + "INTERACTIVE_PROVIDERS"
 CONTROL_TIMEOUT_HOOK = HOOK_PREFIX + "SESSION_CONTROL_TIMEOUT"
 CLAUDE_ID = "00000000-0000-4000-8000-000000000c1a"
 CODEX_ID = "00000000-0000-7000-8000-00000000c0de"
@@ -609,7 +608,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def codex_session(self, scenario, **options):
-        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
+        async with self.client("codex", scenario) as client:
             async with await self.open(client, "codex", **options) as session:
                 yield session, session.events()
 
@@ -618,7 +617,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 if "method" in entry.get("received", {})]
 
     @needs_debug_core
-    async def test_codex_interactive_candidate_round_trips_exact_approvals_and_two_turns(self):
+    async def test_codex_interactive_round_trips_exact_approvals_and_two_turns(self):
         command = "/bin/zsh -lc 'touch marker'"
         second_turn = "00000000-0000-7000-8000-0000000000a2"
         patches = [
@@ -639,7 +638,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             native("codex.turn_completed"),
             *codex_turn(8, "Next", second_turn), codex_completed(turn_id=second_turn),
         )
-        hooks = {PROVIDER_HOOK: "codex", MODE_HOOK: "codex:auto_review,codex:full_access"}
+        hooks = {MODE_HOOK: "codex:auto_review,codex:full_access"}
         async with self.client("codex", codex_scenario(self.workspace), **hooks) as client:
             provider = next(info for info in await client.list_providers(include_usage=False) if info.provider == "codex")
             self.assertTrue(provider.compatible, provider.error)
@@ -789,7 +788,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         lock, pid_file = "saturated-provider.lock", "saturated-provider.pid"
         scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
-        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
+        async with self.client("codex", scenario) as client:
             with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
                 session = await self.open(client, "codex")
             async with session:

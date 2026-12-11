@@ -22,7 +22,7 @@ fn start_turn_with(work: &Workspace, requirements: Value, body: Vec<Value>) -> C
 fn start_turn_from(work: &Workspace, mut steps: Vec<Value>, body: Vec<Value>) -> Core {
     steps.push(turn_start(7, TEXT));
     steps.extend(body);
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");
     send(&mut core, "send", TEXT);
     result(&core, "send", None);
@@ -1389,7 +1389,7 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
         name_update(ID, Value::Null),
         completed(),
     ]);
-    let mut core = work.start(true, &script(steps), json!({"title":"Initial"}));
+    let mut core = work.start(&script(steps), json!({"title":"Initial"}));
     let session = event(&core, "session");
     assert_eq!(session["data"]["title"], "Initial");
     assert_eq!(session["data"]["title_source"], "set");

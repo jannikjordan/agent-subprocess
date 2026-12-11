@@ -42,16 +42,12 @@ impl Workspace {
         }
     }
 
-    fn launch(&self, enable: bool) -> Launch {
+    fn launch(&self) -> Launch {
         Launch {
             env: confined_env(
                 &self.root.path,
                 None,
                 &[
-                    (
-                        hooks::INTERACTIVE_PROVIDERS.into(),
-                        if enable { "codex" } else { "" }.into(),
-                    ),
                     ("CODEX_HOME".into(), self.home.to_str().unwrap().into()),
                     ("AS_I3A_INCLUDED".into(), "explicit".into()),
                     ("AS_I3A_EXCLUDED".into(), "synthetic-secret".into()),
@@ -64,9 +60,9 @@ impl Workspace {
         }
     }
 
-    fn start(&self, enable: bool, scenario: &Value, extra: Value) -> Core {
+    fn start(&self, scenario: &Value, extra: Value) -> Core {
         let executable = fake_override(&self.root.path, "codex", scenario);
-        let mut core = Core::start(self.launch(enable));
+        let mut core = Core::start(self.launch());
         core.hello();
         let mut request = json!({
             "type":"open_session", "session_ref":"s1", "provider":"codex",
@@ -274,7 +270,7 @@ fn codex_refuses_prompts_when_trust_disappears_during_start() {
         json!({"send":attested(&work, false)}),
     ]);
     steps.extend(config_read(&work, json!({}), 5));
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     work.wait("config-snapshot");
     fs::write(work.home.join("config.toml"), EMPTY_CONFIG).unwrap();
     send(&mut core, "early", "Synthetic prompt");
@@ -330,7 +326,6 @@ fn codex_trust_refusals_end_at_config_read() {
         (json!({}), false),
     ] {
         let mut core = work.start(
-            true,
             &script(preflight(&work, projects)),
             json!({"trust_workspace":opt_in}),
         );
@@ -401,7 +396,7 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
             steps.extend(loaded_read(local_thread(&work)));
         }
         steps.push(json!({"touch":"attestation-sent"}));
-        let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
+        let mut core = work.start(&script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
         work.wait("attestation-sent");
         command(&mut core, json!({"type":"close","command_id":"close"}));
@@ -461,7 +456,7 @@ fn codex_attestation_refuses_settings_and_captured_workspace_mismatches() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         command(
             &mut core,
             json!({"type":"send","command_id":"early","text":"Synthetic prompt"}),
@@ -531,7 +526,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
                 "code":rpc_code,"message":message
             }}}),
         ]);
-        let core = work.start(true, &script(steps), json!({"resume_session_id":ID}));
+        let core = work.start(&script(steps), json!({"resume_session_id":ID}));
         finished(core, "failed", Some(code), None);
         assert_eq!(
             work.methods(),
@@ -572,7 +567,6 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
             ));
         }
         let mut core = work.start(
-            true,
             &scenario,
             json!({"startup_timeout_seconds":if help {10} else {2}}),
         );
@@ -655,7 +649,7 @@ fn codex_refuses_a_child_reporting_another_home_before_thread_open() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         send(&mut core, "early", "Synthetic prompt");
         finished(core, "failed", Some("core_error"), None);
         assert_eq!(work.methods(), ["initialize", "initialized"]);
@@ -668,6 +662,48 @@ fn open_trusted(work: &Workspace, reply: Value) -> Vec<Value> {
     steps.extend(config_read(work, work.trusted(), 5));
     steps.extend(transport_probe(6));
     steps
+}
+
+#[test]
+fn codex_0177_startup_notifications_carry_timestamps() {
+    if hooks_ignored() {
+        return;
+    }
+    for (timestamp, valid) in [
+        (json!(1765300001000_i64), true),
+        (json!("synthetic"), false),
+    ] {
+        let work = Workspace::new();
+        let mut steps = open_trusted(&work, attested(&work, false));
+        steps.insert(4, json!({"send":{
+            "method":"remoteControl/status/changed","emittedAtMs":timestamp,"params":{"status":"disabled"}
+        }}));
+        if !valid {
+            steps.truncate(5);
+        }
+        let mut scenario = script(steps);
+        scenario["version"] = json!("codex-cli 0.177.0");
+        let mut core = work.start(&scenario, json!({}));
+        if valid {
+            await_mode(&core, "ask");
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            let frame = read_until(&core, |frame| frame["type"] == "finished");
+            let error = &frame["session"]["error"];
+            assert_eq!(frame["session"]["status"], "failed");
+            assert_eq!(error["code"], "protocol_error");
+            assert_eq!(
+                error["message"],
+                "Codex App Server configRequirements/read returned an invalid JSON-RPC frame."
+            );
+            assert!(core.wait_exit(GIVE_UP).unwrap().success());
+            assert_eq!(
+                work.methods(),
+                ["initialize", "initialized", "configRequirements/read"]
+            );
+        }
+    }
 }
 
 #[test]
@@ -755,7 +791,7 @@ fn codex_thread_open_keeps_sqlite_inside_the_claimed_home() {
             steps.extend(config_read(&work, work.trusted(), 5));
             steps.extend(transport_probe(6));
         }
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         if allowed {
             await_mode(&core, "ask");
             core.send(&json!({"type":"close","command_id":"close"}));
@@ -790,7 +826,7 @@ fn codex_binds_a_native_default_home_when_it_is_created() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         if resume {
             finished(core, "failed", Some("session_not_found"), None);
             assert!(!work.home.exists());
@@ -823,7 +859,7 @@ fn codex_close_cuts_off_a_send_during_the_store_check() {
         format!("store-send:{}", work.root.path.display()).into(),
     ));
     let steps = open_trusted(&work, attested(&work, false));
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");
     send(&mut core, "held", "Synthetic prompt");
     work.wait("exited");
@@ -877,7 +913,7 @@ fn codex_start_revocation_and_partial_write_interrupt() {
         } else {
             steps.extend([json!({"wait_for_file":"exited"}), drift(ID)]);
         }
-        let mut core = work.start(true, &script(steps), json!({}));
+        let mut core = work.start(&script(steps), json!({}));
         await_mode(&core, "ask");
         send(&mut core, "held", "Held");
         read_until(&core, |frame| frame["kind"] == "turn_started");
@@ -948,7 +984,7 @@ fn codex_binds_early_settings_to_the_opening_thread() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         work.wait("opening");
         send(&mut core, "queued", "Queued");
         work.touch("respond");
@@ -986,7 +1022,7 @@ fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
             json!({"send":{"$template":"codex.turn_completed"}}),
         ]);
     }
-    let mut core = work.start(true, &script(steps), json!({"effort":null}));
+    let mut core = work.start(&script(steps), json!({"effort":null}));
     await_mode(&core, "ask");
     send(&mut core, "first", "First");
     read_until(&core, |frame| frame["kind"] == "turn_finished");
@@ -1063,7 +1099,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
             json!({"send":{"$template":"codex.turn_completed"}}),
             json!({"send":{"$template":"codex.turn_response","id":7}}),
         ]);
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         await_mode(&core, "ask");
         core.send(&json!({"type":"set_mode","command_id":"early","approval_mode":"plan"}));
         result(&core, "early", Some("unsupported_operation"));
@@ -1126,7 +1162,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
             fs::create_dir(&work.home).unwrap();
         } else {
             work.env.clear();
-            let rival = work.start(true, &script(vec![]), json!({"resume_session_id":ID}));
+            let rival = work.start(&script(vec![]), json!({"resume_session_id":ID}));
             finished(rival, "failed", Some("session_busy"), None);
         }
         send(&mut core, "next", "Next");
@@ -1198,62 +1234,64 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
 }
 
 #[test]
-fn codex_inventory_and_open_gate_the_candidate_in_debug_and_release() {
-    let mut work = Workspace::new();
-    if !hooks_ignored() {
-        work.env
-            .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
-    }
-    let fake = json!({
-        "version":"codex-cli 0.175.0",
-        "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
-    });
-    let executable = fake_override(&work.root.path, "codex", &fake);
-    let mut core = Core::start(work.launch(true));
-    assert!(
-        core.hello()["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("interactive"))
-    );
-    core.send(
-        &json!({"type":"list_providers","deadline_seconds":10,"include_usage":false,
-        "executables":{"codex":executable,"claude":[work.root.path.join("absent.exe")]}}),
-    );
-    let result = read_until(&core, |frame| frame["type"] == "finished");
-    let codex = &result["providers"][0];
-    assert_eq!(codex["provider"], "codex");
-    assert_eq!(codex["compatible"], true, "{codex}");
-    assert!(
-        !codex["features"]
-            .as_array()
-            .is_some_and(|features| features.contains(&json!("interactive")))
-    );
-    assert!(core.wait_exit(GIVE_UP).unwrap().success());
-    let before = work.records();
-    finished(
-        work.start(true, &fake, json!({})),
-        "failed",
-        Some("unsupported_setting"),
-        None,
-    );
-    assert_eq!(work.records(), before);
-    if !hooks_ignored() {
-        work.env.clear();
+fn codex_inventory_and_open_follow_interactive_evidence() {
+    for disabled in [false, true] {
+        if disabled && hooks_ignored() {
+            continue;
+        }
+        let mut work = Workspace::new();
+        if disabled {
+            work.env
+                .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
+        }
+        let fake = json!({
+            "version":"codex-cli 0.177.0",
+            "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
+        });
+        let executable = fake_override(&work.root.path, "codex", &fake);
+        let mut core = Core::start(work.launch());
+        assert!(
+            core.hello()["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("interactive"))
+        );
+        core.send(
+            &json!({"type":"list_providers","deadline_seconds":10,"include_usage":false,
+            "executables":{"codex":executable,"claude":[work.root.path.join("absent.exe")]}}),
+        );
+        let result = read_until(&core, |frame| frame["type"] == "finished");
+        let codex = &result["providers"][0];
+        assert_eq!(codex["provider"], "codex");
+        assert_eq!(codex["compatible"], true, "{codex}");
+        assert_eq!(
+            codex["features"],
+            if disabled {
+                Value::Null
+            } else {
+                json!(["interactive"])
+            }
+        );
+        assert!(core.wait_exit(GIVE_UP).unwrap().success());
+        let before = work.records();
         finished(
-            work.start(true, &script(preflight(&work, json!({}))), json!({})),
+            work.start(&script(preflight(&work, json!({}))), json!({})),
             "failed",
             Some("unsupported_setting"),
-            Some("workspace_untrusted"),
+            (!disabled).then_some("workspace_untrusted"),
         );
-        assert_eq!(
-            work.methods(),
-            [
-                "initialize",
-                "initialized",
-                "configRequirements/read",
-                "config/read"
-            ]
-        );
+        if disabled {
+            assert_eq!(work.records(), before);
+        } else {
+            assert_eq!(
+                work.methods(),
+                [
+                    "initialize",
+                    "initialized",
+                    "configRequirements/read",
+                    "config/read"
+                ]
+            );
+        }
     }
 }

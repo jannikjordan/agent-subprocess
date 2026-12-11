@@ -62,8 +62,8 @@ default and is not sent, so it works with such a core.
 Use `await client.open_session(SessionRequest(...))` for a conversation with
 more than one turn. Pass the provider, workspace and optional model and
 effort as you would for a run. Check `ProviderInfo.features` for
-`interactive`. Both adapters use this API. Codex is available in the test
-candidate pending live checks. A disabled provider or an older core without
+`interactive`. Packaged cores advertise it for compatible Claude Code and
+Codex CLI installations. A disabled provider or an older core without
 interactive support returns `unsupported_setting` before CLI launch.
 
 ```python
@@ -161,9 +161,12 @@ or missing acknowledgement leaves the current provider in place.
 Codex reports `attested` before the first prompt. The check covers the
 legacy sandbox, approval policy, reviewer, workspace, exact runtime roots
 and one local execution environment in the same workspace. Resume verifies
-locality with a metadata-only read on the same connection. A captured
-workspace mismatch on resume gives `permission_denied`. Policy and locality
-failures give `unsupported_setting`. Later settings drift stops turn starts
+locality with a metadata-only read on the same connection. In the live X-L
+check, Codex CLI 0.177.0 returned environments on cold resume and the core
+verified locality with that read. Fake-CLI tests cover resumes that omit
+environments. A captured workspace mismatch on resume gives
+`permission_denied`. Policy and locality failures give `unsupported_setting`.
+Later settings drift stops turn starts
 and grants, declines approvals and interrupts the active turn. Actions
 Codex already started can still have effects.
 

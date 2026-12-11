@@ -3,7 +3,7 @@
   "description": "A core with interactive refuses a provider whose interactive support is off with unsupported_setting before it launches anything.",
   "requires": ["interactive"],
   "operation": "session",
-  "setup": {"host_env": {"AGENT_SUBPROCESS_CORE_TEST_INTERACTIVE_PROVIDERS": ""}},
+  "setup": {"host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:interactive"}},
   "request": {"provider": "codex", "approval_mode": "ask"},
   "fake": {
     "codex": {

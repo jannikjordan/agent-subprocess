@@ -265,7 +265,7 @@ impl<'a> Connection<'a> {
                 if matches!(error, ExchangeError::Timeout) && Instant::now() < startup {
                     control_timeout()
                 } else {
-                    exchange_failure(error)
+                    exchange_failure("initialize", error)
                 }
             })?;
         let mut connection = Self {
@@ -486,7 +486,7 @@ impl<'a> Connection<'a> {
 
     async fn call(
         &mut self,
-        method: &str,
+        method: &'static str,
         params: Value,
         startup: Instant,
         resume: Option<&str>,
@@ -494,11 +494,11 @@ impl<'a> Connection<'a> {
         process::check_deadline(startup)?;
         let deadline = startup.min(Instant::now() + CONTROL_TIMEOUT);
         let pending = self.request(method, params)?;
-        timeout_at(deadline, self.wait_for_response(&pending))
+        timeout_at(deadline, self.wait_for_response(method, &pending))
             .await
             .map_err(|_| {
                 if deadline == startup {
-                    exchange_failure(ExchangeError::Timeout)
+                    exchange_failure(method, ExchangeError::Timeout)
                 } else {
                     control_timeout()
                 }
@@ -514,10 +514,11 @@ impl<'a> Connection<'a> {
 
     async fn wait_for_response(
         &mut self,
+        method: &'static str,
         pending: &RequestId,
     ) -> Result<std::result::Result<Value, RemoteError>> {
         loop {
-            let message = self.receive().await?;
+            let message = self.receive(method).await?;
             self.observe_settings(&message)?;
             match message {
                 Message::Response { id, result } if &id == pending => return Ok(Ok(result)),
@@ -527,7 +528,7 @@ impl<'a> Connection<'a> {
                         .await?;
                 }
                 Message::Notification { .. } => {}
-                _ => return Err(unexpected_response().into()),
+                _ => return Err(exchange_failure(method, ExchangeError::UnexpectedResponse).into()),
             }
         }
     }
@@ -538,9 +539,10 @@ impl<'a> Connection<'a> {
         // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server-protocol/src/protocol/common.rs#L1284-L1289
         // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/message_processor.rs#L1017-L1024
         // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/lib.rs#L1234-L1253
-        let id = self.request("collaborationMode/list", json!({}))?;
+        let method = "collaborationMode/list";
+        let id = self.request(method, json!({}))?;
         let until = startup.min(Instant::now() + Duration::from_secs(1));
-        match timeout_at(until, self.wait_for_response(&id)).await {
+        match timeout_at(until, self.wait_for_response(method, &id)).await {
             Ok(result) => Ok(result?.is_ok_and(|value| value["data"].is_array())),
             Err(_) => {
                 // Older servers can leave an unknown RPC unanswered.
@@ -551,18 +553,18 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<RequestId> {
+    fn request(&mut self, method: &'static str, params: Value) -> Result<RequestId> {
         self.writer
             .request(method, params)
-            .map_err(|error| exchange_failure(ExchangeError::Write(error)).into())
+            .map_err(|error| exchange_failure(method, ExchangeError::Write(error)).into())
     }
 
-    async fn receive(&mut self) -> Result<Message> {
+    async fn receive(&mut self, stage: &'static str) -> Result<Message> {
         loop {
             let mut message = rpc::receive_raw(&mut self.reader, &mut self.writer)
                 .await
                 .and_then(|frame| frame.ok_or(ExchangeError::Eof))
-                .map_err(exchange_failure)?;
+                .map_err(|error| exchange_failure(stage, error))?;
             if matches!(&message, Message::Response { id, .. } | Message::Error { id, .. }
                 if self.expired_probe.as_ref() == Some(id))
             {
@@ -673,7 +675,7 @@ impl<'a> Connection<'a> {
                                     Some(Control::SetTitle(name)) => title = Some(name),
                                     _ => return Err(unexpected_control().into()),
                                 },
-                                incoming = self.receive() => {
+                                incoming = self.receive("before turn/start") => {
                                     self.handle(incoming?, None).await?;
                                     if self.drifted() { break false; }
                                 },
@@ -716,7 +718,7 @@ impl<'a> Connection<'a> {
                     Some(Control::Close) | None => closing = true,
                     _ => return Err(unexpected_control().into()),
                 },
-                incoming = self.receive() => {
+                incoming = self.receive("session") => {
                     self.handle(incoming?, turn.as_mut()).await?;
                 },
             }
@@ -1173,7 +1175,7 @@ fn name_ack(result: &Value) -> Result<()> {
 }
 
 fn write_failure(error: std::io::Error) -> Error {
-    exchange_failure(ExchangeError::Write(error)).into()
+    exchange_failure("session", ExchangeError::Write(error)).into()
 }
 
 fn unexpected_control() -> Failure {
@@ -1191,20 +1193,28 @@ fn control_timeout() -> Failure {
     Failure::new("provider_error", "A Codex App Server request timed out.")
 }
 
-fn exchange_failure(error: ExchangeError) -> Failure {
-    match error {
-        ExchangeError::Timeout => Failure::new("timeout", "The Codex startup request timed out."),
-        ExchangeError::Read(rpc::ReadError::Io(..))
-        | ExchangeError::Write(..)
-        | ExchangeError::Eof => {
-            Failure::new("provider_error", "The Codex App Server connection closed.")
+fn exchange_failure(stage: &'static str, error: ExchangeError) -> Failure {
+    let (code, problem) = match error {
+        ExchangeError::Timeout => ("timeout", "timed out"),
+        ExchangeError::Read(rpc::ReadError::Io(..)) => ("provider_error", "could not read stdout"),
+        ExchangeError::Write(..) => ("provider_error", "could not write stdin"),
+        ExchangeError::Eof => ("provider_error", "reached end of stdout"),
+        ExchangeError::InitializeRejected(..) => ("provider_error", "was rejected"),
+        ExchangeError::Read(rpc::ReadError::InvalidMessage) => {
+            ("protocol_error", "returned an invalid JSON-RPC frame")
         }
-        ExchangeError::InitializeRejected(..) => Failure::new(
-            "provider_error",
-            "Codex rejected App Server initialization.",
-        ),
-        _ => Failure::protocol("Codex returned an invalid App Server response."),
-    }
+        ExchangeError::Read(rpc::ReadError::LineTooLong) => {
+            ("protocol_error", "returned an oversized JSON-RPC frame")
+        }
+        ExchangeError::Read(rpc::ReadError::UnterminatedLine) => {
+            ("protocol_error", "returned an unterminated JSON-RPC frame")
+        }
+        ExchangeError::InvalidInitializeResult => {
+            ("protocol_error", "returned invalid handshake fields")
+        }
+        ExchangeError::UnexpectedResponse => ("protocol_error", "returned an unexpected response"),
+    };
+    Failure::new(code, format!("Codex App Server {stage} {problem}."))
 }
 
 fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {

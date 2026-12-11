@@ -114,6 +114,14 @@ impl Message {
                 return (!fields.contains_key("result") && !fields.contains_key("error"))
                     .then_some(Self::Request { id, method, params });
             }
+            // App Server 0.177.0 stamps server notifications. This metadata
+            // is outside the payload and cannot participate in attestation.
+            if fields
+                .remove("emittedAtMs")
+                .is_some_and(|timestamp| timestamp.as_i64().is_none())
+            {
+                return None;
+            }
             Self::Notification { method, params }
         } else {
             let id = id?;

@@ -42,7 +42,7 @@ struct Row {
     evidence: &'static str,
 }
 
-const ROWS: [Row; 3] = [
+const ROWS: [Row; 4] = [
     // S0 C3: a persistent run resumed from its own and from another directory.
     Row {
         provider: Provider::Claude,
@@ -63,17 +63,18 @@ const ROWS: [Row; 3] = [
         passed: true,
         evidence: "S1 C1-C5 and C9 passed on Claude Code 2.1.340, owner decision Q6(a)",
     },
+    Row {
+        provider: Provider::Codex,
+        feature: INTERACTIVE,
+        passed: true,
+        evidence: "I3b A4 and X-L passed on Codex CLI 0.177.0",
+    },
 ];
 
 /// Whether the evidence lets `provider` use `feature`. The debug-only
 /// `EVIDENCE_OFF` hook switches rows off to test the refusal.
 pub fn supports(provider: Provider, feature: &str) -> bool {
-    // The debug hook lets the live harness exercise the adapter before its
-    // mandatory evidence is complete. Inventory and open share this decision.
-    let candidate = provider == Provider::Codex
-        && feature == INTERACTIVE
-        && hooks::get(hooks::INTERACTIVE_PROVIDERS).is_some_and(|value| value == provider.name());
-    supports_or_candidate(provider, feature, candidate)
+    supports_or_candidate(provider, feature, false)
 }
 
 fn supports_or_candidate(provider: Provider, feature: &str, candidate: bool) -> bool {

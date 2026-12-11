@@ -166,9 +166,10 @@ installation.
 
 The full Codex CLI provides `codex app-server` for account probes and
 interactive sessions. Interactive threads use a private stdio connection
-with workspace and permission checks before the first turn. Inventory
-advertises support when required live checks pass. One-shot inference
-uses `codex exec`. [Interactive sessions](session-contract.md#interactive-sessions)
+with workspace and permission checks before the first turn. Compatible
+installations advertise `interactive` in provider inventory. I3b A4 and X-L
+passed on Codex CLI 0.177.0. One-shot inference uses `codex exec`.
+[Interactive sessions](session-contract.md#interactive-sessions)
 
 [Codex installation](https://learn.chatgpt.com/docs/cli)
 [Claude Code installation](https://code.claude.com/docs/en/setup)

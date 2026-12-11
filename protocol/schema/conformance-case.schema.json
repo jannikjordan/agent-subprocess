@@ -968,6 +968,9 @@
         "compatible": {
           "type": "boolean"
         },
+        "features": {
+          "$ref": "#/$defs/strings"
+        },
         "auth_status": {
           "enum": [
             "signed_in",

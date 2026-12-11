@@ -264,6 +264,7 @@ def provider_view(info, fake: Path, root: Path) -> dict:
         "executable": executable,
         "version": info.version,
         "compatible": info.compatible,
+        "features": list(info.features),
         "auth_status": info.auth_status,
         "plan": info.plan,
         "limits": [
