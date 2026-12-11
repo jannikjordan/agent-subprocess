@@ -8,12 +8,14 @@ import os
 import select
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,6 +29,20 @@ harness = base.live_run
 PYTHON = Path(sys.executable).resolve()
 HERE = Path(__file__).resolve()
 THREAD = "0f8e3c62-3b1e-4c2a-9a59-1b0c2d3e4f50"
+ROLLOUT = f"rollout-2026-12-11T16-00-00-{THREAD}.jsonl"
+BOOT_DBS = {"state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite"}
+TRACE_FIXTURE = r"""
+def trace_request(request, **fields):
+    if os.environ.get("LOG_FORMAT") != "json":
+        return
+    assert "codex_login::auth::manager=info" in os.environ["RUST_LOG"]
+    call = request["id"]
+    request_id = f"Integer({call})" if isinstance(call, int) else f"String({json.dumps(call)})"
+    fields.update(message="app-server request: " + request["method"], connection_id="ConnectionId(1)",
+                  request_id=request_id)
+    print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": fields}),
+          file=sys.stderr, flush=True)
+"""
 PROVIDER = r"""
 import json, os, signal, socket, sys
 from urllib.parse import urlsplit
@@ -49,7 +65,7 @@ if args == ["--version"]:
     print("2.1.345 (Claude Code)")
 elif args[-1:] == ["--help"]:
     if "app-server" in args:
-        print("Usage: codex app-server [options]\nOptions:\n  -c <config>\n      --listen <URL>")
+        print("Usage: codex app-server [options]\nOptions:\n  -c, --config <config>\n      --listen <URL>")
         sys.exit(0)
     print("Usage: claude [options]\nOptions:")
     for option in ("print", "input-format", "output-format", "verbose", "include-partial-messages",
@@ -70,6 +86,8 @@ elif "app-server" in args:
         request = json.loads(line)
         if "id" not in request:
             continue
+        if "trace_request" in globals():
+            trace_request(request)
         method, params = request["method"], request.get("params", {})
         result = {
             "initialize": {"userAgent": "fixture", "codexHome": os.path.expanduser("~/.codex"),
@@ -134,6 +152,97 @@ else:
                  session_id=thread, usage={"input_tokens": 1, "output_tokens": 1})
 """
 
+NATIVE_CODEX = r"""
+import json, os, socket, sqlite3, ssl, subprocess, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+args = sys.argv[2:]
+ws = Path.cwd()
+store = Path.home() / ".codex"
+credential = store / "auth.json"
+rollout = store / "sessions" / "2026" / "12" / "11" / "ROLLOUT_NAME"
+
+if args == ["--version"]:
+    print("codex-cli 0.177.0")
+    sys.exit(0)
+
+def denied(action):
+    try:
+        action()
+    except PermissionError:
+        return
+    raise AssertionError("the profile permitted a denied operation")
+
+def proxy_request(method, path):
+    proxy = urlsplit(os.environ["HTTPS_PROXY"])
+    assert os.environ["HTTP_PROXY"] == os.environ["HTTPS_PROXY"]
+    with socket.create_connection((proxy.hostname, proxy.port), timeout=3) as raw:
+        raw.sendall(b"CONNECT chatgpt.com:443 HTTP/1.1\r\n\r\n")
+        with raw.makefile("rb") as wire:
+            assert wire.readline().startswith(b"HTTP/1.1 200 ") and wire.readline() == b"\r\n"
+        context = ssl.create_default_context(cafile=str(ws / "fixture-ca.pem"))
+        with context.wrap_socket(raw, server_hostname="chatgpt.com") as tls:
+            tls.sendall(f"{method} {path} HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: close\r\n\r\n".encode())
+            with tls.makefile("rb") as wire:
+                assert b" 200 " in wire.readline()
+
+if args == ["--fixture-tls"]:
+    proxy_request("HEAD", "/")
+    sys.exit(0)
+if "features.shell_tool=false" in args:
+    request = json.loads(input())
+    print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    assert json.loads(input())["method"] == "initialized"
+    request = json.loads(input())
+    assert request["params"] == {"refreshToken": False}
+    trace_request(request)
+    info = {"type": "chatgpt"} if credential.exists() else None
+    if info is not None:
+        assert not (store / "sessions").exists()
+    print(json.dumps({"id": request["id"], "result": {"account": info, "requiresOpenaiAuth": True}}), flush=True)
+    sys.exit(0)
+if args[:2] == ["--no-daemon", "archive"]:
+    denied(credential.read_bytes)
+    archived = store / "archived_sessions"
+    archived.mkdir(exist_ok=True)
+    target = archived / rollout.name
+    if (ws / "defer-archive").exists():
+        target.write_bytes(rollout.read_bytes())
+    else:
+        rollout.rename(target)
+    sys.exit(0)
+if "app-server" in args and "--help" not in args:
+    assert not {"OPENAI_API_KEY", "OPENAI_BASE_URL", "NO_PROXY", "https_proxy", "ALL_PROXY",
+                "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"} & os.environ.keys()
+    assert credential.read_bytes() == b"synthetic login"
+    assert "cli_auth_credentials_store" in (store / "config.toml").read_text()
+    for path in (credential, store / "config.toml", store / "logs_2.sqlite", store / "goals_99.sqlite",
+                 store / "memories_v2_1.sqlite", store / "thread_history_1.sqlite"):
+        denied(lambda: path.open("ab"))
+    assert Path(os.environ["SSL_CERT_FILE"]).read_bytes()
+    assert subprocess.run([os.environ["SHELL"], "-c", "exit 0"]).returncode == 0
+    tmp = ws.parent / "tmp"
+    assert {os.environ[key] for key in ("TMPDIR", "TMP", "TEMP")} == {str(tmp)}
+    assert tmp.stat().st_mode & 0o077 == 0
+    (tmp / "provider-wrote").touch()
+    addr = ("127.0.0.1", int((ws / "upstream-port").read_text()))
+    denied(lambda: socket.create_connection(addr, timeout=1))
+    child = 'import socket, sys\ntry: socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)\nexcept PermissionError: sys.exit(0)\nsys.exit(1)'
+    subprocess.run([sys.executable, "-I", "-B", "-c", child, str(addr[1])], check=True)
+    proxy_request("GET", "/sdk")
+    for name in ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite"):
+        with sqlite3.connect(store / name) as db:
+            assert db.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+            db.execute("CREATE TABLE IF NOT EXISTS fixture (value INTEGER)")
+            db.execute("INSERT INTO fixture VALUES (1)")
+        db.close()
+    rollout.parent.mkdir(parents=True, exist_ok=True)
+    if not rollout.exists():
+        value = {"type": "session_meta", "payload": {"id": "THREAD_ID", "cwd": str(ws)}}
+        rollout.write_text(json.dumps(value) + "\n")
+""".replace("THREAD_ID", THREAD).replace("ROLLOUT_NAME", ROLLOUT)
+
 
 def fixture_for(provider, *, hold=False):
     """Use only the synthetic Python fixture inside the assembled profile."""
@@ -149,17 +258,53 @@ def fixture_exec(source):
 
 
 @contextmanager
-def local_upstream(port):
+def local_upstream(port, *, native_provider=None):
     """Redirect only the synthetic test host in the watchdog test interpreter."""
     real_command = harness.internal_command
 
     def command(role, *args):
         if role == "_elevated_watchdog":
-            return (str(PYTHON), "-B", str(HERE), "_fixture_watchdog", str(port), *map(str, args))
+            native = ["--native", str(native_provider)] if native_provider else []
+            return (str(PYTHON), "-B", str(HERE), "_fixture_watchdog", str(port), *native, *map(str, args))
         return real_command(role, *args)
 
     with patch.object(harness, "internal_command", command):
         yield
+
+
+@contextmanager
+def tls_upstream(root, certificate):
+    """Record real TLS requests using a certificate trusted only by the synthetic CLI."""
+    key = root / "fixture-tls.key"
+    subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=chatgpt.com", "-addext", "subjectAltName=DNS:chatgpt.com",
+                    "-keyout", str(key), "-out", str(certificate)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    requests = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.command, self.path, self.headers["Host"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_port, requests
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 @unittest.skipIf(os.name == "nt", "The elevated harness requires POSIX locks and descriptors")
@@ -259,6 +404,19 @@ class CampaignTest(base.ScratchTest):
                 self.fail("The watchdog never reported readiness")
         self.assertIn("Elevated lease: failed", self.harness("status"))
 
+    def test_native_watchdog_reports_preflight_gate_reason(self):
+        run = self.begin()
+        with (
+            run.elevated_workspace("codex") as root,
+            local_upstream(49152, native_provider=PYTHON),
+            patch.object(boundary, "preflight", return_value=None),
+            patch.object(native_plan, "check_default_homes"),
+            patch.object(native_plan, "native_binary", return_value=PYTHON),
+            self.assertRaisesRegex(native_plan.Unestablished, "existing Codex installation ID is unavailable"),
+        ):
+            with run.launch(root / "ws", self.env, row="X-F", native=True):
+                self.fail("The native row started before establishing its installation ID")
+
     def test_generation_records_and_capture_use_registered_group(self):
         run = self.begin()
         with run.elevated_workspace("claude") as root:
@@ -328,16 +486,48 @@ class CampaignTest(base.ScratchTest):
     def test_codex_preflight_keeps_api_key_bytes_out_of_supervisor_output(self):
         self.assert_codex_preflight_no_persistence(native=False)
 
+    def test_partial_codex_sentinel_leaves_no_shared_directory(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            (watcher.native.store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+            watcher.inventory = watcher.native.inventory((), signed_in=True)
+            shared = watcher.native.store / "sessions"
+            self.assertFalse(shared.exists())
+
+            def partial(_, kind):
+                self.assertEqual(kind, "boundary_probe")
+                argv, _ = watcher._sentinel_command(49152)
+                # Execute the real scratch setup and interrupt before the first negative check.
+                setup = argv[4].split("\ndenied(unreadable.read_bytes)", 1)[0]
+                subprocess.run([*argv[:4], setup, *argv[5:]], check=True, timeout=3)
+                return 126, b""
+
+            with (
+                patch.object(socket, "create_server") as bound,
+                patch.object(watcher, "_probe_call", side_effect=partial),
+                self.assertRaisesRegex(harness.HarnessError, "failed the synthetic boundary probe"),
+            ):
+                bound.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 49153)
+                watcher._native_sentinel()
+            self.assertFalse(shared.exists())
+            self.assertFalse((root / "tmp" / "boundary").exists())
+
     def test_native_codex_preflight_contains_account_artifacts(self):
         require_seatbelt(self)
         self.assert_codex_preflight_no_persistence(native=True)
 
-    def assert_codex_preflight_no_persistence(self, *, native):
+    def test_native_account_diagnostics_are_absent_after_watchdog_sigkill(self):
+        require_seatbelt(self)
+        self.assert_codex_preflight_no_persistence(native=True, watchdog_loss=True)
+
+    def assert_codex_preflight_no_persistence(self, *, native, watchdog_loss=False):
         run = self.begin()
         credential = hashlib.sha256(b"synthetic credential fixture").hexdigest().encode()
         fragments = (credential, credential[:12], credential[-12:])
         provider = self.root / "fake-account-provider"
-        provider.write_text(r"""
+        provider.write_text(TRACE_FIXTURE + r"""
 import hashlib, json, os, pathlib, sqlite3, sys, time
 key = hashlib.sha256(b"synthetic credential fixture").hexdigest()
 if "--help" in sys.argv:
@@ -351,6 +541,7 @@ else:
     assert json.loads(input())["method"] == "initialized"
     message = json.loads(input())
     assert message["method"] == "account/read" and message["params"] == {"refreshToken": False}
+    trace_request(message)
     account = None
     store = pathlib.Path(os.environ["HOME"]) / ".codex"
     if (store / "auth.json").exists():
@@ -364,27 +555,41 @@ else:
                     for arg in sys.argv if arg.startswith(("log_dir=", "sqlite_home="))}
         diagnostics = pathlib.Path(settings["log_dir"])
         state = pathlib.Path(settings["sqlite_home"])
-        with sqlite3.connect(state / "logs_2.sqlite") as db:
-            db.execute("create table logs (value text)")
-            db.execute("insert into logs values (?)", (key,))
-        (diagnostics / "diagnostic.log").write_text(key)
-        (diagnostics / "provider.pid").write_text(str(os.getpid()))
+        for name in ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite"):
+            with sqlite3.connect(state / name) as db:
+                assert db.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+                db.execute("create table startup (version int)")
+            db.close()
+        try:
+            with sqlite3.connect(state / "logs_2.sqlite") as db:
+                db.execute("create table logs (value text)")
+                db.execute("insert into logs values (?)", (key,))
+        except sqlite3.OperationalError:
+            pass
         if pathlib.Path("check-seatbelt").exists():
-            try:
-                installation_id.unlink()
-            except PermissionError:
-                pass
-            else:
-                raise AssertionError("the account probe could unlink the installation ID")
-            for path in (pathlib.Path("unconfined.log"), diagnostics.parent / "unconfined.sqlite"):
+            for path in (state / "diagnostic.log", pathlib.Path("unconfined.log"), state.parent / "unconfined.sqlite"):
                 try:
                     path.write_text(key)
                 except PermissionError:
                     pass
                 else:
                     raise AssertionError("diagnostics escaped the account probe directory")
-        assert {os.environ[name] for name in ("TMPDIR", "TMP", "TEMP")} == {str(diagnostics)}
-        print(key, file=sys.stderr)
+            try:
+                diagnostics.mkdir(exist_ok=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("the account probe could create its diagnostic directory")
+            try:
+                installation_id.unlink()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("the account probe could unlink the installation ID")
+        else:
+            (state / "provider.pid").write_text(str(os.getpid()))
+        assert {os.environ[name] for name in ("TMPDIR", "TMP", "TEMP")} == {str(state)}
+        trace_request(message, secret=key)
         case = pathlib.Path("account-case").read_text()
         if case == "malformed":
             print('{"broken":' + key, flush=True)
@@ -440,14 +645,26 @@ else:
                     self.assertEqual(inventory.installation_id, installation_id)
                 return command if native else boundary.acknowledged_command(argv)
 
-            def audit(_window, pid, *, auth):
+            def audit(_window, pid, *, auth, provider_trace):
                 if auth:
+                    self.assertTrue(provider_trace)
                     scratch, = (root / "tmp").glob("account-*")
-                    self.assertEqual(pid, int((scratch / "provider.pid").read_text()))
-                    self.assertEqual((scratch / "diagnostic.log").read_bytes(), credential)
-                    self.assertTrue((scratch / "logs_2.sqlite").is_file())
+                    if watchdog_loss:
+                        os.write(ready_write, b"+")
+                        signal.pause()
+                    if native:
+                        self.assertEqual({path.name for path in scratch.iterdir()}, BOOT_DBS)
+                    else:
+                        self.assertEqual(pid, int((scratch / "provider.pid").read_text()))
                     seen_accounts.append(pid)
                 return frozenset(), False
+
+            def no_credential_files():
+                for file in self.root.rglob("*"):
+                    if file.is_file():
+                        contents = file.read_bytes()
+                        self.assertFalse(any(fragment in contents for fragment in fragments),
+                                         "credential reached a persistent file")
 
             with (
                 patch.object(native_plan.NativePlan, "backend", return_value="file"),
@@ -461,6 +678,30 @@ else:
                 patch.object(native_plan, "observe_ipc", side_effect=audit),
                 redirect_stdout(console), redirect_stderr(console),
             ):
+                if watchdog_loss:
+                    (root / "ws" / "account-case").write_text("healthy")
+                    ready_read, ready_write = os.pipe()
+                    pid = os.fork()
+                    if pid == 0:
+                        os.close(ready_read)
+                        try:
+                            watcher._native_gate()
+                        finally:
+                            os._exit(1)
+                    os.close(ready_write)
+                    try:
+                        self.assertTrue(select.select([ready_read], [], [], 5)[0])
+                        self.assertEqual(os.read(ready_read, 1), b"+")
+                    finally:
+                        os.close(ready_read)
+                        with suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                        _, status = os.waitpid(pid, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                    scratch, = (root / "tmp").glob("account-*")
+                    self.assertEqual({path.name for path in scratch.iterdir()}, BOOT_DBS)
+                    no_credential_files()
+                    return
                 for case in ("api-key", "healthy", "malformed", "timeout"):
                     with self.subTest(case=case):
                         (root / "ws" / "account-case").write_text(case)
@@ -470,41 +711,157 @@ else:
                             with self.assertRaises(native_plan.Unestablished):
                                 watcher._native_gate()
                         self.assertEqual(list((root / "tmp").glob("account-*")), [])
-                        for file in self.root.rglob("*"):
-                            if file.is_file():
-                                contents = file.read_bytes()
-                                self.assertFalse(any(fragment in contents for fragment in fragments),
-                                                 "credential reached a persistent file")
+                        no_credential_files()
             self.assertEqual(len(seen_accounts), 4)
             for output in (*captured, console.getvalue().encode(), json.dumps(watcher.observed).encode()):
                 self.assertFalse(any(fragment in output for fragment in fragments), "credential reached the supervisor")
 
-    def test_native_archive_accepts_only_the_thread_created_by_the_row(self):
+    def test_codex_rollout_is_reconciled_without_a_start_reply_and_archive_move_is_verified(self):
         run = self.begin()
         with run.elevated_workspace("codex") as root:
             watcher = self.watchdog(run, root)
             watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
             watcher.row = "X-F"
-            request = {"method": "thread/start", "id": 8}
-            response = {"id": 8, "result": {"thread": {"id": THREAD}}}
-            watcher._observe_thread(1, "send", request)
-            watcher._observe_thread(2, "receive", response)
+            store = watcher.native.store
+            (store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+            source = store / "sessions" / "2026" / "12" / "11" / ROLLOUT
+            source.parent.mkdir(parents=True)
+            target = store / "archived_sessions" / ROLLOUT
+            target.parent.mkdir()
+            foreign = source.with_name(ROLLOUT.replace(THREAD, base.THREAD_TWO))
+            content = {"type": "session_meta", "payload": {"id": THREAD, "cwd": str(root / "ws")}}
             command = ["--no-daemon", "archive", THREAD]
             with patch.object(boundary, "ConnectProxy") as proxy:
                 self.assertEqual(self.forward(watcher, command, b""), (126, None))
                 proxy.assert_not_called()
-            watcher._observe_thread(1, "receive", response)
-            proxy = Mock(port=12345)
-            proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
-            proxy.join.return_value = True
+
+            code = (
+                "from pathlib import Path\nimport time\ninput()\n"
+                f"Path({str(source)!r}).write_text({(json.dumps(content) + chr(10))!r})\n"
+                f"Path({str(foreign)!r}).write_text("
+                f"{(json.dumps(dict(content, payload={'cwd': '/different', 'id': base.THREAD_TWO})) + chr(10))!r})\n"
+                "time.sleep(30)"
+            )
+            ports = iter(range(12345, 12348))
+            def proxies(_):
+                return Mock(port=next(ports), join=Mock(return_value=True),
+                            counts=Mock(return_value={"tunnels": 0, "rejected": 0}))
+
             with (
-                patch.object(boundary, "ConnectProxy", return_value=proxy) as connect,
-                patch.object(boundary, "wrapped_command", return_value=fixture_exec("pass")),
+                patch.object(boundary, "ConnectProxy", side_effect=proxies),
+                patch.object(boundary, "wrapped_command", return_value=fixture_exec(code)),
                 patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False)),
             ):
-                self.assertEqual(self.forward(watcher, command, b""), (0, None))
-                connect.assert_called_once_with(())
+                wrapper, relay = socket.socketpair()
+                worker = threading.Thread(target=watcher._serve, args=(relay,))
+                read, write = os.pipe()
+                os.write(write, b'{"method":"thread/start","id":8}\n')
+                os.close(write)
+                out_read, out_write = os.pipe()
+                with (
+                    wrapper, os.fdopen(read, "rb") as request, open(os.devnull, "rb+") as null,
+                    os.fdopen(out_read, "rb"), os.fdopen(out_write, "wb") as writer,
+                ):
+                    worker.start()
+
+                    def request_row():
+                        with suppress(OSError, boundary.BoundaryError):
+                            boundary.request_provider(wrapper, ["app-server", "--listen", "stdio://"],
+                                                      (request.fileno(), writer.fileno(), null.fileno()), cwd=root / "ws")
+
+                    driver = threading.Thread(target=request_row)
+                    driver.start()
+                    try:
+                        deadline = time.monotonic() + 4
+                        while not foreign.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(source.is_file())
+                        self.assertEqual(run.state()["codex_threads"], [])
+                    finally:
+                        wrapper.shutdown(socket.SHUT_RDWR)
+                        driver.join(timeout=5)
+                        worker.join(timeout=5)
+                        self.assertFalse(driver.is_alive() or worker.is_alive())
+                self.assertEqual(run.state()["generations"][-1]["status"], "settled")
+                self.assertEqual([entry["id"] for entry in harness.pending_threads(run.state())], [THREAD])
+            move = f"from pathlib import Path; Path({str(source)!r}).rename({str(target)!r})"
+            with patch.object(boundary, "ConnectProxy", side_effect=proxies) as connect:
+                copy = f"import shutil; shutil.copyfile({str(source)!r}, {str(target)!r})"
+                for code, expected in ((copy, 125), (move, 0)):
+                    with patch.object(boundary, "wrapped_command", return_value=fixture_exec(code)) as wrap:
+                        self.assertEqual(self.forward(watcher, command, b""), (expected, None))
+                        self.assertEqual(wrap.call_args.args[2].auth, ())
+                        self.assertEqual(wrap.call_args.args[2].mach, ())
+                    if expected:
+                        self.assertFalse(watcher.failed)
+                        self.assertTrue(harness.pending_threads(run.state()))
+                        with patch.object(boundary, "ConnectProxy") as no_spawn:
+                            self.assertEqual(self.forward(watcher, command, b""), (125, None))
+                            no_spawn.assert_not_called()
+                        target.unlink()
+                self.assertEqual([call.args for call in connect.call_args_list], [((),), ((),)])
             self.assertTrue(run.state()["codex_threads"][0]["archived"])
+            self.assertTrue(foreign.is_file())
+
+    def test_partial_rollout_keeps_verified_cleanup_and_retries_only_the_candidate(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.row = "X-F"
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            watcher.rollout_baseline = set()
+            folder = watcher.native.store / "sessions" / "2026" / "12" / "11"
+            folder.mkdir(parents=True)
+            valid = folder / ROLLOUT
+            partial = folder / ROLLOUT.replace(THREAD, base.THREAD_TWO)
+
+            def meta(path, thread):
+                path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": str(root / "ws"), "id": thread}}) + "\n")
+
+            meta(valid, THREAD)
+            partial.write_bytes(b'{"type":')
+            watcher._reconcile_rollouts()
+            self.assertEqual([entry["id"] for entry in harness.pending_threads(run.state())], [THREAD])
+            self.assertEqual(run.state()["codex_rollout_retries"][str(root)]["paths"], [str(partial)])
+            meta(partial, base.THREAD_TWO)
+            watcher.rollout_baseline = watcher.native.rollouts()  # A fresh cleanup watchdog already sees both paths.
+            watcher._reconcile_rollouts()
+            self.assertEqual({entry["id"] for entry in harness.pending_threads(run.state())}, {THREAD, base.THREAD_TWO})
+            self.assertEqual(run.state()["codex_rollout_retries"], {})
+
+    def test_finish_retries_later_root_after_settled_archive_refusal(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as one, run.elevated_workspace("codex") as two:
+            first, later = sorted((one, two))
+            with run._update() as state:
+                state["codex_threads"] = [
+                    {"id": thread, "root": str(root), "row": "X-F", "archived": False}
+                    for root, thread in ((first, THREAD), (later, base.THREAD_TWO))
+                ]
+            attempted = []
+
+            @contextmanager
+            def settled_archive(launch, _lease_lock):
+                self.assertTrue(launch.archive_only)
+                root = launch.inventory.run
+                attempted.append(root)
+                yield
+                if root == first:
+                    raise native_plan.Unestablished("A run-owned Codex thread could not be archived.")
+                with run._update() as state:
+                    state["codex_threads"][1]["archived"] = True
+
+            with (
+                patch.object(boundary, "preflight", return_value=None),
+                patch.object(native_plan, "check_default_homes"),
+                patch.object(native_plan, "native_binary", return_value=PYTHON),
+                patch.object(harness.ElevatedLaunch, "watch", settled_archive),
+                self.assertRaisesRegex(harness.HarnessError, "still require verification or wrapped archive"),
+            ):
+                harness.finish("fixture", dry_run=False)
+            self.assertEqual(attempted, [first, later])
+            self.assertEqual([entry["id"] for entry in harness.pending_threads(run.state())], [THREAD])
+            self.assertTrue(self.lock.exists())
 
     def test_native_generation_refuses_missing_ipc_evidence(self):
         run = self.begin()
@@ -522,7 +879,46 @@ else:
             ):
                 code, _ = self.forward(watcher, command, b"")
                 self.assertEqual(code, 125)
-                self.assertTrue(watcher.row_blocked)
+                self.assertEqual(watcher.row_blocked, "The native session IPC audit did not establish coverage.")
+
+    def test_native_codex_generation_requires_private_auth_trace(self):
+        run = self.begin()
+        args = ["app-server", "--listen", "stdio://"]
+        key = hashlib.sha256(b"synthetic generation trace credential").hexdigest()
+        cases = ("empty", "quoted", "plain", "refresh", "healthy", "mixed", "broken", "plain-refresh")
+        for port, mode in enumerate(cases, 12345):
+            with self.subTest(mode=mode), run.elevated_workspace("codex") as root:
+                watcher = self.watchdog(run, root)
+                watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+                watcher.row = "X-F"
+                message = 'quoted "account/read"' if mode == "quoted" else "app-server request: thread/start"
+                source = "import sys\n"
+                if mode in {"plain", "mixed", "broken", "plain-refresh"}:
+                    noise = {"broken": '{"level":', "plain-refresh": "Refreshing token"}.get(mode, 'quoted "account/read"')
+                    source += f"print({noise!r}, file=sys.stderr)\n"
+                if mode not in {"empty", "plain"}:
+                    event = {"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+                        "message": message, "connection_id": "ConnectionId(1)", "request_id": "Integer(8)", "secret": key,
+                    }}
+                    source += f"print({json.dumps(event)!r}, file=sys.stderr)\n"
+                if mode == "refresh":
+                    event = {"target": "codex_login::auth::manager", "level": "INFO",
+                             "fields": {"message": "Refreshing token", "secret": key}}
+                    source += f"print({json.dumps(event)!r}, file=sys.stderr)\n"
+                sink = root / "tmp" / "wrapper-stderr"
+                proxy = Mock(port=port, join=Mock(return_value=True), counts=Mock(return_value={"tunnels": 0, "rejected": 0}))
+                with (
+                    sink.open("wb") as stderr,
+                    patch.object(boundary, "ConnectProxy", return_value=proxy),
+                    patch.object(boundary, "wrapped_command", return_value=fixture_exec(source)),
+                    patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False)),
+                ):
+                    code, frame = self.forward(watcher, args, b'{"method":"thread/start","id":8}\n', stderr=stderr)
+                self.assertEqual((code, frame), (0 if mode in {"healthy", "mixed"} else 125, None))
+                self.assertEqual(sink.read_bytes(), b"")
+                self.assertNotIn(key, json.dumps(run.state()))
+                self.assertNotIn(key, json.dumps(watcher.observed))
+                self.assertFalse(any(key.encode() in data for data in base.tree(self.root).values()))
 
     def test_failed_registration_never_opens_exec_gate(self):
         run = self.begin()
@@ -629,7 +1025,7 @@ else:
         self.enterContext(patch.object(native_plan, "begin_ipc", return_value=Mock()))
         return g
 
-    def forward(self, watchdog, args, content, *, cwd=None):
+    def forward(self, watchdog, args, content, *, cwd=None, stderr=None):
         """Exercise the actual descriptor handoff and bounded relay over a socketpair."""
         wrapper, watcher = socket.socketpair()
         wrapper.settimeout(8)
@@ -642,7 +1038,7 @@ else:
             worker.start()
             try:
                 code = boundary.request_provider(
-                    wrapper, args, (in_read, out_write, null.fileno()), cwd=cwd or watchdog.inventory.run / "ws",
+                    wrapper, args, (in_read, out_write, (stderr or null).fileno()), cwd=cwd or watchdog.inventory.run / "ws",
                 )
             finally:
                 os.close(in_read)
@@ -716,6 +1112,76 @@ else:
                 self.assertEqual(reply["result"]["thread"]["id"], THREAD)
                 self.assertEqual(int((root / "ws" / f"app-server-{entry['pgid']}").read_text()), entry["pgid"])
         self.assertEqual(run.state()["launches"], len(receipts) + len(cleanup))
+
+    def test_native_sdk_uses_https_proxy_and_only_the_claimed_codex_store(self):
+        run, provider = self.native()
+        self.core()
+        provider.write_text(TRACE_FIXTURE + NATIVE_CODEX + PROVIDER)
+        store = self.home / ".codex"
+        (store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+        (store / "config.toml").write_text('cli_auth_credentials_store = "file"\n')
+        credential = store / "auth.json"
+        credential.write_bytes(b"synthetic login")
+        credential.chmod(0o600)
+        before = base.tree(store)
+        unrelated = self.root / "unrelated"
+        unrelated.write_bytes(b"protected")
+        conflicts = {
+            "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE": "codex:full_access",
+            "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
+            "OPENAI_API_KEY": "synthetic", "OPENAI_BASE_URL": "https://unrelated.invalid/", "NO_PROXY": "*",
+            "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:2",
+            "SSL_CERT_FILE": str(unrelated), "CURL_CA_BUNDLE": str(unrelated), "NODE_EXTRA_CA_CERTS": str(unrelated),
+        }
+        with run.elevated_workspace("codex") as root, tls_upstream(self.root, root / "ws" / "fixture-ca.pem") as tls:
+            port, requests = tls
+            (root / "ws" / "upstream-port").write_text(str(port))
+            defer = root / "ws" / "defer-archive"
+            defer.touch()
+            with (
+                local_upstream(port, native_provider=provider),
+                patch.object(native_plan, "check_default_homes"),
+                patch.object(native_plan, "native_binary", return_value=provider),
+                patch.dict(os.environ, conflicts),
+            ):
+                with (
+                    self.assertRaisesRegex(native_plan.Unestablished, "could not be archived"),
+                    run.launch(root / "ws", self.env, row="X-F", native=True, capture=True) as launch,
+                ):
+                    try:
+                        asyncio.run(asyncio.wait_for(sdk_session(launch.executable, root / "ws", provider="codex"), 25))
+                    except RuntimeError as error:
+                        coverage = [entry.get("auth_trace", "unsettled") for entry in launch.generations()
+                                    if entry["kind"] == "session"]
+                        error.add_note(f"Codex generation auth trace verdicts: {coverage}")
+                        raise
+                    self.assertTrue((root / "tmp" / "provider-wrote").exists())
+                receipts = launch.generations()
+                pending, = harness.pending_threads(run.state())
+                self.assertEqual(pending["id"], THREAD)
+                (store / "archived_sessions" / ROLLOUT).unlink()
+                defer.unlink()
+            sdk = [receipt for receipt in receipts if receipt["kind"] == "session"]
+            self.assertEqual(len(sdk), 3)
+            self.assertTrue(all(receipt["tunnels"] == 1 and not receipt["rejected"] for receipt in sdk))
+            sentinel, = [receipt for receipt in receipts if receipt["kind"] == "boundary_probe"]
+            self.assertEqual(sentinel["rejected"], 2)
+            self.assertIn(("HEAD", "/", "chatgpt.com"), requests)
+            self.assertEqual(requests.count(("GET", "/sdk", "chatgpt.com")), len(sdk))
+        self.assertTrue(root.is_dir())
+        with (
+            local_upstream(port, native_provider=provider),
+            patch.object(native_plan, "check_default_homes"),
+            patch.object(native_plan, "native_binary", return_value=provider),
+            redirect_stdout(io.StringIO()) as summary,
+        ):
+            harness.finish("fixture", dry_run=False)
+        self.assertIn("Archived 1 Codex threads", summary.getvalue())
+        self.assertFalse(root.exists())
+        after = base.tree(store)
+        self.assertEqual(after.keys() - before.keys(), {*BOOT_DBS, f"archived_sessions/{ROLLOUT}"})
+        self.assertEqual({name: after[name] for name in before}, before)
+        self.assertEqual(unrelated.read_bytes(), b"protected")
 
     def test_native_guard_change_stops_the_next_generation(self):
         run, provider = self.native()
@@ -816,8 +1282,10 @@ async def sdk_session(executable, cwd, *, hold=False, provider="claude"):
             raise RuntimeError("The held fixture unexpectedly completed initialization")
         await session.send("Fixture turn.")
         await until(events, lambda event: event.kind == "turn_finished" and event.outcome == "completed")
-        if (await session.set_approval_mode("ask")).outcome != "accepted":
-            raise RuntimeError("The fixture did not narrow to ask")
+        narrowed = await session.set_approval_mode("ask")
+        if narrowed.outcome != "accepted":
+            code = narrowed.error.code if narrowed.error else "no error code"
+            raise RuntimeError(f"The fixture did not narrow to ask ({narrowed.outcome}, {code})")
         await until(events, lambda event: event.kind == "session" and event.approval_mode == "ask")
     async with await client.open_session(SessionRequest(**settings, resume_session_id=THREAD)) as session:
         await until(session.events(), lambda event: event.kind == "session" and event.approval_mode == "ask")
@@ -827,11 +1295,34 @@ if __name__ == "__main__" and sys.argv[1:2] in (["_fixture_watchdog"], ["_fixtur
     assert sys.flags.dont_write_bytecode
 
 if __name__ == "__main__" and sys.argv[1:2] == ["_fixture_watchdog"]:
-    port, liveness, ready, *trace = map(int, sys.argv[2:])
-    with (
-        patch.object(boundary, "public_route", return_value=(socket.AF_INET, ("127.0.0.1", port))),
-        patch.object(boundary, "host_local", return_value=False),
-    ):
+    port = int(sys.argv[2])
+    arguments = sys.argv[3:]
+    provider = None
+    if arguments[:1] == ["--native"]:
+        provider = Path(arguments[1])
+        arguments = arguments[2:]
+    liveness, ready, *trace = map(int, arguments)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(boundary, "public_route", return_value=(socket.AF_INET, ("127.0.0.1", port))))
+        stack.enter_context(patch.object(boundary, "host_local", return_value=False))
+        if provider is not None:
+            render = boundary.wrapped_command
+
+            def wrapped(profile, argv, inventory, **settings):
+                if str(provider) in argv:
+                    idx = argv.index(str(provider))
+                    argv = [*argv[:idx], str(PYTHON), "-I", "-B", str(provider), "native", *argv[idx + 1:]]
+                    settings["reads"] = tuple(dict.fromkeys((*settings["reads"], provider)))
+                return render(profile, argv, inventory, **settings)
+
+            stack.enter_context(patch.object(boundary, "wrapped_command", wrapped))
+            # Use the fixture's PEM trust directly. Apple's curl consults SecTrust
+            # even with --cacert, while this fixture supplies synthetic IPC evidence.
+            stack.enter_context(patch.object(native_plan.NativePlan, "tls_argv",
+                                             return_value=[str(provider), "--fixture-tls"]))
+            stack.enter_context(patch.object(native_plan.NativePlan, "config_dirs", return_value=((), ())))
+            stack.enter_context(patch.object(native_plan, "begin_ipc", return_value=Mock()))
+            stack.enter_context(patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False)))
         ticket = Path.cwd()
         sys.exit(harness.ElevatedWatchdog(ticket, liveness, harness.read_json(ticket / "fixture.json"), *trace).watch(ready))
 elif __name__ == "__main__" and sys.argv[1:2] == ["_fixture_driver"]:

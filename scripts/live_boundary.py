@@ -34,6 +34,11 @@ BASE = """(version 1)
 """
 CONNECT = re.compile(rb"CONNECT ([a-z0-9.-]+:443) HTTP/1\.[01]")
 WIRE_LIMIT = 128 * 1024
+# App Server opens these databases even with the features disabled. The diagnostics DB is optional.
+# https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/runtime.rs#L134-L218
+# https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/sqlite.rs#L45-L50
+CODEX_BOOT_DBS = ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite")
+CODEX_BOOT_FILES = tuple(f"{db}{suffix}" for db in CODEX_BOOT_DBS for suffix in ("", "-wal", "-shm", "-journal"))
 SEATBELT_ERRORS = (
     "host must be * or localhost in network address",
     "unbound variable", "syntax error", "invalid filter", "invalid operation",
@@ -75,16 +80,23 @@ def plain(path: Path, *, tree=False) -> None:
     """Reject aliases and unsafe links before a writable allowance is assembled."""
     if not path.is_absolute() or path.resolve() != path:
         raise BoundaryError("A boundary path is not canonical")
-    for entry in (path, *path.rglob("*")) if tree else (path,):
-        try:
-            info = entry.lstat()
-        except FileNotFoundError:
-            if tree or entry != path:
-                raise
-            continue
+    def check(info):
         regular = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
         if not (stat.S_ISDIR(info.st_mode) or regular):
             raise BoundaryError("A writable boundary contains an unsafe entry")
+
+    def unreadable(error):
+        raise BoundaryError("A writable boundary could not be enumerated") from error
+
+    try:
+        check(path.lstat())
+    except FileNotFoundError:
+        if tree:
+            raise
+    if tree:
+        for folder, dirs, files in os.walk(path, onerror=unreadable):
+            for name in (*dirs, *files):
+                check((Path(folder) / name).lstat())
 
 
 def identity(path: Path) -> tuple[int, int] | None:
@@ -180,10 +192,11 @@ class PathInventory:
                 or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
                 or any((self.state, self.state_roots, self.shared_state, self.state_files))
                 or any(overlaps(path, protected) for protected in (*self.config, *self.auth, *self.keychains))
+                or any(os.path.lexists(path / name) for name in CODEX_BOOT_FILES)
             ):
                 raise BoundaryError("A private account probe requires an isolated writable directory")
         for root in (*self.state_roots, *self.shared_state, *self.state_files):
-            plain(root, tree=root in self.state_roots)
+            plain(root, tree=root in self.state_roots or (root in self.shared_state and root.is_dir()))
             if (
                 self.state_store is None or self.state_store not in root.parents
                 or (root.exists() and root.is_dir() == (root in self.state_files)) or any(
@@ -243,9 +256,10 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     if inventory.probe_scratch is None:
         rule("allow file-read* file-write*", run, "subpath")
     else:
+        # A killed watchdog cannot clean up. Only the exact startup databases are writable in scratch.
         rule("allow file-read*", run, "subpath")
-        rule("allow file-write*", inventory.probe_scratch, "subpath")
-        rule("deny file-write-create file-write-unlink", inventory.probe_scratch)
+        for name in CODEX_BOOT_FILES:
+            rule("allow file-write*", inventory.probe_scratch / name)
     rule("deny file-write*", run / "state", "subpath")
     for path in inventory.state:
         rule("allow file-write*", path)

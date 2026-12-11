@@ -82,6 +82,7 @@ GIT_IDENTITY = {
 MAX_LAUNCHES = 30
 MAX_MINUTES = 240
 MAX_ELEVATED_MINUTES = 15
+ARCHIVE_RETRY_SECONDS = 20
 DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
@@ -871,7 +872,7 @@ class Run:
         finally:
             if reserved and not keeps_scratch(root):
                 with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX):
-                    if not keeps_scratch(root):
+                    if not keeps_scratch(root) and not pending_archive_rows(self.state(), root=root):
                         self._discard_elevated_workspace(root)
 
     def _discard_elevated_workspace(self, root):
@@ -880,6 +881,29 @@ class Run:
         with self._update() as data:
             if str(root) in data.get("scratch", ()):
                 data["scratch"].remove(str(root))
+
+    def retry_archives(self, data, lease_lock):
+        """Retry pending archive work under the lease without a login or inference launch."""
+        pending = pending_archive_rows(data)
+        if not pending:
+            return
+        unavailable = live_boundary.preflight()
+        if unavailable is not None:
+            raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
+        live_native.check_default_homes(os.environ)
+        executable = live_native.native_binary("codex")
+        deadline = time.monotonic() + ARCHIVE_RETRY_SECONDS
+        for root, row in sorted(pending):
+            path = Path(root)
+            if (row not in {"X-A", "X-F"} or root not in data["scratch"] or not RUN_NAME.fullmatch(path.name)
+                    or path.parent != self._elevated_codex_root()):
+                raise HarnessError("The recorded Codex archive has no claimed scratch.")
+            guard = ConfigGuard(path / "ws", {"HOME": str(path / "home")})
+            inventory = self._elevated_inventory(path, guard, {})
+            launch = ElevatedLaunch(self, row, deadline, inventory, None, False, executable, archive_only=True)
+            # A settled refusal leaves the entry pending for finish to check after all roots.
+            with suppress(live_native.Unestablished), launch.watch(lease_lock):
+                pass
 
     def _elevated_codex_root(self) -> Path:
         parent = self.codex_workspace
@@ -958,13 +982,14 @@ def keeps_scratch(root):
 class ElevatedLaunch:
     """Override for every SDK invocation belonging to one elevated row."""
 
-    def __init__(self, run, row, deadline, inventory, fixture, capture, native_executable=None):
+    def __init__(self, run, row, deadline, inventory, fixture, capture, native_executable=None, *, archive_only=False):
         self.run = run
         self.row = row
         self.deadline = deadline
         self.inventory = inventory
         self.fixture = fixture
         self.native_executable = native_executable
+        self.archive_only = archive_only
         self.capture = capture
         self.ticket = control_dir() / f"e-{secrets.token_hex(8)}"
         self._frames = []
@@ -1010,6 +1035,7 @@ class ElevatedLaunch:
             "protected": list(map(str, self.inventory.protected)),
             "state": list(map(str, self.inventory.state)),
             "native_executable": str(self.native_executable) if self.native_executable else None,
+            "archive_only": self.archive_only,
             "argv": fixture.argv if fixture else (), "hosts": fixture.hosts if fixture else (),
             "reads": list(map(str, fixture.reads)) if fixture else (),
         }
@@ -1041,12 +1067,13 @@ class ElevatedLaunch:
                     internal_command("_elevated_watchdog", live_read, ready_write, *trace_fds),
                     cwd=self.ticket, start_new_session=True,
                     env={"HOME": str(Path.home()), "TMPDIR": str(temp_root()), "PATH": "/usr/bin:/bin"},
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     pass_fds=(live_read, ready_write, lease_lock, *trace_fds),
                 )
             except OSError:
                 publish_lease("failed", self.ticket, self.inventory.run)
                 raise HarnessError("The elevated watchdog did not start.") from None
+            driver.callback(watcher.stdout.close)
             inherited.close()
             if self.capture:
                 trace_worker = threading.Thread(target=self._collect, args=(receiver,), daemon=True)
@@ -1062,7 +1089,7 @@ class ElevatedLaunch:
                         yield
                     finally:
                         if self.native_executable and ELEVATED_ROWS[self.row][0] == "codex":
-                            for entry in pending_threads(self.run.state()):
+                            for entry in pending_threads(self.run.state(), root=self.inventory.run):
                                 if entry.get("row") == self.row:
                                     archived = self.invoke(["--no-daemon", "archive", entry["id"]])
                                     archive_failed |= archived.returncode != 0
@@ -1076,7 +1103,9 @@ class ElevatedLaunch:
                         publish_lease("failed", self.ticket, self.inventory.run)
                     raise HarnessError("The elevated watchdog has not settled.") from None
                 if code == 125 and not os.path.lexists(lease):
-                    raise live_native.Unestablished("The native row is unestablished.")
+                    # The trusted watchdog emits a single reason. Provider streams never use this pipe.
+                    reason = watcher.stdout.readline(1024).decode("ascii", errors="replace").strip()
+                    raise live_native.Unestablished(reason or "The native watchdog did not report its refusal reason.")
                 if not started:
                     publish_lease("failed", self.ticket, self.inventory.run)
                     raise HarnessError("The elevated watchdog did not start.")
@@ -1127,14 +1156,16 @@ class ElevatedWatchdog:
         self.hosts = tuple(data["hosts"])
         self.reads = tuple(map(Path, data["reads"]))
         self.native_executable = data.get("native_executable")
+        self.archive_only = data.get("archive_only", False)
         self.native = None
         self.native_state = None
-        self.row_blocked = False
+        self.row_blocked = None
         self.ipc = frozenset()
         self.unsettled_groups = False
         self.keychain_before = None
-        self.thread_starts = {}
+        self.rollout_baseline = None
         self.lock = threading.Lock()
+        self.reason_lock = threading.Lock()
         self.trace_lock = threading.Lock()
         self.trace = socket.socket(fileno=trace_fd) if trace_fd >= 0 else None
         if self.trace is not None:
@@ -1152,9 +1183,16 @@ class ElevatedWatchdog:
             and not select.select([self.liveness], [], [], 0)[0]
         )
 
+    def _block(self, reason):
+        """Keep the first trusted refusal reason for the driver."""
+        with self.reason_lock:
+            if not self.row_blocked:
+                self.row_blocked = reason
+
     def _reserve(self, args, port, *, kind=None):
         with self.run._update() as data:
-            if data["launches"] >= data["max_launches"]:
+            # Recovery has its own short deadline and admits only recorded archives without login access.
+            if data["launches"] >= data["max_launches"] and not self.archive_only:
                 return None
             if any(record["proxy_port"] == port for record in data["generations"]):
                 raise HarnessError("The proxy endpoint has already been used by this campaign.")
@@ -1194,9 +1232,7 @@ class ElevatedWatchdog:
 
     def _observe(self, generation, direction, frame):
         if self.native is not None and direction == "receive" and live_native.auth_issue(frame):
-            self.row_blocked = True
-        if self.native is not None and self.native.provider == "codex":
-            self._observe_thread(generation, direction, frame)
+            self._block("The native provider requested refresh, sign-in or Keychain interaction.")
         if self.trace is None:
             return
         with self.trace_lock:
@@ -1209,20 +1245,37 @@ class ElevatedWatchdog:
             with suppress(BrokenPipeError, ConnectionResetError):
                 self.trace.sendall(json.dumps(data, ensure_ascii=False).encode() + b"\n")
 
-    def _observe_thread(self, generation, direction, frame):
-        call = frame.get("id")
-        if type(call) not in (str, int):
-            return
-        if direction == "send" and frame.get("method") == "thread/start":
-            self.thread_starts[generation] = call
-        elif direction == "receive" and call == self.thread_starts.get(generation):
-            self.thread_starts.pop(generation)
-            thread = frame.get("result", {}).get("thread", {}).get("id")
-            if is_thread_id(thread):
-                with self.run._update() as state:
-                    state["codex_threads"].append({
-                        "id": thread, "codex_home": str(self.native.store), "archived": False, "row": self.row,
-                    })
+    def _reconcile_rollouts(self):
+        root = str(self.inventory.run)
+        with self.run._update() as state:
+            known = {entry["id"] for entry in state["codex_threads"]}
+            paths = self.native.rollouts()
+            retries = state.setdefault("codex_rollout_retries", {})
+            backlog = retries.get(root, {"row": self.row, "paths": []})
+            if backlog["row"] != self.row:
+                raise HarnessError("The scratch already has pending rollouts from another row.")
+            unresolved = []
+            for candidate in sorted((paths - self.rollout_baseline) | set(map(Path, backlog["paths"]))):
+                archived = self.native.store / "archived_sessions" / candidate.name
+                path = archived if candidate not in paths and archived in paths else candidate
+                try:
+                    entry = self.native.row_rollout(path, paths)
+                except (OSError, live_boundary.BoundaryError):
+                    unresolved.append(str(candidate))
+                    continue
+                if entry is not None and entry["id"] not in known:
+                    state["codex_threads"].append(dict(entry, row=self.row))
+                    known.add(entry["id"])
+            if unresolved:
+                retries[root] = {"row": self.row, "paths": unresolved}
+            else:
+                retries.pop(root, None)
+            self.rollout_baseline |= paths
+        return bool(unresolved)
+
+    def _record_archive(self, entry):
+        with self.run._update() as state:
+            state["codex_threads"][state["codex_threads"].index(entry)]["archived"] = True
 
     def _probe_call(self, invocation, kind):
         output = bytearray()
@@ -1259,17 +1312,15 @@ class ElevatedWatchdog:
             worker.join(timeout=1)
             self.unsettled_groups |= worker.is_alive()
         if self.stopped.is_set() or self.unsettled_groups or len(output) > 65536:
-            raise live_native.Unestablished("The native probe did not complete.")
+            raise live_native.Unestablished(f"The native {kind} probe did not complete.")
         return code, output
 
     def _sentinel_command(self, port):
         protected, readable, outside_port = self.sentinels
         scratch = self.inventory.run / "tmp" / "boundary"
-        state = self.sentinel_state
         command = [
             str(Path(sys.executable).resolve()), "-I", "-B", "-c", live_native.SENTINEL,
-            str(scratch), str(state), str(protected), str(readable),
-            str(port), str(outside_port), live_native.SENTINEL, self.sentinel_name,
+            str(scratch), str(protected), str(readable), str(port), str(outside_port), live_native.SENTINEL,
         ]
         return command, (readable,)
 
@@ -1304,7 +1355,7 @@ class ElevatedWatchdog:
         if code and not self.row_blocked and self.ipc & live_native.TRUST_IPC:
             code, _ = self._probe_call([], "tls_probe")
         if code or self.row_blocked:
-            raise live_native.Unestablished("The credential-free provider TLS probe failed.")
+            raise live_native.Unestablished(f"The credential-free provider TLS probe failed (exit {code}).")
         self.native_state = plan.state()
         try:
             if self.native_state is not None:
@@ -1316,7 +1367,10 @@ class ElevatedWatchdog:
             (plan.credential,) if backend == "file" else (), signed_in=True,
             ipc=self.ipc if backend == "keychain" else self.ipc & live_native.TRUST_IPC,
         )
-        self.inventory.validate()
+        try:
+            self.inventory.validate()
+        except (OSError, live_boundary.BoundaryError):
+            raise live_native.Unestablished("The native state grants could not be established.") from None
         self._native_sentinel()
         code, data = self._probe_call(args, "auth")
         if code or self.row_blocked or live_native.auth_issue(data) or not live_native.valid_auth(
@@ -1330,9 +1384,7 @@ class ElevatedWatchdog:
         readable.write_bytes(b"read-only")
         scratch = self.inventory.run / "tmp" / "boundary"
         scratch.mkdir()
-        self.sentinel_state = (self.inventory.state_roots or self.inventory.shared_state)[0]
-        self.sentinel_name = f".l0-{secrets.token_hex(8)}"
-        markers = [self.sentinel_state / f"{self.sentinel_name}-{label}" for label in ("hook", "provider")]
+        markers = [scratch / label for label in ("hook", "provider")]
         try:
             with socket.create_server((live_boundary.LOOPBACK, 0)) as denied:
                 self.sentinels = protected, readable, denied.getsockname()[1]
@@ -1345,34 +1397,48 @@ class ElevatedWatchdog:
                     raise HarnessError("The assembled profile failed the synthetic boundary probe.")
         finally:
             if not self.unsettled_groups:
-                for marker in markers:
-                    marker.unlink(missing_ok=True)
                 shutil.rmtree(scratch)
 
     def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None):
         kind = probe or invocation_kind(invocation)
         if not self._admitting() or (self.row_blocked and kind != "archive"):
             return 126
-        group = proxy = receipt = profile = None
+        group = proxy = receipt = profile = trace = None
         code = 126
         released = False
         native = self.native is not None
-        signed_in = native and kind in {"session", "resume", "archive", "auth"}
+        if self.archive_only and kind != "archive":
+            return 126
+        archive = native and kind == "archive"
+        signed_in = native and kind in {"session", "resume", "auth"}
+        codex_session = signed_in and self.native.provider == "codex" and kind == "session"
         codex_account = native and self.native.provider == "codex" and kind in {"auth", "ipc_probe"}
+        provider_trace = codex_session or codex_account
         audit_needed = signed_in or kind in {"ipc_probe", "security_probe", "tls_probe"}
         audit = None
         probe_pids = []
         if native and not probe and not self.native.permits(invocation, kind, self.row):
-            self.row_blocked = True
+            self._block("The native invocation did not match the row's allowed command.")
             return 126
-        if native and kind == "archive" and not any(
-            entry["id"] == invocation[2] and entry.get("row") == self.row
-            for entry in pending_threads(self.run.state())
-        ):
-            return 126
+        archive_entry = None
+        if archive:
+            archive_entry = next((entry for entry in pending_threads(self.run.state(), root=self.inventory.run)
+                                  if entry["id"] == invocation[2] and entry.get("row") == self.row), None)
+            if archive_entry is None:
+                return 126
+            self._check_guard()
+            try:
+                status = self.native.archive_status(archive_entry)
+            except (OSError, live_boundary.BoundaryError):
+                return 125
+            if status == "archived":
+                self._record_archive(archive_entry)
+                return 0
         try:
             inventory, reads = self.inventory, self.reads
-            if native and not signed_in and kind != "boundary_probe":
+            if archive:
+                inventory = self.native.inventory(self.inventory.protected, signed_in=True)
+            elif native and not signed_in and kind != "boundary_probe":
                 trust = self.ipc & live_native.TRUST_IPC if kind == "tls_probe" else ()
                 inventory = self.native.inventory(self.inventory.protected, ipc=trust)
                 if kind == "ipc_probe" and self.native.provider == "claude":
@@ -1412,27 +1478,40 @@ class ElevatedWatchdog:
                 if not self._admitting():
                     return code
                 self._check_guard()
+                if codex_session and self.rollout_baseline is None:
+                    self.rollout_baseline = self.native.rollouts()
                 if audit_needed:
                     try:
                         audit = live_native.begin_ipc()
                     except (OSError, subprocess.SubprocessError, live_native.Unestablished):
-                        self.row_blocked = True
+                        self._block(f"The native {kind} IPC audit could not be started.")
                         return 125
                 receipt = self._reserve(invocation, proxy.port, kind=kind)
                 if receipt is None:
                     return code
                 env = (
-                    self.native.environment(proxy.port, native=signed_in) if native
+                    self.native.environment(proxy.port, native=signed_in or archive) if native
                     else live_boundary.fixture_env(self.inventory.run, proxy.port)
                 )
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     env["CLAUDE_CONFIG_DIR"] = str(self.inventory.run / "tmp" / "ipc-claude")
                 if probe_scratch is not None:
                     env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(probe_scratch)))
+                if provider_trace:
+                    env.update(live_native.CODEX_TRACE_ENV)
+                if codex_session:
+                    try:
+                        trace = live_native.CodexTracePipe(self.deadline)
+                    except (OSError, subprocess.SubprocessError):
+                        self._block("The private Codex App Server trace reader could not be started.")
+                        return 125
+                    streams = (*streams[:2], trace.writer.fileno())
                 capture = codex_account or ((self.trace is not None or native) and kind in {"session", "resume"})
                 group = live_boundary.ProviderGroup(
                     command, streams, self.inventory.run / "ws", env, capture=capture,
                 )
+                if trace is not None:
+                    trace.writer.close()
                 self._record(receipt, "registered", pgid=group.leader.pid)
                 flows = ()
                 if codex_account:
@@ -1477,22 +1556,35 @@ class ElevatedWatchdog:
                         proxy_closed = proxy is None or proxy.join()
                     finally:
                         self.unsettled_groups |= not proxy_closed
+                        trace_code = trace.finish() if trace is not None else code
             if group is not None and group.startup == "rejected":
                 self._record(receipt, "boundary_failed", exec_released=True)
                 raise HarnessError("Seatbelt did not reach provider startup.")
             if not (proxy_closed and group_stopped):
                 raise HarnessError("The elevated generation has not settled.")
             self._check_guard()
-            if native and kind == "archive" and code == 0:
-                with self.run._update() as state:
-                    for entry in state["codex_threads"]:
-                        if entry["id"] == invocation[2] and entry.get("row") == self.row:
-                            entry["archived"] = True
+            if provider_trace and released:
+                if trace_code == live_native.TRACE_AUTH_ACTIVITY:
+                    self._block("The Codex App Server trace detected authentication activity.")
+                elif trace_code in live_native.TRACE_ERRORS or (trace is not None and trace_code != 0):
+                    reason = live_native.TRACE_ERRORS.get(trace_code, "the private reader stopped unexpectedly")
+                    self._block(f"The Codex App Server {kind} trace did not establish auth coverage ({reason}).")
+            if codex_session and released and self._reconcile_rollouts():
+                self._block("A native Codex rollout still requires verification.")
+            if archive_entry is not None and code == 0:
+                try:
+                    status = self.native.archive_status(archive_entry)
+                except (OSError, live_boundary.BoundaryError):
+                    status = "unverified"
+                if status == "archived":
+                    self._record_archive(archive_entry)
+                else:
+                    code = 125
             counts = {}
             if native and proxy is not None:
                 counts = proxy.counts()
                 if kind != "boundary_probe" and counts["rejected"]:
-                    self.row_blocked = True
+                    self._block(f"The native {kind} requested a CONNECT destination outside its allowlist.")
             observed = None
             if audit is not None and released:
                 try:
@@ -1501,16 +1593,22 @@ class ElevatedWatchdog:
                         pid, = probe_pids
                     if type(pid) is not int or pid <= 0:
                         raise live_native.Unestablished("The native evidence has no provider PID.")
-                    observed, issue = live_native.observe_ipc(audit, pid, auth=signed_in)
-                    self.row_blocked |= issue or (signed_in and bool(observed - self.ipc))
+                    observed, issue = live_native.observe_ipc(audit, pid, auth=signed_in,
+                                                              provider_trace=provider_trace and signed_in)
+                    if issue:
+                        self._block(f"The native {kind} IPC audit detected authentication activity.")
+                    elif signed_in and observed - self.ipc:
+                        self._block(f"The native {kind} IPC audit detected a service outside its grant.")
                     if not signed_in:
                         expected = live_native.TRUST_IPC if kind == "tls_probe" else live_native.KEYCHAIN_IPC
                         self.ipc = self.ipc | (observed & expected)
                 except (OSError, subprocess.SubprocessError, ValueError, live_native.Unestablished):
-                    self.row_blocked = True
+                    self._block(f"The native {kind} IPC audit did not establish coverage.")
             if receipt is not None:
                 if audit_needed:
                     counts["ipc"] = None if observed is None else sorted(observed)
+                if provider_trace and released:
+                    counts["auth_trace"] = live_native.TRACE_ERRORS.get(trace_code, trace_code)
                 if native and kind in {"ipc_probe", "security_probe", "auth"}:
                     counts["backend"] = self.backend
                 self._record(
@@ -1521,7 +1619,7 @@ class ElevatedWatchdog:
                 profile.unlink(missing_ok=True)
         if kind == "boundary_probe" and counts != {"tunnels": 0, "rejected": 2}:
             raise HarnessError("The boundary probe did not observe both descendant proxy denials.")
-        if kind == "tls_probe" and not counts["tunnels"]:
+        if kind == "tls_probe" and not code and not counts["tunnels"]:
             return 125
         return 125 if self.row_blocked and kind != "archive" else code
 
@@ -1544,7 +1642,7 @@ class ElevatedWatchdog:
         """Stop on driver EOF or deadline, then publish the final guard result."""
         workers = []
         driver_lost = timed_out = False
-        guarding = unsupported = listening = False
+        guarding = listening = False
         try:
             if self.native_executable is not None:
                 self.native = live_native.NativePlan(
@@ -1559,7 +1657,11 @@ class ElevatedWatchdog:
                 guarding = True
                 listener.bind("provider.sock")
                 if self.native is not None:
-                    self._native_gate()
+                    if self.archive_only:
+                        self.rollout_baseline = self.native.rollouts()
+                        self._reconcile_rollouts()
+                    else:
+                        self._native_gate()
                 listener.listen(8)
                 listening = True
                 self._publish("active")
@@ -1586,8 +1688,8 @@ class ElevatedWatchdog:
                     listener.close()
                     for worker in workers:
                         worker.join()
-        except live_native.Unestablished:
-            unsupported = True
+        except live_native.Unestablished as error:
+            self._block(str(error))
         except Exception:
             self.failed = True
         finally:
@@ -1611,14 +1713,19 @@ class ElevatedWatchdog:
         try:
             if read_json(self.lease)["status"] == "failed":
                 return 1
-            if driver_lost:
+            if driver_lost and not pending_archive_rows(self.run.state(), root=self.inventory.run):
                 self.run._discard_elevated_workspace(self.inventory.run)
             shutil.rmtree(self.ticket)
             self.lease.unlink()
         except OSError:
             self._publish("failed")
             return 1
-        return 124 if timed_out else 125 if unsupported or self.row_blocked else 0
+        if timed_out:
+            return 124
+        if self.row_blocked:
+            print(self.row_blocked, flush=True)
+            return 125
+        return 0
 
 
 @dataclass(frozen=True)
@@ -2210,8 +2317,17 @@ def status(dry_run: bool) -> None:
         print(f"Codex signed in: {yes_no(codex_signed_in())}")
 
 
-def pending_threads(data: dict | None) -> list[dict]:
-    return [entry for entry in data["codex_threads"] if not entry["archived"]] if data else []
+def pending_threads(data: dict | None, *, root: Path | None = None) -> list[dict]:
+    return [entry for entry in data["codex_threads"]
+            if not entry["archived"] and (root is None or entry.get("root") == str(root))] if data else []
+
+
+def pending_archive_rows(data: dict, *, root: Path | None = None) -> set[tuple[str, str]]:
+    """Find scratch needed to verify rollouts or to retry verified archives."""
+    return {(entry.get("root", ""), entry.get("row", "")) for entry in pending_threads(data, root=root)} | {
+        (path, retry["row"]) for path, retry in data.get("codex_rollout_retries", {}).items()
+        if root is None or path == str(root)
+    }
 
 
 def finish(holder: str, dry_run: bool) -> None:
@@ -2231,7 +2347,7 @@ def finish(holder: str, dry_run: bool) -> None:
         )
         return
     try:
-        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as lease_lock:
             check_launch_interlock()
             # Read under the lock: a launch records threads while it holds it shared.
             data = run.state() if os.path.lexists(state_file) else None
@@ -2243,8 +2359,10 @@ def finish(holder: str, dry_run: bool) -> None:
             if not elevated:
                 archive_pending(run, data)
             else:
-                if pending_threads(data):
-                    raise HarnessError("Run-owned Codex threads still require wrapped archive.")
+                run.retry_archives(data, lease_lock)
+                data = run.state()
+                if pending_archive_rows(data):
+                    raise HarnessError("Codex rollouts still require verification or wrapped archive.")
                 for scratch in data["scratch"]:
                     path = Path(scratch)
                     if not RUN_NAME.fullmatch(path.name) or (

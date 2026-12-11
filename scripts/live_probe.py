@@ -6,6 +6,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 
 MAX_REPLY_BYTES = 64 * 1024
@@ -19,6 +20,18 @@ TRUST_IPC = frozenset({
 AUTH_HELPERS = {"SecurityAgent", "security", "securityd", "securityd_system", "authd",
                 "authorizationhost", "coreauthd"}
 AUTH_SUBSYSTEMS = {"com.apple.securityd", "com.apple.authorization", "com.apple.LocalAuthentication"}
+AUTH_CHANNEL = re.compile(r"\bauth(?:entication)? (?:status|state|check)\b", re.I)
+APP_SERVER_TRACE = "codex_app_server::message_processor"
+LOGIN_TRACE = "codex_login::auth::manager"
+TRACE_MISSING, TRACE_AUTH_ACTIVITY = 75, 76
+TRACE_UNFRAMED, TRACE_UNFRAMED_AFTER_WITNESS, TRACE_NO_EOF = 77, 78, 79
+TRACE_ERRORS = {
+    TRACE_MISSING: "no request witness",
+    TRACE_UNFRAMED: "malformed or incomplete stderr records",
+    TRACE_UNFRAMED_AFTER_WITNESS: "request witness accompanied by malformed or incomplete stderr records",
+    TRACE_NO_EOF: "stderr did not close",
+}
+CODEX_TRACE_ENV = {"LOG_FORMAT": "json", "RUST_LOG": f"{APP_SERVER_TRACE}=trace,{LOGIN_TRACE}=info"}
 LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
 HELPER_DENIAL = (
     r"Sandbox: (?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\) deny\(\d+\) mach-lookup "
@@ -63,13 +76,80 @@ def rpc(process, frames, request, request_id):
     raise ValueError("Invalid account probe reply")
 
 
+def read_auth_trace(fd, deadline, methods):
+    """Consume private App Server stderr in memory and return a fixed verdict."""
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L695-L734
+    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/message_processor.rs#L705-L717
+    witnesses = {f"app-server request: {method}" for method in methods}
+    covered = issue = invalid = dropping = False
+    pending = b""
+    while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            if issue:
+                return TRACE_AUTH_ACTIVITY
+            if invalid or pending:
+                return TRACE_UNFRAMED_AFTER_WITNESS if covered else TRACE_UNFRAMED
+            return 0 if covered else TRACE_MISSING
+        if time.monotonic() >= deadline:
+            break
+        lines = (pending + chunk).split(b"\n")
+        if dropping:
+            if len(lines) == 1:
+                continue
+            lines.pop(0)
+            dropping = False
+        pending = lines.pop()
+        if len(pending) > MAX_REPLY_BYTES:
+            invalid = dropping = True
+            pending = b""
+        for line in lines:
+            if not line.lstrip().startswith(b"{"):
+                # The JSON tracing subscriber shares stderr with ordinary diagnostics.
+                # Plain text can reveal auth activity, but cannot attest the tracing channel.
+                issue |= auth_issue(line)
+                continue
+            try:
+                event = json.loads(line) if len(line) <= MAX_REPLY_BYTES else None
+                fields = event["fields"]
+                if not isinstance(fields, dict):
+                    raise ValueError
+                target, level, message = event["target"], event["level"], fields.get("message", "")
+                if not all(isinstance(value, str) for value in (target, level, message)):
+                    raise ValueError
+                message_bytes = message.encode()
+            except (TypeError, KeyError, ValueError, RecursionError):
+                invalid = True
+                continue
+            issue |= auth_issue(message_bytes)
+            connection_id, request_id = fields.get("connection_id"), fields.get("request_id")
+            covered |= (
+                target == APP_SERVER_TRACE and level == "TRACE" and message in witnesses
+                and isinstance(connection_id, str) and re.fullmatch(r"ConnectionId\(\d+\)", connection_id) is not None
+                and isinstance(request_id, str) and re.fullmatch(r'Integer\(-?\d+\)|String\(".*"\)', request_id) is not None
+            )
+    return TRACE_AUTH_ACTIVITY if issue else TRACE_NO_EOF
+
+
 def account(argv, *, deadline=None, signed_out=False, report_pid=False):
     """Read account type without requesting tokens or forwarding any payload."""
     # https://learn.chatgpt.com/docs/app-server#1-check-auth-state
     deadline = deadline if deadline is not None else time.monotonic() + 6
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
+            verdict = []
+            trace_fd = os.dup(process.stderr.fileno())
+            process.stderr.close()
+
+            def drain_trace():
+                with os.fdopen(trace_fd, "rb") as stream:
+                    try:
+                        verdict.append(read_auth_trace(stream.fileno(), deadline, {"account/read"}))
+                    except OSError:
+                        verdict.append(TRACE_MISSING)
+
+            reader = threading.Thread(target=drain_trace, daemon=True)
+            reader.start()
             if report_pid:
                 print(json.dumps({"pid": process.pid}), flush=True)
             frames = reply_frames(process.stdout, deadline)
@@ -84,6 +164,9 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False):
                     raise ValueError("Unexpected account probe activity during shutdown")
             if process.wait(timeout=max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
                 raise ValueError("The account probe child did not exit cleanly before its deadline")
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            if verdict != [0]:
+                return verdict[0] if verdict else TRACE_MISSING
             info = result.get("account")
             if signed_out:
                 return 1 if result.get("requiresOpenaiAuth") is True and "account" in result and info is None else 125
@@ -187,7 +270,7 @@ def log_events(start, end, *filters):
 
 def provider_auth_activity(events, pid):
     """Classify the output of the PID query, including incomplete coverage."""
-    issue = False
+    issue = covered = False
     for event in events:
         message = event.get("eventMessage", "")
         if (
@@ -198,11 +281,15 @@ def provider_auth_activity(events, pid):
         if message:
             if event.get("processID") != pid or "<private>" in message:
                 raise ValueError("Provider diagnostics could not be attributed")
-            issue |= auth_issue(message.encode())
+            rejected = auth_issue(message.encode())
+            issue |= rejected
+            covered |= rejected or AUTH_CHANNEL.search(message) is not None
+    if not covered:
+        raise ValueError("The provider auth diagnostic channel was not observed")
     return issue
 
 
-def ipc(start, end, marker, pid, authenticated):
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
     """Read unified-log events in a separate process and emit a verdict only."""
     helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
     subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
@@ -222,9 +309,8 @@ def ipc(start, end, marker, pid, authenticated):
         except ValueError:
             time.sleep(0.1)
             continue
-        if authenticated:
-            # log(1) supports an exact PID selector for archived events, separate
-            # from the helper and kernel records that establish the window.
+        if authenticated and not provider_trace:
+            # Claude uses the PID log query. Codex's provider auth witness comes from its stderr reader.
             events = log_events(start, end, "--process", str(pid))
             issue |= provider_auth_activity(events, pid)
         return services, issue
@@ -235,8 +321,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["ipc"]:
             start, end, marker, pid, mode = sys.argv[2:]
-            print(json.dumps(ipc(start, end, marker, int(pid), mode == "auth")))
+            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"}, provider_trace=mode == "trace")))
             code = 0
+        elif sys.argv[1:2] == ["trace"]:
+            code = read_auth_trace(0, float(sys.argv[2]), {"thread/start", "thread/resume"})
         elif sys.argv[1:2] in (["account"], ["backend"]):
             code = account(sys.argv[3:], deadline=float(sys.argv[2]),
                            signed_out=sys.argv[1] == "backend", report_pid=True)

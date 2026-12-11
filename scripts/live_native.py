@@ -18,7 +18,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import live_boundary as boundary
-from live_probe import KEYCHAIN_IPC as KEYCHAIN_IPC, TRUST_IPC as TRUST_IPC, auth_issue as auth_issue
+from live_probe import (
+    CODEX_TRACE_ENV as CODEX_TRACE_ENV,
+    KEYCHAIN_IPC as KEYCHAIN_IPC,
+    TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
+    TRACE_ERRORS as TRACE_ERRORS,
+    TRACE_NO_EOF,
+    TRUST_IPC as TRUST_IPC,
+    auth_issue as auth_issue,
+)
 
 # Account and classifier traffic must work through the inference host alone.
 # Login, OAuth refresh, redirects, connectors and updates fail closed.
@@ -49,7 +57,16 @@ CLAUDE_ENV = {
 # https://developer.apple.com/library/archive/documentation/Security/Conceptual/Security_Overview/Architecture/Architecture.html
 KEYCHAIN_LOCK = threading.Lock()
 CODEX_DIRS = ("sessions", "archived_sessions", "thread-writer-locks")
-CODEX_DBS = ("state_5", "logs_2", "goals_1", "memories_1", "queue_1")
+CODEX_STATE_FILES = ("session_index.jsonl", *boundary.CODEX_BOOT_FILES)
+ROLLOUT_NAME = re.compile(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.jsonl")
+CODEX_CONTROLS = (
+    "check_for_update_on_startup=false", "features.hooks=false", "features.apps=false", "features.plugins=false",
+    "features.remote_control=false", "features.goals=false", "features.memories=false",
+    "features.background_paginated_rollout_migration=false", "features.local_thread_store_compression=false",
+    "web_search='disabled'", "notify=[]", "model_provider='openai'", "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+    "analytics.enabled=false", "feedback.enabled=false", "otel.exporter='none'", "otel.trace_exporter='none'",
+    "otel.metrics_exporter='none'", "features.api_key_model_discovery=false",
+)
 CONFIG_LIMIT = 2 * 1024 * 1024
 ACCOUNT_SECONDS = 6
 
@@ -156,13 +173,13 @@ def begin_ipc():
     return audit
 
 
-def observe_ipc(window, pid, *, auth=False):
+def observe_ipc(window, pid, *, auth=False, provider_trace=False):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     result = subprocess.run(
         [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-         window.start, end, window.marker, str(pid), "auth" if auth else "fixture"],
+         window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
         env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
     )
     try:
@@ -174,6 +191,33 @@ def observe_ipc(window, pid, *, auth=False):
     except (TypeError, ValueError):
         pass
     raise Unestablished("The Keychain or trust IPC diagnostics were incomplete.")
+
+
+class CodexTracePipe:
+    """Pipe raw stderr directly to a private reducer in a separate process."""
+
+    def __init__(self, deadline):
+        read, write = os.pipe()
+        self.writer = os.fdopen(write, "wb")
+        try:
+            with os.fdopen(read, "rb") as source:
+                self.reader = subprocess.Popen(
+                    [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "trace", str(deadline)],
+                    env={}, stdin=source, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+        except BaseException:
+            self.writer.close()
+            raise
+
+    def finish(self):
+        """Collect only the verdict after the provider group stops."""
+        self.writer.close()
+        try:
+            return self.reader.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.reader.kill()
+            self.reader.wait()
+            return TRACE_NO_EOF
 
 
 def native_binary(provider):
@@ -318,8 +362,21 @@ class NativePlan:
         """Require the existing Codex ID before granting access to the default home."""
         path = self.store / "installation_id"
         boundary.plain(path)
-        if not path.is_file():
-            raise Unestablished("The existing Codex installation ID is unavailable.")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise Unestablished("The existing Codex installation ID is unavailable.") from None
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 64:
+                raise Unestablished("The existing Codex installation ID is invalid.")
+            try:
+                value = file.read(65).strip().decode("ascii")
+                parsed = uuid.UUID(value)
+                if value.lower() not in {str(parsed), parsed.hex, parsed.urn, "{" + str(parsed) + "}"}:
+                    raise ValueError
+            except ValueError:
+                raise Unestablished("The existing Codex installation ID is invalid.") from None
         return path
 
     def guarded_paths(self):
@@ -410,6 +467,50 @@ class NativePlan:
                 paths.append(parent / self.session)
         return StateReservation(tuple(paths))
 
+    def rollouts(self):
+        """List candidate paths without opening any existing history."""
+        return {path for pattern in ("sessions/*/*/*/rollout-*", "archived_sessions/rollout-*")
+                for path in self.store.glob(pattern)}
+
+    def row_rollout(self, path, paths):
+        """Read just the first record of a new rollout to attest the owning workspace."""
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/rollout/src/recorder.rs
+        name = ROLLOUT_NAME.fullmatch(path.name)
+        if not name or path not in paths:
+            raise Unestablished("A new Codex rollout is unavailable or uses an unverified format.")
+        thread, cwd, identity = rollout_header(path)
+        if cwd != self.run / "ws":
+            return None
+        if name[1] != thread or sum(candidate.name.endswith(f"-{thread}.jsonl") for candidate in paths) != 1:
+            raise Unestablished("A run-owned Codex rollout has an ambiguous thread ID.")
+        return {
+            "id": thread, "codex_home": str(self.store), "root": str(self.run),
+            "rollout": str(path.relative_to(self.store)), "identity": list(identity),
+            "archived": path.parent == self.store / "archived_sessions",
+        }
+
+    def archive_status(self, entry):
+        """Verify the source or the completed rename before trusting archive status."""
+        source = self.store / entry["rollout"]
+        target = self.store / "archived_sessions" / source.name
+        pattern = ROLLOUT_NAME.fullmatch(source.name)
+        if (
+            entry["root"] != str(self.run) or entry["codex_home"] != str(self.store)
+            or not source.is_relative_to(self.store / "sessions") or not pattern or pattern[1] != entry["id"]
+            or not source.match("sessions/*/*/*/rollout-*.jsonl")
+        ):
+            raise Unestablished("The recorded Codex rollout is outside its claimed store.")
+        for path in (source, target):
+            boundary.plain(path)
+        expected = (entry["id"], self.run / "ws", tuple(entry["identity"]))
+        if missing(source) and not missing(target) and rollout_header(target) == expected:
+            return "archived"
+        if not missing(source) and missing(target) and rollout_header(source) == expected:
+            matches = [path for path in self.rollouts() if path.name.endswith(f"-{entry['id']}.jsonl")]
+            if matches == [source]:
+                return "pending"
+        raise Unestablished("The recorded Codex rollout could not be verified.")
+
     def inventory(self, protected, state=(), auth=(), *, signed_in=False, ipc=()):
         """Build the same inventory for a credential-free probe and the native launch."""
         runtime = tuple(Path(path).resolve() for path in (
@@ -427,15 +528,7 @@ class NativePlan:
         if signed_in and self.provider == "codex":
             installation_id = self.installation_id()
             dirs = tuple(self.store / name for name in CODEX_DIRS)
-            # https://learn.chatgpt.com/docs/config-file/config-reference#sqlite_home
-            dbs = set(CODEX_DBS) | {
-                path.stem for path in self.store.glob("*.sqlite")
-                if re.fullmatch(r"(?:state|logs|goals|memories|queue)_\d+", path.stem)
-            }
-            files = (self.store / "session_index.jsonl", *(
-                self.store / f"{db}.sqlite{suffix}" for db in sorted(dbs)
-                for suffix in ("", "-wal", "-shm", "-journal")
-            ))
+            files = tuple(self.store / name for name in CODEX_STATE_FILES)
         if self.provider == "claude" and set(ipc) & KEYCHAIN_IPC:
             runtime += (Path("/usr/bin/security"),)
         return boundary.PathInventory(
@@ -463,19 +556,11 @@ class NativePlan:
 
     def argv(self, invocation, kind):
         """Apply launch controls without changing the model or permission mode set by the SDK."""
-        if self.provider == "codex" and kind == "session":
-            # https://learn.chatgpt.com/docs/config-file/config-reference
-            settings = [
-                "check_for_update_on_startup=false", "features.hooks=false",
-                "features.apps=false", "features.plugins=false", "features.remote_control=false",
-                "web_search='disabled'", "notify=[]", "model_provider='openai'",
-                "chatgpt_base_url='https://chatgpt.com/backend-api/'",
-                f"sqlite_home={json.dumps(str(self.store))}",
-                f"log_dir={json.dumps(str(self.run / 'tmp'))}",
-            ]
-            settings.extend(f"mcp_servers.{json.dumps(name)}.enabled=false"
-                            for name in self.codex_settings().get("mcp_servers", {}))
-            return [str(self.executable), *invocation, *(part for value in settings for part in ("-c", value))]
+        if self.provider == "codex" and kind in {"session", "archive"}:
+            settings = self.codex_controls(self.store, self.run / "ws" / ".codex" / "disabled-logs", configured=True)
+            if kind == "archive":
+                settings += ["-c", 'cli_auth_credentials_store="file"']
+            return [str(self.executable), *invocation, *settings]
         if kind in {"version", "help", "agents"} or self.provider == "codex":
             return [str(self.executable), *invocation]
         if kind in {"auth", "ipc_probe"}:
@@ -487,17 +572,23 @@ class NativePlan:
 
     def account_argv(self, backend, scratch=None):
         """Build the private Codex reader with the selected credential backend."""
-        diagnostics = json.dumps(str(scratch or self.run / "tmp"))
+        sqlite_home = scratch or self.run / "tmp"
         return [
             str(self.executable), "app-server", "--listen", "stdio://",
             "-c", f"cli_auth_credentials_store={json.dumps(backend)}",
-            "-c", "features.api_key_model_discovery=false", "-c", "features.shell_tool=false",
-            "-c", "analytics.enabled=false", "-c", "feedback.enabled=false",
-            "-c", "otel.exporter='none'", "-c", "otel.trace_exporter='none'", "-c", "otel.metrics_exporter='none'",
-            # The App Server's SQLite tracing layer is separate from stderr.
-            # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L714-L734
-            "-c", f"sqlite_home={diagnostics}", "-c", f"log_dir={diagnostics}",
+            "-c", "features.shell_tool=false",
+            *self.codex_controls(sqlite_home, sqlite_home / "disabled-logs", configured=scratch is not None),
         ]
+
+    def codex_controls(self, sqlite_home, log_dir, *, configured):
+        """Apply the same isolation settings to the App Server and archive helper."""
+        # https://learn.chatgpt.com/docs/config-file/config-reference
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L714-L734
+        settings = [*CODEX_CONTROLS, f"sqlite_home={json.dumps(str(sqlite_home))}", f"log_dir={json.dumps(str(log_dir))}"]
+        if configured:
+            settings.extend(f"mcp_servers.{json.dumps(name)}.enabled=false"
+                            for name in self.codex_settings().get("mcp_servers", {}))
+        return [part for value in settings for part in ("-c", value)]
 
     def tls_argv(self, port):
         """Check TLS to the fixed inference host without a login or inference request."""
@@ -530,6 +621,23 @@ class NativePlan:
         return kind == "resume" and invocation == [
             *CLAUDE_SDK_ARGS, "--permission-mode", "manual", "--model", "haiku", "--resume", self.session,
         ]
+
+
+def rollout_header(path):
+    """Return the bounded session identity from the rollout's first JSONL record."""
+    boundary.plain(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Unestablished("A Codex rollout is not a regular file.")
+        line = file.readline(CONFIG_LIMIT + 1)
+    try:
+        item = json.loads(line) if line.endswith(b"\n") and len(line) <= CONFIG_LIMIT else None
+        meta = item["payload"] if item["type"] == "session_meta" else None
+        return meta["id"], Path(meta["cwd"]), (info.st_dev, info.st_ino)
+    except (TypeError, KeyError, ValueError, RecursionError):
+        raise Unestablished("A Codex rollout has no verifiable workspace.") from None
 
 
 def check_help(output, provider):
@@ -573,11 +681,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-scratch, state, unreadable, readable = map(Path, sys.argv[1:5])
-port, unrelated = map(int, sys.argv[5:7])
-source = sys.argv[7]
-name = sys.argv[8]
-label = "hook" if len(sys.argv) > 9 else "provider"
+scratch, unreadable, readable = map(Path, sys.argv[1:4])
+port, unrelated = map(int, sys.argv[4:6])
+source = sys.argv[6]
+label = "hook" if len(sys.argv) > 7 else "provider"
 
 def denied(operation):
     try:
@@ -588,9 +695,6 @@ def denied(operation):
 
 marker = scratch / label
 marker.write_bytes(b"fixture")
-state.mkdir(mode=0o700, exist_ok=True)
-with (state / f"{name}-{label}").open("xb") as file:
-    file.write(b"fixture")
 denied(unreadable.read_bytes)
 denied(lambda: unreadable.write_bytes(b"changed"))
 denied(lambda: unreadable.with_suffix(".new").touch())

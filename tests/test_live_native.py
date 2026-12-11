@@ -174,6 +174,33 @@ class NativeInventoryTest(unittest.TestCase):
             self.assertFalse(guard.matches())
         self.assertFalse(guard.unchanged)
 
+    def test_codex_refuses_invalid_installation_id_before_granting_writes(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        path = codex.store / "installation_id"
+        for value in (b"", b"invalid\n", b"\xff", b"12345678-1234-1234-1234-123456789abc" + b" " * 100):
+            path.write_bytes(value)
+            with self.assertRaisesRegex(native.Unestablished, "installation ID is invalid"):
+                codex.guarded_paths()
+            with self.assertRaises(native.Unestablished):
+                codex.inventory((codex.store,), signed_in=True)
+            self.assertEqual(path.read_bytes(), value)
+
+    def test_codex_shared_state_refuses_nested_hard_links(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+        external = self.root / "external"
+        external.write_bytes(b"outside the store")
+        inventory = codex.inventory((codex.store,), signed_in=True)
+        for directory in ("sessions", "archived_sessions"):
+            nested = codex.store / directory / "nested"
+            nested.mkdir(parents=True)
+            link = nested / "alias"
+            link.hardlink_to(external)
+            with self.assertRaises(boundary.BoundaryError):
+                inventory.validate()
+            self.assertEqual(external.read_bytes(), b"outside the store")
+            link.unlink()
+
     def assert_installation_id_grants(self, text, argv, path):
         params = {arg.split("=", 1)[0] for arg in argv if arg.startswith("PATH") and arg.endswith(f"={path}")}
         lines = {line for line in text.splitlines() if any(f'"{param}"' in line for param in params)}
@@ -187,15 +214,18 @@ class NativeInventoryTest(unittest.TestCase):
         config.touch()
         codex.credential.touch()
         installation_id = codex.store / "installation_id"
-        installation_id.touch()
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
+        for name in ("state_99.sqlite", "logs_2.sqlite", "goals_99.sqlite", "memories_v2_1.sqlite", "thread_history_1.sqlite"):
+            (codex.store / name).touch()
         ipc = ("com.apple.securityd", "com.apple.trustd.agent")
         for auth in ((), (codex.credential,)):
             inventory = codex.inventory((codex.store,), auth=auth, signed_in=True, ipc=ipc)
             self.assertEqual(inventory.config_reads, (config,))
             self.assertEqual(set(inventory.shared_state), {codex.store / name for name in native.CODEX_DIRS})
-            self.assertIn(codex.store / "state_5.sqlite-wal", inventory.state_files)
-            self.assertNotIn(codex.credential, inventory.state_files)
-            self.assertNotIn(config, inventory.state_files)
+            required = ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite")
+            self.assertEqual({path.name for path in inventory.state_files}, {
+                "session_index.jsonl", *(f"{name}{suffix}" for name in required for suffix in ("", "-wal", "-shm", "-journal")),
+            })
             profile = self.root / ("file.sb" if auth else "keychain.sb")
             args = boundary.wrapped_command(
                 profile, [str(self.executable)], inventory, port=49152, startup=True,
@@ -262,30 +292,48 @@ else:
         with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", refused)):
             with self.assertRaisesRegex(ValueError, "unavailable"):
                 probe.ipc(start, end, "fixture", 456, True)
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                             (["com.apple.securityd"], False))
+        empty = source.replace('print(json.dumps({"processID": pid, "eventMessage": "Refreshing token"}))', "pass")
+        for log in (empty, source.replace("Refreshing token", "thread/start completed"),
+                    source.replace("Refreshing token", "log text quotes 'account/read'")):
+            with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", log)):
+                with self.assertRaisesRegex(ValueError, "auth diagnostic channel"):
+                    probe.ipc(start, end, "fixture", 456, True)
+                self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                                 (["com.apple.securityd"], False))
+        healthy = source.replace("Refreshing token", "authentication status")
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", healthy)):
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], False))
 
-    def test_account_probe_grants_writes_to_disposable_scratch_and_existing_id(self):
+    def test_account_probe_grants_no_diagnostic_writes(self):
         codex = SyntheticPlan("codex", self.run, self.home, self.executable)
         codex.credential.touch()
         installation_id = codex.store / "installation_id"
-        installation_id.touch()
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
         scratch = self.run / "tmp" / "account-fixture"
         scratch.mkdir(mode=0o700)
         signed_in = codex.inventory((codex.store,), auth=(codex.credential,), signed_in=True)
+        boot_files = tuple(scratch / name for name in boundary.CODEX_BOOT_FILES)
         inventory = replace(signed_in, probe_scratch=scratch, shared_state=(), state_files=())
         profile = self.root / "probe.sb"
         command = boundary.wrapped_command(profile, [str(self.executable)], inventory, port=49152)
-        params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
         text = profile.read_text()
         self.assert_installation_id_grants(text, command, installation_id)
         writes = [line for line in text.splitlines() if "allow" in line and "file-write*" in line]
-        self.assertEqual(len(writes), 1)
-        self.assertTrue(any(f'(param "{name}")' in writes[0] for name, value in params.items() if value == str(scratch)))
+        params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+        self.assertEqual({params[line.split('"')[1]] for line in writes}, set(map(str, boot_files)))
+        self.assertTrue(all("(literal " in line for line in writes))
         self.assertIn(f'sqlite_home="{scratch}"', codex.account_argv("file", scratch))
-        self.assertIn(f'log_dir="{scratch}"', codex.account_argv("file", scratch))
+        self.assertIn(f'log_dir="{scratch / "disabled-logs"}"', codex.account_argv("file", scratch))
         with self.assertRaises(boundary.BoundaryError):
             replace(inventory, state_files=(codex.store / "state_5.sqlite",)).validate()
         with self.assertRaises(boundary.BoundaryError):
             replace(inventory, installation_id=codex.credential).validate()
+        boot_files[0].touch()
+        with self.assertRaises(boundary.BoundaryError):
+            inventory.validate()
+        boot_files[0].unlink()
         installation_id.unlink()
         with self.assertRaises(boundary.BoundaryError):
             inventory.validate()
@@ -316,12 +364,28 @@ else:
             self.assertEqual(tls[-1], f"https://{native.HOSTS[plan.provider][0]}/")
             self.assertNotIn("--insecure", tls)
 
+    def test_codex_launch_controls_cover_signed_in_session_account_and_archive(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "config.toml").write_text('[mcp_servers.fixture]\ncommand = "test"\n')
+        scratch = self.run / "tmp" / "account-fixture"
+        for argv in (codex.argv(["app-server"], "session"), codex.account_argv("file", scratch),
+                     codex.argv(["--no-daemon", "archive", base.THREAD_ONE], "archive")):
+            settings = {arg for flag, arg in zip(argv, argv[1:]) if flag == "-c"}
+            self.assertTrue({
+                "check_for_update_on_startup=false", "features.hooks=false", "features.apps=false",
+                "features.plugins=false", "features.goals=false", "features.memories=false",
+                'mcp_servers."fixture".enabled=false', "analytics.enabled=false", "notify=[]",
+            } <= settings)
+
     def test_account_probe_rejects_valid_reply_followed_by_failed_exit(self):
         source = """
 import json, sys
 print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
 assert json.loads(input())["method"] == "initialized"
 request = json.loads(input())
+print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+    "message": "app-server request: account/read", "connection_id": "ConnectionId(1)", "request_id": "Integer(2)",
+}}), file=sys.stderr, flush=True)
 print(json.dumps({"id": request["id"], "result": {
     "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
 }}), flush=True)
@@ -334,6 +398,37 @@ sys.exit(42)
         )
         self.assertEqual(result.returncode, 125)
         self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_account_trace_requires_structured_witness_and_keeps_credentials_private(self):
+        source = """
+import hashlib, json, sys
+mode = sys.argv[1]
+key = hashlib.sha256(b"synthetic trace credential").hexdigest()
+print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+if mode != "empty":
+    message = 'quoted "account/read" in an unrelated event' if mode == "quoted" else "app-server request: account/read"
+    print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+        "message": message, "connection_id": "ConnectionId(1)", "request_id": "Integer(2)", "secret": key,
+    }}), file=sys.stderr, flush=True)
+if mode == "refresh":
+    print(json.dumps({"target": "codex_login::auth::manager", "level": "INFO",
+                      "fields": {"message": "Refreshing token", "secret": key}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
+}}), flush=True)
+assert sys.stdin.read() == ""
+"""
+        for mode, verdict in (("empty", 75), ("quoted", 75), ("refresh", 76), ("healthy", 0)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), sys.executable, "-c", source, mode],
+                    capture_output=True, timeout=4, cwd=self.run / "ws",
+                )
+                self.assertEqual(result.returncode, verdict)
+                self.assertEqual((result.stdout, result.stderr), (b"", b""))
+                self.assertEqual(list((self.run / "ws").iterdir()), [])
 
     def test_state_cleanup_after_partial_allocation_preserves_preexisting_directory(self):
         first, second = self.plan.store / "projects" / "first", self.plan.store / "projects" / "second"
