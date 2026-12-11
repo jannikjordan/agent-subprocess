@@ -167,7 +167,7 @@ installation.
 The full Codex CLI provides `codex app-server` for account probes and
 interactive sessions. Interactive threads use a private stdio connection
 with workspace and permission checks before the first turn. Compatible
-installations advertise `interactive` in provider inventory. I3b A4 and X-L
+installations advertise `interactive` in provider inventory. Live checks
 passed on Codex CLI 0.177.0. One-shot inference uses `codex exec`.
 [Interactive sessions](session-contract.md#interactive-sessions)
 
