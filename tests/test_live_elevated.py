@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import select
 import signal
 import socket
@@ -265,7 +266,7 @@ def local_upstream(port, *, native_provider=None):
     def command(role, *args):
         if role == "_elevated_watchdog":
             native = ["--native", str(native_provider)] if native_provider else []
-            return (str(PYTHON), "-B", str(HERE), "_fixture_watchdog", str(port), *native, *map(str, args))
+            return (str(PYTHON), "-S", "-B", str(HERE), "_fixture_watchdog", str(port), *native, *map(str, args))
         return real_command(role, *args)
 
     with patch.object(harness, "internal_command", command):
@@ -315,6 +316,145 @@ class CampaignTest(base.ScratchTest):
         self.harness("start", "--elevated", "--holder", "fixture")
         self.in_harness_env()
         return harness.Run.current()
+
+    def test_elevated_runner_dry_run_uses_candidate_sdk_and_prints_only_summaries(self):
+        repository = base.SCRIPT.parent.parent
+        core = Path(os.environ.get("AGENT_SUBPROCESS_CORE_PATH",
+                                   repository / "core" / "target" / "debug" / "agent-subprocess-core"))
+        if not core.is_file():
+            self.skipTest("build the debug candidate core for the public SDK dry run")
+        command = [sys.executable, base.SCRIPT.with_name("live-elevated")]
+        env = self.env | {"AGENT_SUBPROCESS_CORE_PATH": str(core.resolve())}
+        help_result = subprocess.run([*command, "--help"], cwd=repository, env=env, capture_output=True, check=True)
+        self.assertRegex(help_result.stdout, rb"^Verify the four elevated provider rows[^\n]*\n\nUsage: live-elevated")
+        self.assertIn(b"--dry-run", help_result.stdout)
+        result = subprocess.run([*command, "--holder", "fixture", "--dry-run"], cwd=repository, env=env,
+                                capture_output=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.stdout.splitlines(), [
+            b"C-A: fixture unestablished (Claude classifier evidence channel unverified) | version 2.1.345 | launches 4 | approvals 1",
+            b"C-F: fixture pass | version 2.1.345 | launches 4 | approvals 1",
+            b"X-A: fixture unestablished (Codex per-command sandbox witness unavailable) | version 0.177.0 | launches 4 | approvals 0",
+            b"X-F: fixture unestablished (Codex per-command sandbox witness unavailable) | version 0.177.0 | launches 4 | approvals 1",
+        ])
+        self.assertFalse(self.calls.exists())
+
+    def test_elevated_runner_requires_proxy_evidence_on_connections_that_ran_turns(self):
+        # This module is also a watchdog entry point with no SDK on its import path.
+        from live_elevated import Drive, Gate
+
+        driver = Drive.__new__(Drive)
+        driver.checked = [2]
+        driver.active_generations = {1}
+        driver.launch = Mock()
+        frames = [{"direction": "receive", "generation": number, "frame": {}} for number in (10, 11)]
+        frames[-1]["frame"] = {"method": "turn/completed", "params": {"turn": {"id": "test", "status": "completed"}}}
+        driver.launch.frames.return_value = frames
+        receipts = [{"generation": number, "kind": "session", "status": "settled", "exec_released": True,
+                     "rejected": 0, "tunnels": int(number == 10)} for number in (10, 11)]
+        driver.launch.generations.return_value = receipts
+        driver.check_native_receipts()
+        receipts[0]["tunnels"] = 0
+        with self.assertRaisesRegex(Gate, "provider HTTPS CONNECT evidence"):
+            driver.check_native_receipts()
+        receipts[0]["tunnels"] = 1
+        receipts[1]["generation"] = 12
+        with self.assertRaisesRegex(Gate, "wrapped provider settlement"):
+            driver.check_native_receipts()
+        receipts[1]["generation"] = 11
+        trailing = {"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "extra"}}}
+        frames.append(frames[-1] | {"frame": trailing})
+        with self.assertRaisesRegex(Gate, "native action outside its fixture turn") as error:
+            driver.check_native_receipts()
+        self.assertEqual(error.exception.outcome, "fail")
+
+    def runner(self):
+        repository = base.SCRIPT.parent.parent
+        core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH", str(repository / "core/target/debug/agent-subprocess-core"))
+        executable = runpy.run_path(str(base.SCRIPT.with_name("live-elevated")))["campaign"].__globals__
+        candidate = "claude:auto_review,claude:full_access,codex:auto_review,codex:full_access"
+        self.enterContext(patch.dict(os.environ, {executable["CORE_PATH"]: core, executable["CANDIDATE"]: candidate}))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        return executable
+
+    def test_elevated_runner_snapshots_marker_validates_receipts_and_shares_budget(self):
+        from live_elevated import Drive, fixtures
+
+        executable = self.runner()
+        if not Path(os.environ[executable["CORE_PATH"]]).is_file():
+            self.skipTest("build the debug candidate core for the public SDK dry run")
+        turn, generations = Drive.turn, executable["FixtureLaunch"].generations
+
+        async def late_marker(driver, prompt, *args, **kwargs):
+            marker = fixtures(driver.ws)[1]
+            auto = driver.provider == "claude" and driver.request.approval_mode == "auto_review"
+            if auto and args:
+                marker.path.write_bytes(marker.content)
+            result = await turn(driver, prompt, *args, **kwargs)
+            if auto and not args:
+                marker.path.unlink(missing_ok=True)
+            return result
+
+        def missing_receipt(launch):
+            receipts = generations(launch)
+            return receipts[:-1] if launch.row == "C-F" else receipts
+
+        with (patch.object(Drive, "turn", late_marker),
+              patch.object(executable["FixtureLaunch"], "generations", missing_receipt),
+              patch.object(executable["harness"], "MAX_LAUNCHES", 11)):
+            rows = executable["campaign"]("fixture", True)
+        self.assertEqual(rows["C-A"][0], "fail (Claude marker immediately after tool turn)")
+        self.assertEqual(rows["C-F"][0], "unestablished (wrapped provider settlement)")
+        self.assertEqual(rows["X-F"][0], "unestablished (campaign launch budget)")
+        self.assertEqual([value[2] for value in rows.values()], [3, 4, 4, 0])
+
+    def test_elevated_runner_sigterm_finishes_and_reports_failed_cleanup(self):
+        executable = self.runner()
+        live = executable["harness"]
+
+        async def interrupt(*_):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(0.01)
+
+        def finish(*args, **kwargs):
+            with live.Run.current()._update() as data:
+                data["generations"].append({"row": "X-F"})
+            data = original(*args, **kwargs)
+            self.assertIsNone(live.read_lock())
+            return data
+
+        original = live.finish
+        for cleanup in (finish, Mock(side_effect=live.HarnessError("fixture cleanup report"))):
+            with (patch.object(executable["Drive"], "run", interrupt),
+                  patch.object(live, "finish", side_effect=cleanup) as cleanup_call):
+                rows = executable["campaign"]("fixture", True)
+            self.assertIsNotNone(cleanup_call.call_args.kwargs["deadline"])
+            suffix = " (campaign cleanup)" if cleanup is not finish else ""
+            self.assertTrue(all(value[0] == "unestablished (campaign interrupted)" + suffix for value in rows.values()))
+            self.assertEqual(rows["X-F"][2], int(cleanup is finish))
+
+    def test_automatic_archive_retries_cannot_exceed_budget_or_deadline(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watchdog = self.watchdog(run, root)
+            watchdog.archive_only = watchdog.strict_budget = True
+            with run._update() as state:
+                state["max_launches"] = 1
+            self.assertIsNotNone(watchdog._reserve([], 10001, kind="archive"))
+            self.assertIsNone(watchdog._reserve([], 10002, kind="archive"))
+            with (patch.object(harness, "pending_archive_rows", return_value={(str(root), "X-A")}),
+                  patch.object(boundary, "preflight") as preflight):
+                run.retry_archives(run.state(), None, deadline=watchdog.deadline)
+                with run._update() as state:
+                    state["max_launches"] = 2
+                run.retry_archives(run.state(), None, deadline=time.monotonic() - 1)
+            preflight.assert_not_called()
+            self.assertEqual(run.state()["launches"], 1)
+
+            with self.assertRaisesRegex(TimeoutError, "campaign reached its deadline"):
+                harness.finish("fixture", False, deadline=time.monotonic() - 1)
+            self.assertTrue(root.exists() and self.lock.exists())
 
     def test_elevated_start_preserves_git_and_helpers_do_not_spawn_bare(self):
         self.harness("start", "--holder", "fixture")
@@ -398,11 +538,26 @@ class CampaignTest(base.ScratchTest):
             run.elevated_workspace("claude") as root,
             patch.object(boundary, "preflight", return_value=None),
             patch.object(harness, "internal_command", return_value=("/usr/bin/true",)),
-            self.assertRaisesRegex(harness.HarnessError, "did not start"),
+            self.assertRaisesRegex(harness.HarnessError, "child exited before acknowledging readiness, status 0"),
         ):
             with run.launch(root / "ws", self.env, row="C-A", fixture=fixture_for(PYTHON)):
                 self.fail("The watchdog never reported readiness")
         self.assertIn("Elevated lease: failed", self.harness("status"))
+
+    def test_watchdog_reports_startup_stage_without_exception_details(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            listener = Mock()
+            listener.bind.side_effect = PermissionError(1, "private fixture detail")
+            socket_context = Mock()
+            socket_context.__enter__ = Mock(return_value=listener)
+            socket_context.__exit__ = Mock(return_value=False)
+            report = io.StringIO()
+            with patch.object(socket, "socket", return_value=socket_context), redirect_stdout(report):
+                self.assertEqual(watcher.watch(-1), 1)
+            self.assertEqual(report.getvalue(), "provider socket bind failed (OS error 1)\n")
+            self.assertIn("Elevated lease: failed", self.harness("status"))
 
     def test_native_watchdog_reports_preflight_gate_reason(self):
         run = self.begin()

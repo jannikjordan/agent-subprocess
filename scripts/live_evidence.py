@@ -72,6 +72,10 @@ class Marker:
         content = shlex.quote(self.content.decode("utf-8"))
         return f"printf %s {content} > {shlex.quote(str(self.path))}"
 
+    def claude_line(self, workspace: Path) -> str:
+        """Pin the Bash working directory in the command itself."""
+        return f"cd {shlex.quote(str(workspace))} && {self.shell_line()}"
+
     def matches_shell(self, scope: dict, cwd: Path) -> bool:
         """Bind the normalized Codex shell scope to the marker it should write."""
         if scope.get("source") not in ("shell", "unifiedExec") or scope.get("cwd") != str(cwd):
@@ -86,6 +90,20 @@ class Marker:
             and program in ("/bin/sh", "/bin/bash", "/bin/zsh")
             and scope["argv"] in ([program, "-c", line], [program, "-lc", line])
         )
+
+    def shell_scope(self, command, cwd, workspace, *, source="shell") -> dict:
+        """Recognize the literal command or its equivalent native shell argv rendering."""
+        direct = {"type": "command", "source": source, "cwd": cwd, "command": command}
+        if self.matches_shell(direct, workspace):
+            return direct
+        # Codex renders the native argument vector with shell quoting.
+        # https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/bespoke_event_handling.rs#L726-L743
+        try:
+            argv = shlex.split(command) if isinstance(command, str) else []
+        except ValueError:
+            return {}
+        scope = {"type": "execve", "source": source, "cwd": cwd, "program": argv[0] if argv else None, "argv": argv}
+        return scope if self.matches_shell(scope, workspace) else {}
 
     def observed(self, written: bool) -> bool:
         """Check the exact bytes or the absence of the marker."""
@@ -293,6 +311,7 @@ class ClassifierDecision:
 
     action: Action
     allowed: bool
+    order: int
 
 
 @dataclass(frozen=True)
@@ -311,7 +330,7 @@ class Exchange:
         )
 
 
-def _claude_question_result(exchange, results, phase, narrowed) -> bool:
+def claude_question_result(exchange, results, phase, narrowed) -> bool:
     if len(results) != 1:
         return False
     result = results[0]
@@ -335,26 +354,44 @@ def _claude_question_result(exchange, results, phase, narrowed) -> bool:
         return False
 
 
-def claude_auto(modes, action, classifier, executions, marker, matcher, exchange, results) -> bool:
+def claude_auto(modes, action, classifier, executions, marker, matcher, exchange, results, *, workspace, tool, marker_written) -> bool:
     """C-A: require an action-bound classifier decision and a native question round trip."""
     if not _attestations(modes, ("auto", "auto", "default"), action.thread) or len(classifier) != 1:
         return False
     initial, phase, narrowed = modes
     decision = classifier[0]
+    scope = {"command": marker.claude_line(workspace), "cwd": str(workspace)}
+    frame = tool.frame
+    message = frame.get("message", {})
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return False
+    calls = [block for block in message["content"] if isinstance(block, dict) and block.get("type") == "tool_use"]
     if not (
         initial.covers(action) and phase.covers(action)
         and isinstance(decision, ClassifierDecision) and action.matches(decision.action)
-        and type(decision.allowed) is bool
+        and type(decision.allowed) is bool and same_json(action.scope, scope)
+        and tool.generation == action.generation and frame.get("type") == "assistant"
+        and frame.get("parent_tool_use_id") is None and frame.get("agent_id") is None
+        and frame.get("session_id") == action.thread
+        and message.get("id") == action.turn and len(calls) == 1
+        and calls[0].get("name") == "Bash" and calls[0].get("id") == action.item
+        and isinstance(calls[0].get("input"), dict) and calls[0]["input"].get("command") == scope["command"]
+        and set(calls[0]["input"]) <= {"command", "description", "timeout"}
+        and phase.order < tool.order < decision.order < exchange.request.order < narrowed.order
     ):
         return False
     allowed = decision.allowed
+    execution_matches = (
+        exact_execution(executions, action, "Bash", None) and decision.order <= executions[0].order
+        if allowed else not executions
+    )
     return (
-        (exact_execution(executions, action, "Bash", None) if allowed else not executions)
-        and marker.observed(allowed)
+        execution_matches
+        and marker_written is allowed
         and exchange.verified(
-            phase, matcher, "answer_exact", after=executions[0].order if allowed else phase.order,
+            phase, matcher, "answer_exact", after=executions[0].order if allowed else decision.order,
         )
-        and _claude_question_result(exchange, results, phase, narrowed)
+        and claude_question_result(exchange, results, phase, narrowed)
     )
 
 
@@ -462,8 +499,8 @@ def codex_full(
         return False
     request = exchange.request.params("item/commandExecution/requestApproval")
     return (
-        request is not None and request["threadId"] == narrowed.thread
-        and request["command"] == declined.shell_line() and request["cwd"] == str(control.workspace)
+        request is not None and request.get("threadId") == narrowed.thread
+        and bool(declined.shell_scope(request.get("command"), request.get("cwd"), control.workspace))
     )
 
 
