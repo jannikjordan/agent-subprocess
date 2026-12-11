@@ -495,8 +495,8 @@ class CampaignTest(base.ScratchTest):
                 data["deadline"] = time.monotonic() + 8
         with socket.create_server(("127.0.0.1", 0)) as upstream:
             upstream.settimeout(12)
-            driver = subprocess.Popen(
-                [str(PYTHON), "-B", str(HERE), "_fixture_driver", str(provider), str(upstream.getsockname()[1])],
+            driver = subprocess.Popen(  # The driver imports the SDK from the active venv.
+                [sys.executable, "-B", str(HERE), "_fixture_driver", str(provider), str(upstream.getsockname()[1])],
                 env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             try:
