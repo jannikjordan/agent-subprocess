@@ -57,10 +57,13 @@ applied. The job uses a private GitHub-hosted runner allocation.
 
 Pull requests targeting `dev` or `main` automatically run the core tests,
 the installed-package suite with the conformance cases, the example suite
-and `scripts/package.py check-source` on Linux, Windows and macOS. These
-jobs use fake executables and synthetic account responses. Pull requests
-into `main` also build and smoke test the release artifacts; see
-[release assets](versioning.md#release-assets) for when other runs do.
+and `scripts/package.py check-source` on Linux, Windows and macOS 26
+(Apple Silicon). These jobs use fake executables and synthetic account
+responses.
+Pull requests into `main` also build and smoke test the release artifacts.
+On macOS, the release smoke tests also use macOS 26. Older versions from
+11.0 may work without test coverage.
+See [release assets](versioning.md#release-assets) for when other runs do.
 Review all `Release checks` results before approving a release PR. Signed-in provider checks run on an
 authorized local host.
 
@@ -95,10 +98,10 @@ both with the harness from the build job, on runners without Rust; see
 [release assets](versioning.md#release-assets).
 
 Release automation tests use synthetic GitHub responses. Before approving a
-release PR, check the six **Build artifacts** smoke jobs. After an approved
+release PR, check the five **Build artifacts** smoke jobs. After an approved
 version bump reaches `main`, open the **Publish release** run. Verify the
 tag points to the merged commit, the notes match `CHANGELOG.md` and the
-release lists six wheels, the sdist, six cores and `SHA256SUMS`.
+release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 
 ## Interactive release evidence
 

@@ -102,7 +102,6 @@ TARGETS = {
     target.triple: target
     for target in (
         Target("aarch64-apple-darwin", ("macosx_11_0_arm64",), 0x0100000C, "11.0"),
-        Target("x86_64-apple-darwin", ("macosx_10_12_x86_64",), 0x01000007, "10.12"),
         # The musl core is fully static, so it runs on glibc and musl hosts.
         Target(
             "x86_64-unknown-linux-musl",

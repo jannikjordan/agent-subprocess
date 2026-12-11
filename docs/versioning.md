@@ -59,12 +59,15 @@ python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
 
 | Platform | Wheel platform tag |
 | --- | --- |
-| macOS arm64 (11.0 or later) | `macosx_11_0_arm64` |
-| macOS x64 (10.12 or later) | `macosx_10_12_x86_64` |
+| macOS Apple Silicon (11.0 or later) | `macosx_11_0_arm64` |
 | Linux x64, glibc or musl | `manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64` |
 | Linux arm64, glibc or musl | `manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64` |
 | Windows x64 | `win_amd64` |
 | Windows arm64 | `win_arm64` |
+
+CI and release smoke tests run on macOS 26 (Apple Silicon). The macOS core
+targets 11.0. Older macOS versions starting at 11.0 may work without test
+coverage.
 
 The Linux core is a static musl executable, so one wheel serves glibc and
 musl hosts. Each release also attaches the sdist, which has no core, and the
@@ -201,7 +204,7 @@ packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
    jobs also install the wheel and launch the core in a glibc 2.17
    (`manylinux2014`) and an Alpine (musl) container.
 
-**Publish release** collects the six cores, six wheels and the sdist with
+**Publish release** collects the five cores, five wheels and the sdist with
 `scripts/package.py assets`, writes `SHA256SUMS`, and `scripts/release.py`
 requires exactly that set for the version and checks every file against it
 before the upload.
@@ -220,8 +223,7 @@ again before adding an exclusion pattern.
 
 | Target | Runner |
 | --- | --- |
-| `aarch64-apple-darwin` | `macos-15` |
-| `x86_64-apple-darwin` | `macos-15-intel` |
+| `aarch64-apple-darwin` | `macos-26` |
 | `x86_64-unknown-linux-musl` | `ubuntu-24.04` |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` |
 | `x86_64-pc-windows-msvc` | `windows-2025` |
