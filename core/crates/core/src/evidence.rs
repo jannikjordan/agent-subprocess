@@ -1,5 +1,5 @@
 //! Live evidence per provider and feature on the active transports (Claude
-//! print mode with stream-json, `codex exec --json`).
+//! print mode with stream-json, Codex exec and App Server).
 //!
 //! A run may use an opt-in feature with a provider only when every row for
 //! that pair passed. A provider without a passing row gets
@@ -21,10 +21,11 @@ pub(crate) fn permission_mode_feature(mode: &str) -> Option<&'static str> {
         .find_map(|&(name, feature)| (name == mode).then_some(feature))
 }
 
-/// A candidate can substitute for missing evidence only for the selected mode.
+/// A candidate can substitute for missing evidence only for an implemented mode.
 pub(crate) fn supports_permission_mode(provider: Provider, mode: &str, feature: &str) -> bool {
     #[cfg(debug_assertions)]
-    let candidate = hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
+    let candidate = provider == Provider::Claude
+        && hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
     #[cfg(not(debug_assertions))]
     let candidate = {
         let _ = mode;
@@ -41,7 +42,7 @@ struct Row {
     evidence: &'static str,
 }
 
-const ROWS: [Row; 3] = [
+const ROWS: [Row; 4] = [
     // S0 C3: a persistent run resumed from its own and from another directory.
     Row {
         provider: Provider::Claude,
@@ -61,6 +62,12 @@ const ROWS: [Row; 3] = [
         feature: INTERACTIVE,
         passed: true,
         evidence: "S1 C1-C5 and C9 passed on Claude Code 2.1.340, owner decision Q6(a)",
+    },
+    Row {
+        provider: Provider::Codex,
+        feature: INTERACTIVE,
+        passed: true,
+        evidence: "I3b A4 and X-L passed on Codex CLI 0.177.0",
     },
 ];
 

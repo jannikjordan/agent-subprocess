@@ -20,6 +20,7 @@ pub(crate) use adapter::prepare;
 
 const APPROVAL_POLICY: &str = "on-request";
 const APPROVALS_REVIEWER: &str = "user";
+const SETTINGS_UPDATED: &str = "thread/settings/updated";
 
 /// Run the App Server over stdio with the common launch overrides.
 pub(crate) fn launch() -> Launch {
@@ -84,6 +85,26 @@ fn matches_cwd(value: &Value, cwd: &Path) -> bool {
         .is_some_and(|reported| platform::simplify(reported.into()) == cwd)
 }
 
+fn matches_roots(value: &Value, cwd: &Path) -> bool {
+    matches!(value.as_array().map(Vec::as_slice), Some([root]) if matches_cwd(root, cwd))
+}
+
+/// Managed profile requirements take precedence over a request's legacy sandbox.
+fn attest_requirements(result: &Value) -> Result<(), AttestationRefusal> {
+    // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/mod.rs#L5136-L5144
+    match result.get("requirements") {
+        Some(Value::Null) => Ok(()),
+        Some(Value::Object(fields))
+            if ["allowedPermissionProfiles", "defaultPermissions"]
+                .iter()
+                .all(|key| fields.get(*key).is_none_or(Value::is_null)) =>
+        {
+            Ok(())
+        }
+        _ => Err(AttestationRefusal::Profile),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AttestationRefusal {
     ApprovalPolicy,
@@ -91,6 +112,9 @@ pub(crate) enum AttestationRefusal {
     Sandbox,
     EffectiveCwd,
     ThreadCwd,
+    Roots,
+    Profile,
+    Locality,
 }
 
 impl AttestationRefusal {
@@ -117,29 +141,41 @@ impl AttestationRefusal {
                 "permission_denied",
                 "The Codex thread belongs to a different working directory.",
             ),
+            Self::Roots => (
+                "unsupported_setting",
+                "Codex returned different effective workspace roots.",
+            ),
+            Self::Profile => (
+                "unsupported_setting",
+                "Codex did not attest legacy sandbox permissions.",
+            ),
+            Self::Locality => (
+                "unsupported_setting",
+                "Codex did not attest one local workspace environment.",
+            ),
         };
         Failure::new(code, message)
     }
 }
 
 /// The expected settings come from the same data used to open the thread.
-pub(crate) struct ThreadSettings<'a> {
-    cwd: &'a str,
+pub(crate) struct ThreadSettings {
+    cwd: String,
     sandbox: Sandbox,
-    resume_id: Option<&'a str>,
+    resume_id: Option<String>,
 }
 
-impl<'a> ThreadSettings<'a> {
+impl ThreadSettings {
     /// Bind the sandbox to the canonical working directory selected by the core.
     pub(crate) fn new(
-        canonical_cwd: &'a Path,
+        canonical_cwd: &Path,
         sandbox: Sandbox,
-        resume_id: Option<&'a str>,
+        resume_id: Option<&str>,
     ) -> Result<Self, Failure> {
         Ok(Self {
-            cwd: config_path(canonical_cwd)?,
+            cwd: config_path(canonical_cwd)?.to_owned(),
             sandbox,
-            resume_id,
+            resume_id: resume_id.map(str::to_owned),
         })
     }
 
@@ -153,6 +189,7 @@ impl<'a> ThreadSettings<'a> {
             "approvalPolicy": APPROVAL_POLICY,
             "approvalsReviewer": APPROVALS_REVIEWER,
             "cwd": self.cwd,
+            "runtimeWorkspaceRoots": [self.cwd],
             "sandbox": self.sandbox.request_name(),
         });
         if let Some(model) = model {
@@ -165,7 +202,7 @@ impl<'a> ThreadSettings<'a> {
             // Override the single setting so Codex preserves other restrictions.
             params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = json!(true);
         }
-        if let Some(id) = self.resume_id {
+        if let Some(id) = &self.resume_id {
             params["threadId"] = json!(id);
             params["excludeTurns"] = json!(true);
             ("thread/resume", params)
@@ -176,22 +213,60 @@ impl<'a> ThreadSettings<'a> {
 
     /// Attest effective settings and the thread's captured workspace before a prompt.
     pub(crate) fn attest(&self, result: &Value) -> Result<(), AttestationRefusal> {
-        let cwd = Path::new(self.cwd);
+        let cwd = Path::new(&self.cwd);
         let captured_cwd_matches = matches_cwd(&result["thread"]["cwd"], cwd);
         if self.resume_id.is_some() && !captured_cwd_matches {
             return Err(AttestationRefusal::ThreadCwd);
         }
-        if !captured_cwd_matches || !matches_cwd(&result["cwd"], cwd) {
+        if !captured_cwd_matches {
             return Err(AttestationRefusal::EffectiveCwd);
         }
-        if result["approvalPolicy"].as_str() != Some(APPROVAL_POLICY) {
+        self.attest_policy(result, "sandbox")?;
+        if !matches_roots(&result["runtimeWorkspaceRoots"], cwd) {
+            return Err(AttestationRefusal::Roots);
+        }
+        Ok(())
+    }
+
+    fn attest_policy(
+        &self,
+        settings: &Value,
+        sandbox_field: &str,
+    ) -> Result<(), AttestationRefusal> {
+        let cwd = Path::new(&self.cwd);
+        if !matches_cwd(&settings["cwd"], cwd) {
+            return Err(AttestationRefusal::EffectiveCwd);
+        }
+        if settings["approvalPolicy"].as_str() != Some(APPROVAL_POLICY) {
             return Err(AttestationRefusal::ApprovalPolicy);
         }
-        if result["approvalsReviewer"].as_str() != Some(APPROVALS_REVIEWER) {
+        if settings["approvalsReviewer"].as_str() != Some(APPROVALS_REVIEWER) {
             return Err(AttestationRefusal::ApprovalsReviewer);
         }
-        if !self.sandbox.attests(&result["sandbox"], cwd) {
+        if !self.sandbox.attests(&settings[sandbox_field], cwd) {
             return Err(AttestationRefusal::Sandbox);
+        }
+        if settings.get("activePermissionProfile") != Some(&Value::Null) {
+            return Err(AttestationRefusal::Profile);
+        }
+        Ok(())
+    }
+
+    fn attest_update(&self, settings: &Value) -> Result<(), AttestationRefusal> {
+        self.attest_policy(settings, "sandboxPolicy")?;
+        self.attest_locality(&settings["environments"])
+    }
+
+    fn attest_locality(&self, environments: &Value) -> Result<(), AttestationRefusal> {
+        let cwd = Path::new(&self.cwd);
+        let Some([environment]) = environments.as_array().map(Vec::as_slice) else {
+            return Err(AttestationRefusal::Locality);
+        };
+        if environment["environmentId"] != "local"
+            || !matches_cwd(&environment["cwd"], cwd)
+            || !matches_roots(&environment["runtimeWorkspaceRoots"], cwd)
+        {
+            return Err(AttestationRefusal::Locality);
         }
         Ok(())
     }

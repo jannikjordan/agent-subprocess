@@ -393,6 +393,13 @@ class PackageTest(unittest.TestCase):
         production = set(features["release"]) - set(features["debug_only"])
         self.assertLessEqual(DECLARED_FEATURES, production)
 
+    def test_packaged_inventory_covers_codex_interactive(self):
+        name = "inventory/signed_in_without_usage"
+        case = json.loads((package.WIRE_CASES / f"{name}.json").read_text("utf-8"))
+        self.assertIn("interactive", case["requires"])
+        self.assertIn("interactive", case["expect"]["providers"][0]["features"])
+        self.assertNotIn(name, package.feature_skips("python"))
+
     def test_smoke_runs_only_the_wire_cases_through_the_wheel(self):
         runs = self.smoke_reporting(self.harness(record=True), "a")
         commands = [call.args[0] for call in runs.call_args_list]

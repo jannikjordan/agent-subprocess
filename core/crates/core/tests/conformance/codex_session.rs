@@ -42,16 +42,12 @@ impl Workspace {
         }
     }
 
-    fn launch(&self, enable: bool) -> Launch {
+    fn launch(&self) -> Launch {
         Launch {
             env: confined_env(
                 &self.root.path,
                 None,
                 &[
-                    (
-                        hooks::INTERACTIVE_PROVIDERS.into(),
-                        if enable { "codex" } else { "" }.into(),
-                    ),
                     ("CODEX_HOME".into(), self.home.to_str().unwrap().into()),
                     ("AS_I3A_INCLUDED".into(), "explicit".into()),
                     ("AS_I3A_EXCLUDED".into(), "synthetic-secret".into()),
@@ -64,9 +60,9 @@ impl Workspace {
         }
     }
 
-    fn start(&self, enable: bool, scenario: &Value, extra: Value) -> Core {
+    fn start(&self, scenario: &Value, extra: Value) -> Core {
         let executable = fake_override(&self.root.path, "codex", scenario);
-        let mut core = Core::start(self.launch(enable));
+        let mut core = Core::start(self.launch());
         core.hello();
         let mut request = json!({
             "type":"open_session", "session_ref":"s1", "provider":"codex",
@@ -169,6 +165,7 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
     let mut params = json!({
         "approvalPolicy":"on-request", "approvalsReviewer":"user",
         "sandbox":if plan {"read-only"} else {"workspace-write"},
+        "runtimeWorkspaceRoots":[work.cwd],
         "model":MODEL, "config":{"model_reasoning_effort":EFFORT},
     });
     if !plan {
@@ -183,6 +180,27 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
         "method":if resume {"thread/resume"} else {"thread/start"}}})
 }
 
+fn local_thread(work: &Workspace) -> Value {
+    json!({"id":ID,"cwd":work.cwd,"environments":[{
+        "environmentId":"local","cwd":work.cwd,"runtimeWorkspaceRoots":[work.cwd]
+    }]})
+}
+
+fn loaded_read(thread: Value) -> [Value; 2] {
+    [
+        json!({"expect":{"id":7,"method":"thread/read","params":{"threadId":ID,"includeTurns":false}},"exact":true}),
+        json!({"send":{"id":7,"result":{"thread":thread}}}),
+    ]
+}
+
+fn resume_checks(work: &Workspace) -> Vec<Value> {
+    config_read(work, work.trusted(), 5)
+        .into_iter()
+        .chain(transport_probe(6))
+        .chain(loaded_read(local_thread(work)))
+        .collect()
+}
+
 fn attested(work: &Workspace, plan: bool) -> Value {
     let sandbox = if plan {
         json!({"type":"readOnly","networkAccess":false})
@@ -190,8 +208,9 @@ fn attested(work: &Workspace, plan: bool) -> Value {
         json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],
             "excludeTmpdirEnvVar":true,"excludeSlashTmp":false})
     };
-    json!({"id":4,"result":{"thread":{"id":ID,"cwd":work.cwd},
+    json!({"id":4,"result":{"thread":local_thread(work),
         "cwd":work.cwd,"model":MODEL,"reasoningEffort":EFFORT,
+        "runtimeWorkspaceRoots":[work.cwd],"activePermissionProfile":null,
         "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":sandbox}})
 }
 
@@ -251,7 +270,7 @@ fn codex_refuses_prompts_when_trust_disappears_during_start() {
         json!({"send":attested(&work, false)}),
     ]);
     steps.extend(config_read(&work, json!({}), 5));
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     work.wait("config-snapshot");
     fs::write(work.home.join("config.toml"), EMPTY_CONFIG).unwrap();
     send(&mut core, "early", "Synthetic prompt");
@@ -307,7 +326,6 @@ fn codex_trust_refusals_end_at_config_read() {
         (json!({}), false),
     ] {
         let mut core = work.start(
-            true,
             &script(preflight(&work, projects)),
             json!({"trust_workspace":opt_in}),
         );
@@ -364,13 +382,21 @@ fn codex_argv_env_and_attestation_preserve_the_requested_model_and_effort() {
         if undecided {
             steps.push(json!({"check_file":{"path":"codex-home/config.toml","contents":EMPTY_CONFIG,"replace":trusted}}));
         }
-        steps.push(json!({"send":attested(&work, false)}));
+        let mut reply = attested(&work, false);
         if !undecided {
-            steps.extend(config_read(&work, projects, 5));
+            reply["result"]["thread"]
+                .as_object_mut()
+                .unwrap()
+                .remove("environments");
         }
-        steps.extend(transport_probe(if undecided { 5 } else { 6 }));
+        steps.push(json!({"send":reply}));
+        steps.extend(config_read(&work, projects, 5));
+        steps.extend(transport_probe(6));
+        if !undecided {
+            steps.extend(loaded_read(local_thread(&work)));
+        }
         steps.push(json!({"touch":"attestation-sent"}));
-        let mut core = work.start(true, &script(steps), json!({"trust_workspace":undecided}));
+        let mut core = work.start(&script(steps), json!({"trust_workspace":undecided}));
         await_mode(&core, "ask");
         work.wait("attestation-sent");
         command(&mut core, json!({"type":"close","command_id":"close"}));
@@ -430,7 +456,7 @@ fn codex_attestation_refuses_settings_and_captured_workspace_mismatches() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         command(
             &mut core,
             json!({"type":"send","command_id":"early","text":"Synthetic prompt"}),
@@ -500,7 +526,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
                 "code":rpc_code,"message":message
             }}}),
         ]);
-        let core = work.start(true, &script(steps), json!({"resume_session_id":ID}));
+        let core = work.start(&script(steps), json!({"resume_session_id":ID}));
         finished(core, "failed", Some(code), None);
         assert_eq!(
             work.methods(),
@@ -541,7 +567,6 @@ fn codex_startup_can_close_during_help_or_a_held_trust_lookup() {
             ));
         }
         let mut core = work.start(
-            true,
             &scenario,
             json!({"startup_timeout_seconds":if help {10} else {2}}),
         );
@@ -624,7 +649,7 @@ fn codex_refuses_a_child_reporting_another_home_before_thread_open() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         send(&mut core, "early", "Synthetic prompt");
         finished(core, "failed", Some("core_error"), None);
         assert_eq!(work.methods(), ["initialize", "initialized"]);
@@ -637,6 +662,48 @@ fn open_trusted(work: &Workspace, reply: Value) -> Vec<Value> {
     steps.extend(config_read(work, work.trusted(), 5));
     steps.extend(transport_probe(6));
     steps
+}
+
+#[test]
+fn codex_0177_startup_notifications_carry_timestamps() {
+    if hooks_ignored() {
+        return;
+    }
+    for (timestamp, valid) in [
+        (json!(1765300001000_i64), true),
+        (json!("synthetic"), false),
+    ] {
+        let work = Workspace::new();
+        let mut steps = open_trusted(&work, attested(&work, false));
+        steps.insert(4, json!({"send":{
+            "method":"remoteControl/status/changed","emittedAtMs":timestamp,"params":{"status":"disabled"}
+        }}));
+        if !valid {
+            steps.truncate(5);
+        }
+        let mut scenario = script(steps);
+        scenario["version"] = json!("codex-cli 0.177.0");
+        let mut core = work.start(&scenario, json!({}));
+        if valid {
+            await_mode(&core, "ask");
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            let frame = read_until(&core, |frame| frame["type"] == "finished");
+            let error = &frame["session"]["error"];
+            assert_eq!(frame["session"]["status"], "failed");
+            assert_eq!(error["code"], "protocol_error");
+            assert_eq!(
+                error["message"],
+                "Codex App Server configRequirements/read returned an invalid JSON-RPC frame."
+            );
+            assert!(core.wait_exit(GIVE_UP).unwrap().success());
+            assert_eq!(
+                work.methods(),
+                ["initialize", "initialized", "configRequirements/read"]
+            );
+        }
+    }
 }
 
 #[test]
@@ -724,7 +791,7 @@ fn codex_thread_open_keeps_sqlite_inside_the_claimed_home() {
             steps.extend(config_read(&work, work.trusted(), 5));
             steps.extend(transport_probe(6));
         }
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         if allowed {
             await_mode(&core, "ask");
             core.send(&json!({"type":"close","command_id":"close"}));
@@ -759,7 +826,7 @@ fn codex_binds_a_native_default_home_when_it_is_created() {
         } else {
             json!({})
         };
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         if resume {
             finished(core, "failed", Some("session_not_found"), None);
             assert!(!work.home.exists());
@@ -792,7 +859,7 @@ fn codex_close_cuts_off_a_send_during_the_store_check() {
         format!("store-send:{}", work.root.path.display()).into(),
     ));
     let steps = open_trusted(&work, attested(&work, false));
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");
     send(&mut core, "held", "Synthetic prompt");
     work.wait("exited");
@@ -803,6 +870,136 @@ fn codex_close_cuts_off_a_send_during_the_store_check() {
     });
     finished(core, "closed", None, None);
     assert!(!work.methods().iter().any(|name| name == "turn/start"));
+}
+
+fn drift(thread: &str) -> Value {
+    json!({"send":{"method":"thread/settings/updated","params":{
+        "threadId":thread,"threadSettings":null
+    }}})
+}
+
+#[test]
+fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
+    let contract = include_str!("../../../../../docs/session-contract.md").replace("\r\n", "\n");
+    assert!(contract.contains(
+        "requests permission to write beneath that root for the rest of the native\nprocess."
+    ));
+    assert!(contract.contains("The core omits `accept_for_session` for this request."));
+    assert!(contract.contains("Codex plan notifications have fake-CLI coverage. Live S1 X5 verification\nof those notifications is pending."));
+}
+
+#[test]
+fn codex_start_revocation_and_partial_write_interrupt() {
+    if hooks_ignored() {
+        return;
+    }
+    for stage in ["store-send", "codex-turn-write", "codex-turn-prefix"] {
+        let mut work = Workspace::new();
+        work.env.push((
+            hooks::EXIT_GATE.into(),
+            format!("{stage}:{}", work.root.path.display()).into(),
+        ));
+        let mut steps = open_trusted(&work, attested(&work, false));
+        let interrupt = stage == "codex-turn-prefix";
+        if interrupt {
+            steps.extend([
+                turn_start(7, "Held"), json!({"send":{"$template":"codex.turn_response","id":7}}),
+                json!({"expect":{"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true}),
+                json!({"send":{"id":8,"result":{}}}),
+                json!({"send":{"$template":"codex.turn_completed","params":{"turn":{"$template":"codex.turn","status":"interrupted"}}}}),
+                turn_start(9, "Next"), json!({"send":{"$template":"codex.turn_response","id":9}}),
+                json!({"send":{"$template":"codex.turn_completed"}}),
+            ]);
+        } else {
+            steps.extend([json!({"wait_for_file":"exited"}), drift(ID)]);
+        }
+        let mut core = work.start(&script(steps), json!({}));
+        await_mode(&core, "ask");
+        send(&mut core, "held", "Held");
+        read_until(&core, |frame| frame["kind"] == "turn_started");
+        work.wait("exited");
+        if interrupt {
+            command(
+                &mut core,
+                json!({"type":"interrupt","command_id":"interrupt"}),
+            );
+            work.wait("interrupt-held");
+            work.touch("resume");
+            result(&core, "interrupt", None);
+            send(&mut core, "next", "Next");
+            read_until(&core, |frame| {
+                frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed"
+            });
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            if stage == "store-send" {
+                read_until(&core, |frame| frame["kind"] == "turn_finished");
+            } else {
+                work.wait("revoked");
+            }
+            work.touch("resume");
+            finished(core, "failed", Some("unsupported_setting"), None);
+            assert!(!work.methods().iter().any(|name| name == "turn/start"));
+        }
+        assert_eq!(
+            work.records()
+                .iter()
+                .filter(|r| r["kind"] == "session" && r.get("argv").is_some())
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn codex_binds_early_settings_to_the_opening_thread() {
+    if hooks_ignored() {
+        return;
+    }
+    for (resume, id) in [(true, ID), (true, OTHER_ID), (false, ID)] {
+        let work = Workspace::new();
+        let mut steps = preflight(&work, work.trusted());
+        steps.extend([
+            expect_thread(&work, resume, false),
+            json!({"touch":"opening"}),
+            json!({"wait_for_file":"respond"}),
+        ]);
+        if id == OTHER_ID {
+            steps.extend((1..=33).map(|n| drift(&format!("00000000-0000-7000-8000-{n:012x}"))));
+        } else {
+            steps.push(drift(id));
+        }
+        steps.push(json!({"send":attested(&work, false)}));
+        if id == OTHER_ID {
+            steps.extend(resume_checks(&work));
+            steps.extend([
+                turn_start(8, "Queued"),
+                json!({"send":{"$template":"codex.turn_response","id":8}}),
+                json!({"send":{"$template":"codex.turn_completed"}}),
+            ]);
+        }
+        let extra = if resume {
+            json!({"resume_session_id":ID})
+        } else {
+            json!({})
+        };
+        let mut core = work.start(&script(steps), extra);
+        work.wait("opening");
+        send(&mut core, "queued", "Queued");
+        work.touch("respond");
+        if id == OTHER_ID {
+            read_until(&core, |frame| frame["kind"] == "turn_finished");
+            command(&mut core, json!({"type":"close","command_id":"close"}));
+            finished(core, "closed", None, None);
+        } else {
+            finished(core, "failed", Some("unsupported_setting"), None);
+        }
+        assert_eq!(
+            work.methods().iter().any(|name| name == "turn/start"),
+            id == OTHER_ID
+        );
+    }
 }
 
 #[test]
@@ -825,7 +1022,7 @@ fn codex_keeps_the_child_when_null_effort_cannot_be_pinned() {
             json!({"send":{"$template":"codex.turn_completed"}}),
         ]);
     }
-    let mut core = work.start(true, &script(steps), json!({"effort":null}));
+    let mut core = work.start(&script(steps), json!({"effort":null}));
     await_mode(&core, "ask");
     send(&mut core, "first", "First");
     read_until(&core, |frame| frame["kind"] == "turn_finished");
@@ -902,7 +1099,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
             json!({"send":{"$template":"codex.turn_completed"}}),
             json!({"send":{"$template":"codex.turn_response","id":7}}),
         ]);
-        let mut core = work.start(true, &script(steps), extra);
+        let mut core = work.start(&script(steps), extra);
         await_mode(&core, "ask");
         core.send(&json!({"type":"set_mode","command_id":"early","approval_mode":"plan"}));
         result(&core, "early", Some("unsupported_operation"));
@@ -937,23 +1134,23 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
         if !identity_changed && !mismatch {
             let completion = json!({"send":{"$template":"codex.turn_completed"}});
             let reply = if case == "model" {
-                json!({"send":{"id":7,"result":{}}})
+                json!({"send":{"id":9,"result":{}}})
             } else {
-                json!({"send":{"id":7,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
+                json!({"send":{"id":9,"error":{"code":-32600,"message":"no active turn to interrupt"}}})
             };
             let race = if case == "model" {
                 [reply, completion]
             } else {
                 [completion, reply]
             };
-            steps.extend(transport_probe(5));
-            steps.extend([turn_start(6, "Next"),
-                json!({"send":{"$template":"codex.turn_response","id":6}}),
-                json!({"expect":{"id":7,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
+            steps.extend(resume_checks(&work));
+            steps.extend([turn_start(8, "Next"),
+                json!({"send":{"$template":"codex.turn_response","id":8}}),
+                json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}},"exact":true})]);
             steps.extend(race);
             steps.extend([
-                turn_start(8, "After interrupt"),
-                json!({"send":{"$template":"codex.turn_response","id":8}}),
+                turn_start(10, "After interrupt"),
+                json!({"send":{"$template":"codex.turn_response","id":10}}),
                 json!({"send":{"$template":"codex.turn_completed"}}),
             ]);
         }
@@ -965,7 +1162,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
             fs::create_dir(&work.home).unwrap();
         } else {
             work.env.clear();
-            let rival = work.start(true, &script(vec![]), json!({"resume_session_id":ID}));
+            let rival = work.start(&script(vec![]), json!({"resume_session_id":ID}));
             finished(rival, "failed", Some("session_busy"), None);
         }
         send(&mut core, "next", "Next");
@@ -1037,57 +1234,64 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
 }
 
 #[test]
-fn codex_inventory_and_open_keep_interactive_off_without_the_debug_hook() {
-    let work = Workspace::new();
-    let fake = json!({
-        "version":"codex-cli 0.175.0",
-        "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
-    });
-    let executable = fake_override(&work.root.path, "codex", &fake);
-    let mut core = Core::start(work.launch(false));
-    assert!(
-        core.hello()["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("interactive"))
-    );
-    core.send(
-        &json!({"type":"list_providers","deadline_seconds":10,"include_usage":false,
-        "executables":{"codex":executable,"claude":[work.root.path.join("absent.exe")]}}),
-    );
-    let result = read_until(&core, |frame| frame["type"] == "finished");
-    let codex = &result["providers"][0];
-    assert_eq!(codex["provider"], "codex");
-    assert_eq!(codex["compatible"], true, "{codex}");
-    assert!(
-        !codex["features"]
-            .as_array()
-            .is_some_and(|features| features.contains(&json!("interactive")))
-    );
-    assert!(core.wait_exit(GIVE_UP).unwrap().success());
-    let before = work.records();
-    finished(
-        work.start(hooks_ignored(), &fake, json!({})),
-        "failed",
-        Some("unsupported_setting"),
-        None,
-    );
-    assert_eq!(work.records(), before);
-    if !hooks_ignored() {
+fn codex_inventory_and_open_follow_interactive_evidence() {
+    for disabled in [false, true] {
+        if disabled && hooks_ignored() {
+            continue;
+        }
+        let mut work = Workspace::new();
+        if disabled {
+            work.env
+                .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
+        }
+        let fake = json!({
+            "version":"codex-cli 0.177.0",
+            "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
+        });
+        let executable = fake_override(&work.root.path, "codex", &fake);
+        let mut core = Core::start(work.launch());
+        assert!(
+            core.hello()["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("interactive"))
+        );
+        core.send(
+            &json!({"type":"list_providers","deadline_seconds":10,"include_usage":false,
+            "executables":{"codex":executable,"claude":[work.root.path.join("absent.exe")]}}),
+        );
+        let result = read_until(&core, |frame| frame["type"] == "finished");
+        let codex = &result["providers"][0];
+        assert_eq!(codex["provider"], "codex");
+        assert_eq!(codex["compatible"], true, "{codex}");
+        assert_eq!(
+            codex["features"],
+            if disabled {
+                Value::Null
+            } else {
+                json!(["interactive"])
+            }
+        );
+        assert!(core.wait_exit(GIVE_UP).unwrap().success());
+        let before = work.records();
         finished(
-            work.start(true, &script(preflight(&work, json!({}))), json!({})),
+            work.start(&script(preflight(&work, json!({}))), json!({})),
             "failed",
             Some("unsupported_setting"),
-            Some("workspace_untrusted"),
+            (!disabled).then_some("workspace_untrusted"),
         );
-        assert_eq!(
-            work.methods(),
-            [
-                "initialize",
-                "initialized",
-                "configRequirements/read",
-                "config/read"
-            ]
-        );
+        if disabled {
+            assert_eq!(work.records(), before);
+        } else {
+            assert_eq!(
+                work.methods(),
+                [
+                    "initialize",
+                    "initialized",
+                    "configRequirements/read",
+                    "config/read"
+                ]
+            );
+        }
     }
 }

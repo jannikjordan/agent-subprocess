@@ -10,7 +10,7 @@ use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, comman
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
-    claude_launch, claude_session, codex_run_launch, config_path, run_launch,
+    claude_launch, claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -482,14 +482,22 @@ async fn probe_provider(
             outcome
         },
         async {
-            if !claude_session::supported(provider) {
-                return false;
-            }
+            let requirements = match provider {
+                Provider::Claude if claude_session::supported(provider) => {
+                    claude_session::requirements()
+                }
+                Provider::Codex
+                    if crate::evidence::supports(provider, crate::evidence::INTERACTIVE) =>
+                {
+                    codex_app_server::launch()
+                }
+                _ => return false,
+            };
             select_installation(
                 provider,
                 platform,
                 executable,
-                (&[&claude_session::requirements()], help.clone()),
+                (&[&requirements], help.clone()),
                 check.path(),
                 stop,
                 deadline,

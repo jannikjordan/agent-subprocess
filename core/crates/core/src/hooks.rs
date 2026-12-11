@@ -68,8 +68,6 @@ pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 pub const PERMISSION_MODE_CANDIDATE: &str = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
-/// A provider whose unshipped interactive adapter is enabled in a debug run.
-pub const INTERACTIVE_PROVIDERS: &str = "AGENT_SUBPROCESS_CORE_TEST_INTERACTIVE_PROVIDERS";
 /// `<label>:<milliseconds>`: shorten a native session control deadline in tests.
 pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CONTROL_TIMEOUT";
 

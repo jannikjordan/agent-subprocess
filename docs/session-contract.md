@@ -62,10 +62,9 @@ default and is not sent, so it works with such a core.
 Use `await client.open_session(SessionRequest(...))` for a conversation with
 more than one turn. Pass the provider, workspace and optional model and
 effort as you would for a run. Check `ProviderInfo.features` for
-`interactive`. Claude supports it on verified combinations. The current
-release configuration refuses a valid Codex open before launching the CLI.
-The failed `SessionFinished` carries `unsupported_setting`, the same code
-an older core without interactive support returns.
+`interactive`. Packaged cores advertise it for compatible Claude Code and
+Codex CLI installations. A disabled provider or an older core without
+interactive support returns `unsupported_setting` before CLI launch.
 
 ```python
 from agent_subprocess import (
@@ -110,21 +109,29 @@ async def converse(trusted_workspace, prompts):
 ### Workspace and modes
 
 Set `workspace_trusted=True` after your app has approved the workspace for
-this user. The `user_cli` profile loads Claude's user and workspace
-configuration, including instruction files, hooks, MCP servers and plugins.
-Claude runs without a workspace trust dialog. It can act with the access
-of the worker account and the selected mode. Launches disable telemetry
-and forward a fixed environment allowlist. Name any additional variables
-that hooks or servers need in `env_passthrough`, up to 64 distinct names.
+this user. The `user_cli` profile loads the provider's user configuration
+and applicable workspace configuration, including instruction files, hooks,
+MCP servers and plugins. The CLI can act with the access of the worker
+account and the selected mode. Launches disable telemetry and forward a
+fixed environment allowlist. Name any additional variables that hooks or
+servers need in `env_passthrough`, up to 64 distinct names.
 [Interactive launch environment](protocol.md#opening)
 
-| `approval_mode` | Claude behavior |
-| --- | --- |
-| `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. |
-| `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. |
-| `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. |
-| `auto_review` | Use Claude's `auto` when the provider inventory lists `interactive_auto_review`. Selecting this mode opts in. |
-| `full_access` | Use Claude's `bypassPermissions` when the provider inventory lists `interactive_full_access`. The app must send `acknowledge_unrestricted=True` each time it opens, resumes or switches into this mode. |
+| `approval_mode` | Claude behavior | Codex behavior |
+| --- | --- | --- |
+| `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
+| `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
+| `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
+| `auto_review` | Use Claude's `auto` when the provider inventory lists `interactive_auto_review`. Selecting this mode opts in. | Unavailable. |
+| `full_access` | Use Claude's `bypassPermissions` when the provider inventory lists `interactive_full_access`. The app must send `acknowledge_unrestricted=True` each time it opens, resumes or switches into this mode. | Unavailable. |
+
+Claude runs without a workspace trust dialog. Codex also checks its own
+trust configuration, using the workspace entry before the repository root.
+An explicitly untrusted workspace ends with `unsupported_setting` and
+reason `workspace_untrusted`. For an undecided workspace, get the user's
+consent before passing `trust_workspace=True`. A write-capable start can
+then record trust in Codex's user configuration. The core rechecks the
+native decision after opening the thread.
 
 A core without `interactive_permission_modes` refuses either elevated
 mode locally with `unsupported_setting`. On a core that supports the
@@ -151,6 +158,21 @@ select its default. If the reopened session becomes ready before the
 `system/init` check, its state is `awaiting_attestation`. An unavailable mode
 or missing acknowledgement leaves the current provider in place.
 
+Codex reports `attested` before the first prompt. The check covers the
+legacy sandbox, approval policy, reviewer, workspace, exact runtime roots
+and one local execution environment in the same workspace. Resume verifies
+locality with a metadata-only read on the same connection. In the live X-L
+check, Codex CLI 0.177.0 returned environments on cold resume and the core
+verified locality with that read. Fake-CLI tests cover resumes that omit
+environments. A captured workspace mismatch on resume gives
+`permission_denied`. Policy and locality failures give `unsupported_setting`.
+Later settings drift stops turn starts
+and grants, declines approvals and interrupts the active turn. Actions
+Codex already started can still have effects.
+
+Codex needs a saved thread and a reported effort to switch modes. Reopening
+expires approval IDs and repeats workspace and permission checks.
+
 ### Turns and approvals
 
 Use one `events()` iterator for the entire session. Wait for `TurnFinished`
@@ -159,6 +181,8 @@ to associate updates with an accepted send. The answer can include deltas
 followed by a snapshot of the completed message. Tool, plan and usage
 updates depend on what the provider reports. Claude plan updates from
 TodoWrite and task tools have fake-CLI coverage only.
+Codex plan notifications have fake-CLI coverage. Live S1 X5 verification
+of those notifications is pending.
 
 Each command returns a `CommandResult`, also present in the event stream.
 Check `outcome` and `error` before proceeding. A command that fails locally
@@ -179,6 +203,16 @@ as `plan_accepted` and reopens in the selected mode before the next turn.
 completions, when a provider emits them, are observations. Their
 `review_id` cannot be used with `reply`.
 
+Codex command approvals use the decisions offered on the request. A complete
+command preview may offer a single-use `accept`. When the core cannot verify
+that the request exposes all of its permission scope, it offers refusal
+decisions. Use `decline` when offered and `cancel` to interrupt the turn.
+File approvals include the authoritative patch. A non-null `grant_root`
+requests permission to write beneath that root for the rest of the native
+process. Show this scope alongside the patch before asking for `accept`.
+The core omits `accept_for_session` for this request. Permission grants,
+when offered, cover the displayed permissions for the current turn.
+
 ### Closing, titles and resume
 
 `interrupt()` waits for the provider's acknowledgement of an interruption.
@@ -197,7 +231,8 @@ lowercase canonical UUID from `SessionState.native_session_id` or
 `SessionFinished.result.native_session_id` and pass it as `resume_session_id`
 when reopening. Interactive sessions persist in the provider's store.
 Use the same account, workspace and store on resume. The application owns
-its transcript and any authorization to resume. See the [resume
+its transcript and any authorization to resume. Codex sets names through
+App Server and reports the native thread name when available. See the [resume
 policy above](#sessions).
 
 The library allows one writer per provider session ID and store for an OS

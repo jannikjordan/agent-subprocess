@@ -76,6 +76,7 @@ type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Syn
 
 enum Outbound {
     Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    TurnStart(Vec<u8>, Arc<ProviderEvents>, u64, oneshot::Sender<()>),
     Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
 }
 
@@ -86,18 +87,31 @@ pub(crate) struct Writer {
 }
 
 pub(crate) trait Input: AsyncWrite + Unpin + Send + 'static {
-    #[cfg(windows)]
+    const OVERLAPPED: bool = false;
+
+    fn poll_write_completion(&mut self, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
     fn cancel_write(&mut self) {}
 
-    #[cfg(windows)]
     fn abandon_write(&self) {}
 }
 
 #[cfg(unix)]
-impl<W: AsyncWrite + Unpin + Send + 'static> Input for W {}
+impl Input for crate::process::ChildInput {}
+
+#[cfg(test)]
+impl Input for tokio::io::DuplexStream {}
 
 #[cfg(windows)]
 impl Input for crate::process::ChildInput {
+    const OVERLAPPED: bool = true;
+
+    fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_write(cx, &[]).map_ok(drop)
+    }
+
     fn cancel_write(&mut self) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::IO::CancelIoEx;
@@ -132,6 +146,9 @@ impl Writer {
                         if let Some(flushed) = flushed {
                             let _ = flushed.send(());
                         }
+                    }
+                    Outbound::TurnStart(line, events, turn, revoked) => {
+                        write_turn_start(&mut output, &line, &events, turn, revoked).await?;
                     }
                     Outbound::Approval(events, dispatch, encode_reply) => {
                         write_approval(
@@ -189,6 +206,17 @@ impl Writer {
         self.enqueue(message, None)
     }
 
+    pub(crate) fn turn_start(
+        &self,
+        message: Value,
+        events: Arc<ProviderEvents>,
+        turn: u64,
+    ) -> io::Result<oneshot::Receiver<()>> {
+        let (revoked, result) = oneshot::channel();
+        self.queue(Outbound::TurnStart(encode(message)?, events, turn, revoked))?;
+        Ok(result)
+    }
+
     pub(crate) fn approval(
         &self,
         events: Arc<ProviderEvents>,
@@ -221,6 +249,86 @@ pub(crate) fn encode(message: Value) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("Provider output exceeds the frame limit"));
     }
     Ok(line)
+}
+
+async fn write_turn_start<W: Input>(
+    output: &mut W,
+    line: &[u8],
+    events: &ProviderEvents,
+    turn: u64,
+    revoked: oneshot::Sender<()>,
+) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    crate::hooks::pause_at("codex-turn-write").await;
+    let mut changes = events.approval_changes();
+    let mut offset = 0;
+    #[cfg(debug_assertions)]
+    if crate::hooks::exit_gate_directory("codex-turn-prefix").is_some() {
+        output.write_all(&line[..1]).await?;
+        offset = 1;
+        crate::hooks::pause_at("codex-turn-prefix").await;
+    }
+    let end = line.len() - usize::from(W::OVERLAPPED);
+    let written = std::future::poll_fn(|cx| {
+        // A regular interrupt after the prefix needs a native turn to interrupt.
+        // Drift closes grants for every turn, including this in-flight write.
+        let cutoff = if offset == 0 { turn } else { u64::MAX };
+        match events.while_active(Some(cutoff), || {
+            ready!(poll_frame(output, cx, line, &mut offset, end))?;
+            output.poll_write_completion(cx)
+        }) {
+            Some(attempt) => attempt.map(|result| result.map(|()| true)),
+            None => Poll::Ready(Ok(false)),
+        }
+    });
+    tokio::pin!(written);
+    let mut sent = loop {
+        tokio::select! {
+            result = &mut written => break result?,
+            Ok(()) = changes.changed() => {},
+        }
+    };
+    if !sent && offset != 0 {
+        output.cancel_write();
+        // A submitted brace can complete before cancellation takes effect.
+        // Preserve the RPC and let the driver interrupt the resulting turn.
+        sent = offset == end
+            && std::future::poll_fn(|cx| output.poll_write_completion(cx))
+                .await
+                .is_ok();
+    }
+    if sent {
+        output.write_all(&line[end..]).await?;
+        output.flush().await
+    } else {
+        let _ = revoked.send(());
+        if offset == 0 {
+            return Ok(());
+        }
+        output.abandon_write();
+        Err(writer_closed())
+    }
+}
+
+fn poll_frame(
+    output: &mut impl Input,
+    cx: &mut std::task::Context<'_>,
+    line: &[u8],
+    offset: &mut usize,
+    end: usize,
+) -> Poll<io::Result<()>> {
+    while *offset < end {
+        // EOF may delimit a record. Leave the closing brace out of the prefix
+        // so a revoked partial write cannot be interpreted as a complete request.
+        let tail = line.len() - 2;
+        let chunk = if *offset < tail { tail } else { end };
+        let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[*offset..chunk]))?;
+        if bytes == 0 {
+            return Poll::Ready(Err(writer_closed()));
+        }
+        *offset += bytes;
+    }
+    Poll::Ready(Ok(()))
 }
 
 async fn write_approval(
@@ -290,19 +398,7 @@ async fn write_approval(
                 end = line.len() - usize::from(cfg!(windows));
                 decision.clone_from(&reply.decision);
             }
-            while offset < end {
-                // Leave the closing brace out of a partial frame. On Windows
-                // the pipe also waits for the prefix write before taking this tail.
-                let tail = line.len() - 2;
-                let chunk = if offset < tail { tail } else { end };
-                let bytes = ready!(Pin::new(&mut *output).poll_write(cx, &line[offset..chunk]))
-                    .map_err(|_| failed())?;
-                if bytes == 0 {
-                    return Poll::Ready(Err(failed()));
-                }
-                offset += bytes;
-            }
-            Poll::Ready(Ok(()))
+            poll_frame(output, cx, &line, &mut offset, end).map_err(|_| failed())
         })
         .await
         .map_err(|_| writer_closed())?;
@@ -380,6 +476,111 @@ pub(crate) fn worker(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[derive(Default)]
+    struct PendingTail<const OVERLAPPED: bool> {
+        delivered: Vec<u8>,
+        pending: bool,
+        cancelled: bool,
+        completes: bool,
+    }
+
+    impl<const O: bool> AsyncWrite for PendingTail<O> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !O && bytes.ends_with(b"\n") {
+                return Poll::Pending;
+            }
+            if O && bytes == b"}" {
+                self.pending = true;
+            } else {
+                self.delivered.extend_from_slice(bytes);
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    impl<const O: bool> Input for PendingTail<O> {
+        const OVERLAPPED: bool = O;
+
+        fn poll_write_completion(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pending {
+                Poll::Pending
+            } else if self.cancelled {
+                Poll::Ready(Err(writer_closed()))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+        fn cancel_write(&mut self) {
+            if std::mem::take(&mut self.pending) {
+                if self.completes {
+                    self.delivered.push(b'}');
+                } else {
+                    self.cancelled = true;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_cancels_a_submitted_but_pending_turn_brace() {
+        revoke_tail::<true>(false).await;
+        revoke_tail::<true>(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_drift_cuts_off_the_final_pair() {
+        revoke_tail::<false>(false).await;
+    }
+
+    async fn revoke_tail<const O: bool>(completes: bool) {
+        let mut output = PendingTail::<O> {
+            completes,
+            ..Default::default()
+        };
+        let (events, _) = ProviderEvents::for_test();
+        let (revoked, mut receipt) = oneshot::channel();
+        let line = b"{\"method\":\"turn/start\"}\n";
+        {
+            let mut write = Box::pin(write_turn_start(&mut output, line, &events, 1, revoked));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            events.stop_grants(u64::MAX);
+            assert!(
+                matches!(write.as_mut().poll(&mut cx), Poll::Ready(result) if result.is_ok() == completes)
+            );
+        }
+        assert_eq!(output.cancelled, O && !completes);
+        assert_eq!(
+            output.delivered,
+            &line[..if completes {
+                line.len()
+            } else {
+                line.len() - 2
+            }]
+        );
+        assert_eq!(receipt.try_recv().is_ok(), !completes);
+    }
 
     #[tokio::test]
     async fn broken_pipe_cannot_acknowledge_a_queued_approval() {

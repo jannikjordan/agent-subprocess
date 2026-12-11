@@ -92,11 +92,7 @@ impl Kind {
                     "file_change",
                     json!({"changes":patch,"grant_root":root,"reason":reason}),
                     json!(["accept", "accept_for_session", "decline", "cancel"]),
-                    patch.is_some()
-                        && (root.is_null()
-                            || root.as_str().is_some_and(|path| {
-                                nonempty(root) && Path::new(path).is_absolute()
-                            })),
+                    patch.is_some() && file_request_is_complete(params),
                 )
             }
             Self::Permissions => (
@@ -230,6 +226,59 @@ fn nullable_string(value: &Value) -> bool {
     value.is_null() || value.is_string()
 }
 
+fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.iter().all(|(name, value)| valid(name, value)))
+}
+
+fn file_request_is_complete(params: &Value) -> bool {
+    members(params, |key, value| match key {
+        "threadId" | "turnId" | "itemId" => nonempty(value),
+        "startedAtMs" => value.is_i64(),
+        "reason" => nullable_string(value),
+        "grantRoot" => {
+            value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|path| !path.contains('\0') && Path::new(path).is_absolute())
+        }
+        _ => false,
+    })
+}
+
+/// Keep an approval patch only when its whole native envelope is understood.
+pub(super) fn patch_frame<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    let item = &params["item"];
+    match method {
+        "item/started" if item["type"] == "fileChange" => {
+            let complete = item["status"] == "inProgress"
+                && members(params, |key, value| match key {
+                    "item" | "threadId" | "turnId" => true,
+                    "startedAtMs" => value.is_i64(),
+                    _ => false,
+                })
+                && members(item, |key, value| match key {
+                    "id" | "type" | "status" | "changes" => true,
+                    "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
+                    _ => false,
+                });
+            Some((&item["id"], complete.then_some(&item["changes"])))
+        }
+        "item/fileChange/patchUpdated" => {
+            let complete = members(params, |key, _| {
+                matches!(key, "itemId" | "threadId" | "turnId" | "changes")
+            });
+            Some((&params["itemId"], complete.then_some(&params["changes"])))
+        }
+        "item/completed" if item["type"] == "fileChange" => Some((&item["id"], None)),
+        _ => None,
+    }
+}
+
 fn valid_parsed_command_action(value: &Value) -> bool {
     if !value["command"].is_string() {
         return false;
@@ -351,11 +400,20 @@ pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
         .as_array()?
         .iter()
         .map(|entry| {
+            if entry.as_object()?.len() != 3 {
+                return None;
+            }
             let path = entry["path"]
                 .as_str()
                 .filter(|_| nonempty(&entry["path"]))?;
             let diff = entry["diff"].as_str()?;
             let kind = &entry["kind"];
+            let valid = members(kind, |key, _| {
+                key == "type" || (key == "move_path" && kind["type"] == "update")
+            });
+            if !valid {
+                return None;
+            }
             match kind["type"].as_str()? {
                 "add" | "delete" => Some(json!({"path":path,"diff":diff,"kind":kind["type"]})),
                 "update" if kind["move_path"].is_null() => {
@@ -371,31 +429,43 @@ pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
 }
 
 #[derive(Default)]
-pub(super) struct Patches(VecDeque<(String, Value)>);
+pub(super) struct Patches(VecDeque<(String, Option<Value>)>);
 
 impl Patches {
     pub fn get(&self, item: &str) -> Option<&Value> {
         self.0
             .iter()
             .find(|(id, _)| id == item)
-            .map(|(_, patch)| patch)
+            .and_then(|(_, patch)| patch.as_ref())
     }
 
-    pub fn update(&mut self, item: &str, changes: Option<&Value>) {
-        self.0.retain(|(id, _)| id != item);
-        let Some(patch) = changes.and_then(self::changes).map(Value::Array) else {
+    pub fn update(&mut self, item: &str, method: &str, changes: Option<&Value>) {
+        let patch = changes
+            .and_then(self::changes)
+            .map(Value::Array)
+            .map(|patch| {
+                if approval::over_preview_cap(&patch) {
+                    Value::Null
+                } else {
+                    patch
+                }
+            });
+        if method == "item/fileChange/patchUpdated" {
+            // Only changes are replaced. An unknown started envelope cannot be repaired.
+            if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| id == item) {
+                *current = patch;
+            }
             return;
-        };
+        }
+        self.0.retain(|(id, _)| id != item);
+        if changes.is_none() {
+            return;
+        }
         // Tool items without an approval can accumulate throughout a turn.
         // Eviction makes a later approval incomplete.
         if self.0.len() == 16 {
             self.0.pop_front();
         }
-        let patch = if approval::over_preview_cap(&patch) {
-            Value::Null
-        } else {
-            patch
-        };
         self.0.push_back((item.to_owned(), patch));
     }
 }

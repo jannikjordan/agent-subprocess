@@ -370,7 +370,7 @@ fn codex_starts_a_turn_while_the_native_rename_reply_is_pending() {
         completed(),
         json!({"touch":NATIVE_WRITES_DONE}),
     ]);
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");
     command(
         &mut core,

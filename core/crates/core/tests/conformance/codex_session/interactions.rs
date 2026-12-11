@@ -22,7 +22,7 @@ fn start_turn_with(work: &Workspace, requirements: Value, body: Vec<Value>) -> C
 fn start_turn_from(work: &Workspace, mut steps: Vec<Value>, body: Vec<Value>) -> Core {
     steps.push(turn_start(7, TEXT));
     steps.extend(body);
-    let mut core = work.start(true, &script(steps), json!({}));
+    let mut core = work.start(&script(steps), json!({}));
     await_mode(&core, "ask");
     send(&mut core, "send", TEXT);
     result(&core, "send", None);
@@ -697,10 +697,10 @@ fn codex_session_command_approval_ends_on_mode_reopen() {
         expect_thread(&work, true, true),
         json!({"send":attested(&work, true)}),
     ]);
-    steps.extend(transport_probe(5));
+    steps.extend(resume_checks(&work));
     steps.extend([
-        turn_start(6, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
         command_request(&work, approval_id.clone(), offered),
         response(approval_id, json!({"decision":"decline"})),
         completed(),
@@ -742,6 +742,11 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
         "wrong_turn",
         "capped",
         "missing",
+        "request_scope",
+        "item_scope",
+        "entry_scope",
+        "kind_scope",
+        "update_scope",
     ] {
         let target = work.root.path.join("notes.txt");
         let added = json!([{"path":target,"kind":{"type":"add"},"diff":"Complete content\n"}]);
@@ -758,13 +763,28 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
             if case == "capped" {
                 changes[0]["diff"] = json!("é".repeat(256 * 1024));
             }
+            if case == "entry_scope" {
+                changes[0]["otherScope"] = json!(true);
+            } else if case == "kind_scope" {
+                changes[0]["kind"]["otherScope"] = json!(true);
+            }
+            let mut item =
+                json!({"id":item,"type":"fileChange","changes":changes,"status":"inProgress"});
+            if case == "item_scope" {
+                item["otherScope"] = json!(true);
+            }
             steps.push(note(
                 "item/started",
-                json!({"turnId":turn,"startedAtMs":1765300001000_u64,
-                "item":{"id":item,"type":"fileChange","changes":changes,"status":"inProgress"}}),
+                json!({"turnId":turn,"startedAtMs":1765300001000_u64,"item":item}),
             ));
         }
-        if case == "patch_update" {
+        if case == "update_scope" {
+            steps.push(note(
+                "item/fileChange/patchUpdated",
+                json!({"itemId":"item-1","changes":moved,"otherScope":true}),
+            ));
+        }
+        if matches!(case, "patch_update" | "item_scope") {
             steps.push(note(
                 "item/fileChange/patchUpdated",
                 json!({"itemId":"item-1","changes":moved}),
@@ -781,7 +801,11 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
             _ => ("decline", "decline", json!(["decline", "cancel"])),
         };
         let id = json!(7);
-        let file = request(id.clone(), FILE, json!({"grantRoot":grant}));
+        let mut params = json!({"grantRoot":grant});
+        if case == "request_scope" {
+            params["otherScope"] = json!(true);
+        }
+        let file = request(id.clone(), FILE, params);
         if case == "grant_root" {
             steps.extend([
                 request(json!(0), FILE, json!({"turnId":"another-turn"})),
@@ -1126,10 +1150,10 @@ fn native_cancel_refuses_queued_grants_and_reopen_rejects_stale_ids() {
         json!({"wait_for_file":"attested"}),
         json!({"send":attested(&work, true)}),
     ]);
-    steps.extend(transport_probe(5));
+    steps.extend(resume_checks(&work));
     steps.extend([
-        turn_start(6, TEXT),
-        json!({"send":{"$template":"codex.turn_response","id":6}}),
+        turn_start(8, TEXT),
+        json!({"send":{"$template":"codex.turn_response","id":8}}),
         json!({"send":{"$template":"codex.file_change_started"}}),
         request(json!(1), FILE, json!({})),
         response(json!(1), json!({"decision":"accept"})),
@@ -1365,7 +1389,7 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
         name_update(ID, Value::Null),
         completed(),
     ]);
-    let mut core = work.start(true, &script(steps), json!({"title":"Initial"}));
+    let mut core = work.start(&script(steps), json!({"title":"Initial"}));
     let session = event(&core, "session");
     assert_eq!(session["data"]["title"], "Initial");
     assert_eq!(session["data"]["title_source"], "set");

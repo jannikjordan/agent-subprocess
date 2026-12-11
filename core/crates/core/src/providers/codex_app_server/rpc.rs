@@ -114,6 +114,14 @@ impl Message {
                 return (!fields.contains_key("result") && !fields.contains_key("error"))
                     .then_some(Self::Request { id, method, params });
             }
+            // App Server 0.177.0 stamps server notifications. This metadata
+            // is outside the payload and cannot participate in attestation.
+            if fields
+                .remove("emittedAtMs")
+                .is_some_and(|timestamp| timestamp.as_i64().is_none())
+            {
+                return None;
+            }
             Self::Notification { method, params }
         } else {
             let id = id?;
@@ -164,18 +172,33 @@ impl Writer {
         self.wire.enqueue_for_flush(message)
     }
 
-    fn request_with(&mut self, frame: impl FnOnce(i64) -> Value) -> io::Result<RequestId> {
+    fn request_with<T>(
+        &mut self,
+        send: impl FnOnce(&transport::Writer, i64) -> io::Result<T>,
+    ) -> io::Result<(RequestId, T)> {
         let id = self
             .next_id
             .ok_or_else(|| io::Error::other("Codex RPC IDs exhausted"))?;
-        self.wire.send(frame(id))?;
+        let receipt = send(&self.wire, id)?;
         self.next_id = id.checked_add(1);
-        Ok(RequestId::Number(id))
+        Ok((RequestId::Number(id), receipt))
     }
 
     /// Queue a request and return the ID its response must carry.
     pub(crate) fn request(&mut self, method: &str, params: Value) -> io::Result<RequestId> {
-        self.request_with(|id| request_frame(id, method, params))
+        self.request_with(|writer, id| writer.send(request_frame(id, method, params)))
+            .map(|(id, ())| id)
+    }
+
+    pub(super) fn turn_start(
+        &mut self,
+        params: Value,
+        events: Arc<ProviderEvents>,
+        turn: u64,
+    ) -> io::Result<(RequestId, oneshot::Receiver<()>)> {
+        self.request_with(|writer, id| {
+            writer.turn_start(request_frame(id, "turn/start", params), events, turn)
+        })
     }
 
     /// Queue a notification, which has no request ID.
@@ -331,15 +354,16 @@ pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
     let deadline = startup_deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
     let result = tokio::time::timeout_at(deadline, async {
         let init_id = writer
-            .request_with(|id| {
+            .request_with(|writer, id| {
                 let mut request = initialize_request(id);
                 if experimental_api {
                     // This exposes command permission scope without enabling
                     // the separate managed human checkpoint capability.
                     request["params"]["capabilities"] = json!({"experimentalApi":true});
                 }
-                request
+                writer.send(request)
             })
+            .map(|(id, ())| id)
             .map_err(ExchangeError::Write)?;
         let result = loop {
             match receive(&mut reader, &mut writer, &[]).await? {

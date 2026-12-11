@@ -12,12 +12,12 @@ from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait
 from _session_cases import BOUND
 from agent_subprocess import (
     AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, Client, SessionFailure, SessionFinished,
-    SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
+    SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
+from agent_subprocess._session_queue import SessionQueue
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 MODE_HOOK = HOOK_PREFIX + "PERMISSION_MODE_CANDIDATE"
-PROVIDER_HOOK = HOOK_PREFIX + "INTERACTIVE_PROVIDERS"
 CONTROL_TIMEOUT_HOOK = HOOK_PREFIX + "SESSION_CONTROL_TIMEOUT"
 CLAUDE_ID = "00000000-0000-4000-8000-000000000c1a"
 CODEX_ID = "00000000-0000-7000-8000-00000000c0de"
@@ -81,47 +81,114 @@ def claude_scenario(workspace, mode, *steps):
     }
 
 
-def rpc(method, number, result, **params):
-    return [expected({"method": method, "id": number, **({"params": params} if params else {})}),
+def rpc(method, number, result, *, exact=False, **params):
+    return [expected({"method": method, "id": number, **({"params": params} if params else {})}, exact=exact),
             {"send": {"id": number, "result": result}}]
 
 
-def codex_scenario(workspace, home):
-    """Script a trusted App Server thread with a verified effective sandbox."""
-    cwd, store = str(workspace), str(home)
-    config = {"projects": {cwd: {"trust_level": "trusted"}}}
-    snapshot = {"config": config, "origins": {}, "layers": [
-        {"name": {"type": "user", "file": str(home / "config.toml")}, "version": "1", "config": config},
+def codex_scenario(workspace, *script):
+    scenario = {"version": "codex-cli 0.175.0", "account": {"result": CODEX_ACCOUNT}}
+    if script:
+        scenario["session"] = {"vars": {"cwd": str(workspace)}, "script": list(script)}
+    return scenario
+
+
+def codex_thread(workspace):
+    cwd = str(workspace)
+    return {"id": CODEX_ID, "cwd": cwd, "environments": [
+        {"environmentId": "local", "cwd": cwd, "runtimeWorkspaceRoots": [cwd]},
     ]}
-    thread = {
-        "thread": {"id": CODEX_ID, "cwd": cwd}, "cwd": cwd,
-        "model": MODELS["codex"], "reasoningEffort": "low", "approvalPolicy": "on-request",
-        "approvalsReviewer": "user", "sandbox": {
-            "type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
-            "excludeTmpdirEnvVar": True, "excludeSlashTmp": False,
-        },
+
+
+def codex_opened(workspace, *, resume=False):
+    thread = codex_thread(workspace)
+    if resume:
+        del thread["environments"]
+    sandbox = {
+        "type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
+        "excludeTmpdirEnvVar": True, "excludeSlashTmp": False,
     }
-    return {"version": "codex-cli 0.175.0", "account": {"result": CODEX_ACCOUNT}, "session": {"script": [
-        expected({"method": "initialize", "id": 1}),
-        native("codex.initialize_response", id=1, result={"codexHome": store}),
+    return {
+        "thread": thread, "cwd": str(workspace), "runtimeWorkspaceRoots": [str(workspace)],
+        "activePermissionProfile": None, "model": MODELS["codex"], "reasoningEffort": "low",
+        "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": sandbox,
+    }
+
+
+def codex_config(workspace, number, trust):
+    cwd = str(workspace)
+    config = {"projects": {cwd: {"trust_level": trust}}}
+    return rpc("config/read", number, {"config": config, "origins": {}, "layers": []},
+               exact=True, cwd=cwd, includeLayers=False)
+
+
+def codex_preflight(home, requirements=None):
+    return [
+        expected({"method": "initialize", "id": 1, "params": {"capabilities": {"experimentalApi": True}}}),
+        native("codex.initialize_response", id=1, result={"codexHome": str(home)}),
         expected({"method": "initialized"}, exact=True),
-        *rpc("configRequirements/read", 2, {"requirements": None}),
-        *rpc("config/read", 3, snapshot, cwd=cwd, includeLayers=False),
-        *rpc("thread/start", 4, thread, model=MODELS["codex"]),
-        *rpc("config/read", 5, snapshot, cwd=cwd, includeLayers=False),
-        *rpc("collaborationMode/list", 6, {"data": []}),
-        expected({"method": "turn/start", "id": 7, "params": {
-            "threadId": CODEX_ID, "input": [{"type": "text", "text": "Choose a shade"}],
-        }}, exact=True),
-        native("codex.turn_response", id=7),
-        {"send": {"method": "item/tool/requestUserInput", "id": 0, "params": {
-            "threadId": CODEX_ID, "turnId": CODEX_TURN, "itemId": "item-1",
-            "isBlocking": True, "questions": [QUESTION],
-        }}},
-        expected({"id": 0, "result": {"answers": {"shade": {"answers": ["Blue"]}}}}, exact=True),
-        native("codex.turn_completed"),
-        {"touch": "codex-written"},
-    ]}}
+        expected({"method": "configRequirements/read", "id": 2, "params": None}, exact=True),
+        {"send": {"id": 2, "result": {"requirements": requirements}}},
+    ]
+
+
+def codex_open(workspace, opened, *, resume):
+    params = {
+        "model": MODELS["codex"], "approvalPolicy": "on-request", "approvalsReviewer": "user",
+        "sandbox": "workspace-write", "runtimeWorkspaceRoots": [str(workspace)],
+        "config": {"model_reasoning_effort": "low", "sandbox_workspace_write.exclude_tmpdir_env_var": True},
+    }
+    if resume:
+        params.update(cwd=str(workspace), threadId=CODEX_ID, excludeTurns=True)
+    return rpc("thread/resume" if resume else "thread/start", 4, opened, exact=True, **params)
+
+
+def codex_ready(workspace):
+    return [*codex_config(workspace, 5, "trusted"),
+            expected({"method": "collaborationMode/list", "id": 6, "params": {}}, exact=True),
+            {"send": {"id": 6, "result": {"data": []}}}]
+
+
+def codex_turn(number, text, turn_id=CODEX_TURN):
+    return [expected({"method": "turn/start", "id": number, "params": {
+        "threadId": CODEX_ID, "input": [{"type": "text", "text": text}],
+    }}, exact=True), native("codex.turn_response", id=number, result={
+        "turn": {"$template": "codex.turn", "id": turn_id},
+    })]
+
+
+def codex_completed(status="completed", turn_id=CODEX_TURN):
+    return native("codex.turn_completed", params={
+        "turn": {"$template": "codex.turn", "id": turn_id, "status": status},
+    })
+
+
+def codex_command(number, **params):
+    return native("codex.command_approval", id=number, params=params)
+
+
+def codex_decision(number, decision):
+    return expected({"id": number, "result": {"decision": decision}}, exact=True)
+
+
+def codex_settings(settings):
+    return {"send": {"method": "thread/settings/updated", "params": {
+        "threadId": CODEX_ID, "threadSettings": settings,
+    }}}
+
+
+def codex_file(number, change, decision):
+    item = f"patch-{number}"
+    native_change = {**change, "kind": {"type": change["kind"]}}
+    return [
+        native("codex.file_change_started", params={"item": {"id": item, "changes": [native_change]}}),
+        native("codex.file_change_approval", id=number, params={"itemId": item}),
+        codex_decision(number, decision),
+    ]
+
+
+def codex_loaded(thread):
+    return rpc("thread/read", 7, {"thread": thread}, exact=True, threadId=CODEX_ID, includeTurns=False)
 
 
 class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
@@ -532,41 +599,212 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(error, SessionFailure)
         self.assertEqual((error.code, error.reason), ("permission_denied", "unrestricted_ack_required"))
 
-    async def test_codex_inventory_and_open_agree_on_interactive_support(self):
-        scenario = codex_scenario(self.workspace, self.home)
-        inventory = {key: value for key, value in scenario.items() if key != "session"}
-        async with self.client("codex", inventory) as client:
+    def codex_start(self, *steps, resume=False, opened=None):
+        opened = opened if opened is not None else codex_opened(self.workspace, resume=resume)
+        return codex_scenario(self.workspace,
+            *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *codex_open(self.workspace, opened, resume=resume), *steps,
+        )
+
+    @asynccontextmanager
+    async def codex_session(self, scenario, **options):
+        async with self.client("codex", scenario) as client:
+            async with await self.open(client, "codex", **options) as session:
+                yield session, session.events()
+
+    def codex_methods(self):
+        return [entry["received"]["method"] for entry in observations(self.root)
+                if "method" in entry.get("received", {})]
+
+    @needs_debug_core
+    async def test_codex_interactive_round_trips_exact_approvals_and_two_turns(self):
+        command = "/bin/zsh -lc 'touch marker'"
+        second_turn = "00000000-0000-7000-8000-0000000000a2"
+        patches = [
+            {"path": str(self.root / f"{decision}.txt"), "kind": "add", "diff": "Synthetic\n"}
+            for decision in ("accept", "decline")
+        ]
+        scenario = self.codex_start(
+            *codex_ready(self.workspace), *codex_turn(7, "Choose a shade"),
+            codex_command(0), codex_decision(0, "accept"),
+            *codex_file(1, patches[0], "accept"), *codex_file(2, patches[1], "decline"),
+            {"send": {"method": "item/tool/requestUserInput", "id": 3, "params": {
+                "threadId": CODEX_ID, "turnId": CODEX_TURN, "itemId": "question-1",
+                "isBlocking": True, "questions": [QUESTION],
+            }}},
+            expected({"id": 3, "result": {"answers": {"shade": {"answers": ["Blue"]}}}}, exact=True),
+            native("codex.agent_message_delta", params={"delta": "Blue"}),
+            native("codex.agent_message_completed", params={"item": {"text": "Blue"}}),
+            native("codex.turn_completed"),
+            *codex_turn(8, "Next", second_turn), codex_completed(turn_id=second_turn),
+        )
+        hooks = {MODE_HOOK: "codex:auto_review,codex:full_access"}
+        async with self.client("codex", codex_scenario(self.workspace), **hooks) as client:
             provider = next(info for info in await client.list_providers(include_usage=False) if info.provider == "codex")
-            before = launches(self.root)
             self.assertTrue(provider.compatible, provider.error)
+            self.assertIn("interactive", provider.features)
+            self.assertTrue({"interactive_auto_review", "interactive_full_access"}.isdisjoint(provider.features))
             write_scenario(self.root / "codex.scenario.json", scenario, "codex.observations.jsonl")
             async with await self.open(client, "codex") as session:
                 events = session.events()
-                if "interactive" in provider.features:
-                    await self.check_codex_start(session, events)
-                else:
-                    result = await self.terminal(events, "failed", native_session_id=None)
-                    self.assertEqual(result.error.code, "unsupported_setting")
-                    self.assertEqual(launches(self.root), before)
+                await self.until(events, SessionState, model=MODELS["codex"], native_session_id=CODEX_ID)
+                sent = await self.accepted(session.send("Choose a shade"))
+                await self.until(events, TurnStarted, command_id=sent.command_id)
+                approval = await self.until(events, ApprovalRequest, approval_kind="command", preview_complete=True)
+                self.assertEqual(approval.action["command"], command)
+                self.assertEqual(approval.action["cwd"], str(self.workspace))
+                self.assertNotIn(command, repr(approval))
+                self.assertNotIn(str(self.workspace), repr(approval))
+                self.assertNotIn(approval.request_id, repr(approval))
+                await self.accepted(session.reply(approval.request_id, "accept"))
+                for decision, change in zip(("accept", "decline"), patches, strict=True):
+                    approval = await self.until(events, ApprovalRequest, approval_kind="file_change", preview_complete=True)
+                    self.assertEqual(approval.action["changes"], [change])
+                    self.assertIsNone(approval.action["grant_root"])
+                    await self.accepted(session.reply(approval.request_id, decision))
+                    await self.until(events, ApprovalResolved, request_id=approval.request_id)
+                question = await self.until(events, ApprovalRequest, approval_kind="question", preview_complete=True)
+                shown, = question.action["questions"]
+                self.assertEqual(shown, {**QUESTION, "multi_select": False})
+                await self.accepted(session.reply(question.request_id, "answer", answers={shown["id"]: "Blue"}))
+                await self.until(events, AnswerDelta, text="Blue")
+                await self.until(events, AnswerSnapshot, text="Blue")
+                await self.until(events, TurnFinished, outcome="completed")
+                for mode in ("auto_review", "full_access"):
+                    denied = await session.set_approval_mode(mode, acknowledge_unrestricted=mode == "full_access")
+                    self.assertEqual((denied.outcome, denied.error.code), ("rejected", "unsupported_setting"))
+                await self.accepted(session.send("Next"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.accepted(session.close())
+                await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
+        self.assertEqual(len(self.session_launches("codex")), 1)
 
     @needs_debug_core
-    async def test_codex_candidate_forwards_model_to_native_thread_start(self):
-        scenario = codex_scenario(self.workspace, self.home)
-        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-            async with await self.open(client, "codex") as session:
-                await self.check_codex_start(session, session.events())
+    async def test_codex_refuses_managed_profiles_before_open(self):
+        for requirements in ({"allowedPermissionProfiles": {}}, {"defaultPermissions": "synthetic"}, []):
+            with self.subTest(requirements=requirements):
+                scenario = codex_scenario(self.workspace, *codex_preflight(self.home, requirements))
+                async with self.codex_session(scenario) as (_, events):
+                    result = await self.terminal(events, "failed", native_session_id=None)
+                    self.assertEqual(result.error.code, "unsupported_setting")
+                self.assertEqual(self.codex_methods()[-1], "configRequirements/read")
+                self.assertNotIn("thread/start", self.codex_methods())
 
-    async def check_codex_start(self, session, events):
-        """Use the real Codex handshake, check attestation and confirm orderly shutdown."""
-        await self.until(events, SessionState, model=MODELS["codex"], native_session_id=CODEX_ID)
-        sent = await self.accepted(session.send("Choose a shade"))
-        await self.until(events, TurnStarted, command_id=sent.command_id)
-        approval = await self.until(events, ApprovalRequest, approval_kind="question", preview_complete=True)
-        shown, = approval.action["questions"]
-        self.assertEqual(shown, {**QUESTION, "multi_select": False})
-        await self.accepted(session.reply(approval.request_id, "answer", answers={shown["id"]: "Blue"}))
-        await self.until(events, TurnFinished, outcome="completed")
-        await self.written("codex-written")
-        await self.accepted(session.close())
-        await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
-        self.assertEqual(len(self.session_launches("codex")), 1)
+    @needs_debug_core
+    async def test_codex_cold_resume_requires_same_connection_local_metadata(self):
+        thread = codex_thread(self.workspace)
+        local, = thread["environments"]
+        remote = [{**local, "environmentId": "synthetic-remote"}]
+        variants = [thread, {"id": CODEX_ID, "cwd": str(self.workspace)},
+                    *[{**thread, "environments": environments} for environments in (
+                        None, [], remote, [local, local],
+                        [{**local, "runtimeWorkspaceRoots": [str(self.root)]}], [{**local, "cwd": str(self.root)}],
+                    )], {**thread, "cwd": str(self.root)},
+                    {**thread, "id": "00000000-0000-7000-8000-00000000c0df"}, None]
+        for view in variants:
+            with self.subTest(view=view):
+                opened = codex_opened(self.workspace, resume=True)
+                steps = []
+                if view is None:
+                    opened["thread"]["environments"] = remote
+                else:
+                    steps = [*codex_ready(self.workspace), *codex_loaded(view)]
+                if view is thread:
+                    steps += [*codex_turn(8, "Resumed"), native("codex.turn_completed")]
+                scenario = self.codex_start(*steps, resume=True, opened=opened)
+                begin = len(self.codex_methods())
+                async with self.codex_session(scenario, resume_session_id=CODEX_ID) as (session, events):
+                    if view is thread:
+                        await self.accepted(session.send("Resumed"))
+                        await self.until(events, TurnFinished, outcome="completed")
+                        await self.accepted(session.close())
+                        await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
+                    else:
+                        result = await self.terminal(events, "failed", native_session_id=None)
+                        self.assertEqual(result.error.code, "unsupported_setting")
+                expected = (["thread/read", "turn/start"] if view is thread else
+                            ["thread/resume"] if view is None else ["thread/read"])
+                methods = self.codex_methods()[begin:]
+                self.assertEqual(methods[-len(expected):], expected)
+                self.assertEqual(methods.count("turn/start"), int(view is thread))
+
+    @needs_debug_core
+    async def test_codex_drift_refuses_approvals_before_or_after_start_acknowledgement(self):
+        opened = codex_opened(self.workspace)
+        update = {name: opened[name] for name in ("cwd", "approvalPolicy", "approvalsReviewer", "activePermissionProfile")}
+        update.update(sandboxPolicy=opened["sandbox"], environments=opened["thread"]["environments"])
+        begin, started = codex_turn(7, "Check drift")
+        interrupt = {"method": "turn/interrupt", "id": 8, "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}
+        for acknowledged in (False, True):
+            with self.subTest(acknowledged=acknowledged):
+                early = [started, codex_settings(update), codex_command(0), {"wait_for_file": "report-drift"}]
+                scenario = self.codex_start(
+                    *codex_ready(self.workspace), begin, *(early if acknowledged else [codex_command(0)]),
+                    codex_settings(None), codex_command(1, itemId="late"),
+                    {**codex_decision(1, "decline"), "defer": [interrupt, {"id": 0}]},
+                    {**codex_decision(0, "decline"), "defer": [interrupt]},
+                    *([] if acknowledged else [started]),
+                    expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
+                    {"touch": "drift-drained"}, codex_completed("interrupted"),
+                )
+                async with self.codex_session(scenario) as (session, events):
+                    await self.accepted(session.send("Check drift"))
+                    if acknowledged:
+                        old = await self.until(events, ApprovalRequest, preview_complete=True)
+                        (self.root / "report-drift").touch()
+                    await self.written("drift-drained")
+                    result = await self.terminal(events, "failed", native_session_id=CODEX_ID)
+                    self.assertEqual(result.error.code, "unsupported_setting")
+                    if acknowledged:
+                        with self.assertRaises(SessionError):
+                            await session.reply(old.request_id, "accept")
+                (self.root / "drift-drained").unlink()
+        self.assertEqual(self.codex_methods().count("turn/start"), 2)
+
+    @needs_debug_core
+    async def test_codex_interrupt_and_close_drain_a_saturated_unread_queue(self):
+        full = asyncio.Event()
+
+        class ObservedQueue(SessionQueue):
+            def __init__(self, session_ref, provider):
+                super().__init__(session_ref, provider, frames=8)
+
+            def can_read(self, **options):
+                reading = super().can_read(**options)
+                if not reading:
+                    full.set()
+                return reading
+
+        titles = [native("codex.thread_name_updated", params={"threadName": f"Synthetic {n}"}) for n in range(24)]
+        scenario = self.codex_start(
+            *codex_ready(self.workspace), *codex_turn(7, "Fill queue"),
+            *[native("codex.agent_message_completed", params={"item": {"id": f"msg-{n}", "text": "Full"}})
+              for n in range(8)],
+            *rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN),
+            codex_completed("interrupted"), {"wait_for_file": "interrupt-returned"},
+            *titles, {"send": {"id": 0, "method": "item/tool/call", "params": {}}},
+            expected({"id": 0, "result": {"success": False, "contentItems": []}}, exact=True),
+            {"touch": "flood-processed"}, {"wait_for_file": "allow-fake-exit"},
+        )
+        lock, pid_file = "saturated-provider.lock", "saturated-provider.pid"
+        scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
+        async with self.client("codex", scenario) as client:
+            with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
+                session = await self.open(client, "codex")
+            async with session:
+                events = session.events()
+                await self.until(events, SessionState)
+                await self.accepted(session.send("Fill queue"))
+                await asyncio.wait_for(full.wait(), BOUND / 2)
+                process = ProcessHandle(int((self.root / pid_file).read_text("ascii"))) if os.name == "nt" else None
+                if process is not None:
+                    self.addCleanup(process.close)
+                self.assertTrue(lock_held(self.root / lock))
+                await self.accepted(session.interrupt())
+                (self.root / "interrupt-returned").touch()
+                await self.written("flood-processed")
+                await self.accepted(session.close())
+                discarded = await self.until(events, SessionNotice, reason="events_discarded")
+                self.assertGreater(discarded.count, 0)
+                await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
+                self._assert_idle_provider_exited(lock, process)
