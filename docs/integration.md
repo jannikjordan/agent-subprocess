@@ -95,6 +95,124 @@ the iterator so a request-scoped session can cancel and clean up. For work
 that should outlive the connection, run it in the app's worker and subscribe
 to the app's job events from the browser.
 
+## Embed an interactive chat
+
+Open one `AssistantSession` per chat with
+`await client.open_session(SessionRequest(...))`. The app owns the UI, the
+transcript and who can use the chat. Check `ProviderInfo.features` for
+`interactive`. The handle can arrive before provider readiness. Start
+reading `events()` immediately and let either readiness or a terminal
+result end the app's startup indicator.
+Use the [console example](../examples/python/assistant_sidebar/README.md)
+to exercise the flow with a fake Codex App Server.
+
+### Choose the workspace
+
+Resolve the workspace against directories this user may use, then set
+`workspace_trusted=True` after the user trusts it. The `user_cli` profile
+loads applicable user and workspace settings, instructions, skills, hooks,
+MCP servers and plugins. The selected mode and the worker's OS permissions
+govern what the provider can do. Use an independent host boundary if your
+app needs isolation. Telemetry is off. The core forwards an environment
+allowlist plus the variable names you pass in `env_passthrough`. Include
+the names a trusted hook or server needs to work.
+
+Claude starts without a workspace trust dialog. Codex also applies its own
+trust decision, checking the exact working directory before the Git root.
+An explicitly untrusted workspace returns `unsupported_setting` with
+reason `workspace_untrusted`. An undecided workspace returns the same
+refusal unless `trust_workspace=True`. Ask the user before setting it
+because Codex can persist a trust entry in its configuration. The core
+rechecks the decision after the thread opens.
+
+Choose `ask`, `accept_edits` or `plan`. In Codex, both `ask` and
+`accept_edits` allow ordinary workspace writes without prompting. The
+core checks Codex workspace and permissions before the first prompt and
+holds Claude approvals until it has checked Claude's startup report.
+Claude's first prompt and hooks can run before the final startup check.
+[Workspace and mode contract](session-contract.md#workspace-and-modes)
+
+### Run turns and render events
+
+A successful open yields a ready `SessionState`, then turn events after
+the app sends a message. The stream ends with `SessionFinished`. A refused
+open can yield `SessionFinished` as its first event, with no
+`SessionState`. Read `SessionFinished.result.error` for startup refusals.
+For example, Codex workspace refusal has `error.code == "unsupported_setting"`
+and `error.reason == "workspace_untrusted"`.
+
+1. Keep one `events()` iterator for the entire session. Read it through
+   `SessionFinished`, which carries the terminal result. Start accepting
+   messages after `SessionState` reports readiness. Claude can report
+   `awaiting_attestation` before the first turn.
+2. Send plain text with `await session.send(text)`. Check the
+   `CommandResult` for acceptance and catch `SessionError` for local or
+   transport failures. Use `TurnStarted.command_id` to associate the
+   accepted send with its `turn_id`. Wait for `TurnFinished` before
+   sending again or switching modes. To stop the current turn, call
+   `interrupt()` and wait for its outcome. Follow-up messages during a
+   turn return `turn_active`.
+3. Append answer deltas as they arrive and replace the completed message
+   with its snapshot. Correlate tool updates by `call_id`. Display
+   available diffs, plans and titles as data. Escape provider text for
+   the rendering surface. Deltas and progress updates can be dropped
+   under load, so use completed snapshots and tool events to reconcile
+   the display.
+4. To end the chat, leave the async context or call `close()`. The core
+   denies pending approvals while the provider channel is writable and
+   cleans up the process. Use the terminal result to report how it ended.
+
+### Ask for approval
+
+Render the structured `ApprovalRequest.action` and its scope. Offer only
+decisions in `ApprovalRequest.decisions`. When `preview_complete` is
+false, show that the preview is incomplete and offer refusal only. Use
+`reply(request_id, decision, ...)` with the opaque ID of that exact
+request and check the returned command result. Let the event reader keep
+running while the user decides. Remove the prompt when `ApprovalResolved`
+arrives, including after withdrawal or expiry. The core rejects late
+replies. Set `approval_timeout_seconds` if an unanswered prompt should expire.
+
+| Request kind | Action and scope to show | Decisions when offered |
+| --- | --- | --- |
+| Claude `tool` | Tool name, full input and paths | `allow` for the displayed call, `deny`, or `cancel` to deny and interrupt |
+| Claude or Codex `question` | Exact questions and options | `answer` with answers keyed as requested, or `deny` |
+| Claude `plan_exit` | Plan text and proposed next mode | `accept` with `next_mode="ask"` or `"accept_edits"`, or `deny`. Acceptance ends this turn and applies the mode for the next turn. |
+| Codex `command` | Command, working directory and action details, or the host and protocol of a network-only request | `accept` for this request, `decline` or `cancel`. Show the native process scope if `accept_for_session` is offered. |
+| Codex `file_change` | Authoritative patch, paths and any `grant_root` | `accept`, `accept_for_session`, `decline` or `cancel`. With a grant root, `accept` grants writes under that root for the native process and `accept_for_session` is omitted. |
+| Codex `permissions` | Requested filesystem and network permissions | `grant` for the exact displayed set for this turn, or `deny` |
+
+The core declines unsupported native requests, such as Codex MCP
+elicitation, and emits a notice. A mode change reopens the provider
+process, expiring outstanding approval IDs and process-scoped grants.
+[Command and approval contract](session-contract.md#turns-and-approvals)
+
+### Resume and hand off
+
+Save the native UUID from `SessionState.native_session_id` alongside the
+provider, workspace, store and the app's authorization for that chat.
+Use the same account, workspace and store on resume. Pass the saved UUID
+in `SessionRequest.resume_session_id`, or accept an authorized ID the
+user supplies from the native CLI. A fresh Codex thread can report an ID
+before its first turn creates a saved rollout. For a new Codex chat,
+wait for `TurnFinished.outcome == "completed"` before offering Resume.
+If `SessionFinished.result.error.code` is `session_not_found` on resume,
+show that the native history is unavailable and offer to start a new chat.
+Keep the app's transcript available. The SDK has no history listing or
+transcript restore. On a successful resume, show the app's stored
+transcript or identify the session that continued. Inline selections
+as text. The SDK accepts text messages and has no attachment input.
+
+Pass `title` when opening or use `set_title()` between turns if the CLI
+supports it. A resumed Claude session may have an unknown title.
+The core holds one library writer claim per OS user, provider store and
+native ID until cleanup. On `session_busy`, close the other writer
+before retrying. Codex also enforces its native writer lock. Claude's
+check is advisory, so close the app session before opening it in the
+terminal and close the terminal session before reopening it in the app.
+Use the native resume command with the ID to hand off a persistent session.
+[Titles and handoff contract](session-contract.md#closing-titles-and-resume)
+
 ## Run from an existing job queue
 
 - Let the queue own the durable job ID and the worker own each live

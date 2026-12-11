@@ -934,29 +934,31 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
 }
 
 #[test]
-fn unverified_permission_modes_never_probe_a_provider() {
+fn unverified_claude_permission_modes_never_probe_the_provider() {
     let mut work = Workspace::new();
     if hooks_ignored() {
         work.test_env(
             hooks::PERMISSION_MODE_CANDIDATE,
-            "claude:full_access,claude:auto_review,codex:full_access,codex:auto_review",
+            "claude:full_access,claude:auto_review",
         );
     }
-    let script = work.script(initialize(Some("default")), "manual", false);
-    for provider in ["claude", "codex"] {
-        for mode in ["auto_review", "full_access"] {
-            let extra =
-                json!({"provider":provider,"approval_mode":mode,"acknowledge_unrestricted":true});
-            finish(
-                work.open(&script, extra),
-                Some("unsupported_setting"),
-                "session",
-            );
-            assert!(
-                work.records().is_empty(),
-                "{provider} {mode} reached the fake"
-            );
-        }
+    let mut script = work.script(initialize(Some("default")), "manual", false);
+    signed_in(&mut script);
+    let executable = fake_override(&work.root.path, "claude", &script);
+    let entry = inventory(&work, json!(executable));
+    assert_eq!(entry["provider"], "claude");
+    assert_eq!(entry["compatible"], true);
+    assert_eq!(entry["features"], json!(["interactive"]));
+    let before = work.records();
+    for mode in ["auto_review", "full_access"] {
+        let extra = json!({"approval_mode":mode,
+            "acknowledge_unrestricted":mode == "full_access"});
+        finish(
+            work.open(&script, extra),
+            Some("unsupported_setting"),
+            "session",
+        );
+        assert_eq!(work.records(), before, "Claude {mode} reached the fake");
     }
 }
 

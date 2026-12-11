@@ -885,7 +885,9 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
         "requests permission to write beneath that root for the rest of the native\nprocess."
     ));
     assert!(contract.contains("The core omits `accept_for_session` for this request."));
-    assert!(contract.contains("Codex plan notifications have fake-CLI coverage. Live S1 X5 verification\nof those notifications is pending."));
+    assert!(contract.contains(
+        "Codex plan notifications have fake-CLI coverage and await live verification."
+    ));
 }
 
 #[test]
@@ -895,8 +897,11 @@ fn codex_docs_record_warning_cap_and_packaged_modes() {
     assert!(protocol.contains("`guardian_warning` notice's `message` at 4096 UTF-8 bytes."));
     assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
         && line.contains("`message` for `guardian_warning`")));
-    assert!(providers.contains("Interactive sessions use Codex App Server over private\n  stdio"));
-    assert!(providers.contains("`auto_review` and `full_access` mappings have fake-CLI coverage.\n  Packaged cores refuse those two modes with `unsupported_setting`"));
+    assert!(providers.contains("start a private `codex app-server --listen stdio://`"));
+    assert!(providers.contains(
+        "Both adapters implement `auto_review` and `full_access` with fake CLI\ncoverage."
+    ));
+    assert!(providers.contains("Version 0.5.0 refuses both with `unsupported_setting`"));
 }
 
 #[test]
@@ -1331,8 +1336,8 @@ fn release_codex_elevated_modes_are_refused(work: &Workspace) {
             Some("unsupported_setting"),
             None,
         );
+        assert_eq!(work.records(), before, "Codex {mode} reached the fake");
     }
-    assert_eq!(work.records(), before);
 
     let mut steps = preflight(work, work.trusted());
     steps.insert(4, json!({"touch":"release-preflight"}));

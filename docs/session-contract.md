@@ -69,7 +69,7 @@ interactive support returns `unsupported_setting` before CLI launch.
 ```python
 from agent_subprocess import (
     AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
-    TurnFinished,
+    SessionState, TurnFinished,
 )
 
 
@@ -80,6 +80,11 @@ async def converse(trusted_workspace, prompts):
     )
     async with await Client().open_session(request) as session:
         events = session.events()
+        async for event in events:
+            if isinstance(event, SessionFinished):
+                return event.result
+            if isinstance(event, SessionState):
+                break
         try:
             for prompt in prompts:
                 receipt = await session.send(prompt)
@@ -122,8 +127,11 @@ servers need in `env_passthrough`, up to 64 distinct names.
 | `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
 | `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
 | `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
-| `auto_review` | Use Claude's `auto` when the provider inventory lists `interactive_auto_review`. Selecting this mode opts in. | `workspace-write` with `on-request` and the `auto_review` reviewer. The mapping has fake-CLI coverage and is unavailable in packaged cores pending live verification. |
-| `full_access` | Use Claude's `bypassPermissions` when the provider inventory lists `interactive_full_access`. The app must send `acknowledge_unrestricted=True` each time it opens, resumes or switches into this mode. | `danger-full-access` with `never` and the `user` reviewer. The same acknowledgement applies. The mapping has fake-CLI coverage and is unavailable in packaged cores pending live verification. |
+
+Both adapters implement `auto_review` and `full_access` with fake CLI
+coverage. Version 0.5.0 excludes them for both providers. The live test
+host lacked authorized controls for per-process credential isolation and
+confirmation of descendant exit. [Verification](verification.md#interactive-release-evidence)
 
 Claude runs without a workspace trust dialog. Codex also checks its own
 trust configuration, using the workspace entry before the repository root.
@@ -162,9 +170,9 @@ Codex reports `attested` before the first prompt. The check covers the
 legacy sandbox, explicit null permission profile, approval policy, reviewer,
 workspace, exact runtime roots and one local execution environment in the
 same workspace. Resume verifies locality with a metadata-only read on the
-same connection. In the live X-L
-check, Codex CLI 0.177.0 returned environments on cold resume and the core
-verified locality with that read. Fake-CLI tests cover resumes that omit
+same connection. In the successful live `ask` cold-resume check, Codex
+CLI 0.177.0 returned environments and the core verified locality with
+that read before sending a turn. Fake-CLI tests cover resumes that omit
 environments. A captured workspace mismatch on resume gives
 `permission_denied`. Policy and locality failures give `unsupported_setting`.
 Later settings drift stops turn starts
@@ -174,7 +182,8 @@ Codex already started can still have effects.
 Codex needs a saved thread and a reported effort to switch modes. Reopening
 expires approval IDs and repeats workspace and permission checks.
 
-In `auto_review`, Codex can send approval requests to the app. The usual
+The fake-tested `auto_review` mapping can send Codex approval requests
+to the app. The usual
 preview rules apply to those requests. `ApprovalReviewStarted` and
 `ApprovalReviewCompleted` report Codex's own reviews. A completion can
 arrive on its own, and several reviews can refer to the same `call_id`.
@@ -182,7 +191,8 @@ Only IDs from `ApprovalRequest` can be used with `reply()`. Codex review
 warnings appear as `SessionNotice` with reason `guardian_warning` and
 a message capped at 4096 UTF-8 bytes.
 
-In `full_access`, the app can answer questions. If Codex requests an action
+Under the fake-tested `full_access` mapping, the app can answer
+questions. If Codex requests an action
 approval for the active turn, the core declines it and ends the session with
 `unsupported_setting`.
 
@@ -194,8 +204,7 @@ to associate updates with an accepted send. The answer can include deltas
 followed by a snapshot of the completed message. Tool, plan and usage
 updates depend on what the provider reports. Claude plan updates from
 TodoWrite and task tools have fake-CLI coverage only.
-Codex plan notifications have fake-CLI coverage. Live S1 X5 verification
-of those notifications is pending.
+Codex plan notifications have fake-CLI coverage and await live verification.
 
 Each command returns a `CommandResult`, also present in the event stream.
 Check `outcome` and `error` before proceeding. A command that fails locally
@@ -242,7 +251,13 @@ renaming requires Claude's connected `/rename` command. Resumed Claude
 sessions report unknown titles until a title is set. Keep the provider's
 lowercase canonical UUID from `SessionState.native_session_id` or
 `SessionFinished.result.native_session_id` and pass it as `resume_session_id`
-when reopening. Interactive sessions persist in the provider's store.
+when reopening a saved session. A fresh Codex thread can report an ID
+before its first turn creates a saved rollout. Wait for a completed turn
+before offering Resume for a new Codex thread. On resume,
+`SessionFinished.result.error.code == "session_not_found"` means the
+native CLI could not find the saved session. Offer a new chat and keep
+the app's transcript available.
+
 Use the same account, workspace and store on resume. The application owns
 its transcript and any authorization to resume. Codex sets names through
 App Server and reports the native thread name when available. See the [resume

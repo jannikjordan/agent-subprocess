@@ -98,7 +98,13 @@ rows guard against SDK defects and protect the provider processes.
   requesting `auto_review` or `full_access`. Without it, the SDK returns
   `unsupported_setting` locally and sends no frame. Provider inventory lists
   `interactive_auto_review` and `interactive_full_access` only for verified
-  provider modes. No provider has either mode enabled in this bundle.
+  provider modes. Both adapters have fake CLI coverage for these modes.
+  Version 0.5.0 release cores omit both inventory features for both
+  providers and return `unsupported_setting` before launch or mode switch.
+  The live test host lacked authorized controls for per-process credential
+  isolation and confirmation of descendant exit. The separate Codex `ask`
+  cold-resume check passed, including the metadata read that attests the
+  local workspace and exact runtime roots. [Verification](verification.md#interactive-release-evidence)
 
 ## Handshake
 
@@ -650,7 +656,7 @@ kind:
 | `tool` | `allow`, `allow_for_session`, `deny`, `cancel` | `tool`, `input`, `paths`; `rule` (session scope) whenever `allow_for_session` is offered |
 | `question` | `answer`, `deny` | `questions` with their options |
 | `plan_exit` | `accept`, `deny` | `plan`, `next_modes` (`ask`, `accept_edits`; never `plan`) |
-| `command` | `accept`, `accept_for_session`, `decline`, `cancel` | `command`, `cwd`; optional `reason`, `command_actions`, `network` |
+| `command` | `accept`, `accept_for_session`, `decline`, `cancel` | Command preview with `command`, absolute `cwd` and optional `command_actions`, or a network-only preview with `network.host` and `network.protocol`. Either can include `reason`. |
 | `file_change` | `accept`, `accept_for_session`, `decline`, `cancel` | `changes`, each with its authoritative `diff` (and `move_path` for a move), `grant_root`; with a `grant_root`, `accept_for_session` is not offered |
 | `permissions` | `grant`, `deny` | `permissions` |
 
@@ -663,17 +669,18 @@ authorizes something it could not show.
 The core requests `exec_permission_approvals=false` and
 `request_permissions_tool=false` at each Codex launch. Codex 0.175.0 applies
 CLI overrides as session flags, then applies managed feature requirements,
-which can force either setting on. Command previews remain incomplete and
-refusal-only because the thread feature lookup reloads configuration while
-command preparation reads the session's original features. A lookup that
-reports both settings disabled can also expose `cancel` when Codex offers it.
-Codex omits the additional permission scope for clients without experimental
-API access.
+which can force either setting on. For command approval, the core checks
+`configRequirements/read` for unambiguous requirements that leave both
+flags disabled. It confirms experimental API access on the same connection
+through `collaborationMode/list`, since Codex can filter permission scope
+without that access. On a local request that passes these checks, a complete
+preview can offer plain `accept`. The core filters native decisions and
+omits policy amendments. If the requirements or transport checks leave
+scope uncertain, or the request has missing, ambiguous or extra permission
+scope, the preview is incomplete. The core offers `decline` and includes
+`cancel` if Codex offered it.
 [CLI session flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/loader/mod.rs#L465-L470),
 [managed feature precedence](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L206),
-[session features](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/session/mod.rs#L5231-L5233),
-[command permission handling](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/preparation.rs#L273-L318),
-[thread feature lookup](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/catalog_processor.rs#L352-L415),
 [transport filtering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/transport.rs#L184-L205).
 
 An `approval_reply` names one offered decision. The adapter checks the
