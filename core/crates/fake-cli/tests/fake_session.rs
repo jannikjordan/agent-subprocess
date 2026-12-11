@@ -1115,13 +1115,20 @@ fn a_killed_fake_shows_where_it_stopped_and_never_completes() {
 
 #[test]
 fn input_and_output_failures_fail_the_run() {
-    // Observations that can no longer be written.
-    let mut unrecorded = start_claude(vec![expect(json!({ "type": "user" }))], json!({}));
+    let scenario = json!({ "session": {
+        "allow_unexpected": true,
+        "eof_timeout_ms": 30000,
+        "script": [template("claude.system_init")],
+    } });
+    let mut unrecorded = Conversation::start(scenario, &CLAUDE_ARGS);
+    // The final send follows the last observation write. With stdin open and
+    // empty, the fake now waits for input without reopening the log.
+    assert_eq!(unrecorded.read()["subtype"], "init");
     let observations = unrecorded.directory.join("observations.jsonl");
     fs::remove_file(&observations).unwrap();
     fs::create_dir(&observations).unwrap();
     unrecorded.send(&user("lost"));
-    assert_eq!(unrecorded.finish().0, 99);
+    assert_eq!(unrecorded.settle(false).0, 99);
     // A closed output pipe.
     let scenario = claude_session(vec![template("claude.system_init")], json!({}));
     let mut unread = Conversation::spawn(&scenario, &CLAUDE_ARGS, false);
