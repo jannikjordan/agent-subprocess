@@ -584,6 +584,12 @@ async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal()
 
 #[cfg(windows)]
 impl Input for BlockedPipe<crate::process::ChildInput> {
+    const OVERLAPPED: bool = true;
+
+    fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_write(cx, &[]).map_ok(drop)
+    }
+
     fn cancel_write(&mut self) {
         self.pipe.cancel_write();
         self.hold_completion = false;
@@ -591,6 +597,64 @@ impl Input for BlockedPipe<crate::process::ChildInput> {
 
     fn abandon_write(&self) {
         self.pipe.abandon_write();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_revokes_turn_start_on_a_quota_full_pipe() {
+    use std::io::Read;
+    for completed in [false, true] {
+        let (pipe, mut peer, quota) = crate::process::stdin_pipe_for_test().unwrap();
+        let (blocked, pending) = oneshot::channel();
+        let mut writer = Writer::new(BlockedPipe {
+            pipe,
+            blocked: Some(blocked),
+            watch: <[u8]>::is_empty,
+            hold_completion: completed,
+        });
+        let (events, _) = ProviderEvents::for_test();
+        let empty = encode(request_frame(1, "turn/start", json!(""))).unwrap();
+        let padding = if completed {
+            0
+        } else {
+            quota + 2 - empty.len()
+        };
+        let (_, revoked) = writer
+            .turn_start(json!("p".repeat(padding)), Arc::clone(&events), 1)
+            .unwrap();
+        timeout(TEST_TIMEOUT, pending).await.unwrap().unwrap();
+        if completed {
+            // Prove kernel completion before the writer can observe it.
+            let mut committed = vec![0; empty.len() - 1];
+            peer.read_exact(&mut committed).unwrap();
+            assert_eq!(committed, empty[..empty.len() - 1]);
+        }
+        // The full-pipe case leaves the peer unread through revocation.
+        events.stop_grants(u64::MAX);
+        if timeout(TEST_TIMEOUT, revoked).await.unwrap().is_ok() {
+            assert!(!completed, "a completed write must retain its turn");
+            assert_eq!(
+                timeout(TEST_TIMEOUT, writer.failure())
+                    .await
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            let mut bytes = Vec::new();
+            let _ = peer.read_to_end(&mut bytes);
+            assert!(serde_json::from_slice::<Value>(&bytes).is_err());
+        } else {
+            let mut rest = vec![0; if completed { 1 } else { empty.len() + padding }];
+            peer.read_exact(&mut rest).unwrap();
+            assert_eq!(rest.last(), Some(&b'\n'));
+            if !completed {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&rest).unwrap()["method"],
+                    "turn/start"
+                );
+            }
+        }
     }
 }
 

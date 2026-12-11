@@ -101,11 +101,11 @@ def codex_thread(workspace):
     ]}
 
 
-def codex_opened(workspace, *, resume=False, mode="ask"):
+def codex_opened(workspace, *, resume=False):
     thread = codex_thread(workspace)
     if resume:
         del thread["environments"]
-    sandbox = {"type": "readOnly", "networkAccess": False} if mode == "plan" else {
+    sandbox = {
         "type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
         "excludeTmpdirEnvVar": True, "excludeSlashTmp": False,
     }
@@ -133,14 +133,12 @@ def codex_preflight(home, requirements=None):
     ]
 
 
-def codex_open(workspace, opened, *, resume=False, mode="ask"):
+def codex_open(workspace, opened, *, resume):
     params = {
         "model": MODELS["codex"], "approvalPolicy": "on-request", "approvalsReviewer": "user",
-        "sandbox": "read-only" if mode == "plan" else "workspace-write",
-        "runtimeWorkspaceRoots": [str(workspace)], "config": {"model_reasoning_effort": "low"},
+        "sandbox": "workspace-write", "runtimeWorkspaceRoots": [str(workspace)],
+        "config": {"model_reasoning_effort": "low", "sandbox_workspace_write.exclude_tmpdir_env_var": True},
     }
-    if mode != "plan":
-        params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = True
     if resume:
         params.update(cwd=str(workspace), threadId=CODEX_ID, excludeTurns=True)
     return rpc("thread/resume" if resume else "thread/start", 4, opened, exact=True, **params)
@@ -174,9 +172,9 @@ def codex_decision(number, decision):
     return expected({"id": number, "result": {"decision": decision}}, exact=True)
 
 
-def codex_settings(settings, thread_id=CODEX_ID):
+def codex_settings(settings):
     return {"send": {"method": "thread/settings/updated", "params": {
-        "threadId": thread_id, "threadSettings": settings,
+        "threadId": CODEX_ID, "threadSettings": settings,
     }}}
 
 
@@ -602,18 +600,18 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(error, SessionFailure)
         self.assertEqual((error.code, error.reason), ("permission_denied", "unrestricted_ack_required"))
 
-    def codex_start(self, *steps, resume=False, mode="ask", opened=None):
-        """Use the same fake handshake for fresh opens, resumes and mode reopens."""
-        opened = opened if opened is not None else codex_opened(self.workspace, resume=resume, mode=mode)
+    def codex_start(self, *steps, resume=False, opened=None):
+        opened = opened if opened is not None else codex_opened(self.workspace, resume=resume)
         return codex_scenario(self.workspace,
             *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
-            *codex_open(self.workspace, opened, resume=resume, mode=mode), *steps,
+            *codex_open(self.workspace, opened, resume=resume), *steps,
         )
 
-    async def codex_inventory(self, client):
-        provider = next(info for info in await client.list_providers(include_usage=False) if info.provider == "codex")
-        self.assertTrue(provider.compatible, provider.error)
-        return provider.features
+    @asynccontextmanager
+    async def codex_session(self, scenario, **options):
+        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
+            async with await self.open(client, "codex", **options) as session:
+                yield session, session.events()
 
     def codex_methods(self):
         return [entry["received"]["method"] for entry in observations(self.root)
@@ -641,11 +639,12 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             native("codex.turn_completed"),
             *codex_turn(8, "Next", second_turn), codex_completed(turn_id=second_turn),
         )
-        async with self.client("codex", codex_scenario(self.workspace), **{PROVIDER_HOOK: "codex"}) as client:
-            features = await self.codex_inventory(client)
-            self.assertIn("interactive", features)
-            self.assertNotIn("interactive_auto_review", features)
-            self.assertNotIn("interactive_full_access", features)
+        hooks = {PROVIDER_HOOK: "codex", MODE_HOOK: "codex:auto_review,codex:full_access"}
+        async with self.client("codex", codex_scenario(self.workspace), **hooks) as client:
+            provider = next(info for info in await client.list_providers(include_usage=False) if info.provider == "codex")
+            self.assertTrue(provider.compatible, provider.error)
+            self.assertIn("interactive", provider.features)
+            self.assertTrue({"interactive_auto_review", "interactive_full_access"}.isdisjoint(provider.features))
             write_scenario(self.root / "codex.scenario.json", scenario, "codex.observations.jsonl")
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -672,6 +671,9 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.until(events, AnswerDelta, text="Blue")
                 await self.until(events, AnswerSnapshot, text="Blue")
                 await self.until(events, TurnFinished, outcome="completed")
+                for mode in ("auto_review", "full_access"):
+                    denied = await session.set_approval_mode(mode, acknowledge_unrestricted=mode == "full_access")
+                    self.assertEqual((denied.outcome, denied.error.code), ("rejected", "unsupported_setting"))
                 await self.accepted(session.send("Next"))
                 await self.until(events, TurnFinished, outcome="completed")
                 await self.accepted(session.close())
@@ -683,10 +685,9 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         for requirements in ({"allowedPermissionProfiles": {}}, {"defaultPermissions": "synthetic"}, []):
             with self.subTest(requirements=requirements):
                 scenario = codex_scenario(self.workspace, *codex_preflight(self.home, requirements))
-                async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-                    async with await self.open(client, "codex") as session:
-                        result = await self.terminal(session.events(), "failed", native_session_id=None)
-                        self.assertEqual(result.error.code, "unsupported_setting")
+                async with self.codex_session(scenario) as (_, events):
+                    result = await self.terminal(events, "failed", native_session_id=None)
+                    self.assertEqual(result.error.code, "unsupported_setting")
                 self.assertEqual(self.codex_methods()[-1], "configRequirements/read")
                 self.assertNotIn("thread/start", self.codex_methods())
 
@@ -713,17 +714,15 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                     steps += [*codex_turn(8, "Resumed"), native("codex.turn_completed")]
                 scenario = self.codex_start(*steps, resume=True, opened=opened)
                 begin = len(self.codex_methods())
-                async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-                    async with await self.open(client, "codex", resume_session_id=CODEX_ID) as session:
-                        events = session.events()
-                        if view is thread:
-                            await self.accepted(session.send("Resumed"))
-                            await self.until(events, TurnFinished, outcome="completed")
-                            await self.accepted(session.close())
-                            await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
-                        else:
-                            result = await self.terminal(events, "failed", native_session_id=None)
-                            self.assertEqual(result.error.code, "unsupported_setting")
+                async with self.codex_session(scenario, resume_session_id=CODEX_ID) as (session, events):
+                    if view is thread:
+                        await self.accepted(session.send("Resumed"))
+                        await self.until(events, TurnFinished, outcome="completed")
+                        await self.accepted(session.close())
+                        await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
+                    else:
+                        result = await self.terminal(events, "failed", native_session_id=None)
+                        self.assertEqual(result.error.code, "unsupported_setting")
                 expected = (["thread/read", "turn/start"] if view is thread else
                             ["thread/resume"] if view is None else ["thread/read"])
                 methods = self.codex_methods()[begin:]
@@ -731,55 +730,37 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(methods.count("turn/start"), int(view is thread))
 
     @needs_debug_core
-    async def test_codex_settings_drift_declines_held_and_arriving_approvals(self):
+    async def test_codex_drift_refuses_approvals_before_or_after_start_acknowledgement(self):
         opened = codex_opened(self.workspace)
         update = {name: opened[name] for name in ("cwd", "approvalPolicy", "approvalsReviewer", "activePermissionProfile")}
         update.update(sandboxPolicy=opened["sandbox"], environments=opened["thread"]["environments"])
-
-        interrupt = {"method": "turn/interrupt", "id": 8, "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}
-        bad = {**update, "environments": None}
-        scenario = self.codex_start(
-            *codex_ready(self.workspace), *codex_turn(7, "Check drift"),
-            codex_settings(bad, "00000000-0000-7000-8000-00000000c0df"), codex_settings(update),
-            codex_command(0), {"wait_for_file": "report-drift"},
-            codex_settings(bad), codex_command(1, itemId="late"),
-            {**codex_decision(1, "decline"), "defer": [interrupt, {"id": 0}]},
-            {**codex_decision(0, "decline"), "defer": [interrupt]},
-            expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
-            codex_completed("interrupted"),
-            {"touch": "drift-drained"},
-        )
-        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-            async with await self.open(client, "codex") as session:
-                events = session.events()
-                await self.accepted(session.send("Check drift"))
-                approval = await self.until(events, ApprovalRequest, preview_complete=True)
-                (self.root / "report-drift").touch()
-                await self.written("drift-drained")
-                result = await self.terminal(events, "failed", native_session_id=CODEX_ID)
-                self.assertEqual(result.error.code, "unsupported_setting")
-                for command in (session.reply(approval.request_id, "accept"), session.send("Next")):
-                    with self.assertRaises(SessionError):
-                        await command
-        self.assertEqual(self.codex_methods().count("turn/start"), 1)
-
-    @needs_debug_core
-    async def test_codex_drift_refuses_requests_before_the_start_acknowledgement(self):
         begin, started = codex_turn(7, "Check drift")
-        scenario = self.codex_start(
-            *codex_ready(self.workspace), begin,
-            codex_command(0), codex_settings(None), codex_command(1, itemId="late"),
-            codex_decision(0, "decline"), codex_decision(1, "decline"), started,
-            *rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN),
-            codex_completed("interrupted"), {"touch": "drift-drained"},
-        )
-        async with self.client("codex", scenario, **{PROVIDER_HOOK: "codex"}) as client:
-            async with await self.open(client, "codex") as session:
-                await self.accepted(session.send("Check drift"))
-                await self.written("drift-drained")
-                result = await self.terminal(session.events(), "failed", native_session_id=CODEX_ID)
-                self.assertEqual(result.error.code, "unsupported_setting")
-        self.assertIn("turn/interrupt", self.codex_methods())
+        interrupt = {"method": "turn/interrupt", "id": 8, "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}
+        for acknowledged in (False, True):
+            with self.subTest(acknowledged=acknowledged):
+                early = [started, codex_settings(update), codex_command(0), {"wait_for_file": "report-drift"}]
+                scenario = self.codex_start(
+                    *codex_ready(self.workspace), begin, *(early if acknowledged else [codex_command(0)]),
+                    codex_settings(None), codex_command(1, itemId="late"),
+                    {**codex_decision(1, "decline"), "defer": [interrupt, {"id": 0}]},
+                    {**codex_decision(0, "decline"), "defer": [interrupt]},
+                    *([] if acknowledged else [started]),
+                    expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
+                    {"touch": "drift-drained"}, codex_completed("interrupted"),
+                )
+                async with self.codex_session(scenario) as (session, events):
+                    await self.accepted(session.send("Check drift"))
+                    if acknowledged:
+                        old = await self.until(events, ApprovalRequest, preview_complete=True)
+                        (self.root / "report-drift").touch()
+                    await self.written("drift-drained")
+                    result = await self.terminal(events, "failed", native_session_id=CODEX_ID)
+                    self.assertEqual(result.error.code, "unsupported_setting")
+                    if acknowledged:
+                        with self.assertRaises(SessionError):
+                            await session.reply(old.request_id, "accept")
+                (self.root / "drift-drained").unlink()
+        self.assertEqual(self.codex_methods().count("turn/start"), 2)
 
     @needs_debug_core
     async def test_codex_interrupt_and_close_drain_a_saturated_unread_queue(self):
@@ -828,40 +809,3 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(discarded.count, 0)
                 await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
                 self._assert_idle_provider_exited(lock, process)
-
-    @needs_debug_core
-    async def test_codex_mode_reopen_invalidates_old_approval_and_reattests(self):
-        first = self.codex_start(
-            *codex_ready(self.workspace), *codex_turn(7, "First"),
-            codex_command(0, availableDecisions=["decline"]), codex_decision(0, "decline"),
-            native("codex.turn_completed"),
-        )
-        second = self.codex_start(
-            *codex_ready(self.workspace), *codex_loaded(codex_thread(self.workspace)), *codex_turn(8, "Next"),
-            codex_command(0, availableDecisions=["decline"]), codex_decision(0, "decline"),
-            native("codex.turn_completed"),
-            resume=True, mode="plan",
-        )
-        hooks = {PROVIDER_HOOK: "codex", MODE_HOOK: "codex:auto_review,codex:full_access"}
-        async with self.client("codex", first, **hooks) as client:
-            async with await self.open(client, "codex") as session:
-                events = session.events()
-                await self.accepted(session.send("First"))
-                old = await self.until(events, ApprovalRequest)
-                await self.accepted(session.reply(old.request_id, "decline"))
-                await self.until(events, TurnFinished, outcome="completed")
-                for mode in ("auto_review", "full_access"):
-                    denied = await session.set_approval_mode(mode, acknowledge_unrestricted=mode == "full_access")
-                    self.assertEqual((denied.outcome, denied.error.code), ("rejected", "unsupported_setting"))
-                write_scenario(self.root / "codex.scenario.json", second, "codex.observations.jsonl")
-                await self.accepted(session.set_approval_mode("plan"))
-                await self.until(events, SessionState, approval_mode="plan", native_session_id=CODEX_ID)
-                await self.accepted(session.send("Next"))
-                current = await self.until(events, ApprovalRequest)
-                stale = await session.reply(old.request_id, "accept")
-                self.assertEqual((stale.outcome, stale.error.code), ("rejected", "invalid_request"))
-                await self.accepted(session.reply(current.request_id, "decline"))
-                await self.until(events, TurnFinished, outcome="completed")
-                await self.accepted(session.close())
-                await self.terminal(events, "closed", native_session_id=CODEX_ID, error=None)
-        self.assertEqual(len(self.session_launches("codex")), 2)

@@ -721,6 +721,7 @@ impl<'a> Connection<'a> {
                 },
             }
             if let Some(active) = turn.as_mut() {
+                active.interrupt |= self.drifted();
                 if active.interrupt
                     && active.interrupt_request.is_none()
                     && let Some(id) = active.native.as_deref()

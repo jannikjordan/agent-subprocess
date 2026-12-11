@@ -294,29 +294,36 @@ fn valid_parsed_command_action(value: &Value) -> bool {
 
 fn command_action(params: &Value) -> Option<Value> {
     // An unrecognized member may carry authority absent from the preview.
-    let known_members = members(params, |name, value| match name {
-        "kind"
-        | "threadId"
-        | "turnId"
-        | "itemId"
-        | "environmentId"
-        | "availableDecisions"
-        | "networkApprovalContext"
-        | "command"
-        | "cwd" => true,
-        "startedAtMs" => value.is_i64(),
-        "approvalId" => value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id),
-        "additionalPermissions" => value.is_null(),
-        "reason" => nullable_string(value),
-        "commandActions" => value.is_null() || approval::array(value, valid_parsed_command_action),
-        "proposedExecpolicyAmendment" => {
-            value.is_null() || approval::array(value, Value::is_string)
-        }
-        "proposedNetworkPolicyAmendments" => {
-            value.is_null() || approval::array(value, valid_network_amendment)
-        }
-        _ => false,
-    });
+    let known_members = params
+        .as_object()?
+        .iter()
+        .all(|(name, value)| match name.as_str() {
+            "kind"
+            | "threadId"
+            | "turnId"
+            | "itemId"
+            | "environmentId"
+            | "availableDecisions"
+            | "networkApprovalContext"
+            | "command"
+            | "cwd" => true,
+            "startedAtMs" => value.is_i64(),
+            "approvalId" => {
+                value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
+            }
+            "additionalPermissions" => value.is_null(),
+            "reason" => nullable_string(value),
+            "commandActions" => {
+                value.is_null() || approval::array(value, valid_parsed_command_action)
+            }
+            "proposedExecpolicyAmendment" => {
+                value.is_null() || approval::array(value, Value::is_string)
+            }
+            "proposedNetworkPolicyAmendments" => {
+                value.is_null() || approval::array(value, valid_network_amendment)
+            }
+            _ => false,
+        });
     if !known_members {
         return None;
     }

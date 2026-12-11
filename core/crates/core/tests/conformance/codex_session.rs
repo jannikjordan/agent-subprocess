@@ -844,7 +844,7 @@ fn drift(thread: &str) -> Value {
 
 #[test]
 fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
-    let contract = include_str!("../../../../../docs/session-contract.md");
+    let contract = include_str!("../../../../../docs/session-contract.md").replace("\r\n", "\n");
     assert!(contract.contains(
         "requests permission to write beneath that root for the rest of the native\nprocess."
     ));
