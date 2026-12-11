@@ -28,6 +28,7 @@ from live_probe import (
     TRACE_NO_EOF,
     TRUST_IPC as TRUST_IPC,
     auth_issue as auth_issue,
+    valid_denial_classes,
 )
 
 # Account and classifier traffic must work through the inference host alone.
@@ -76,14 +77,22 @@ ACCOUNT_SECONDS = 6
 class Unestablished(boundary.BoundaryError):
     """The available native controls cannot establish a row."""
 
+    def __init__(self, reason, *, stage=None):
+        super().__init__(reason)
+        self.stage = stage
+
 
 class RuleGate(Unestablished):
     """A fixed diagnostic from the executable rule guard."""
 
 
 def missing(path):
-    """Test absence without following a dangling symlink."""
-    return not os.path.lexists(path)
+    """Distinguish a missing path from an entry the supervisor cannot inspect."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def footprint(path):
@@ -179,21 +188,24 @@ def begin_ipc():
     return audit
 
 
-def observe_ipc(window, pid, *, auth=False, provider_trace=False):
-    """Return only exact IPC names and the auth-activity verdict for the full window."""
+def observe_ipc(window, pid, *, auth=False, provider_trace=False, wait_for_keychain=False, denial_context=()):
+    """Return exact IPC names, the auth verdict, and optional redacted denials."""
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    mode = ("codex-denials" if denial_context else "trace" if provider_trace else "auth" if auth
+            else "keychain" if wait_for_keychain else "fixture")
     result = subprocess.run(
         [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-         window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
+         window.start, end, window.marker, str(pid), mode, *map(str, denial_context)],
         env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
     )
     try:
-        services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
-        if type(issue) is bool and isinstance(services, list) and all(
+        services, issue, *details = json.loads(result.stdout) if result.returncode == 0 else (None, None)
+        valid_details = (len(details) == 1 and valid_denial_classes(details[0])) if denial_context else not details
+        if type(issue) is bool and valid_details and isinstance(services, list) and all(
             isinstance(name, str) and name in (KEYCHAIN_IPC | TRUST_IPC) for name in services
         ):
-            return frozenset(services), issue
+            return frozenset(services), issue, *details
     except (TypeError, ValueError):
         pass
     raise Unestablished("The Keychain or trust IPC diagnostics were incomplete.")
@@ -259,12 +271,19 @@ def check_default_homes(env):
         raise Unestablished("The SDK environment does not use the default provider stores.")
 
 
-def has_private_credential(path):
+def has_private_credential(path, checks=None):
     """Use only the footprint of a user-owned private credential file."""
-    if footprint(path) is None:
+    checks = {} if checks is None else checks
+    checks["credential_metadata_accepted"] = False
+    metadata = footprint(path)
+    checks["credential_metadata_accepted"] = True
+    checks["credential_exists"] = metadata is not None
+    if metadata is None:
         return False
     info = path.lstat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    checks["credential_owned"] = info.st_uid == os.getuid()
+    checks["credential_mode_private"] = not bool(info.st_mode & 0o077)
+    if not (checks["credential_owned"] and checks["credential_mode_private"]):
         raise Unestablished("The credential file is not private.")
     return True
 
@@ -354,12 +373,14 @@ class NativePlan:
                 self.managed / "managed-mcp.json",
             )
         # Codex loads the CWD config for a trusted workspace in addition to
-        # ancestor .codex overrides.
-        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/loader/mod.rs
+        # ancestor .codex overrides. The store already supplies the user layer.
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/loader/mod.rs#L1880-L1885
+        home_id = boundary.identity(self.home)
         return (
             self.store / "config.toml", self.managed / "config.toml", self.managed / "requirements.toml",
             ws / "config.toml",
-            *(parent / ".codex" / "config.toml" for parent in (ws, *ws.parents)),
+            *(parent / ".codex" / "config.toml" for parent in (ws, *ws.parents)
+              if parent != self.home and (home_id is None or boundary.identity(parent) != home_id)),
         )
 
     def installation_id(self):
@@ -479,9 +500,12 @@ class NativePlan:
             footprint(self.credential), footprint(self.executable),
         )
 
-    def backend(self):
+    def backend(self, checks=None):
         """Resolve the backend conservatively using config and metadata only."""
+        checks = {} if checks is None else checks
+        checks["no_managed_configuration"] = False
         self.reject_managed()
+        checks["no_managed_configuration"] = True
         if self.provider == "claude":
             # The default config directory uses the unsuffixed item.
             # https://code.claude.com/docs/en/authentication#credential-management
@@ -491,18 +515,45 @@ class NativePlan:
             return "file" if has_private_credential(self.credential) else "missing"
 
         config = self.store / "config.toml"
+        checks["user_config_readable"] = False
         parsed = self.codex_settings()
-        if "profile" in parsed or any(self.store.glob("*.config.toml")) or any(
-            not missing(path) for path in self.config_paths() if path != config
-        ):
+        checks["user_config_readable"] = True
+        checks["no_selected_profile"] = "profile" not in parsed
+        if not checks["no_selected_profile"]:
+            return "unknown"
+        checks["no_profile_files"] = False
+        try:
+            checks["no_profile_files"] = not any(path.match("*.config.toml") for path in self.store.iterdir())
+        except FileNotFoundError:
+            checks["no_profile_files"] = True
+        if not checks["no_profile_files"]:
+            return "unknown"
+        checks["no_additional_config"] = False
+        extra = next((path for path in self.config_paths() if path != config and not missing(path)), None)
+        checks["no_additional_config"] = extra is None
+        if extra is not None:
+            if extra.parent == self.managed:
+                checks["no_system_config"] = False
+            elif extra == self.run / "ws" / "config.toml":
+                checks["no_cwd_config"] = False
+            elif extra.is_relative_to(self.run):
+                checks["no_row_project_config"] = False
+            elif extra.is_relative_to(self.run.parent):
+                checks["no_workspace_project_config"] = False
+            else:
+                checks["no_outer_project_config"] = False
             return "unknown"
         # File is the default in the installed Codex source.
         # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/types.rs
         mode = parsed.get("cli_auth_credentials_store", "file")
+        checks["recognized_store"] = mode in ("file", "auto", "keyring")
         if mode == "file":
-            return "file" if has_private_credential(self.credential) else "missing"
-        if mode in ("auto", "keyring") and keychain_item(*self.keychain_key()):
-            return "keychain"
+            return "file" if has_private_credential(self.credential, checks) else "missing"
+        if checks["recognized_store"]:
+            checks["keychain_item_present"] = False
+            checks["keychain_item_present"] = keychain_item(*self.keychain_key())
+            if checks["keychain_item_present"]:
+                return "keychain"
         return "unknown"
 
     def keychain_key(self):
@@ -646,9 +697,9 @@ class NativePlan:
             args += ["--session-id", self.session]
         return [*args, *invocation]
 
-    def account_argv(self, backend, scratch=None):
+    def account_argv(self, backend, scratch=None, *, backend_tmp=None):
         """Build the private Codex reader with the selected credential backend."""
-        sqlite_home = scratch or self.run / "tmp"
+        sqlite_home = scratch or backend_tmp or self.run / "tmp"
         return [
             str(self.executable), "app-server", "--listen", "stdio://",
             "-c", f"cli_auth_credentials_store={json.dumps(backend)}",
@@ -666,13 +717,19 @@ class NativePlan:
                             for name in self.codex_settings().get("mcp_servers", {}))
         return [part for value in settings for part in ("-c", value)]
 
-    def tls_argv(self, port):
+    def tls_argv(self, port, *, show_error=False):
         """Check TLS to the fixed inference host without a login or inference request."""
         command = [
             "/usr/bin/curl", "--disable", "--silent", "--head", "--max-time", "5",
             "--output", "/dev/null", "--noproxy", "",
             "--proxy", f"http://{boundary.LOOPBACK}:{port}",
         ]
+        if show_error:
+            command.extend((
+                "--show-error", "--write-out",
+                "%{stderr}\nlive-tls %{exitcode} %{http_connect} %{http_code} "
+                "%{time_connect} %{time_appconnect} %{ssl_verify_result}\n",
+            ))
         if Path("/etc/ssl/cert.pem").is_file():
             command.extend(("--cacert", str(Path("/etc/ssl/cert.pem").resolve())))
         return [*command, f"https://{HOSTS[self.provider][0]}/"]

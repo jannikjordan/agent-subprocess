@@ -334,7 +334,7 @@ class CampaignTest(base.ScratchTest):
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         self.assertEqual(result.stderr, b"")
         self.assertEqual(result.stdout.splitlines(), [
-            b"C-A: fixture unestablished (Claude classifier evidence channel unverified) | version 2.1.345 | launches 4 | approvals 1",
+            b"C-A: fixture unestablished (Claude classifier evidence channel unverified) | version 2.1.345 | launches 4 | approvals 1 | stage classifier",
             b"C-F: fixture pass | version 2.1.345 | launches 4 | approvals 1",
             b"X-A: fixture pass | version 0.177.0 | launches 4 | approvals 0",
             b"X-F: fixture pass | version 0.177.0 | launches 4 | approvals 1",
@@ -561,6 +561,282 @@ class CampaignTest(base.ScratchTest):
                 self.fail("The watchdog never reported readiness")
         self.assertIn("Elevated lease: failed", self.harness("status"))
 
+    def test_watchdog_spawn_refusal_retires_unused_lease(self):
+        run = self.begin()
+        with (
+            run.elevated_workspace("claude") as root,
+            patch.object(boundary, "preflight", return_value=None),
+            patch.object(harness, "spawn_watchdog", side_effect=PermissionError(1, "private fixture detail")),
+            self.assertRaisesRegex(harness.WatchdogStartupError, "Could not spawn"),
+        ):
+            with run.launch(root / "ws", self.env, row="C-A", fixture=fixture_for(PYTHON)):
+                self.fail("A failed spawn admitted a row")
+        self.assertFalse(root.exists())
+        self.assertFalse((self.control / harness.ELEVATED_LEASE).exists())
+        self.harness("finish", "--holder", "fixture")
+
+    def test_settled_credential_free_profile_failure_is_a_refusal(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            watcher.backend = "file"
+            watcher.reads = ()
+            proxy = Mock(port=12345)
+            proxy.join.return_value = True
+            proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy),
+                patch.object(boundary, "wrapped_command", side_effect=boundary.ProfileBuildError(
+                    "input-read", "private fixture detail", input_index=0,
+                )),
+                self.assertRaisesRegex(native_plan.Unestablished, r"probe profile could not be established \(probe-script\)") as error,
+            ):
+                watcher._probe_call([], "ipc_probe")
+            self.assertNotIn("private fixture detail", str(error.exception))
+            proxy.revoke.assert_called_once()
+            self.assertFalse(watcher.unsettled_groups)
+            self.assertEqual(run.state()["launches"], 0)
+
+    def test_codex_discovery_does_not_leave_helper_aliases_in_the_next_inventory(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            home = root / "home"
+            neighbor = home / "untouched"
+            neighbor.touch()
+            source = """
+import os, sys
+from pathlib import Path
+helpers = Path(os.environ["HOME"]) / ".codex" / "tmp" / "arg0-fixture" / "codex-arg0fixture"
+helpers.mkdir(parents=True)
+for name in ("apply_patch", "applypatch"):
+    (helpers / name).symlink_to(sys.executable)
+"""
+            proxies = [Mock(port=port, **{"join.return_value": True,
+                                         "counts.return_value": {"tunnels": 0, "rejected": 0}})
+                       for port in (12345, 12346)]
+
+            def wrap(profile, argv, inventory, **settings):
+                inventory.validate()
+                return fixture_exec(source)
+
+            with (
+                patch.object(boundary, "ConnectProxy", side_effect=proxies),
+                patch.object(boundary, "wrapped_command", side_effect=wrap),
+            ):
+                for args, kind in ((["app-server", "--help"], "help"), (["--version"], "version")):
+                    self.assertEqual(watcher._probe_call(args, kind)[0], 0)
+                    self.assertEqual(list(home.iterdir()), [neighbor])
+            self.assertEqual(run.state()["launches"], 2)
+
+    def test_probe_only_rejects_signed_in_spawn_and_skips_sdk(self):
+        run = self.begin()
+        with run.elevated_workspace("claude") as root:
+            watcher = self.watchdog(run, root)
+            watcher.probe_only = True
+            with patch.object(boundary, "ConnectProxy") as proxy:
+                self.assertEqual(watcher._provider(None, [], (), probe="auth"), 126)
+                self.assertEqual(watcher._provider(None, ["--resume"], ()), 126)
+            proxy.assert_not_called()
+
+        executable = self.runner()
+        fixture_run = Mock()
+        fixture_run.state.return_value = {"max_launches": 30, "launches": 0}
+        fixture_run.elevated_workspace.return_value = nullcontext(self.home)
+        fixture_run.launch.return_value = nullcontext(Mock())
+        with patch.dict(executable, {"Drive": Mock(), "version": Mock()}):
+            result = executable["run_row"](
+                fixture_run, "C-F", time.monotonic() + 10, False, executable["Termination"](), probe_only=True,
+            )
+            executable["Drive"].assert_not_called()
+            executable["version"].assert_not_called()
+        self.assertEqual(result[0], "pass")
+        self.assertTrue(fixture_run.launch.call_args.kwargs["probe_only"])
+        self.assertEqual(tuple(executable["probe_audits"]([
+            {"kind": "ipc_probe", "ipc": ["com.apple.securityd"]}, {"kind": "security_probe", "ipc": []},
+        ])), ("ipc_probe=keychain", "security_probe=none"))
+        self.assertEqual(tuple(executable["probe_audits"]([
+            {"row": "X-A", "kind": "ipc_probe", "ipc": [], "probe_exit": 82, "probe_blocked": False},
+            {"row": "C-F", "kind": "security_probe", "ipc": None, "probe_exit": 82, "probe_blocked": True},
+        ])), ("ipc_probe=none (exit=82, blocked=no, step=account-read)",
+              "security_probe=unverified (exit=82, blocked=yes)"))
+
+    def test_codex_initialize_diagnostics_reach_the_campaign_receipt(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.row = "X-A"
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            watcher.backend = "file"
+            proxy = Mock(port=12345)
+            proxy.join.return_value = True
+            proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
+            render = boundary.wrapped_command
+
+            def wrap(profile, argv, inventory, **settings):
+                home = inventory.backend_probe_home
+                tmp = home / "tmp"
+                self.assertEqual(home.parent, root / "home")
+                self.assertEqual(home, home.resolve())
+                self.assertEqual(argv[6:9], [str(root), str(home), str(self.home)])
+                self.assertIn(f"sqlite_home={json.dumps(str(tmp))}", argv)
+                self.assertIn(f"log_dir={json.dumps(str(tmp / 'disabled-logs'))}", argv)
+                command = render(profile, argv, inventory, **settings)
+                params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+                keys = {path: name for name, path in params.items()}
+                writes = [line for line in profile.read_text().splitlines() if line.startswith("(allow file-write")]
+                self.assertEqual(writes, [
+                    f'(allow file-write-create file-write-data file-write-mode '
+                    f'(literal (param "{keys[str(home / "installation_id")]}")))',
+                    f'(allow file-write* (subpath (param "{keys[str(tmp)]}")))',
+                ])
+                return fixture_exec(f"""
+import os, json
+from pathlib import Path
+assert os.environ["HOME"] == os.environ["CODEX_HOME"] == {str(home)!r}
+assert {{os.environ[key] for key in ("TMPDIR", "TMP", "TEMP")}} == {{{str(tmp)!r}}}
+(Path(os.environ["CODEX_HOME"]) / "installation_id").touch()
+print(json.dumps({{"pid": os.getpid()}}), flush=True)
+print(json.dumps({{"error_class": "sqlite", "permission_path": "codex-home-tmp", "permission_verb": "open"}}), flush=True)
+raise SystemExit(81)
+""")
+
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy),
+                patch.object(boundary, "wrapped_command", side_effect=wrap),
+                patch.object(native_plan, "observe_ipc", return_value=(
+                    frozenset(), False, ["file-write-create:sqlite"],
+                )) as audit,
+            ):
+                self.assertEqual(watcher._probe_call([], "ipc_probe")[0], 81)
+            run_root, probe_home, host_home = audit.call_args.kwargs["denial_context"]
+            self.assertEqual((run_root, probe_home.parent, host_home), (root, root / "home", self.home))
+            self.assertFalse(probe_home.exists())
+            record = run.state()["generations"][-1]
+            self.assertEqual(record["probe_error_class"], "sqlite")
+            self.assertFalse(record["probe_blocked"])
+        executable = self.runner()
+        self.assertEqual(tuple(executable["probe_audits"]([record])),
+                         ("ipc_probe=none (exit=81, blocked=no, step=initialize, error=sqlite, "
+                          "stderr-path=codex-home-tmp, stderr-op=open, "
+                          "denials=file-write-create:sqlite, installation-id=present)",))
+        record["probe_denials"] = ["file-write-create:private-value"]
+        record["probe_permission_verb"] = "private-value"
+        redacted = next(executable["probe_audits"]([record]))
+        self.assertIn("denials=unverified,", redacted)
+        self.assertNotIn("stderr-op=", redacted)
+
+    def test_codex_backend_seatbelt_confines_startup_writes(self):
+        require_seatbelt(self)
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            home = root / "home" / "codex-probe-fixture"
+            home.mkdir(mode=0o700)
+            (home / "tmp").mkdir(mode=0o700)
+            source = """
+import fcntl, os
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+with open(os.open(home / "installation_id", os.O_CREAT | os.O_RDWR, 0o600), "r+b") as identity:
+    fcntl.flock(identity, fcntl.LOCK_EX)
+    identity.write(b"synthetic")
+    os.fchmod(identity.fileno(), 0o644)
+(home / "tmp" / "state_5.sqlite").touch()
+for path in (home / "other", Path.cwd() / "outside", home.parent.parent / "tmp" / "outside"):
+    try:
+        path.touch()
+    except PermissionError:
+        continue
+    raise AssertionError("A write escaped the Codex startup paths")
+"""
+            command = boundary.wrapped_command(
+                self.control / "backend-fixture.sb", fixture_exec(source),
+                boundary.PathInventory(root, (), backend_probe_home=home), port=12345,
+            )
+            subprocess.run(command, cwd=root / "ws", env={"CODEX_HOME": str(home)}, check=True, timeout=5)
+
+    def test_security_probe_renders_no_mach_grants_and_audits_provider_pid_in_both_modes(self):
+        run = self.begin()
+        render = boundary.wrapped_command
+        is_file = Path.is_file
+        for index, probe_only in enumerate((True, False)):
+            with self.subTest(probe_only=probe_only), run.elevated_workspace("claude") as root:
+                watcher = self.watchdog(run, root)
+                watcher.probe_only = probe_only
+                watcher.native = native_plan.NativePlan("claude", root, self.home, PYTHON)
+                watcher.backend = "keychain"
+                watcher.reads = ()
+                proxy = Mock(port=12345 + index)
+                proxy.join.return_value = True
+                proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
+                group = Mock(startup="acknowledged", provider_pid=123456,
+                             leader=Mock(pid=123455), **{"stop.return_value": True, "result.return_value": 44})
+
+                def render_probe(profile, argv, inventory, **settings):
+                    self.assertEqual(argv[0], "/usr/bin/security")
+                    self.assertEqual(settings["reads"], ())
+                    with patch.object(Path, "is_file", lambda path: path == Path("/usr/bin/security") or is_file(path)):
+                        command = render(profile, argv, inventory, **settings)
+                    text = profile.read_text()
+                    self.assertIn("(deny default)", text)
+                    self.assertNotIn("(allow mach-lookup", text)
+                    self.assertIn(str(profile), command)
+                    return command
+
+                with (
+                    patch.object(boundary, "ConnectProxy", return_value=proxy),
+                    patch.object(boundary, "wrapped_command", side_effect=render_probe),
+                    patch.object(boundary, "ProviderGroup", return_value=group),
+                    patch.object(native_plan, "observe_ipc", return_value=(native_plan.KEYCHAIN_IPC, False)) as audit,
+                ):
+                    self.assertEqual(watcher._probe_call(["find-generic-password", "-s", "fixture"], "security_probe")[0], 44)
+                self.assertEqual(audit.call_args.args[1], group.provider_pid)
+                self.assertEqual(audit.call_args.kwargs, {"auth": False, "provider_trace": False, "wait_for_keychain": True})
+                record = run.state()["generations"][-1]
+                self.assertEqual((record["probe_mach_grants"], record["probe_extra_reads"], record["probe_pid_source"]),
+                                 (0, 0, "provider"))
+
+    def test_recover_preserves_retained_row_until_settlement_is_attested(self):
+        run = self.begin()
+        lease = self.control / harness.ELEVATED_LEASE
+        ticket = self.control / "e-1234567890abcdef"
+        with run.elevated_workspace("codex") as root:
+            harness.publish_lease("failed", ticket, root)
+            with run._update() as data:
+                data["generations"].append({"ticket": ticket.name, "kind": "ipc_probe", "pgid": 12345})
+        args = ("recover", "--holder", "fixture")
+        report = self.harness(*args, "--dry-run")
+        self.assertIn("Last recorded launch: ipc_probe.", report)
+        self.assertNotIn(str(root), report)
+        self.assertTrue(lease.exists())
+        with redirect_stdout(io.StringIO()):
+            with patch.object(os, "killpg"), self.assertRaisesRegex(harness.HarnessError, "confirmed gone"):
+                harness.recover("fixture", False, attest_settled=True)
+            with patch.object(os, "killpg", side_effect=ProcessLookupError):
+                with self.assertRaisesRegex(harness.HarnessError, "requires independent settlement"):
+                    harness.recover("fixture", False, attest_settled=False)
+                harness.recover("fixture", False, attest_settled=True)
+        self.assertFalse(lease.exists())
+        self.assertTrue(root.exists())
+        self.harness("finish", "--holder", "fixture")
+        self.assertFalse(root.exists())
+
+    def test_campaign_reports_interlock_and_watchdog_stage(self):
+        executable = self.runner()
+        live = executable["harness"]
+        run = Mock()
+        run.state.return_value = {"max_launches": 30, "launches": 0}
+        run.elevated_workspace.side_effect = lambda *a, **kw: nullcontext(self.home)
+        for error, expected in (
+            (live.LaunchInterlock("The launch interlock is stopped."), "retained-interlock"),
+            (live.WatchdogStartupError("The elevated watchdog did not start.", stage="probe-backend"), "probe-backend"),
+        ):
+            run.launch.side_effect = error
+            result = executable["run_row"](run, "X-A", time.monotonic() + 10, False, executable["Termination"]())
+            self.assertEqual(result[4], expected)
+
     def test_watchdog_reports_startup_stage_without_exception_details(self):
         run = self.begin()
         with run.elevated_workspace("claude") as root:
@@ -573,7 +849,7 @@ class CampaignTest(base.ScratchTest):
             report = io.StringIO()
             with patch.object(socket, "socket", return_value=socket_context), redirect_stdout(report):
                 self.assertEqual(watcher.watch(-1), 1)
-            self.assertEqual(report.getvalue(), "provider socket bind failed (OS error 1)\n")
+            self.assertEqual(report.getvalue(), "provider socket bind failed (OS error 1)\nstage=socket-bind\n")
             self.assertIn("Elevated lease: failed", self.harness("status"))
 
     def test_native_watchdog_reports_preflight_gate_reason(self):
@@ -631,7 +907,7 @@ class CampaignTest(base.ScratchTest):
                   self.assertRaisesRegex(native_plan.RuleGate, "rule layers could not be inventoried")):
                 with spec.watch(-1):
                     pass
-        self.assertEqual(report.getvalue(), "Codex executable rule layers could not be inventoried.\n")
+        self.assertEqual(report.getvalue(), "Codex executable rule layers could not be inventoried.\nstage=configuration-guard\n")
         self.assertTrue(root.exists())
         self.assertIn("Elevated lease: failed", self.harness("status"))
 
@@ -863,7 +1139,8 @@ else:
                     self.assertEqual(inventory.installation_id, installation_id)
                 return command if native else boundary.acknowledged_command(argv)
 
-            def audit(_window, pid, *, auth, provider_trace):
+            def audit(_window, pid, *, auth, provider_trace, wait_for_keychain):
+                self.assertFalse(wait_for_keychain)
                 if auth:
                     self.assertTrue(provider_trace)
                     scratch, = (root / "tmp").glob("account-*")

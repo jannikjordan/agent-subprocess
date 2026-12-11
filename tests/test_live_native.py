@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import uuid
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, patch
 
 import test_live_run as base
@@ -23,6 +24,10 @@ import live_native as native
 import live_probe as probe
 
 harness = base.live_run
+
+
+def kernel_message(message):
+    return {"eventMessage": message, "processID": 0, "senderImagePath": "/usr/lib/Sandbox"}
 
 
 def require_unified_log(test):
@@ -140,7 +145,7 @@ class ClaudeProbeDiagnosticTest(unittest.TestCase):
             runpy.run_path(script, run_name="__main__")
         self.assertEqual(result.exception.code, 0)
         self.assertTrue(output.getvalue().startswith(
-            "Diagnose a credential-free Claude help or version probe on a macOS host.\n\nUsage: live-claude-probe"
+            "Diagnose Claude help, version, TLS, or Keychain with a disposable home on macOS.\n\nUsage: live-claude-probe"
         ))
         self.assertNotIn("--no-sandbox", output.getvalue())
 
@@ -188,7 +193,7 @@ class ClaudeProbeDiagnosticTest(unittest.TestCase):
         self.assertTrue(all(call.args[0] == (boundary.LOOPBACK, 0) for call in listener.call_args_list))
         self.assertEqual(server.close.call_count, 2)
         self.assertEqual(wrap.call_count, 2)
-        self.assertTrue(all(call.kwargs == {"port": server.server_address[1], "startup": True}
+        self.assertTrue(all(call.kwargs == {"port": server.server_address[1], "startup": True, "tls_probe": False}
                             for call in wrap.call_args_list))
         self.assertEqual(spawn.call_count, 2)
         self.assertTrue(all(call.args[0] == boundary.acknowledged_command(command) for call in spawn.call_args_list))
@@ -198,6 +203,123 @@ class ClaudeProbeDiagnosticTest(unittest.TestCase):
         self.assertEqual(output.getvalue(), "".join(
             f"mode={mode}\nexit code=0\nstdout bytes=5\n" for mode in ("baseline", "bare-env")
         ))
+
+    def test_tls_diagnostic_reports_curl_class_without_output(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        executable = Path(sys.executable).resolve()
+        command = [str(executable), "-I", "-B", "-c",
+                   "import sys; print('Error opening private detail: Operation not permitted', file=sys.stderr); "
+                   "print('Auto configuration failed', file=sys.stderr); "
+                   "print('live-tls 1 200 000 0.000100 0.000000 0', file=sys.stderr); sys.exit(1)"]
+        success = [str(executable), "-I", "-B", "-c",
+                   "import sys; print('live-tls 0 200 404 0.000100 0.000200 0', file=sys.stderr)"]
+        proxy = Mock(port=49152)
+        proxy.close.return_value = True
+        proxy.counts.return_value = {"tunnels": 1, "rejected": 0}
+        proxy.connect_status.return_value = dict.fromkeys(
+            ("connect_received", "host_allowed", "upstream_connected"), True,
+        )
+        window = Mock(marker="probe-fixture", start="start")
+        start, end = ({"eventMessage": f"probe-fixture:{edge}"} for edge in ("start", "end"))
+        inventories = []
+
+        def fake_sandbox(profile, args, inventory, **options):
+            self.assertTrue(options["tls_probe"])
+            inventories.append(inventory)
+            return boundary.acknowledged_command(args)
+
+        def logs(_start, _end, _option, predicate, **options):
+            if len(inventories) == 1:
+                pid = re.search(r'CONTAINS "\((\d+)\)"', predicate)[1]
+                prefix = f"Sandbox: curl({pid}) System Policy: deny(1) "
+                targets = (inventories[0].run / "private-file", Path.home() / "private-file",
+                           Path("/var/folders/fixture/private-file"), Path("/somewhere/private-file"))
+                return [
+                    start, kernel_message(prefix + "mach-lookup com.apple.trustd"),
+                    kernel_message(prefix + "mach-lookup com.apple.securityd"),
+                    *(kernel_message(prefix + f"file-read-data {target}") for target in targets), end,
+                ]
+            return [start, end]
+
+        with (
+            patch.object(sys, "argv", [script, "tls"]),
+            patch.object(boundary, "preflight", return_value=None),
+            patch.object(native, "native_binary", return_value=executable),
+            patch.object(native.NativePlan, "tls_argv", side_effect=[command, success]) as argv,
+            patch.object(native, "begin_ipc", return_value=window),
+            patch.object(probe, "log_events", side_effect=logs),
+            patch.object(boundary, "ConnectProxy", return_value=proxy) as connect,
+            patch.object(boundary, "wrapped_command", side_effect=fake_sandbox),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(argv.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"show_error": True} for call in argv.call_args_list))
+        self.assertEqual([call.args for call in connect.call_args_list], [(native.HOSTS["claude"],)] * 2)
+        self.assertEqual(proxy.close.call_count, 2)
+        self.assertEqual([inventory.mach for inventory in inventories], [(), ("com.apple.trustd",)])
+        proxy_line = "proxy connect_received=true host_allowed=true upstream_connected=true\n"
+        self.assertEqual(output.getvalue(), (
+            "exit code=1\nerror class=tls-library-config\nstage=tls-handshake\n" + proxy_line
+            + "first stderr class=other\n"
+            + "mach-lookup com.apple.trustd\nmach-lookup <other>\n"
+            "file-read-data <run-root>\nfile-read-data <home>\nfile-read-data <private-var-folders>\n"
+            "file-read-data <other>\nexit code=0\nerror class=none\nstage=http-status\n" + proxy_line
+        ))
+
+    def test_tls_stage_uses_proxy_witnesses_when_curl_cannot_report(self):
+        script = runpy.run_path(str(base.SCRIPT.with_name("live-claude-probe")))
+        proxy = {"connect_received": False, "client_tunnel_data": False}
+        cases = (
+            (1, b"", "pre-connect"),
+            (6, b"live-tls 6 000 000 0.000000 0.000000 0", "dns"),
+            (7, b"live-tls 7 000 000 0.000000 0.000000 0", "proxy-connect"),
+            (60, b"live-tls 60 200 000 0.000100 0.000000 20", "trust-evaluation"),
+        )
+        for code, stderr, stage in cases:
+            with self.subTest(stage=stage):
+                curl_code, report = script["curl_evidence"](code, stderr)
+                self.assertEqual(script["tls_stage"](curl_code, report, proxy), stage)
+        proxy["connect_received"] = True
+        self.assertEqual(script["tls_stage"](None, None, proxy), "proxy-connect")
+        proxy["client_tunnel_data"] = True
+        self.assertEqual(script["tls_stage"](None, None, proxy), "tls-handshake")
+
+    def test_tls_stderr_class_uses_only_the_first_line(self):
+        classify = runpy.run_path(str(base.SCRIPT.with_name("live-claude-probe")))["first_stderr_class"]
+        for stderr, expected in (
+            (b"Auto configuration failed\nprivate library details", "tls-library-config"),
+            (b"curl: option --private-option: is unknown", "usage-error"),
+            (b"curl: (6) Could not resolve host: private.invalid", "dns"),
+            (b"curl: (7) Failed to connect to 127.0.0.1: private information", "proxy-refused"),
+            (b"curl: (56) CONNECT tunnel failed, response 403", "proxy-refused"),
+            (b"curl: (56) CONNECT tunnel failed, response 407", "auth"),
+            (b"curl: (35) private TLS library details", "tls"),
+            (b"private information\ncurl: (60) certificate verification failed", "other"),
+            (b"\ncurl: (6) Could not resolve host: private.invalid", "other"),
+            (b"", "other"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(classify(stderr), expected)
+
+    def test_keychain_diagnostic_separates_legacy_candidates_from_kernel_without_showing_targets(self):
+        script = runpy.run_path(str(base.SCRIPT.with_name("live-claude-probe")))
+        window = Mock(marker="probe-fixture", start="start")
+        events = [
+            {"eventMessage": "probe-fixture:start"},
+            {"eventMessage": "Sandbox: security(123) deny(1) mach-lookup com.apple.securityd"},
+            kernel_message("Sandbox: security(123) System Policy: deny(1) mach-lookup com.apple.trustd"),
+            kernel_message("Sandbox: security(123) deny(1) file-read-data /private/fixture"),
+            {"eventMessage": "probe-fixture:end"},
+        ]
+        with patch.object(probe, "log_events", return_value=events), redirect_stdout(io.StringIO()) as output:
+            script["show_denials"](window, 123, keychain=True)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "mach-lookup <redacted>", "mach-lookup <redacted>", "file-read-data <redacted>",
+            "ipc candidate classes=keychain,trust", "ipc kernel classes=trust", "ipc legacy-format classes=keychain",
+        ])
 
 
 @unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
@@ -391,6 +513,74 @@ class NativeInventoryTest(unittest.TestCase):
         self.assertTrue(any(f'(deny file-write* (subpath (param "{param}")))' in profile.read_text()
                             for param in selectors))
 
+    def test_codex_backend_does_not_treat_unreadable_config_as_absent(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.touch(mode=0o600)
+        blocked = self.run / ".codex" / "config.toml"
+        real_lstat = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == blocked:
+                raise PermissionError("fixture cannot inspect config")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(os, "lstat", side_effect=lstat), self.assertRaises(PermissionError):
+            codex.backend()
+
+    def test_codex_user_config_is_one_layer_for_a_workspace_under_home(self):
+        codex = SyntheticPlan("codex", self.home / harness.CODEX_WORKSPACE / "run-12345678",
+                              self.home, self.executable)
+        config = codex.store / "config.toml"
+        config.write_text('cli_auth_credentials_store = "file"\n')
+        codex.credential.touch(mode=0o600)
+        (codex.run / "ws").mkdir(parents=True)
+
+        self.assertEqual(codex.config_paths().count(config), 1)
+        self.assertEqual(codex.backend(), "file")
+        alias = self.root / "home-alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        alias_plan = replace(codex, run=alias / codex.run.relative_to(self.home))
+        self.assertEqual(alias_plan.backend(), "file")
+
+        outer_config = self.home / "Repository" / ".codex" / "config.toml"
+        outer_config.parent.mkdir()
+        outer_config.write_text("# separate ancestor config\n")
+        checks = {}
+        self.assertEqual(codex.backend(checks), "unknown")
+        self.assertFalse(checks["no_outer_project_config"])
+
+    def test_codex_backend_diagnostic_checks_the_row_in_the_watchdog_child(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.touch(mode=0o600)
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        row = self.home / harness.CODEX_WORKSPACE / "run-12345678"
+        ancestor_config = row.parent / ".codex" / "config.toml"
+        ancestor_config.parent.mkdir(parents=True)
+
+        def diagnose():
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(harness.SCRIPT), "probe-codex-backend", "--row-root", str(row)],
+                env={"HOME": str(self.home), "TMPDIR": str(tmp), "PATH": "/usr/bin:/bin",
+                     "CODEX_HOME": str(self.root / "ignored")},
+                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
+            )
+            self.assertEqual(result.stderr, b"")
+            return json.loads(result.stdout)
+
+        self.assertEqual(diagnose()["backend"], "file")
+        ancestor_config.write_text("# synthetic ancestor config\n")
+        result = diagnose()
+        self.assertEqual(result["backend"], "unknown")
+        self.assertEqual({key for key, passed in result["checks"].items() if not passed},
+                         {"no_additional_config", "no_workspace_project_config"})
+        self.assertEqual(codex.backend(), "file")
+        ancestor_config.unlink()
+        codex.credential.chmod(0o644)
+        result = diagnose()
+        self.assertEqual(result["backend"], "unestablished")
+        self.assertFalse(result["checks"]["credential_mode_private"])
+
     def test_codex_installation_id_must_exist_and_match_its_digest(self):
         codex = SyntheticPlan("codex", self.run, self.home, self.executable)
         path = codex.store / "installation_id"
@@ -495,9 +685,9 @@ class NativeInventoryTest(unittest.TestCase):
         self.assertEqual(sec.SecKeychainSetUserInteractionAllowed.call_args_list[0].args, (0,))
 
     def test_ipc_measurement_requires_exact_pid_and_service(self):
-        events = [{"eventMessage": message} for message in (
+        events = [kernel_message(message) for message in (
             "fixture:start",
-            "Sandbox: cli(123) deny(1) mach-lookup com.apple.securityd",
+            "1 duplicate report for Sandbox: cli(123) deny(1) mach-lookup com.apple.securityd",
             "Sandbox: cli(123) deny(1) mach-lookup com.apple.trustd.agent",
             "Sandbox: cli(1123) deny(1) mach-lookup com.apple.SecurityServer",
             "fixture:end",
@@ -507,6 +697,35 @@ class NativeInventoryTest(unittest.TestCase):
                          (["com.apple.securityd", "com.apple.trustd.agent"], False))
         with self.assertRaises(ValueError):
             probe.ipc_from_events(events[:4], "fixture", 123, False)
+
+    def test_codex_denials_are_reduced_in_the_same_pid_and_marker_window(self):
+        run = PurePosixPath("/private/tmp/run-fixture")
+        probe_home = run / "home" / "codex-probe-fixture"
+        home = PurePosixPath("/Users/fixture")
+        source = """
+import json, sys
+predicate = sys.argv[sys.argv.index("--predicate") + 1]
+assert "(456) deny(" in predicate and ' for Sandbox: ' in predicate
+assert 'CONTAINS "mach-lookup "' not in predicate
+for message in (
+    "Sandbox: codex(456) deny(1) file-read-data /tmp/outside-window",
+    "fixture:start",
+    "2 duplicate reports for Sandbox: codex(456) System Policy: deny(1) file-write-create /tmp/run-fixture/tmp/state_5.sqlite-wal",
+    "Sandbox: codex(456) deny(1) file-read-data /System/Volumes/Data/Users/fixture/private-value",
+    "Sandbox: codex(456) deny(1) file-write-data /tmp/run-fixture/home/codex-probe-fixture/private-value",
+    "Sandbox: codex(457) deny(1) file-read-data /private/var/folders/ignored",
+    "Sandbox: codex(456) deny(1) private-operation /raw/private-value",
+    "fixture:end",
+    "Sandbox: codex(456) deny(1) file-read-data /etc/ssl/openssl.cnf",
+):
+    print(json.dumps({"eventMessage": message, "processID": 0, "senderImagePath": "/usr/lib/Sandbox"}))
+"""
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
+            self.assertEqual(
+                probe.ipc("start", "end", "fixture", 456, False, denial_context=(run, probe_home, home)),
+                ([], False, ["file-read-data:home", "file-write-create:sqlite",
+                             "file-write-data:probe-home", "other-op:other"]),
+            )
 
     def test_ipc_query_collects_provider_refresh_and_kernel_denial(self):
         source = """
@@ -522,9 +741,10 @@ if "--process" in sys.argv:
 else:
     predicate = sys.argv[sys.argv.index("--predicate") + 1]
     assert "(456) deny(" in predicate and 'process IN {' in predicate
-    for message in ("fixture:start", "Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd",
+    assert ' for Sandbox: ' in predicate
+    for message in ("fixture:start", "1 duplicate report for Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd",
                     "fixture:end"):
-        print(json.dumps({"eventMessage": message}))
+        print(json.dumps({"eventMessage": message, "processID": 0, "senderImagePath": "/usr/lib/Sandbox"}))
 """
         start, end = "2026-12-11 13:01:00", "2026-12-11 13:02:00"
         with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
@@ -605,6 +825,36 @@ else:
             self.assertEqual(tls[-1], f"https://{native.HOSTS[plan.provider][0]}/")
             self.assertNotIn("--insecure", tls)
 
+    def test_only_the_system_curl_tls_probe_can_read_libressl_config(self):
+        argv = self.plan.tls_argv(12345)
+        inventory = self.plan.inventory(())
+        config = "/private/etc/ssl/openssl.cnf"
+        grant = f'(allow file-read-data file-read-metadata (literal "{config}"))'
+        real_is_file = Path.is_file
+
+        def is_file(path):
+            return path == Path("/usr/bin/curl") or real_is_file(path)
+
+        profiles = {}
+        with patch.object(Path, "is_file", is_file):
+            for kind, probe_flag, args in (
+                ("tls", True, argv), ("launch", False, argv), ("fixture", True, [str(self.executable)]),
+            ):
+                profile = self.root / f"{kind}.sb"
+                command = boundary.wrapped_command(
+                    profile, args, inventory, port=12345, startup=True, tls_probe=probe_flag,
+                )
+                profiles[kind] = profile.read_text()
+                if kind == "tls":
+                    params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+                    for folder in ("/private/etc", "/private/etc/ssl"):
+                        name, = (name for name, value in params.items() if value == folder)
+                        self.assertIn(f'(allow file-read-metadata (literal (param "{name}")))', profiles[kind])
+        self.assertEqual([line for line in profiles["tls"].splitlines() if config in line], [grant])
+        self.assertIn('(allow file-read-metadata (literal "/etc"))', profiles["tls"])
+        self.assertNotIn(config, profiles["launch"])
+        self.assertNotIn(config, profiles["fixture"])
+
     def test_codex_launch_controls_cover_signed_in_session_account_and_archive(self):
         codex = SyntheticPlan("codex", self.run, self.home, self.executable)
         (codex.store / "config.toml").write_text('[mcp_servers.fixture]\ncommand = "test"\n')
@@ -639,6 +889,87 @@ sys.exit(42)
         )
         self.assertEqual(result.returncode, 125)
         self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_signed_out_probe_reports_protocol_steps_without_replies(self):
+        source = """
+import json, sys
+case = sys.argv[1]
+init = json.loads(input())
+if case == "initialize":
+    print("Error: failed to open sqlite database at private fixture", file=sys.stderr, flush=True)
+    sys.exit(0)
+if case == "permissions":
+    print('mkdir "/tmp/run-fixture/home/probe/tmp/private value": Operation not permitted',
+          file=sys.stderr, flush=True)
+    print("open /Users/fixture/private: Permission denied", file=sys.stderr, flush=True)
+    sys.exit(0)
+if case == "unnamed":
+    sys.stderr.write("Error: Permission denied (os error 13)")
+    sys.exit(0)
+if case == "rpc":
+    print(json.dumps({"id": init["id"], "error": {"code": -32602, "message": "private fixture"}}), flush=True)
+    sys.exit(0)
+print(json.dumps({"id": init["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+assert request["method"] == "account/read" and request["params"] == {"refreshToken": False}
+if case == "read":
+    sys.exit(0)
+print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+    "message": "app-server request: account/read", "connection_id": "ConnectionId(1)", "request_id": "Integer(2)",
+}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "account": None if case != "state" else {"type": "apiKey", "extra": "private fixture"},
+    "requiresOpenaiAuth": True,
+}}), flush=True)
+assert sys.stdin.read() == ""
+sys.exit(42 if case == "shutdown" else 0)
+"""
+        for case, expected, diagnostic in (
+            ("initialize", probe.ACCOUNT_INITIALIZE_FAILED, {"error_class": "sqlite"}),
+            ("permissions", probe.ACCOUNT_INITIALIZE_FAILED, {
+                "error_class": "permission-denied", "permission_path": "codex-home-tmp", "permission_verb": "mkdir",
+            }),
+            ("unnamed", probe.ACCOUNT_INITIALIZE_FAILED, {
+                "error_class": "permission-denied", "permission_path": "none", "permission_verb": "none",
+            }),
+            ("rpc", probe.ACCOUNT_INITIALIZE_FAILED, {"error_class": "rpc-invalid-params"}),
+            ("read", probe.ACCOUNT_READ_FAILED, None),
+            ("shutdown", probe.ACCOUNT_SHUTDOWN_FAILED, None),
+            ("state", probe.ACCOUNT_NOT_SIGNED_OUT, None), ("ok", 1, None),
+        ):
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), "backend",
+                     str(time.monotonic() + 4), "/private/tmp/run-fixture", "/private/tmp/run-fixture/home/probe",
+                     "/Users/fixture", sys.executable, "-I", "-B", "-c", source, case],
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, expected)
+                pid, *frames = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(set(pid), {"pid"})
+                self.assertEqual(frames, [] if diagnostic is None else [diagnostic])
+                self.assertEqual(result.stderr, b"")
+        self.assertEqual(probe.account([str(self.root / "missing")], signed_out=True), probe.ACCOUNT_SPAWN_FAILED)
+
+    def test_permission_error_details_recognize_only_fixed_path_and_verb_labels(self):
+        run = PurePosixPath("/Users/fixture/work/run")
+        probe_home = run / "home" / "codex-probe-fixture"
+        home = PurePosixPath("/Users/fixture")
+        for line, path, verb in (
+            (b'open "/System/Volumes/Data/Users/fixture/work/run/home/codex-probe-fixture/installation_id"',
+             "codex-home", "open"),
+            (b"creation of /Users/fixture/work/run/tmp/private", "run-tmp", "create"),
+            (b"renaming /Users/fixture/work/run/ws/private", "run-root", "rename"),
+            (b"lock_shared /Users/fixture/private", "real-home", "lock"),
+            (b"fchmod /etc/ssl/private", "system", "chmod"),
+            (b"cannot access /outside/private/mkdir", "other", "none"),
+            (b"https://example.invalid/path: operation not permitted", "none", "none"),
+        ):
+            with self.subTest(path=path, verb=verb):
+                self.assertEqual(probe.permission_details(line, run, probe_home, home), {
+                    "permission_path": path, "permission_verb": verb,
+                })
 
     def test_account_trace_requires_structured_witness_and_keeps_credentials_private(self):
         source = """
@@ -753,6 +1084,7 @@ assert sys.stdin.read() == ""
         for observation in ("", "Keychain access prompt", "refresh token requested", "fallback login"):
             with self.subTest(observation=observation):
                 watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+                watch.probe_only = False
                 watch.native = self.plan
                 watch.inventory = self.plan.inventory((self.plan.store,))
                 watch.ipc = {"com.apple.securityd"}
@@ -779,6 +1111,7 @@ assert sys.stdin.read() == ""
 
     def test_keychain_metadata_change_stops_the_watchdog(self):
         watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.probe_only = False
         watch.native = self.plan
         watch.native_state = None
         watch.stopped = threading.Event()
@@ -794,6 +1127,7 @@ assert sys.stdin.read() == ""
     def test_native_gate_refuses_state_collision_before_auth(self):
         self.plan.state().paths[0].mkdir(mode=0o700)
         watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.probe_only = False
         watch.native = self.plan
         watch.row_blocked = False
         help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
@@ -807,6 +1141,7 @@ assert sys.stdin.read() == ""
 
     def test_native_gate_requires_tls_evidence_before_auth(self):
         watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.probe_only = False
         watch.native = self.plan
         watch.row_blocked = False
         watch.ipc = frozenset()
@@ -818,13 +1153,71 @@ assert sys.stdin.read() == ""
         self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
                          ["help", "ipc_probe", "tls_probe"])
 
+    def test_native_probe_only_stops_after_the_same_keychain_fallback(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.probe_only = True
+        watch.native = self.plan
+        watch.row_blocked = None
+        watch.ipc = frozenset()
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+
+        def signed_out_probe(invocation, kind):
+            if kind == "help":
+                return 0, help_text
+            if kind == "security_probe":
+                watch.ipc = native.KEYCHAIN_IPC
+            return 1, b""
+
+        watch._probe_call = Mock(side_effect=signed_out_probe)
+        with patch.object(native, "keychain_item", return_value=True) as lookup:
+            watch._native_gate()
+        lookup.assert_called_once_with(b"Claude Code-credentials")
+        self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                         ["help", "ipc_probe", "security_probe"])
+
+    def test_keychain_discovery_runs_a_single_fallback_in_both_campaign_modes(self):
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        for probe_only in (True, False):
+            with self.subTest(probe_only=probe_only):
+                watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+                watch.probe_only = probe_only
+                watch.native = self.plan
+                watch.row_blocked = None
+                watch.ipc = frozenset()
+                invocations = []
+
+                def signed_out_probe(invocation, kind):
+                    invocations.append((kind, invocation))
+                    if kind == "help":
+                        return 0, help_text
+                    return (44 if kind == "security_probe" else 1), b""
+
+                watch._probe_call = signed_out_probe
+                with patch.object(native, "keychain_item", return_value=True) as lookup:
+                    with self.assertRaisesRegex(native.Unestablished, "did not establish its Keychain IPC"):
+                        watch._native_gate()
+                kinds = ["help", "ipc_probe", "security_probe"]
+                self.assertEqual([kind for kind, _ in invocations], kinds)
+                lookup.assert_called_once_with(b"Claude Code-credentials")
+
+    def test_python_profile_reports_runtime_overlap_before_writing(self):
+        prefix = self.root / "python-runtime"
+        protected = prefix / "protected"
+        protected.mkdir(parents=True)
+        profile = self.root / "runtime-profile.sb"
+        inventory = self.plan.inventory((protected,))
+        with patch.object(sys, "base_prefix", str(prefix)), self.assertRaises(boundary.ProfileBuildError) as error:
+            boundary.wrapped_command(profile, [str(self.executable)], inventory, port=49152, startup=True)
+        self.assertEqual(error.exception.step, "python-runtime")
+        self.assertFalse(profile.exists())
+
     def test_native_ipc_window_observes_both_witnesses(self):
         require_unified_log(self)
         window = native.begin_ipc()
         services, issue = native.observe_ipc(window, os.getpid())
         self.assertEqual((services, issue), (frozenset(), False))
 
-    def test_native_log_queries_collect_denial_and_refresh(self):
+    def test_native_log_queries_reject_denial_from_userspace_and_collect_refresh(self):
         require_unified_log(self)
         window = native.begin_ipc()
         with subprocess.Popen(
@@ -837,7 +1230,7 @@ assert sys.stdin.read() == ""
                 "refresh token requested\n".encode(), timeout=3,
             )
             self.assertEqual(logger.returncode, 0)
-        self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset({"com.apple.securityd"}), True))
+        self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset(), True))
 
     def test_native_inventory_sentinel(self):
         from test_live_modes import require_seatbelt, require_socket
@@ -875,10 +1268,23 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    def test_ipc_observes_system_policy_trust_denial_from_kernel(self):
+        events = [
+            {"eventMessage": "fixture:start"},
+            {"processID": 0, "senderImagePath": "/usr/lib/Sandbox",
+             "eventMessage": "Sandbox: curl(456) System Policy: deny(1) mach-lookup com.apple.trustd"},
+            {"processID": 456, "senderImagePath": "/usr/bin/curl",
+             "eventMessage": "Sandbox: curl(456) System Policy: deny(1) mach-lookup com.apple.ocspd"},
+            {"eventMessage": "fixture:end"},
+        ]
+        with patch.object(probe, "log_events", return_value=events) as query:
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, False), (["com.apple.trustd"], False))
+        self.assertIn('eventMessage CONTAINS "(456) System Policy: deny("', query.call_args.args[3])
+
     def test_ipc_waits_for_the_exact_end_witness(self):
         open_window = [
             {"eventMessage": "fixture:start"},
-            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            kernel_message("Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"),
             {"eventMessage": "other-window:end"},
         ]
         closed_window = [*open_window, {"eventMessage": "fixture:end"}]
@@ -900,6 +1306,43 @@ class NativeIpcFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
                 probe.ipc("start", "end", "fixture", 456, False)
         query.assert_called_once()
+
+    def test_keychain_fallback_requeries_the_fixed_window_for_a_late_denial(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        denial = kernel_message("Sandbox: security(456) deny(1) mach-lookup com.apple.securityd")
+        with (
+            patch.object(probe, "log_events", side_effect=[[start, end], [start, denial, end]]) as query,
+            patch.object(probe.time, "sleep"),
+        ):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, False, wait_for_keychain=True),
+                             (["com.apple.securityd"], False))
+        self.assertEqual(query.call_count, 2)
+        self.assertTrue(all(call.args[:2] == ("start", "end") for call in query.call_args_list))
+        predicate = query.call_args.args[3]
+        self.assertIn("processID == 0", predicate)
+        self.assertNotIn('sender == "Sandbox"', predicate)
+
+    def test_keychain_fallback_does_not_use_events_outside_the_window(self):
+        events = [
+            {"eventMessage": "fixture:start"},
+            {"processID": 0, "senderImagePath": "/usr/lib/OtherSender",
+             "eventMessage": "Sandbox: security(456) deny(1) mach-lookup com.apple.securityd"},
+            {"eventMessage": "fixture:end"},
+            kernel_message("Sandbox: security(456) deny(1) mach-lookup com.apple.securityd"),
+        ]
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch.object(probe, "KEYCHAIN_LOG_GRACE_SECONDS", 0.2),
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+            patch.object(probe, "log_events", return_value=events),
+        ):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, False, wait_for_keychain=True), ([], False))
+        self.assertEqual(elapsed, 0.2)
 
     def test_ipc_stops_at_the_witness_deadline(self):
         elapsed = 0.0
@@ -952,7 +1395,7 @@ class NativeIpcFixtureTest(unittest.TestCase):
                     window = native.begin_ipc()
                     if auth:
                         events.extend([
-                            {"eventMessage": f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd"},
+                            kernel_message(f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd"),
                             {"processID": pid, "eventMessage": "refresh token requested"},
                         ])
                     if missing_witness:

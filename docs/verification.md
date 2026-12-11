@@ -219,6 +219,31 @@ Seatbelt denials for the probe. It shows each denied operation and reveals
 paths only for ICU data files and a fixed list of system targets. Use
 `version` to probe `--version`.
 
+To diagnose the Claude TLS and Codex backend gates from the same terminal,
+run both probes from the checkout:
+
+```sh
+python3 -B scripts/live-claude-probe tls; python3 -B scripts/live-run probe-codex-backend
+```
+
+The TLS probe sends a credential-free HTTPS HEAD through the harness
+proxy under Seatbelt. It prints the exit code, error class and furthest
+observed stage. On failure it also classifies the first stderr line without
+printing its text. The proxy reports whether it received a CONNECT, allowed
+the host and connected upstream. Redacted paths are grouped by run root,
+invoking home, system temp area (`/private/var/folders`) or other.
+If the probe sees a denial for an allowlisted trust service, it can
+repeat the failed request with that service enabled.
+
+The Codex probe checks the default backend in a child with the
+watchdog's environment and process settings. It prints the backend
+and booleans for the checks it reached, including where it found an
+additional config layer. It checks credential metadata
+and reads the user config to select the backend. To check a specific
+row's workspace layers, pass its root (the parent of `ws`) with
+`--row-root`. The default uses a fresh row name under the fixed Codex
+workspace without creating it. Neither probe spends the launch budget.
+
 #### Stopped launch interlock
 
 The harness keeps the elevated launch record in
@@ -228,13 +253,56 @@ supervisor restart and blocks launches, status auth probes, and archive
 helpers. `status` still reports the run's counters before reporting the
 stop. Preserve the control record and scratch directory for diagnosis.
 
-The native supervisor must confirm credential and proxy revocation, every
-tracked process exit, and a passing comparison of the guarded configuration.
-Keep the record if any of that evidence is missing. Once recovery is
-verified, the authorized maintainer may clear the record while holding the
-live-cli and exclusive launch locks. The harness has no automatic reset.
+Inspect a retained record from the same environment as the campaign:
+
+```sh
+scripts/live-run recover --holder <campaign-holder> --dry-run
+```
+
+Independent settlement evidence must cover credential and proxy
+revocation, all tracked exits, and a passing comparison of guarded
+configuration. The inspection checks recorded process groups and reports
+the last launch kind. Keep the record if any settlement evidence is missing.
+After verification, the authorized maintainer uses the same campaign
+holder to clear the interlock and finish:
+
+```sh
+scripts/live-run recover --holder <campaign-holder> --attest-settled
+scripts/live-run finish --holder <campaign-holder>
+```
+
+If using the Orchestrator kit, take its live-cli lock before recovery.
+The recovery command acquires the exclusive launch lock and leaves
+scratch and archives for `finish`.
 These probes use a synthetic broker and fixture processes. Signed-in
 elevated launches require separately verified host controls.
+
+Use `python3 -B scripts/live-claude-probe keychain` to compare the
+watchdog's IPC audit with the broader PID-matched log for Claude's
+signed-out probe and the system security fallback. The probe prints
+IPC classes and redacted denials. It uses a disposable home and gives
+neither process Keychain IPC access. The campaign prints a fixed stage
+on each failed row.
+
+Run `scripts/live-elevated --holder <campaign-holder> --probe-only` to
+reproduce the native campaign's backend probes. This uses the same
+watchdog, scratch layout, configuration guard, and IPC audit. It stops
+after signed-out backend and Keychain IPC discovery, before any
+credential read grant, and needs no SDK core. Output includes the
+recorded IPC classes and the assembly step for a refused probe profile.
+The security fallback uses one launch and can briefly recheck its closed
+log window for a delayed kernel denial. The audit accepts coalesced kernel
+reports for the exact probe PID in the current window. Both campaign modes
+report the probe's exit and block status, the security probe's Mach and read
+grants, and its PID source.
+Codex initialize failures include a fixed error class and the App Server's
+Seatbelt denial operation and target categories from its audit window, plus
+whether it created its installation ID. When the reducer sees a permission
+error on stderr, it also reports fixed path and operation labels from the
+first matching line. Codex help, version, and signed-out backend probes use
+a disposable home that the watchdog removes after settlement. The signed-out
+probe sets `CODEX_HOME` explicitly and allows writes to its exact
+installation ID and private temp subtree.
 
 A check driver loads the script as a module for the parts that run inside
 its own process:

@@ -27,7 +27,10 @@ from agent_subprocess import SessionError  # noqa: E402
 from live_boundary import BoundaryError  # noqa: E402
 from live_elevated import CLASSIFIER_GATE, Drive, Gate, require  # noqa: E402
 from live_elevated_fixture import FixtureLaunch  # noqa: E402
-from live_native import Unestablished  # noqa: E402
+from live_native import KEYCHAIN_IPC, TRUST_IPC, Unestablished  # noqa: E402
+from live_probe import (  # noqa: E402
+    ACCOUNT_INIT_ERROR_CLASSES, ACCOUNT_PROBE_STEPS, valid_denial_classes, valid_permission_details,
+)
 from package import ArgumentParser  # noqa: E402
 
 CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
@@ -98,26 +101,39 @@ class Termination:
             self.task = None
 
 
-def run_row(run, row, deadline, dry_run, termination):
+def run_row(run, row, deadline, dry_run, termination, *, probe_only=False):
     provider, mode = harness.ELEVATED_ROWS[row]
     launch = driver = None
     cli_version = "unavailable"
+    stage = "row-admission"
     try:
         termination.check(deadline)
         budget = run.state()
         require(budget["max_launches"] - budget["launches"] >= (4 if dry_run else 1), "campaign launch budget")
+        stage = "classifier"
         require(row != "C-A" or dry_run, CLASSIFIER_GATE)
+        stage = "workspace"
         with run.elevated_workspace(provider, deadline=deadline) as scratch:
             ws = scratch / "ws"
-            context = FixtureLaunch(scratch, row, deadline) if dry_run else run.launch(ws, os.environ, row=row, native=True, capture=True)
+            context = FixtureLaunch(scratch, row, deadline) if dry_run else run.launch(
+                ws, os.environ, row=row, native=True, capture=True, probe_only=probe_only,
+            )
+            stage = "watchdog-startup"
             with context as launch:
                 termination.check(deadline)
-                cli_version = version(launch)
-                require(cli_version != "unavailable", "CLI version")
-                require(provider != "codex" or cli_version == "0.177.0", "Codex executable rule loader version")
-                driver = Drive(harness, launch, provider, ws, mode)
-                asyncio.run(termination.drive(driver, row, deadline))
-            driver.check_native_receipts()
+                if not probe_only:
+                    stage = "cli-version"
+                    cli_version = version(launch)
+                    require(cli_version != "unavailable", "CLI version")
+                    require(provider != "codex" or cli_version == "0.177.0", "Codex executable rule loader version")
+                    stage = "sdk-session"
+                    driver = Drive(harness, launch, provider, ws, mode)
+                    asyncio.run(termination.drive(driver, row, deadline))
+                stage = "watchdog-settlement"
+            if driver is not None:
+                stage = "native-receipts"
+                driver.check_native_receipts()
+            stage = "classifier"
             require(row != "C-A", CLASSIFIER_GATE)
         outcome = "pass"
     except Gate as error:
@@ -125,11 +141,13 @@ def run_row(run, row, deadline, dry_run, termination):
     except (Unestablished, harness.WatchdogStartupError) as error:
         # These messages originate in the trusted native gates, outside parsed provider streams.
         outcome = f"unestablished ({error})"
+        stage = error.stage or stage
     except (TimeoutError, subprocess.TimeoutExpired):
         outcome = "unestablished (campaign deadline)"
     except SessionError:
         outcome = "unestablished (public SDK session or candidate core)"
     except harness.HarnessError as error:
+        stage = getattr(error, "stage", stage)
         message = str(error)
         if message.startswith("Seatbelt unavailable:"):
             outcome = "unestablished (Seatbelt preflight)"
@@ -148,10 +166,52 @@ def run_row(run, row, deadline, dry_run, termination):
                     continue
                 state["launches"] += 1
                 state["generations"].append({"row": row, "generation": state["launches"]})
-    return outcome, cli_version, 0, driver.approvals if driver is not None else 0
+    return outcome, cli_version, 0, driver.approvals if driver is not None else 0, stage if outcome != "pass" else None, ()
 
 
-def campaign(holder, dry_run):
+def probe_audits(receipts):
+    """Reduce signed-out IPC receipts to fixed classes and numeric status."""
+    for entry in receipts:
+        kind = entry.get("kind")
+        if kind in {"ipc_probe", "security_probe"}:
+            observed = entry.get("ipc")
+            if observed is None:
+                verdict = "unverified"
+            else:
+                services = set(observed)
+                labels = [label for label, ipc in (("keychain", KEYCHAIN_IPC), ("trust", TRUST_IPC)) if services & ipc]
+                verdict = "+".join(labels) or "none"
+            code = entry.get("probe_exit")
+            details = ""
+            if type(code) is int:
+                details = f" (exit={code}, blocked={'yes' if entry.get('probe_blocked') else 'no'}"
+                step = ACCOUNT_PROBE_STEPS.get(code) if kind == "ipc_probe" and entry.get("row") in {"X-A", "X-F"} else None
+                if step:
+                    details += f", step={step}"
+                error_class = entry.get("probe_error_class")
+                if isinstance(error_class, str) and error_class in ACCOUNT_INIT_ERROR_CLASSES:
+                    details += f", error={error_class}"
+                if step == "initialize":
+                    path, verb = entry.get("probe_permission_path"), entry.get("probe_permission_verb")
+                    if valid_permission_details(path, verb):
+                        details += f", stderr-path={path}, stderr-op={verb}"
+                    denials = entry.get("probe_denials")
+                    denial_summary = (",".join(denials) or "none") if valid_denial_classes(denials) else "unverified"
+                    details += f", denials={denial_summary}"
+                    installation_id = entry.get("probe_installation_id")
+                    if type(installation_id) is bool:
+                        details += f", installation-id={'present' if installation_id else 'absent'}"
+                if kind == "security_probe" and type(entry.get("probe_mach_grants")) is int \
+                        and type(entry.get("probe_extra_reads")) is int:
+                    source = "provider" if entry.get("probe_pid_source") == "provider" else "unverified"
+                    details += (
+                        f", mach-grants={entry['probe_mach_grants']}, extra-reads={entry['probe_extra_reads']}, pid={source}"
+                    )
+                details += ")"
+            yield f"{kind}={verdict}{details}"
+
+
+def campaign(holder, dry_run, *, probe_only=False):
     """Keep the per-campaign launch ceiling and one shared wall-clock deadline."""
     deadline = time.monotonic() + harness.MAX_ELEVATED_MINUTES * 60
     rows = {}
@@ -167,26 +227,29 @@ def campaign(holder, dry_run):
                     run = harness.start(holder, harness.MAX_LAUNCHES, harness.MAX_ELEVATED_MINUTES, False,
                                         elevated=True, deadline=deadline)
                 for row in harness.ELEVATED_ROWS:
-                    rows[row] = run_row(run, row, deadline, dry_run, termination)
+                    rows[row] = run_row(run, row, deadline, dry_run, termination, probe_only=probe_only)
             except (Gate, harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError) as error:
                 reason = str(error) if isinstance(error, Gate) else "campaign lock or scratch"
                 if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
                     reason = "campaign deadline"
                 for row in harness.ELEVATED_ROWS:
-                    rows.setdefault(row, (f"unestablished ({reason})", "unavailable", 0, 0))
+                    rows.setdefault(row, (f"unestablished ({reason})", "unavailable", 0, 0,
+                                          getattr(error, "stage", "campaign-setup"), ()))
             finally:
                 if run:
-                    cleanup = False
+                    cleanup = None
                     try:
                         totals = harness.finish(holder, False, deadline=deadline)
-                    except (harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError):
-                        cleanup = True
+                    except (harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError) as error:
+                        cleanup = getattr(error, "stage", "campaign-cleanup")
                         totals = run.state()
-                    for row, (outcome, version, _, approvals) in rows.items():
+                    for row, (outcome, version, _, approvals, stage, _) in rows.items():
                         if cleanup:
-                            outcome = "unestablished (campaign cleanup)" if outcome == "pass" else f"{outcome} (campaign cleanup)"
-                        count = sum(entry["row"] == row for entry in totals["generations"])
-                        rows[row] = outcome, version, count, approvals
+                            detail = "campaign cleanup" if cleanup == "campaign-cleanup" else f"campaign cleanup {cleanup}"
+                            outcome = f"unestablished ({detail})" if outcome == "pass" else f"{outcome} ({detail})"
+                        receipts = [entry for entry in totals["generations"] if entry["row"] == row]
+                        audits = tuple(probe_audits(receipts))
+                        rows[row] = outcome, version, len(receipts), approvals, stage or cleanup, audits
     finally:
         signal.signal(signal.SIGTERM, previous)
     return rows
@@ -196,25 +259,30 @@ def main():
     parser = ArgumentParser(prog="live-elevated")
     parser.summary = __doc__
     parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
-    parser.add_argument("--dry-run", action="store_true", help="exercise all four rows with credential-free fake CLIs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="exercise all four rows with credential-free fake CLIs")
+    mode.add_argument("--probe-only", action="store_true", help="stop each native row after the signed-out backend probes")
     args = parser.parse_args()
     core = Path(os.environ.get(CORE_PATH, ROOT / "core" / "target" / "debug" / "agent-subprocess-core")).resolve()
     rows = {}
-    if core.is_file() and os.access(core, os.X_OK) and harness.fcntl is not None:
+    if harness.fcntl is not None and (args.probe_only or (core.is_file() and os.access(core, os.X_OK))):
         os.environ[CORE_PATH] = str(core)
         os.environ[CANDIDATE] = ",".join(f"{provider}:{mode}" for provider, mode in harness.ELEVATED_ROWS.values())
         try:
             with redirect_stdout(io.StringIO()):
-                rows = campaign(args.holder, args.dry_run)
+                rows = campaign(args.holder, args.dry_run, probe_only=args.probe_only)
         except (harness.HarnessError, BoundaryError, OSError, subprocess.SubprocessError):
             pass
     for row in harness.ELEVATED_ROWS:
-        outcome, cli_version, generations, approvals = rows.get(
-            row, ("unestablished (debug candidate core or campaign setup)", "unavailable", 0, 0),
+        outcome, cli_version, generations, approvals, stage, audits = rows.get(
+            row, ("unestablished (debug candidate core or campaign setup)", "unavailable", 0, 0, "campaign-setup", ()),
         )
-        fixture = "fixture " if args.dry_run else ""
-        print(f"{row}: {fixture}{outcome} | version {cli_version} | launches {generations} | approvals {approvals}")
-    return int(any(rows.get(row, (None,))[0] != "pass" for row in harness.ELEVATED_ROWS))
+        fixture = "fixture " if args.dry_run else "probe-only " if args.probe_only else ""
+        phase = f" | stage {stage}" if stage else ""
+        ipc = f" | IPC {', '.join(audits)}" if audits else ""
+        print(f"{row}: {fixture}{outcome} | version {cli_version} | launches {generations} | approvals {approvals}{phase}{ipc}")
+    required = ("C-F", "X-A", "X-F") if args.probe_only else harness.ELEVATED_ROWS
+    return int(any(rows.get(row, (None,))[0] != "pass" for row in required))
 
 
 if __name__ == "__main__":

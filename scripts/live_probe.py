@@ -8,12 +8,15 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import PurePosixPath
 
 MAX_REPLY_BYTES = 64 * 1024
 MAX_LOG_BYTES = 2 * 1024 * 1024
 LOG_COMMAND = ("/usr/bin/log",)
 LOG_QUERY_SECONDS = 2
 IPC_LOG_SECONDS = 9
+KEYCHAIN_LOG_GRACE_SECONDS = 1
+DENIAL_LOG_GRACE_SECONDS = 0.25
 KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
 TRUST_IPC = frozenset({
     "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd",
@@ -27,6 +30,46 @@ APP_SERVER_TRACE = "codex_app_server::message_processor"
 LOGIN_TRACE = "codex_login::auth::manager"
 TRACE_MISSING, TRACE_AUTH_ACTIVITY = 75, 76
 TRACE_UNFRAMED, TRACE_UNFRAMED_AFTER_WITNESS, TRACE_NO_EOF = 77, 78, 79
+ACCOUNT_SPAWN_FAILED, ACCOUNT_INITIALIZE_FAILED, ACCOUNT_READ_FAILED, ACCOUNT_SHUTDOWN_FAILED, ACCOUNT_NOT_SIGNED_OUT = range(80, 85)
+ACCOUNT_PROBE_STEPS = {
+    ACCOUNT_SPAWN_FAILED: "app-server-spawn",
+    ACCOUNT_INITIALIZE_FAILED: "initialize",
+    ACCOUNT_READ_FAILED: "account-read",
+    ACCOUNT_SHUTDOWN_FAILED: "shutdown",
+    ACCOUNT_NOT_SIGNED_OUT: "account-state",
+}
+ACCOUNT_RPC_ERRORS = {
+    -32700: "rpc-parse-error",
+    -32600: "rpc-invalid-request",
+    -32601: "rpc-method-unavailable",
+    -32602: "rpc-invalid-params",
+    -32603: "rpc-internal-error",
+}
+ACCOUNT_STARTUP_ERRORS = (
+    ("installation-id", rb"installation[_ -]id"),
+    ("sqlite", rb"sqlite|database"),
+    ("log-directory", rb"log[_ -]dir|logging directory"),
+    ("codex-home", rb"codex_home|codex home"),
+    ("cli-option", rb"unexpected argument|unrecognized option|unknown option"),
+    ("config", rb"config(?:uration)?"),
+    ("runtime-loader", rb"dyld|library not loaded"),
+    ("permission-denied", rb"permission denied|operation not permitted|read-only file system"),
+)
+ACCOUNT_INIT_ERROR_CLASSES = frozenset({
+    "rpc-error", "unclassified", *ACCOUNT_RPC_ERRORS.values(), *(label for label, _ in ACCOUNT_STARTUP_ERRORS),
+})
+PERMISSION_PATHS = frozenset({
+    "codex-home", "codex-home-tmp", "run-root", "run-tmp", "real-home", "system", "other", "none",
+})
+PERMISSION_VERBS = frozenset({"open", "create", "mkdir", "rename", "lock", "chmod", "none"})
+STDERR_PATH = re.compile(
+    r"""(?<![\w./])(?:"(/[^"\r\n]*)"|'(/[^'\r\n]*)'|`(/[^`\r\n]*)`|(/(?!/)[^\s"'`:<>),\]]*))"""
+)
+STDERR_VERB = re.compile(
+    r"\b(?:(?P<open>open(?:ing|ed|at)?|fopen)|(?P<create>creat(?:e[ds]?|ing|ion))|(?P<mkdir>mkdir)"
+    r"|(?P<rename>renam(?:e[ds]?|ing))|(?P<lock>f?lock(?:ing|ed|_shared)?)"
+    r"|(?P<chmod>f?chmod|set(?:ting)?[_ ]permissions?))\b", re.I,
+)
 TRACE_ERRORS = {
     TRACE_MISSING: "no request witness",
     TRACE_UNFRAMED: "malformed or incomplete stderr records",
@@ -35,9 +78,24 @@ TRACE_ERRORS = {
 }
 CODEX_TRACE_ENV = {"LOG_FORMAT": "json", "RUST_LOG": f"{APP_SERVER_TRACE}=trace,{LOGIN_TRACE}=info"}
 LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
+KERNEL_SANDBOX = 'processID == 0 AND sender == "Sandbox"'
+SANDBOX_REPORT = r"(?:(?:[1-9][0-9]* )?duplicate reports? for )?Sandbox: "
+DENIAL = r" (?:System Policy: )?deny\(\d+\) "
+MACH_DENIAL = DENIAL + "mach-lookup "
 HELPER_DENIAL = (
-    r"Sandbox: (?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\) deny\(\d+\) mach-lookup "
+    SANDBOX_REPORT + r"(?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\)" + MACH_DENIAL
 )
+DENIAL_OPS = frozenset({
+    "file-read-data", "file-read-metadata", "file-read-xattr", "file-map-executable", "file-write-create",
+    "file-write-data", "file-write-mode", "file-write-unlink", "file-write-xattr", "mach-lookup",
+    "network-bind", "network-outbound", "process-exec", "process-fork", "sysctl-read", "iokit-open",
+    "ipc-posix-shm-read-data", "ipc-posix-shm-write-data", "other-op",
+})
+DENIAL_TARGETS = frozenset({
+    "sqlite", "installation-id", "probe-home", "probe-log-dir", "workspace", "run-tmp", "run-root",
+    "home", "private-var-folders", "system-ssl-config", "system-etc", "other",
+})
+DENIAL_LIMIT = 12
 
 
 def reply_frames(stream, deadline):
@@ -62,14 +120,25 @@ def reply_frames(stream, deadline):
     raise ValueError("The account probe stream did not complete")
 
 
+class AccountRpcError(ValueError):
+    """Keep the known JSON-RPC error class without its payload."""
+
+    def __init__(self, error):
+        code = error.get("code") if isinstance(error, dict) else None
+        self.error_class = ACCOUNT_RPC_ERRORS.get(code, "rpc-error") if type(code) is int else "rpc-error"
+        super().__init__(self.error_class)
+
+
 def rpc(process, frames, request, request_id):
     """Send a typed App Server request and read only its matching reply."""
     process.stdin.write(json.dumps(request).encode() + b"\n")
     process.stdin.flush()
     for frame in frames:
         if type(frame.get("id")) is int and frame["id"] == request_id:
+            if "error" in frame:
+                raise AccountRpcError(frame["error"])
             result = frame.get("result")
-            if isinstance(result, dict) and "error" not in frame:
+            if isinstance(result, dict):
                 return result
             break
         if "id" not in frame and isinstance(frame.get("method"), str) and not auth_issue(frame):
@@ -78,16 +147,56 @@ def rpc(process, frames, request, request_id):
     raise ValueError("Invalid account probe reply")
 
 
-def read_auth_trace(fd, deadline, methods):
+def permission_details(line, run, probe_home, home):
+    """Reduce the first named path and operation on one permission error line."""
+    message = line.decode("utf-8", errors="replace")
+    match = STDERR_PATH.search(message)
+    path = diagnostic_path(next(value for value in match.groups() if value is not None)) if match else None
+    category = "other" if match else "none"
+    if path is not None:
+        for root, label in ((probe_home / "tmp", "codex-home-tmp"), (probe_home, "codex-home"),
+                            (run / "tmp", "run-tmp"), (run, "run-root"), (home, "real-home")):
+            if path.is_relative_to(root):
+                category = label
+                break
+        else:
+            if any(path.is_relative_to(root) for root in (
+                "/System", "/Library", "/usr", "/bin", "/sbin", "/dev", "/private/etc", "/private/var",
+            )):
+                category = "system"
+    verb = STDERR_VERB.search(STDERR_PATH.sub(" ", message))
+    return {"permission_path": category, "permission_verb": verb.lastgroup if verb else "none"}
+
+
+def valid_permission_details(path, verb):
+    """Accept only the two fixed diagnostic labels from the private reducer."""
+    return isinstance(path, str) and path in PERMISSION_PATHS and isinstance(verb, str) and verb in PERMISSION_VERBS
+
+
+def read_auth_trace(fd, deadline, methods, *, startup_errors=None, permission_context=()):
     """Consume private App Server stderr in memory and return a fixed verdict."""
     # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L695-L734
     # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/message_processor.rs#L705-L717
     witnesses = {f"app-server request: {method}" for method in methods}
     covered = issue = invalid = dropping = False
     pending = b""
+
+    def observe_startup_error(line):
+        if startup_errors is not None and len(line) <= MAX_REPLY_BYTES and re.search(
+            rb"error|fail(?:ed|ure)|denied|not permitted|read-only|panic|invalid|unable|unexpected|unrecognized|unknown",
+            line, re.I,
+        ):
+            for label, pattern in ACCOUNT_STARTUP_ERRORS:
+                if label not in startup_errors and re.search(pattern, line, re.I):
+                    startup_errors[label] = (
+                        permission_details(line, *permission_context) if label == "permission-denied" and permission_context
+                        else None
+                    )
+
     while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
         chunk = os.read(fd, 8192)
         if not chunk:
+            observe_startup_error(pending)
             if issue:
                 return TRACE_AUTH_ACTIVITY
             if invalid or pending:
@@ -106,6 +215,7 @@ def read_auth_trace(fd, deadline, methods):
             invalid = dropping = True
             pending = b""
         for line in lines:
+            observe_startup_error(line)
             if not line.lstrip().startswith(b"{"):
                 # The JSON tracing subscriber shares stderr with ordinary diagnostics.
                 # Plain text can reveal auth activity, but cannot attest the tracing channel.
@@ -133,11 +243,20 @@ def read_auth_trace(fd, deadline, methods):
     return TRACE_AUTH_ACTIVITY if issue else TRACE_NO_EOF
 
 
-def account(argv, *, deadline=None, signed_out=False, report_pid=False):
+def account(argv, *, deadline=None, signed_out=False, report_pid=False, permission_context=()):
     """Read account type without requesting tokens or forwarding any payload."""
     # https://learn.chatgpt.com/docs/app-server#1-check-auth-state
     deadline = deadline if deadline is not None else time.monotonic() + 6
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        if signed_out:
+            return ACCOUNT_SPAWN_FAILED
+        raise
+    with process:
+        phase = ACCOUNT_INITIALIZE_FAILED
+        startup_errors = {}
+        reader = None
         try:
             verdict = []
             trace_fd = os.dup(process.stderr.fileno())
@@ -146,7 +265,10 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False):
             def drain_trace():
                 with os.fdopen(trace_fd, "rb") as stream:
                     try:
-                        verdict.append(read_auth_trace(stream.fileno(), deadline, {"account/read"}))
+                        verdict.append(read_auth_trace(
+                            stream.fileno(), deadline, {"account/read"},
+                            startup_errors=startup_errors if signed_out else None, permission_context=permission_context,
+                        ))
                     except OSError:
                         verdict.append(TRACE_MISSING)
 
@@ -158,8 +280,10 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False):
             rpc(process, frames, {"id": 1, "method": "initialize", "params": {
                 "clientInfo": {"name": "agent-subprocess-live", "version": "1"},
             }}, 1)
+            phase = ACCOUNT_READ_FAILED
             process.stdin.write(b'{"method":"initialized"}\n')
             result = rpc(process, frames, {"id": 2, "method": "account/read", "params": {"refreshToken": False}}, 2)
+            phase = ACCOUNT_SHUTDOWN_FAILED
             process.stdin.close()
             for frame in frames:
                 if "id" in frame or not isinstance(frame.get("method"), str) or auth_issue(frame):
@@ -171,11 +295,29 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False):
                 return verdict[0] if verdict else TRACE_MISSING
             info = result.get("account")
             if signed_out:
-                return 1 if result.get("requiresOpenaiAuth") is True and "account" in result and info is None else 125
+                if result.get("requiresOpenaiAuth") is True and "account" in result and info is None:
+                    return 1
+                return ACCOUNT_NOT_SIGNED_OUT
             return int(not (
                 result.get("requiresOpenaiAuth") is True
                 and isinstance(info, dict) and info.get("type") == "chatgpt"
             ))
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+            if signed_out:
+                if phase == ACCOUNT_INITIALIZE_FAILED and report_pid:
+                    if process.poll() is None:
+                        process.kill()
+                    if reader is not None:
+                        reader.join(timeout=0.25)
+                    if isinstance(error, AccountRpcError):
+                        error_class = error.error_class
+                    else:
+                        error_class = next((label for label, _ in ACCOUNT_STARTUP_ERRORS if label in startup_errors),
+                                           "unclassified")
+                    print(json.dumps({"error_class": error_class, **(startup_errors.get("permission-denied") or {})}),
+                          flush=True)
+                return phase
+            raise
         finally:
             if process.poll() is None:
                 process.kill()
@@ -199,11 +341,69 @@ def auth_issue(value):
     ) is not None
 
 
-def ipc_from_events(events, marker, pid, authenticated):
+def kernel_sandbox(event):
+    """Attribute a Seatbelt denial to the kernel instead of to a log message alone."""
+    sender = event.get("senderImagePath")
+    return event.get("processID") == 0 and isinstance(sender, str) and sender.rsplit("/", 1)[-1] == "Sandbox"
+
+
+def valid_denial_classes(values):
+    """Validate the bounded operation/category pairs at the process boundary."""
+    return isinstance(values, list) and len(values) <= DENIAL_LIMIT and all(
+        isinstance(item, str) and item.partition(":")[0] in DENIAL_OPS
+        and item.partition(":")[2] in DENIAL_TARGETS for item in values
+    )
+
+
+def diagnostic_path(target):
+    """Normalize macOS path aliases lexically, without accessing the path."""
+    path = PurePosixPath(target.removesuffix('"').removeprefix('"'))
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    if path.is_relative_to("/System/Volumes/Data"):
+        path = PurePosixPath("/") / path.relative_to("/System/Volumes/Data")
+    if any(path.is_relative_to(prefix) for prefix in ("/tmp", "/var", "/etc")):
+        path = PurePosixPath("/private") / path.relative_to("/")
+    return path
+
+
+def denial_target(target, run, probe_home, home):
+    """Reduce a Seatbelt target without reading it or emitting its name."""
+    path = diagnostic_path(target)
+    if path is None:
+        return "other"
+    if path.is_relative_to(run):
+        if path.name == "installation_id":
+            return "installation-id"
+        if re.fullmatch(r"[a-z][a-z_]*_[0-9]+\.sqlite(?:-wal|-shm|-journal)?", path.name):
+            return "sqlite"
+        if path.is_relative_to(probe_home / "tmp" / "disabled-logs"):
+            return "probe-log-dir"
+        if path.is_relative_to(probe_home):
+            return "probe-home"
+        if path.is_relative_to(run / "ws"):
+            return "workspace"
+        if path.is_relative_to(run / "tmp"):
+            return "run-tmp"
+        return "run-root"
+    if path == PurePosixPath("/private/etc/ssl/openssl.cnf"):
+        return "system-ssl-config"
+    if path.is_relative_to("/private/etc"):
+        return "system-etc"
+    if path.is_relative_to("/private/var/folders"):
+        return "private-var-folders"
+    return "home" if path.is_relative_to(home) else "other"
+
+
+def ipc_from_events(events, marker, pid, authenticated, *, denial_context=()):
     """Reduce only the events between the two native witnesses."""
     services = set()
+    denials = set()
     inside = issue = False
-    denied = re.compile(r"\(" + str(pid) + r"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)")
+    service = r"([\w.-]+)(?=[\s\x22]|$)"
+    prefix = SANDBOX_REPORT + r"[^()\r\n]+\(" + str(pid) + r"\)"
+    denied = re.compile(prefix + MACH_DENIAL + service)
+    operation_denied = re.compile(prefix + DENIAL + r"([a-z][a-z0-9-]*)(?: ([^\r\n]*))?")
     for event in events:
         if not isinstance(event, dict):
             break
@@ -216,13 +416,19 @@ def ipc_from_events(events, marker, pid, authenticated):
         if not inside:
             continue
         if message == f"{marker}:end":
-            return sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
+            verdict = sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
+            return (*verdict, sorted(denials)[:DENIAL_LIMIT]) if denial_context else verdict
         if event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I):
             break
-        if message.startswith("Sandbox: "):
-            services.update(denied.findall(message))
+        if kernel_sandbox(event):
+            if denial := denied.match(message):
+                services.add(denial[1])
+            if denial_context and (denial := operation_denied.fullmatch(message.partition("\n")[0])):
+                op = denial[1] if denial[1] in DENIAL_OPS else "other-op"
+                category = denial_target(denial[2] or "", *denial_context)
+                denials.add(f"{op}:{category}")
             if authenticated:
-                helper_denial = re.search(HELPER_DENIAL + r"([\w.-]+)(?=[\s\x22]|$)", message)
+                helper_denial = re.match(HELPER_DENIAL + service, message)
                 if helper_denial:
                     services.add(helper_denial[1])
         # A platform auth helper may act under its own PID or report the
@@ -291,51 +497,78 @@ def provider_auth_activity(events, pid):
     return issue
 
 
-def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, wait_for_keychain=False, denial_context=()):
     """Read unified-log events in a separate process and emit a verdict only."""
     helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
     subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
+    # The Keychain witness is checked using senderImagePath by the reducer.
+    # Avoid an extra filter on log show's separate sender name in that query.
+    kernel_source = "processID == 0" if wait_for_keychain or denial_context else KERNEL_SANDBOX
+    denied_operation = "" if denial_context else ' AND eventMessage CONTAINS "mach-lookup "'
     predicate = (
         f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
-        f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid}) deny("'
-        ' AND eventMessage CONTAINS "mach-lookup ")'
+        f' OR ({kernel_source} AND (eventMessage BEGINSWITH "Sandbox: " OR eventMessage CONTAINS " for Sandbox: ")'
+        f' AND (eventMessage CONTAINS "({pid}) deny(" OR eventMessage CONTAINS "({pid}) System Policy: deny(")'
+        f'{denied_operation})'
         f' OR (eventMessage MATCHES[c] ".*{LOG_LOSS}.*")'
         f' OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})'
     )
     if authenticated:
-        predicate += " OR (eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
+        predicate += f" OR ({KERNEL_SANDBOX} AND eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
     # logger can exit before log show can see the end witness. Keep the window
     # fixed while waiting for it, with time reserved for Claude's PID query.
     deadline = time.monotonic() + IPC_LOG_SECONDS
     query_provider = authenticated and not provider_trace
     witness_deadline = deadline - LOG_QUERY_SECONDS if query_provider else deadline
-    while time.monotonic() < witness_deadline:
+    settle_deadline = witness_deadline
+    verdict = None
+    while time.monotonic() < settle_deadline:
         context = log_events(start, end, "--predicate", predicate, deadline=witness_deadline)
         if any(event.get("eventMessage") == f"{marker}:end" for event in context):
+            verdict = ipc_from_events(context, marker, pid, authenticated, denial_context=denial_context)
+            services, issue = verdict[:2]
+            if issue or (not denial_context and (not wait_for_keychain or KEYCHAIN_IPC.intersection(services))):
+                break
+            # The end marker can become visible before the kernel reports arrive.
+            # Recheck the same window, including if early Codex denials are already visible.
+            grace = DENIAL_LOG_GRACE_SECONDS if denial_context else KEYCHAIN_LOG_GRACE_SECONDS
+            settle_deadline = min(settle_deadline, time.monotonic() + grace)
+        remaining = settle_deadline - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(min(0.1, max(0, witness_deadline - time.monotonic())))
-    else:
+        time.sleep(min(0.1, remaining))
+    if verdict is None:
         raise ValueError("Native diagnostics did not include the end witness")
 
-    services, issue = ipc_from_events(context, marker, pid, authenticated)
+    services, issue = verdict[:2]
     if query_provider:
         # Codex's provider auth witness comes from its stderr reader.
         events = log_events(start, end, "--process", str(pid), deadline=deadline)
         issue |= provider_auth_activity(events, pid)
-    return services, issue
+    return (services, issue, verdict[2]) if denial_context else (services, issue)
 
 
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["ipc"]:
-            start, end, marker, pid, mode = sys.argv[2:]
-            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"}, provider_trace=mode == "trace")))
+            start, end, marker, pid, mode, *paths = sys.argv[2:]
+            if mode == "codex-denials":
+                if len(paths) != 3:
+                    raise ValueError("Incomplete diagnostic paths")
+            elif paths:
+                raise ValueError("Unexpected diagnostic paths")
+            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"},
+                                 provider_trace=mode == "trace", wait_for_keychain=mode == "keychain",
+                                 denial_context=tuple(map(PurePosixPath, paths)))))
             code = 0
         elif sys.argv[1:2] == ["trace"]:
             code = read_auth_trace(0, float(sys.argv[2]), {"thread/start", "thread/resume"})
-        elif sys.argv[1:2] in (["account"], ["backend"]):
-            code = account(sys.argv[3:], deadline=float(sys.argv[2]),
-                           signed_out=sys.argv[1] == "backend", report_pid=True)
+        elif sys.argv[1:2] == ["backend"]:
+            run, probe_home, home = map(PurePosixPath, sys.argv[3:6])
+            code = account(sys.argv[6:], deadline=float(sys.argv[2]), signed_out=True, report_pid=True,
+                           permission_context=(run, probe_home, home))
+        elif sys.argv[1:2] == ["account"]:
+            code = account(sys.argv[3:], deadline=float(sys.argv[2]), report_pid=True)
         else:
             code = account(sys.argv[1:])
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError):

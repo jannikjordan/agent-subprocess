@@ -484,8 +484,9 @@ class SeatbeltTest(unittest.TestCase):
             probe.return_value.__enter__.return_value.bind.assert_called_once_with(("1.1.1.1", 0))
 
     def test_proxy_rechecks_locality_before_connecting(self):
-        proxy = boundary.ConnectProxy.__new__(boundary.ConnectProxy)
-        proxy._routes = {b"fixture.invalid:443": (socket.AF_INET, ("1.1.1.1", 443))}
+        route = (socket.AF_INET, ("1.1.1.1", 443))
+        with patch.object(boundary, "public_route", return_value=route), patch.object(boundary, "LocalServer"):
+            proxy = boundary.ConnectProxy(("fixture.invalid",))
         header = b"CONNECT fixture.invalid:443 HTTP/1.1\r\n\r\n"
         client = Mock(recv=Mock(side_effect=[bytes([byte]) for byte in header]))
         with (
@@ -494,6 +495,31 @@ class SeatbeltTest(unittest.TestCase):
         ):
             proxy._tunnel(client, Mock())
         upstream.assert_not_called()
+        self.assertEqual(proxy.connect_status(), {
+            "connect_received": True, "host_allowed": True, "upstream_connected": False, "client_tunnel_data": False,
+        })
+
+    def test_proxy_reports_rejected_connect_and_established_tunnel_without_payloads(self):
+        route = (socket.AF_INET, ("1.1.1.1", 443))
+        with patch.object(boundary, "public_route", return_value=route), patch.object(boundary, "LocalServer"):
+            proxy = boundary.ConnectProxy(("fixture.invalid",))
+        denied = b"CONNECT other.invalid:443 HTTP/1.1\r\n\r\n"
+        proxy._tunnel(Mock(recv=Mock(side_effect=[bytes([byte]) for byte in denied])), Mock())
+        self.assertEqual(proxy.connect_status(), {
+            "connect_received": True, "host_allowed": False, "upstream_connected": False, "client_tunnel_data": False,
+        })
+
+        allowed = b"CONNECT fixture.invalid:443 HTTP/1.1\r\n\r\n"
+        client = Mock(recv=Mock(side_effect=[*(bytes([byte]) for byte in allowed), b"fixture", b""]))
+        with (
+            patch.object(boundary, "host_local", return_value=False),
+            patch.object(socket, "socket"),
+            patch.object(boundary.select, "select", return_value=([client], [], [])),
+        ):
+            proxy._tunnel(client, Mock())
+        self.assertEqual(proxy.connect_status(), {
+            "connect_received": True, "host_allowed": True, "upstream_connected": True, "client_tunnel_data": True,
+        })
 
     def test_profile_refuses_broad_state_and_protected_roots(self):
         root = base.scratch_root(self)

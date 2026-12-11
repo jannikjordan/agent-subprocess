@@ -35,6 +35,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_boundary  # noqa: E402
 import live_native  # noqa: E402
+import live_probe  # noqa: E402
 import package  # noqa: E402
 
 overlaps = live_boundary.overlaps
@@ -87,6 +88,11 @@ DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
 RULE_GUARD_FAILED = 3
+WATCHDOG_STAGES = frozenset({
+    "native-plan", "configuration-guard", "socket-bind", "native-preflight", "probe-help",
+    "backend-selection", "probe-backend", "probe-keychain", "probe-tls", "native-state",
+    "probe-boundary", "probe-auth", "archive-preflight", "socket-listen", "readiness", "watchdog-settlement",
+})
 
 
 class HarnessError(Exception):
@@ -95,6 +101,16 @@ class HarnessError(Exception):
 
 class WatchdogStartupError(HarnessError):
     """A trusted watchdog could not acknowledge readiness."""
+
+    def __init__(self, reason, *, stage="watchdog-startup"):
+        super().__init__(reason)
+        self.stage = stage
+
+
+class LaunchInterlock(HarnessError):
+    """A retained lease prevents another launch or normal cleanup."""
+
+    stage = "retained-interlock"
 
 
 def temp_root() -> Path:
@@ -391,9 +407,9 @@ def run_dir(lock: dict) -> Path:
 
 
 @contextmanager
-def file_lock(path: Path, mode: int):
+def file_lock(path: Path, mode: int, *, create=True):
     """Hold an advisory lock on `path` for the block, never through a link."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_RDWR | NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
     try:
         fcntl.flock(fd, mode)
         yield fd
@@ -404,7 +420,7 @@ def file_lock(path: Path, mode: int):
 def check_launch_interlock() -> None:
     """Keep the stop flag outside the scratch tree and across supervisor restarts."""
     if os.path.lexists(control_dir() / ELEVATED_LEASE):
-        raise HarnessError("The launch interlock is stopped.")
+        raise LaunchInterlock("The launch interlock is stopped.")
 
 
 class ConfigGuard:
@@ -777,7 +793,7 @@ class Run:
     def launch(
         self, workspace: Path, env: dict[str, str], *, mode: str = "ask",
         row: str | None = None, fixture: live_boundary.ElevatedFixture | None = None,
-        capture=False, native=False,
+        capture=False, native=False, probe_only=False,
     ):
         """Count one authenticated launch within the budget, guard its settings, bound its time.
 
@@ -791,13 +807,15 @@ class Run:
                 raise HarnessError("Native rows use the installed CLI inventory.")
             if not native and not isinstance(fixture, live_boundary.ElevatedFixture):
                 raise HarnessError("The elevated row requires a credential-free boundary fixture.")
-            return self._launch_elevated(workspace, row, fixture, capture)
-        if fixture is not None or capture or native or mode not in {"ask", "accept_edits", "plan"}:
+            if probe_only and not native:
+                raise HarnessError("The backend diagnostic requires the native launcher.")
+            return self._launch_elevated(workspace, row, fixture, capture, probe_only=probe_only)
+        if fixture is not None or capture or native or probe_only or mode not in {"ask", "accept_edits", "plan"}:
             raise HarnessError("The requested live mode has no established host controls.")
         return self._launch(workspace, env)
 
     @contextmanager
-    def _launch_elevated(self, workspace, row, fixture, capture):
+    def _launch_elevated(self, workspace, row, fixture, capture, *, probe_only=False):
         control = control_dir()
         with file_lock(control / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as lease_lock:
             check_launch_interlock()
@@ -827,7 +845,8 @@ class Run:
             if fixture is None:
                 live_native.check_default_homes(os.environ)
                 executable = live_native.native_binary(provider)
-            supervisor = ElevatedLaunch(self, row, deadline, inventory, fixture, capture, executable)
+            supervisor = ElevatedLaunch(self, row, deadline, inventory, fixture, capture, executable,
+                                        probe_only=probe_only)
             with supervisor.watch(lease_lock):
                 yield supervisor
 
@@ -996,6 +1015,68 @@ def internal_command(role, *args) -> tuple[str, ...]:
     return (sys.executable, "-I", "-B", str(SCRIPT), role, *map(str, args))
 
 
+def spawn_watchdog(role, *args, cwd, pass_fds=()):
+    """Use the same isolated process setup for the watchdog and its backend probe."""
+    return subprocess.Popen(
+        internal_command(role, *args), cwd=cwd, start_new_session=True,
+        env={"HOME": str(Path.home()), "TMPDIR": str(temp_root()), "PATH": "/usr/bin:/bin"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=pass_fds,
+    )
+
+
+def watchdog_plan(provider, root, executable):
+    """Resolve the default store in the watchdog process."""
+    return live_native.NativePlan(provider, root, Path.home().resolve(), Path(executable))
+
+
+def codex_backend_probe(root):
+    """Report the watchdog decision without launching Codex or opening its credentials."""
+    checks = {}
+    try:
+        backend = watchdog_plan("codex", root, sys.executable).backend(checks)
+    except (OSError, ValueError, live_boundary.BoundaryError):
+        backend = "unestablished"
+    print(json.dumps({"backend": backend, "checks": checks}, sort_keys=True))
+
+
+def show_codex_backend(row_root):
+    """Check a Codex row's configuration layers from an isolated watchdog child."""
+    parent = codex_workspace()
+    root = row_root if row_root is not None else parent / f"run-{secrets.token_hex(4)}"
+    if root.parent != parent or not RUN_NAME.fullmatch(root.name):
+        raise HarnessError("The diagnostic requires a designated Codex row root.")
+    try:
+        live_boundary.plain(root)
+    except live_boundary.BoundaryError:
+        raise HarnessError("The diagnostic row root is not canonical.") from None
+    tmp = temp_root()
+    check_disjoint(tmp)
+    with tempfile.TemporaryDirectory(prefix="live-watchdog-probe-", dir=tmp) as ticket:
+        with spawn_watchdog("_codex_backend_probe", root, cwd=ticket) as watcher:
+            try:
+                output, _ = watcher.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                watcher.kill()
+                raise HarnessError("The backend diagnostic timed out.") from None
+    if watcher.returncode != 0:
+        raise HarnessError("The backend diagnostic did not complete.")
+    try:
+        result = json.loads(output)
+        if result["backend"] not in {"file", "keychain", "missing", "unknown", "unestablished"} or not all(
+            name in {
+                "no_managed_configuration", "user_config_readable", "no_selected_profile", "no_profile_files",
+                "no_additional_config", "recognized_store", "keychain_item_present", "credential_metadata_accepted",
+                "credential_exists", "credential_owned", "credential_mode_private",
+                "no_cwd_config", "no_system_config", "no_row_project_config",
+                "no_workspace_project_config", "no_outer_project_config",
+            } and type(value) is bool for name, value in result["checks"].items()
+        ):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise HarnessError("The backend diagnostic returned an invalid verdict.") from None
+    print(json.dumps({"backend": result["backend"], "checks": result["checks"]}, sort_keys=True))
+
+
 def publish_lease(status, ticket, root):
     write_atomic(control_dir() / ELEVATED_LEASE, json.dumps({
         "status": status, "ticket": ticket.name, "root": str(root),
@@ -1015,7 +1096,7 @@ class ElevatedLaunch:
     """Override for every SDK invocation belonging to one elevated row."""
 
     def __init__(self, run, row, deadline, inventory, fixture, capture, native_executable=None, *,
-                 archive_only=False, strict_budget=False):
+                 archive_only=False, strict_budget=False, probe_only=False):
         self.run = run
         self.row = row
         self.deadline = deadline
@@ -1024,6 +1105,7 @@ class ElevatedLaunch:
         self.native_executable = native_executable
         self.archive_only = archive_only
         self.strict_budget = strict_budget
+        self.probe_only = probe_only
         self.capture = capture
         self.ticket = control_dir() / f"e-{secrets.token_hex(8)}"
         self._frames = []
@@ -1072,6 +1154,7 @@ class ElevatedLaunch:
             "native_executable": str(self.native_executable) if self.native_executable else None,
             "archive_only": self.archive_only,
             "strict_budget": self.strict_budget,
+            "probe_only": self.probe_only,
             "argv": fixture.argv if fixture else (), "hosts": fixture.hosts if fixture else (),
             "reads": list(map(str, fixture.reads)) if fixture else (),
         }
@@ -1099,15 +1182,14 @@ class ElevatedLaunch:
                 inherited.callback(sender.close)
                 trace_fds = (sender.fileno(),)
             try:
-                watcher = subprocess.Popen(
-                    internal_command("_elevated_watchdog", live_read, ready_write, *trace_fds),
-                    cwd=self.ticket, start_new_session=True,
-                    env={"HOME": str(Path.home()), "TMPDIR": str(temp_root()), "PATH": "/usr/bin:/bin"},
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                watcher = spawn_watchdog(
+                    "_elevated_watchdog", live_read, ready_write, *trace_fds, cwd=self.ticket,
                     pass_fds=(live_read, ready_write, lease_lock, *trace_fds),
                 )
             except OSError as error:
-                publish_lease("failed", self.ticket, self.inventory.run)
+                # Popen did not leave a watchdog to settle. Retire this unused lease.
+                shutil.rmtree(self.ticket)
+                lease.unlink()
                 raise WatchdogStartupError(
                     f"The elevated watchdog did not start. Could not spawn the supervisor (OS error {error.errno})."
                 ) from None
@@ -1150,8 +1232,15 @@ class ElevatedLaunch:
                     watcher.stdout.readline(1024).decode("ascii", errors="replace").strip()
                     if not started or code in (RULE_GUARD_FAILED, 125) else ""
                 )
+                stage = "watchdog-startup"
+                if reason:
+                    token = watcher.stdout.readline(96).decode("ascii", errors="replace").strip()
+                    if token.startswith("stage=") and token[6:] in WATCHDOG_STAGES:
+                        stage = token[6:]
                 if code == 125 and not os.path.lexists(lease):
-                    raise live_native.Unestablished(reason or "The native watchdog did not report its refusal reason.")
+                    raise live_native.Unestablished(
+                        reason or "The native watchdog did not report its refusal reason.", stage=stage,
+                    )
                 if not started:
                     publish_lease("failed", self.ticket, self.inventory.run)
                     if ready_signal is None:
@@ -1160,14 +1249,14 @@ class ElevatedLaunch:
                         reason = "invalid readiness acknowledgement"
                     elif not reason:
                         reason = f"child exited before acknowledging readiness, status {code}"
-                    raise WatchdogStartupError(f"The elevated watchdog did not start ({reason}).")
+                    raise WatchdogStartupError(f"The elevated watchdog did not start ({reason}).", stage=stage)
                 if trace_worker is not None:
                     trace_worker.join(timeout=2)
                     self._trace_failed |= trace_worker.is_alive()
                 if code == 124 and not os.path.lexists(lease):
                     raise HarnessError("The elevated campaign reached its deadline.")
                 if code == RULE_GUARD_FAILED and os.path.lexists(lease):
-                    raise live_native.RuleGate(reason or "The Codex executable rule guard failed.")
+                    raise live_native.RuleGate(reason or "The Codex executable rule guard failed.", stage=stage)
                 if code != 0 or os.path.lexists(lease):
                     raise HarnessError("The elevated watchdog could not confirm settlement.")
                 if archive_failed:
@@ -1212,6 +1301,7 @@ class ElevatedWatchdog:
         self.native_executable = data.get("native_executable")
         self.archive_only = data.get("archive_only", False)
         self.strict_budget = data.get("strict_budget", False)
+        self.probe_only = data.get("probe_only", False)
         self.native = None
         self.native_state = None
         self.row_blocked = None
@@ -1229,6 +1319,7 @@ class ElevatedWatchdog:
         self.stopped = threading.Event()
         self.failed = False
         self.config_changed = False
+        self.preflight_stage = "native-preflight"
 
     def _publish(self, status):
         publish_lease(status, self.ticket, self.inventory.run)
@@ -1388,38 +1479,59 @@ class ElevatedWatchdog:
         ]
         return command, (readable,)
 
-    def _native_gate(self):
+    def _native_backend_probe(self):
+        """Run the same credential-free gates in full and probe-only campaigns."""
         plan = self.native
         # These installed CLI probes use a synthetic HOME and no auth reads.
         # https://code.claude.com/docs/en/cli-reference
         help_args = ["--help"] if plan.provider == "claude" else ["app-server", "--help"]
+        self.preflight_stage = "probe-help"
         code, options = self._probe_call(help_args, "help")
         if code or not live_native.check_help(options, plan.provider):
             raise live_native.Unestablished("Installed CLI help did not establish the launch flags.")
-        backend = self.backend = plan.backend()
+        self.preflight_stage = "backend-selection"
+        try:
+            backend = self.backend = plan.backend()
+        except live_native.Unestablished:
+            raise
+        except (OSError, ValueError, live_boundary.BoundaryError):
+            raise live_native.Unestablished("The default login backend could not be checked.") from None
         args = ["auth", "status"] if plan.provider == "claude" else []
         if backend not in {"file", "keychain"}:
             raise live_native.Unestablished("The default login is unavailable.")
+        self.preflight_stage = "probe-backend"
         code, _ = self._probe_call(args, "ipc_probe")
         if code != 1 or self.row_blocked:
-            raise live_native.Unestablished("The credential-free backend probe did not attest signed-out status.")
+            raise live_native.Unestablished(
+                f"The credential-free backend probe did not attest signed-out status (exit {code})."
+            )
         if backend == "keychain":
+            self.preflight_stage = "probe-keychain"
             if not self.row_blocked and not self.ipc & live_native.KEYCHAIN_IPC:
-                # The platform keyring may delegate to the system security executable.
                 self._probe_call(
                     ["find-generic-password", "-s", f"agent-subprocess-{secrets.token_hex(16)}"],
                     "security_probe",
                 )
             if self.row_blocked or not self.ipc & live_native.KEYCHAIN_IPC:
                 raise live_native.Unestablished("The selected backend did not establish its Keychain IPC.")
+        return backend, args
+
+    def _native_gate(self):
+        plan = self.native
+        backend, args = self._native_backend_probe()
+        if self.probe_only:
+            return
+        if backend == "keychain":
             self.keychain_before = live_native.keychain_item(*plan.keychain_key(), stamp=True)
             if not self.keychain_before:
                 raise live_native.Unestablished("The Keychain item disappeared during preflight.")
+        self.preflight_stage = "probe-tls"
         code, _ = self._probe_call([], "tls_probe")
         if code and not self.row_blocked and self.ipc & live_native.TRUST_IPC:
             code, _ = self._probe_call([], "tls_probe")
         if code or self.row_blocked:
             raise live_native.Unestablished(f"The credential-free provider TLS probe failed (exit {code}).")
+        self.preflight_stage = "native-state"
         self.native_state = plan.state()
         try:
             if self.native_state is not None:
@@ -1435,7 +1547,9 @@ class ElevatedWatchdog:
             self.inventory.validate()
         except (OSError, live_boundary.BoundaryError):
             raise live_native.Unestablished("The native state grants could not be established.") from None
+        self.preflight_stage = "probe-boundary"
         self._native_sentinel()
+        self.preflight_stage = "probe-auth"
         code, data = self._probe_call(args, "auth")
         if code or self.row_blocked or live_native.auth_issue(data) or not live_native.valid_auth(
             plan.provider, data, plan.store,
@@ -1467,10 +1581,16 @@ class ElevatedWatchdog:
         kind = probe or invocation_kind(invocation)
         if not self._admitting() or (self.row_blocked and kind != "archive"):
             return 126
-        group = proxy = receipt = profile = trace = None
+        if self.probe_only and probe not in {"help", "ipc_probe", "security_probe"}:
+            return 126
+        group = proxy = receipt = profile = trace = codex_probe_home = None
+        backend_home = backend_tmp = None
+        backend_context = ()
+        probe_installation_id = None
         code = 126
         released = False
         native = self.native is not None
+        credential_free_preflight = native and probe in {"help", "ipc_probe", "security_probe", "tls_probe"}
         if self.archive_only and kind != "archive":
             return 126
         archive = native and kind == "archive"
@@ -1481,6 +1601,23 @@ class ElevatedWatchdog:
         audit_needed = signed_in or kind in {"ipc_probe", "security_probe", "tls_probe"}
         audit = None
         probe_pids = []
+        account_errors = []
+
+        def observe_account_frame(frame):
+            if set(frame) == {"pid"}:
+                probe_pids.append(frame["pid"])
+            elif kind == "ipc_probe" and not account_errors and isinstance(frame.get("error_class"), str) and (
+                frame["error_class"] in live_probe.ACCOUNT_INIT_ERROR_CLASSES
+            ) and (
+                set(frame) == {"error_class"} or (
+                    set(frame) == {"error_class", "permission_path", "permission_verb"}
+                    and live_probe.valid_permission_details(frame["permission_path"], frame["permission_verb"])
+                )
+            ):
+                account_errors.append(frame)
+            else:
+                probe_pids.append(None)
+
         if native and not probe and not self.native.permits(invocation, kind, self.row):
             self._block("The native invocation did not match the row's allowed command.")
             return 126
@@ -1507,6 +1644,20 @@ class ElevatedWatchdog:
                 inventory = self.native.inventory(self.inventory.protected, ipc=trust)
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     reads = (*reads, Path("/usr/bin/security").resolve())
+            if kind == "security_probe" and (inventory.mach or inventory.auth or inventory.config_reads):
+                raise live_native.Unestablished("The Keychain witness requires a credential-free profile.")
+            if native and self.native.provider == "codex" and kind in {"help", "version", "ipc_probe"}:
+                # Clap can exit before Codex drops its temporary helper symlinks.
+                # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/cli/src/main.rs#L957-L999
+                home = inventory.run / "home" / f"codex-probe-{secrets.token_hex(8)}"
+                codex_probe_home = live_native.StateReservation((home,))
+                codex_probe_home.allocate()
+                if kind == "ipc_probe":
+                    backend_home = home
+                    backend_tmp = home / "tmp"
+                    backend_tmp.mkdir(mode=0o700)
+                    backend_context = inventory.run, home, self.native.home
+                    inventory = replace(inventory, backend_probe_home=home)
             hosts = self.hosts if not native or kind in {"session", "resume", "tls_probe"} else ()
             proxy = live_boundary.ConnectProxy(hosts)
             profile = self.ticket / f"profile-{secrets.token_hex(8)}.sb"
@@ -1524,7 +1675,8 @@ class ElevatedWatchdog:
                         str(Path(sys.executable).resolve()), "-I", "-B", str(live_native.PROBE_SCRIPT),
                         "backend" if kind == "ipc_probe" else "account",
                         str(min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS)),
-                        *self.native.account_argv(backend, probe_scratch),
+                        *map(str, backend_context),
+                        *self.native.account_argv(backend, probe_scratch, backend_tmp=backend_tmp),
                     ]
                     reads = (*reads, live_native.PROBE_SCRIPT, self.native.executable)
                 elif kind == "security_probe":
@@ -1535,9 +1687,22 @@ class ElevatedWatchdog:
                     argv, reads = self._sentinel_command(proxy.port)
                     inventory = replace(inventory, auth=reads, config_reads=(), mach=())
                     reads = ()
-            command = live_boundary.wrapped_command(
-                profile, argv, inventory, port=proxy.port, reads=reads, startup=True,
-            )
+            try:
+                command = live_boundary.wrapped_command(
+                    profile, argv, inventory, port=proxy.port, reads=reads, startup=True,
+                    tls_probe=native and kind == "tls_probe",
+                )
+            except (OSError, live_boundary.BoundaryError) as error:
+                if credential_free_preflight:
+                    step = error.step if isinstance(error, live_boundary.ProfileBuildError) else "assembly"
+                    if codex_account and step == "input-read":
+                        step = {len(reads) - 2: "probe-script", len(reads) - 1: "codex-executable"}.get(
+                            error.input_index, step,
+                        )
+                    raise live_native.Unestablished(
+                        f"The credential-free probe profile could not be established ({step})."
+                    ) from None
+                raise
             with self.lock:
                 if not self._admitting():
                     return code
@@ -1557,6 +1722,14 @@ class ElevatedWatchdog:
                     self.native.environment(proxy.port, native=signed_in or archive) if native
                     else live_boundary.fixture_env(self.inventory.run, proxy.port)
                 )
+                if codex_probe_home is not None:
+                    env["HOME"] = str(codex_probe_home.paths[0])
+                if backend_home is not None:
+                    # The explicit override requires an existing path and Codex
+                    # canonicalizes it before opening any startup state.
+                    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/utils/home-dir/src/lib.rs#L17-L46
+                    env["CODEX_HOME"] = str(backend_home)
+                    env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(backend_tmp)))
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     env["CLAUDE_CONFIG_DIR"] = str(self.inventory.run / "tmp" / "ipc-claude")
                 if probe_scratch is not None:
@@ -1582,7 +1755,7 @@ class ElevatedWatchdog:
                     group.leader.stdin.close()
                     flows = (live_boundary.WireFlow(
                         group.leader.stdout.fileno(), None,
-                        lambda frame: probe_pids.append(frame.get("pid") if set(frame) == {"pid"} else None),
+                        observe_account_frame,
                     ),)
                 elif capture:
                     generation = receipt["generation"]
@@ -1604,29 +1777,44 @@ class ElevatedWatchdog:
             self.stopped.set()
             raise
         finally:
-            group_stopped = False
+            group_stopped = proxy_closed = False
             try:
-                if proxy is not None:
-                    proxy.revoke()
-            finally:
                 try:
-                    group_stopped = group is None or group.stop()
+                    if proxy is not None:
+                        proxy.revoke()
                 finally:
-                    if not group_stopped:
-                        self.unsettled_groups = True
-                        self.stopped.set()
-                    proxy_closed = False
                     try:
-                        proxy_closed = proxy is None or proxy.join()
+                        group_stopped = group is None or group.stop()
                     finally:
-                        self.unsettled_groups |= not proxy_closed
-                        trace_code = trace.finish() if trace is not None else code
-            if group is not None and group.startup == "rejected":
+                        if not group_stopped:
+                            self.unsettled_groups = True
+                            self.stopped.set()
+                        try:
+                            proxy_closed = proxy is None or proxy.join()
+                        finally:
+                            self.unsettled_groups |= not proxy_closed
+                            trace_code = trace.finish() if trace is not None else code
+            finally:
+                if codex_probe_home is not None:
+                    if (backend_home is not None and group_stopped and proxy_closed
+                            and code == live_probe.ACCOUNT_INITIALIZE_FAILED):
+                        try:
+                            probe_installation_id = stat.S_ISREG((backend_home / "installation_id").lstat().st_mode)
+                        except FileNotFoundError:
+                            probe_installation_id = False
+                        except OSError:
+                            pass
+                    codex_probe_home.close(cleanup=group_stopped and proxy_closed)
+            startup_rejected = group is not None and group.startup == "rejected"
+            if startup_rejected:
                 self._record(receipt, "boundary_failed", exec_released=True)
-                raise HarnessError("Seatbelt did not reach provider startup.")
             if not (proxy_closed and group_stopped):
                 raise HarnessError("The elevated generation has not settled.")
             self._check_guard()
+            if startup_rejected:
+                if credential_free_preflight:
+                    raise live_native.Unestablished("Seatbelt did not reach credential-free probe startup.")
+                raise HarnessError("Seatbelt did not reach provider startup.")
             if provider_trace and released:
                 if trace_code == live_native.TRACE_AUTH_ACTIVITY:
                     self._block("The Codex App Server trace detected authentication activity.")
@@ -1654,11 +1842,24 @@ class ElevatedWatchdog:
                 try:
                     pid = group.provider_pid
                     if codex_account:
+                        # The group PID names the Python reducer. Its child is
+                        # the Mach-O resolved by native_binary, including npm installs.
                         pid, = probe_pids
+                        if account_errors and code != live_probe.ACCOUNT_INITIALIZE_FAILED:
+                            raise live_native.Unestablished("The native account diagnostic did not match its exit.")
                     if type(pid) is not int or pid <= 0:
                         raise live_native.Unestablished("The native evidence has no provider PID.")
-                    observed, issue = live_native.observe_ipc(audit, pid, auth=signed_in,
-                                                              provider_trace=provider_trace and signed_in)
+                    if kind == "security_probe" and pid == group.leader.pid:
+                        raise live_native.Unestablished("The Keychain witness PID must name the probe.")
+                    audit_options = {}
+                    if backend_context and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
+                        audit_options["denial_context"] = backend_context
+                    observed, issue, *details = live_native.observe_ipc(
+                        audit, pid, auth=signed_in, provider_trace=provider_trace and signed_in,
+                        wait_for_keychain=kind == "security_probe", **audit_options,
+                    )
+                    if details:
+                        counts["probe_denials"] = details[0]
                     if issue:
                         self._block(f"The native {kind} IPC audit detected authentication activity.")
                     elif signed_in and observed - self.ipc:
@@ -1675,6 +1876,20 @@ class ElevatedWatchdog:
                     counts["auth_trace"] = live_native.TRACE_ERRORS.get(trace_code, trace_code)
                 if native and kind in {"ipc_probe", "security_probe", "auth"}:
                     counts["backend"] = self.backend
+                if native and kind in {"ipc_probe", "security_probe"}:
+                    counts["probe_exit"] = code
+                    counts["probe_blocked"] = self.row_blocked is not None
+                if codex_account and kind == "ipc_probe" and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
+                    diagnostic = account_errors[0] if account_errors else {"error_class": "unclassified"}
+                    counts.update({f"probe_{key}": value for key, value in diagnostic.items()})
+                    if probe_installation_id is not None:
+                        counts["probe_installation_id"] = probe_installation_id
+                if kind == "security_probe" and group is not None:
+                    counts["probe_extra_reads"] = len(reads)
+                    counts["probe_mach_grants"] = len(inventory.mach)
+                    counts["probe_pid_source"] = (
+                        "provider" if group.provider_pid and group.provider_pid != group.leader.pid else "unverified"
+                    )
                 self._record(
                     receipt, "settled" if group is not None else "failed", exec_released=released,
                     startup=group.startup if released else "not_released", **counts,
@@ -1707,12 +1922,13 @@ class ElevatedWatchdog:
         workers = []
         driver_lost = timed_out = False
         guarding = listening = False
-        startup_stage = "native plan setup"
+        startup_stage = "native-plan"
+        startup_reason = "native plan setup"
+        failed_reason = None
         try:
             if self.native_executable is not None:
-                self.native = live_native.NativePlan(
-                    ELEVATED_ROWS[self.row][0], self.inventory.run, Path.home().resolve(),
-                    Path(self.native_executable),
+                self.native = watchdog_plan(
+                    ELEVATED_ROWS[self.row][0], self.inventory.run, self.native_executable,
                 )
                 self.native.reject_managed()
                 self.hosts = live_native.HOSTS[self.native.provider]
@@ -1720,22 +1936,28 @@ class ElevatedWatchdog:
                 self.guard.extra_snapshot = self.native.snapshot
                 if self.native.provider == "codex":
                     self.guard.rule_snapshot = self.native.rule_snapshot
-            startup_stage = "configuration guard or provider socket setup"
+            startup_stage = "configuration-guard"
+            startup_reason = "configuration guard or provider socket setup"
             with self.guard, socket.socket(socket.AF_UNIX) as listener:
                 guarding = True
-                startup_stage = "provider socket bind"
+                startup_stage = "socket-bind"
+                startup_reason = "provider socket bind"
                 listener.bind("provider.sock")
-                startup_stage = "native preflight"
+                startup_stage = "native-preflight"
+                startup_reason = "native preflight"
                 if self.native is not None:
                     if self.archive_only:
+                        self.preflight_stage = "archive-preflight"
                         self.rollout_baseline = self.native.rollouts()
                         self._reconcile_rollouts()
                     else:
                         self._native_gate()
-                startup_stage = "provider socket listen"
+                startup_stage = "socket-listen"
+                startup_reason = "provider socket listen"
                 listener.listen(8)
                 listening = True
-                startup_stage = "readiness acknowledgement"
+                startup_stage = "readiness"
+                startup_reason = "readiness acknowledgement"
                 self._publish("active")
                 os.write(ready, b"+")
                 os.close(ready)
@@ -1770,7 +1992,7 @@ class ElevatedWatchdog:
             self.failed = True
             if startup_stage:
                 status = f" (OS error {error.errno})" if isinstance(error, OSError) and type(error.errno) is int else ""
-                print(f"{startup_stage} failed{status}", flush=True)
+                failed_reason = f"{startup_reason} failed{status}"
         finally:
             if not listening and select.select([self.liveness], [], [], 0)[0]:
                 driver_lost = not os.read(self.liveness, 1)
@@ -1790,7 +2012,16 @@ class ElevatedWatchdog:
             self._publish("failed")
             if self.rule_failure:
                 print(self.rule_failure, flush=True)
+                print("stage=configuration-guard", flush=True)
                 return RULE_GUARD_FAILED
+            if startup_stage:
+                print(failed_reason or "The elevated watchdog could not confirm settlement.", flush=True)
+                phase = self.preflight_stage if startup_stage == "native-preflight" else startup_stage
+                if settings_changed:
+                    phase = "configuration-guard"
+                elif self.unsettled_groups:
+                    phase = "watchdog-settlement"
+                print(f"stage={phase}", flush=True)
             return 1
         try:
             if read_json(self.lease)["status"] == "failed":
@@ -1806,6 +2037,8 @@ class ElevatedWatchdog:
             return 124
         if self.row_blocked:
             print(self.row_blocked, flush=True)
+            phase = self.preflight_stage if startup_stage == "native-preflight" else startup_stage
+            print(f"stage={phase or 'watchdog-settlement'}", flush=True)
             return 125
         return 0
 
@@ -2414,6 +2647,61 @@ def pending_archive_rows(data: dict, *, root: Path | None = None) -> set[tuple[s
     }
 
 
+def recover(holder: str, dry_run: bool, *, attest_settled: bool) -> None:
+    """Inspect an elevated stop record or clear it after independent settlement verification."""
+    control = control_dir()
+    with file_lock(control / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB, create=False):
+        lock = held_lock(holder)
+        run = Run(run_dir(lock))
+        data = run.state()
+        lease = control / ELEVATED_LEASE
+        try:
+            record = read_json(lease)
+            root = Path(record["root"])
+            ticket = record["ticket"]
+            status = record["status"]
+        except (KeyError, OSError, TypeError, ValueError):
+            raise HarnessError("The elevated stop record could not be verified.") from None
+        if (
+            data["run"] != str(run.path) or not lock.get("elevated") or not data.get("elevated")
+            or str(root) not in data["scratch"] or not RUN_NAME.fullmatch(root.name)
+            or root.parent not in (run.path, run.codex_workspace) or root.resolve() != root
+            or not isinstance(ticket, str) or not re.fullmatch(r"e-[a-f0-9]{16}", ticket)
+            or status not in ("starting", "active", "failed")
+        ):
+            raise HarnessError("The elevated stop record does not match this campaign.")
+        receipts = [entry for entry in data["generations"] if entry["ticket"] == ticket]
+        active = 0
+        for entry in receipts:
+            if "pgid" not in entry and not entry.get("exec_released"):
+                continue
+            pgid = entry.get("pgid")
+            if type(pgid) is not int or pgid <= 1:
+                raise HarnessError("A retained provider group identifier is invalid.")
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            active += 1
+        print(f"Elevated lease: {status}")
+        print(f"Recorded launches: {len(receipts)}. Provider groups still present or unverified: {active}.")
+        phases = {"help", "ipc_probe", "security_probe", "tls_probe", "boundary_probe", "auth",
+                  "version", "agents", "session", "resume", "archive"}
+        kind = receipts[-1].get("kind") if receipts else None
+        if isinstance(kind, str) and kind in phases:
+            print(f"Last recorded launch: {kind}.")
+        if dry_run:
+            return
+        if active:
+            raise HarnessError("A recorded provider group has not been confirmed gone.")
+        if not attest_settled:
+            raise HarnessError("Clearing the interlock requires independent settlement verification.")
+        lease.unlink()
+        print("Interlock cleared. Run finish with the same holder to clean up.")
+
+
 def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
     """Archive the run's Codex threads, remove the run directory, release the lock.
 
@@ -2517,6 +2805,9 @@ def bounded(limit: int):
 
 def main() -> int:
     """Run one harness command and return a CLI exit code."""
+    if sys.argv[1:2] == ["_codex_backend_probe"]:
+        codex_backend_probe(Path(sys.argv[2]))
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] in {"_elevated_provider", "_elevated_watchdog"}:
         try:
             if sys.argv[1] == "_elevated_provider":
@@ -2549,7 +2840,14 @@ def main() -> int:
     status_parser = commands.add_parser("status", help="show the lock, budget and sign-in")
     finish_parser = commands.add_parser("finish", help="archive, clean up and release")
     finish_parser.add_argument("--holder", required=True, help="session that owns the run")
-    for command in (start_parser, status_parser, finish_parser):
+    backend_parser = commands.add_parser("probe-codex-backend", help="show the watchdog's default backend checks")
+    backend_parser.add_argument("--row-root", type=Path, help="inspect an existing Codex row root")
+    recovery_parser = commands.add_parser("recover", help="inspect or clear a retained elevated interlock")
+    recovery_parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
+    recovery_parser.add_argument("--attest-settled", action="store_true",
+                                 help="confirm independent checks of revocation, exits and configuration")
+    recovery_parser.add_argument("--dry-run", action="store_true", help="inspect the stop record without clearing it")
+    for command in (start_parser, status_parser, finish_parser, backend_parser):
         command.add_argument("--dry-run", action="store_true", help="print the steps only")
     args = parser.parse_args()
     try:
@@ -2564,6 +2862,13 @@ def main() -> int:
                 start(args.holder, args.launches, minutes, args.dry_run, elevated=args.elevated)
         elif args.command == "status":
             status(args.dry_run)
+        elif args.command == "recover":
+            recover(args.holder, args.dry_run, attest_settled=args.attest_settled)
+        elif args.command == "probe-codex-backend":
+            if args.dry_run:
+                print("Check the default Codex backend in an isolated watchdog process.")
+            else:
+                show_codex_backend(args.row_root)
         else:
             try:
                 finish(args.holder, args.dry_run)

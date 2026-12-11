@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +47,26 @@ SEATBELT_ERRORS = (
 
 class BoundaryError(Exception):
     """The host boundary could not be established or settled."""
+
+
+class ProfileBuildError(BoundaryError):
+    """A fixed build step suitable for reporting without any profile paths."""
+
+    def __init__(self, step, detail=None, *, input_index=None):
+        super().__init__(detail or "The Seatbelt profile could not be built.")
+        self.step = step
+        self.input_index = input_index
+
+
+@contextmanager
+def profile_step(step, *, input_index=None):
+    """Label an assembly failure while keeping OS diagnostics private."""
+    try:
+        yield
+    except BoundaryError as error:
+        raise ProfileBuildError(step, str(error), input_index=input_index) from None
+    except OSError:
+        raise ProfileBuildError(step, input_index=input_index) from None
 
 
 def seatbelt_error(code: int | None, stderr: bytes) -> str:
@@ -143,6 +163,7 @@ class PathInventory:
     state_files: tuple[Path, ...] = ()
     mach: tuple[str, ...] = ()
     probe_scratch: Path | None = None
+    backend_probe_home: Path | None = None
     installation_id: Path | None = None
     icu_executable: Path | None = None
 
@@ -196,6 +217,17 @@ class PathInventory:
                 or any(os.path.lexists(path / name) for name in CODEX_BOOT_FILES)
             ):
                 raise BoundaryError("A private account probe requires an isolated writable directory")
+        if self.backend_probe_home is not None:
+            path = self.backend_probe_home
+            plain(path)
+            if (
+                path.parent != self.run / "home" or not path.is_dir() or not (path / "tmp").is_dir()
+                or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
+                or any((self.state, self.state_roots, self.shared_state, self.state_files, self.probe_scratch,
+                        self.installation_id, self.config_reads, self.auth, self.mach))
+                or any(overlaps(path, other) for other in (*self.config, *self.keychains))
+            ):
+                raise BoundaryError("A signed-out Codex probe requires an isolated writable home")
         for root in (*self.state_roots, *self.shared_state, *self.state_files):
             plain(root, tree=root in self.state_roots or (root in self.shared_state and root.is_dir()))
             if (
@@ -207,31 +239,47 @@ class PathInventory:
                 raise BoundaryError("A state root is outside the claimed store or overlaps protected data")
 
 
-def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=None, startup=False) -> list[str]:
+def wrapped_command(
+    profile, argv, inventory, *, port, reads=(), fixture_socket=None, startup=False, tls_probe=False,
+) -> list[str]:
     """Assemble a default-deny profile using only supervisor-selected paths."""
     executable = Path(argv[0])
     run = inventory.run
-    profile = profile.resolve()
-    if overlaps(profile, run):
-        raise BoundaryError("The profile is inside writable state")
+    with profile_step("profile-location"):
+        profile = profile.resolve()
+        if overlaps(profile, run):
+            raise BoundaryError("The profile is inside writable state")
     if not 0 < port < 65536:
-        raise BoundaryError("Invalid fixture proxy port")
-    inventory.validate()
-    if startup:
-        reads = (*reads, Path("/bin/sh").resolve())
-    for path in (executable, *reads):
+        raise ProfileBuildError("proxy-port", "Invalid fixture proxy port")
+    with profile_step("inventory"):
+        inventory.validate()
+
+    def check_input(path):
         if not path.is_file() or inventory.protects(path):
             raise BoundaryError("Fixture inputs must be exact files outside protected state")
-    for path in reads:
-        plain(path)
-    runtime = (Path(sys.base_prefix).resolve(),) if executable == Path(sys.executable).resolve() else ()
-    if any(inventory.protects(path) for path in runtime):
-        raise BoundaryError("The fixture runtime overlaps protected state")
+
+    with profile_step("executable"):
+        check_input(executable)
+    for index, path in enumerate(reads):
+        with profile_step("input-read", input_index=index):
+            check_input(path)
+            plain(path)
+    if startup:
+        with profile_step("startup-shell"):
+            shell = Path("/bin/sh").resolve()
+            check_input(shell)
+            plain(shell)
+            reads = (*reads, shell)
+    with profile_step("python-runtime"):
+        runtime = (Path(sys.base_prefix).resolve(),) if executable == Path(sys.executable).resolve() else ()
+        if any(inventory.protects(path) for path in runtime):
+            raise BoundaryError("The fixture runtime overlaps protected state")
     rules, definitions = [BASE], []
 
     def selector(path, kind):
-        if not path.is_absolute() or path.resolve() != path:
-            raise BoundaryError("A boundary path is not canonical")
+        with profile_step("path-selector"):
+            if not path.is_absolute() or path.resolve() != path:
+                raise BoundaryError("A boundary path is not canonical")
         name = f"PATH{len(definitions)}"
         definitions.extend(("-D", f"{name}={path}"))
         return f'({kind} (param "{name}"))'
@@ -244,6 +292,16 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         exact_reads += (inventory.installation_id,)
     for path in (executable, *exact_reads):
         rule("allow file-read*", path)
+    tls_config = Path("/private/etc/ssl/openssl.cnf") if tls_probe and executable == Path("/usr/bin/curl") else None
+    if tls_config is not None:
+        # Apple's curl 8.7.1 aborts before CONNECT if LibreSSL cannot read
+        # its default config. Grant the file and only metadata for traversal.
+        with profile_step("tls-config"):
+            plain(tls_config)
+            if inventory.protects(tls_config):
+                raise BoundaryError("The TLS probe configuration overlaps protected state")
+        rules.append(f'(allow file-read-data file-read-metadata (literal "{tls_config}"))')
+        rules.append('(allow file-read-metadata (literal "/etc"))')
     if executable == inventory.icu_executable:
         # Claude Code 2.1.345 trapped in --help after Seatbelt denied
         # file-read-metadata on /usr/share/icu/icudt78l.dat.
@@ -256,9 +314,21 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
                      *inventory.state_roots, *inventory.shared_state, *inventory.state_files)
         for parent in path.parents
     }
+    if tls_config is not None:
+        ancestors.update(tls_config.parents)
     for path in sorted(ancestors):
         rule("allow file-read-metadata", path)
-    if inventory.probe_scratch is None:
+    if inventory.backend_probe_home is not None:
+        home = inventory.backend_probe_home
+        rule("allow file-read*", run, "subpath")
+        # Codex creates its installation ID before serving RPCs. Keep it
+        # literal and keep databases, logs and arg0 helpers under private tmp.
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/app-server/src/lib.rs#L774
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/runtime-agent-instance/src/installation_id.rs#L15-L62
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/arg0/src/lib.rs#L351-L399
+        rule("allow file-write-create file-write-data file-write-mode", home / "installation_id")
+        rule("allow file-write*", home / "tmp", "subpath")
+    elif inventory.probe_scratch is None:
         rule("allow file-read* file-write*", run, "subpath")
     else:
         # A killed watchdog cannot clean up. Only the exact startup databases are writable in scratch.
@@ -297,8 +367,9 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         rule("allow file-read-metadata", fixture_socket)
         local = selector(fixture_socket, "path-literal")
         rules.append(f"(allow network-outbound (remote unix-socket {local}))")
-    with profile.open("x", encoding="utf-8") as file:
-        file.write("\n".join(rules) + "\n")
+    with profile_step("profile-write"):
+        with profile.open("x", encoding="utf-8") as file:
+            file.write("\n".join(rules) + "\n")
     return [SEATBELT, "-f", str(profile), *definitions, *(acknowledged_command(argv) if startup else argv)]
 
 
@@ -679,6 +750,7 @@ class ConnectProxy:
     def __init__(self, hosts: tuple[str, ...]):
         self._routes = {f"{host}:443".encode(): public_route(host) for host in hosts}
         self._counts = {"tunnels": 0, "rejected": 0}
+        self._connect_received = self._host_allowed = self._client_tunnel_data = False
         self._count_lock = threading.Lock()
         self._server = LocalServer((LOOPBACK, 0), self._tunnel)
 
@@ -690,6 +762,16 @@ class ConnectProxy:
     def _count(self, field):
         with self._count_lock:
             self._counts[field] += 1
+
+    def connect_status(self):
+        """Report which proxy steps occurred without exposing the request or destination."""
+        with self._count_lock:
+            return {
+                "connect_received": self._connect_received,
+                "host_allowed": self._host_allowed,
+                "upstream_connected": self._counts["tunnels"] > 0,
+                "client_tunnel_data": self._client_tunnel_data,
+            }
 
     @property
     def port(self):
@@ -712,8 +794,12 @@ class ConnectProxy:
             if not part or len(header) >= 8192:
                 return
             header += part
-        target = CONNECT.fullmatch(header.split(b"\r\n", 1)[0])
+        request = header.split(b"\r\n", 1)[0]
+        target = CONNECT.fullmatch(request)
         route = self._routes.get(target[1]) if target else None
+        with self._count_lock:
+            self._connect_received |= request.startswith(b"CONNECT ")
+            self._host_allowed |= route is not None
         if route is None:
             self._count("rejected")
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
@@ -729,12 +815,17 @@ class ConnectProxy:
                 self._count("tunnels")
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 peers = {client: upstream, upstream: client}
+                saw_client_data = False
                 while True:
                     readable, _, _ = select.select(list(peers), [], [])
                     for source in readable:
                         data = source.recv(65536)
                         if not data:
                             return
+                        if source is client and not saw_client_data:
+                            with self._count_lock:
+                                self._client_tunnel_data = True
+                            saw_client_data = True
                         peers[source].sendall(data)
             finally:
                 server.drop(upstream)

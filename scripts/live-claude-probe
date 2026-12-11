@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Diagnose a credential-free Claude help or version probe on a macOS host."""
+"""Diagnose Claude help, version, TLS, or Keychain with a disposable home on macOS."""
 
 import os
 import re
+import secrets
 import signal
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -20,6 +23,24 @@ SYSTEM_TARGETS = frozenset({
     "/System/Cryptexes/OS", "/System/Cryptexes/Rosetta",
     "/dev/dtracehelper", "/dev/tty", "/private/var/select/sh",
 })
+TLS_ERRORS = {
+    1: "unsupported-protocol", 2: "initialization", 5: "proxy-resolution", 6: "host-resolution",
+    7: "connect", 23: "write", 28: "timeout", 35: "handshake", 56: "receive",
+    60: "certificate-verification", 77: "ca-file", 82: "crl-file", 83: "issuer-check",
+    90: "public-key-pin", 91: "certificate-status",
+}
+TRUST_ERRORS = {60, 77, 82, 83, 90, 91}
+TLS_REPORT = re.compile(rb"live-tls (\d{1,3}) (\d{3}) (\d{3}) (\d{1,9}\.\d{6}) (\d{1,9}\.\d{6}) (-?\d{1,10})")
+PROXY_STEPS = ("connect_received", "host_allowed", "upstream_connected")
+TLS_LIBRARY_CONFIG_ERROR = rb"(?m)^Auto configuration failed\r?$"
+STDERR_CLASSES = (
+    ("tls-library-config", TLS_LIBRARY_CONFIG_ERROR),
+    ("usage-error", rb"^(?:usage:|curl: (?:option\b|try |no URL specified|\((?:3|4)\) ))"),
+    ("dns", rb"^curl: \([56]\) |\b(?:could not resolve|name or service not known|nodename nor servname)\b"),
+    ("auth", rb"^curl: \(67\) |\b(?:authentication (?:failed|required)|unauthorized|response 407)\b"),
+    ("proxy-refused", rb"^curl: \(7\) |\b(?:CONNECT tunnel failed|proxy refused|connection refused)\b"),
+    ("tls", rb"^curl: \((?:35|60|77|82|83|90|91)\) |\b(?:TLS|SSL|certificate verification)\b"),
+)
 
 
 def run_probe(command, cwd, env):
@@ -45,81 +66,296 @@ def run_probe(command, cwd, env):
         os.close(read)
 
 
-def display_target(target):
+def display_target(target, run=None):
     """Keep known diagnostic paths without consulting the filesystem."""
     if target in SYSTEM_TARGETS or re.fullmatch(r"/usr/share/icu/icudt[A-Za-z0-9_.-]*\.dat", target):
         return target
-    return "<redacted>"
+    if run is None:
+        return "<redacted>"
+    path = Path(target)
+    if not path.is_absolute() or ".." in path.parts:
+        return "<other>"
+    if path.is_relative_to("/System/Volumes/Data"):
+        path = Path("/") / path.relative_to("/System/Volumes/Data")
+    if path.is_relative_to("/tmp") or path.is_relative_to("/var/folders"):
+        path = Path("/private") / path.relative_to("/")
+    if path.is_relative_to(run):
+        return "<run-root>"
+    if path.is_relative_to(Path.home()):
+        return "<home>"
+    if path.is_relative_to("/private/var/folders"):
+        return "<private-var-folders>"
+    return "<other>"
 
 
-def show_denials(window, pid):
+def curl_evidence(code, stderr):
+    """Reduce curl's numeric write-out and recognize its error code without retaining text."""
+    lines = stderr.splitlines()
+    report = TLS_REPORT.fullmatch(lines[-1]) if lines else None
+    if report is not None and int(report[1]) != code:
+        report = None
+    own_error = report is not None or any(line.startswith(f"curl: ({code}) ".encode()) for line in lines)
+    return (code if own_error else None), report
+
+
+def first_stderr_class(stderr):
+    """Reduce only the first line to an enum without exporting any stderr text."""
+    first = stderr.partition(b"\n")[0]
+    return next((label for label, pattern in STDERR_CLASSES if re.search(pattern, first, re.IGNORECASE)), "other")
+
+
+def tls_stage(curl_code, report, proxy):
+    """Choose a fixed stage from the curl and proxy witnesses."""
+    if curl_code in {5, 6}:
+        return "dns"
+    if curl_code in TRUST_ERRORS or (report is not None and int(report[6]) > 0):
+        return "trust-evaluation"
+    if report is not None and (int(report[3]) != 0 or float(report[5]) > 0):
+        return "http-status"
+    if curl_code == 35 or (report is not None and int(report[2]) == 200) or proxy.get("client_tunnel_data"):
+        return "tls-handshake"
+    if curl_code == 7 or proxy["connect_received"] or (report is not None and float(report[4]) > 0):
+        return "proxy-connect"
+    return "pre-connect"
+
+
+def show_tls_result(code, error, stage, proxy=None, *, stderr_class=None):
+    """Print the reduced result and the proxy's independent CONNECT witnesses."""
+    proxy = {} if proxy is None else proxy
+    print(f"exit code={code}\nerror class={error}\nstage={stage}", flush=True)
+    print("proxy " + " ".join(f"{step}={str(proxy.get(step, False)).lower()}" for step in PROXY_STEPS), flush=True)
+    if stderr_class is not None:
+        print(f"first stderr class={stderr_class}", flush=True)
+
+
+def run_group_probe(command, cwd, env, streams):
+    """Run and settle the watchdog's gated provider group."""
+    stopped = threading.Event()
+    timer = threading.Timer(16, stopped.set)
+    read, write = os.pipe()
+    try:
+        group = boundary.ProviderGroup(command, streams, cwd, env)
+        timer.start()
+        try:
+            group.start()
+            code = group.result(read, stopped)
+        except boundary.BoundaryError:
+            if group.startup != "rejected":
+                raise
+            code = 125
+        finally:
+            timer.cancel()
+            if not group.stop():
+                raise boundary.BoundaryError("The diagnostic provider group did not settle.")
+    finally:
+        os.close(write)
+        os.close(read)
+    return group, code, stopped.is_set()
+
+
+def tls_result(command, cwd, env):
+    """Reduce curl stderr to fixed classes."""
+    error_read, error_write = os.pipe()
+    with os.fdopen(error_read, "rb") as stderr, os.fdopen(error_write, "wb") as writer, open(os.devnull, "rb+") as null:
+        group, code, timed_out = run_group_probe(command, cwd, env, (null.fileno(), null.fileno(), writer.fileno()))
+        writer.close()
+        captured = stderr.read(4096)
+        curl_code, report = curl_evidence(code, captured)
+        if group.startup == "rejected":
+            error = "sandbox-startup"
+        elif timed_out and code == 126:
+            error = "watchdog-timeout"
+        elif not code:
+            error = "none"
+        elif re.search(TLS_LIBRARY_CONFIG_ERROR, captured):
+            error = "tls-library-config"
+        else:
+            error = TLS_ERRORS.get(curl_code, "curl-error") if curl_code is not None else "unclassified"
+    return group.provider_pid, code, error, curl_code, report, first_stderr_class(captured)
+
+
+def ipc_class(services):
+    """Summarize only the fixed IPC service classes."""
+    names = []
+    if services & native.KEYCHAIN_IPC:
+        names.append("keychain")
+    if services & native.TRUST_IPC:
+        names.append("trust")
+    return ",".join(names) or "none"
+
+
+def show_denials(window, pid, *, run=None, keychain=False):
     """Print operations and permitted paths from this probe's kernel denials."""
-    window.emit("end")
+    if not keychain:
+        window.emit("end")
     start_marker, end_marker = f"{window.marker}:start", f"{window.marker}:end"
+    source = "" if keychain else f"{probe.KERNEL_SANDBOX} AND "
     predicate = (
         f'eventMessage == "{start_marker}" OR eventMessage == "{end_marker}" OR '
-        '(processID == 0 AND sender == "Sandbox" '
-        f'AND eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid})" '
+        f'({source}(eventMessage BEGINSWITH "Sandbox: " OR eventMessage CONTAINS " for Sandbox: ") '
+        f'AND eventMessage CONTAINS "({pid})" '
         'AND eventMessage CONTAINS "deny(")'
     )
+    if run is not None or keychain:
+        predicate += f' OR (eventMessage MATCHES[c] ".*{probe.LOG_LOSS}.*")'
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     deadline = time.monotonic() + 3
     pattern = re.compile(
-        rf"Sandbox: [^()\r\n]+\({pid}\) (?:System Policy: )?deny\(\d+\)"
+        probe.SANDBOX_REPORT + rf"[^()\r\n]+\({pid}\) (System Policy: )?deny\(\d+\)"
         r" ([a-z][a-z0-9-]{0,63})(?: ([^\r\n]*))?"
     )
     while time.monotonic() < deadline:
         events = probe.log_events(window.start, end, "--predicate", predicate, deadline=deadline)
         messages = [event.get("eventMessage") for event in events]
         if start_marker in messages and end_marker in messages:
+            broad, kernel, legacy = set(), set(), set()
             for event in events[messages.index(start_marker) + 1:messages.index(end_marker)]:
-                sender = event.get("senderImagePath")
-                if (
-                    event.get("processID") != 0 or not isinstance(sender, str)
-                    or sender.rsplit("/", 1)[-1] != "Sandbox"
-                ):
+                trusted = probe.kernel_sandbox(event)
+                if not keychain and not trusted:
                     continue
                 message = event.get("eventMessage")
                 if isinstance(message, str) and (denial := pattern.fullmatch(message.partition("\n")[0])):
-                    operation, target = denial.groups()
-                    print(operation if target is None else f"{operation} {display_target(target)}")
-            return
+                    system_policy, operation, target = denial.groups()
+                    if target is None:
+                        print(operation)
+                    elif keychain:
+                        if operation == "mach-lookup" and target.split():
+                            service = target.split()[0].strip('"')
+                            broad.add(service)
+                            if trusted:
+                                kernel.add(service)
+                            if not system_policy:
+                                legacy.add(service)
+                        print(f"{operation} <redacted>")
+                    elif run is not None and operation == "mach-lookup" and target in native.TRUST_IPC:
+                        print(f"{operation} {target}")
+                    else:
+                        print(f"{operation} {display_target(target, run)}")
+            if keychain:
+                # The wider diagnostic query is for comparison only. Its events never authorize IPC.
+                print(f"ipc candidate classes={ipc_class(broad)}")
+                print(f"ipc kernel classes={ipc_class(kernel)}")
+                print(f"ipc legacy-format classes={ipc_class(legacy)}")
+            elif run is not None:
+                services, issue = probe.ipc_from_events(events, window.marker, pid, False)
+                return frozenset(services) & native.TRUST_IPC if not issue else frozenset()
+            return frozenset()
         time.sleep(0.1)
     raise ValueError("Incomplete diagnostic window")
 
 
+def diagnose_keychain(plan):
+    """Compare the real IPC audit with the broader PID-matched log for both signed-out probes."""
+    security = Path("/usr/bin/security")
+    for kind in ("ipc_probe", "security_probe"):
+        print(f"probe={kind}", flush=True)
+        proxy = boundary.ConnectProxy(())
+        try:
+            env = plan.environment(proxy.port)
+            if kind == "ipc_probe":
+                argv = plan.argv(["auth", "status"], kind)
+                env["CLAUDE_CONFIG_DIR"] = str(plan.run / "tmp" / "ipc-claude")
+                reads = (security.resolve(),)
+            else:
+                argv = [str(security), "find-generic-password", "-s", f"agent-subprocess-{secrets.token_hex(16)}"]
+                reads = ()
+            command = boundary.wrapped_command(
+                plan.run.parent / f"{kind}.sb", argv, plan.inventory(()), port=proxy.port, reads=reads, startup=True,
+            )
+            window = native.begin_ipc()
+            with open(os.devnull, "rb+") as null:
+                group, _, _ = run_group_probe(command, plan.run / "ws", env, (null.fileno(),) * 3)
+        finally:
+            if not proxy.close():
+                raise boundary.BoundaryError("The diagnostic proxy did not settle.")
+        if group.provider_pid is None or group.startup != "acknowledged":
+            print("ipc audit classes=startup-unavailable")
+            continue
+        try:
+            observed, issue = native.observe_ipc(window, group.provider_pid, wait_for_keychain=kind == "security_probe")
+            print(f"ipc audit classes={ipc_class(observed) if not issue else 'auth-activity'}")
+        except (OSError, ValueError, boundary.BoundaryError, subprocess.SubprocessError):
+            print("ipc audit classes=incomplete")
+        try:
+            show_denials(window, group.provider_pid, keychain=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("ipc candidate classes=incomplete")
+    return 0
+
+
+def diagnose_attempt(plan, kind, mode, trust=()):
+    """Run one attempt with the generated profile and discard raw process output."""
+    tls = kind == "tls"
+    try:
+        proxy = boundary.ConnectProxy(native.HOSTS["claude"] if tls else ())
+    except socket.gaierror:
+        if not tls:
+            raise
+        show_tls_result(125, "host-resolution", "dns")
+        return 125, frozenset()
+    except (OSError, boundary.BoundaryError):
+        if not tls:
+            raise
+        show_tls_result(125, "proxy-setup", "proxy-connect")
+        return 125, frozenset()
+    try:
+        argv = plan.tls_argv(proxy.port, show_error=True) if tls else plan.argv([f"--{kind}"], kind)
+        profile = plan.run.parent / ("trust-profile.sb" if trust else "profile.sb")
+        command = boundary.wrapped_command(
+            profile, argv, plan.inventory((), ipc=trust), port=proxy.port, startup=True, tls_probe=tls,
+        )
+        env = plan.environment(proxy.port)
+        if mode == "bare-env":
+            env = {name: env[name] for name in ("HOME", "PATH", "TMPDIR")}
+        window = native.begin_ipc()
+        if tls:
+            pid, code, error, curl_code, report, stderr_class = tls_result(command, plan.run / "ws", env)
+        else:
+            pid, code, size = run_probe(command, plan.run / "ws", env)
+    finally:
+        settled = proxy.close()
+    if tls and not settled:
+        raise boundary.BoundaryError("The diagnostic proxy did not settle.")
+    if tls:
+        status = proxy.connect_status()
+        stage = "startup" if error == "sandbox-startup" else tls_stage(curl_code, report, status)
+        if proxy.counts()["rejected"] or (not code and not status["upstream_connected"]):
+            code, error = 125, "proxy-coverage"
+        show_tls_result(code, error, stage, status, stderr_class=stderr_class if code else None)
+    else:
+        print(f"exit code={code}\nstdout bytes={size}", flush=True)
+    try:
+        observed = show_denials(window, pid, run=plan.run if tls else None) if pid is not None else frozenset()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if not tls:
+            raise
+        print("error class=ipc-incomplete")
+        return 125, frozenset()
+    retry = tls and code not in {0, 125, 126}
+    return code, observed if retry else frozenset()
+
+
 def diagnose(kind, mode):
-    """Run one comparison with a fresh HOME, a proxy, and the same startup shim."""
-    with tempfile.TemporaryDirectory(prefix="live-claude-probe-") as directory:
-        root = Path(directory).resolve()
-        run = root / "run"
+    """Retry TLS once with only the observed trust services, as the watchdog does."""
+    directory_parent = Path("/tmp").resolve() if kind in {"tls", "keychain"} else None
+    with tempfile.TemporaryDirectory(prefix="live-claude-probe-", dir=directory_parent) as directory:
+        run = Path(directory).resolve() / "run"
         for name in ("home", "tmp", "ws"):
             (run / name).mkdir(parents=True)
         plan = native.NativePlan("claude", run, run / "home", native.native_binary("claude"))
-        proxy = boundary.ConnectProxy(())
-        try:
-            argv = plan.argv([f"--{kind}"], kind)
-            command = boundary.wrapped_command(
-                root / "profile.sb", argv, plan.inventory(()), port=proxy.port, startup=True,
-            )
-            env = plan.environment(proxy.port)
-            if mode == "bare-env":
-                env = {name: env[name] for name in ("HOME", "PATH", "TMPDIR")}
-            window = native.begin_ipc()
-            pid, code, size = run_probe(command, run / "ws", env)
-        finally:
-            proxy.close()
-        print(f"exit code={code}", flush=True)
-        print(f"stdout bytes={size}", flush=True)
-        show_denials(window, pid)
-    return int(code != 0)
+        if kind == "keychain":
+            return diagnose_keychain(plan)
+        code, trust = diagnose_attempt(plan, kind, mode)
+        if trust:
+            code, _ = diagnose_attempt(plan, kind, mode, trust)
+    return 125 if kind == "tls" and code == 125 else int(code != 0)
 
 
 def main():
     """Compare child environments under the same Seatbelt profile."""
     parser = ArgumentParser()
     parser.summary = __doc__
-    parser.add_argument("probe", choices=("help", "version"))
+    parser.add_argument("probe", choices=("help", "version", "tls", "keychain"))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--bare-env", dest="mode", action="store_const", const="bare-env",
                        help="pass only HOME, PATH, and TMPDIR to Claude")
@@ -127,14 +363,26 @@ def main():
                        help="run both sandboxed environments")
     parser.set_defaults(mode="baseline")
     args = parser.parse_args()
+    if args.probe in {"tls", "keychain"} and args.mode != "baseline":
+        parser.error("tls and keychain use the watchdog environment")
     comparisons = ("baseline", "bare-env") if args.mode == "all" else (args.mode,)
     results = []
     for comparison in comparisons:
         if args.mode == "all":
             print(f"mode={comparison}", flush=True)
         try:
+            if args.probe in {"tls", "keychain"} and boundary.preflight() is not None:
+                if args.probe == "tls":
+                    show_tls_result(125, "sandbox-unavailable", "startup")
+                else:
+                    print("ipc audit classes=sandbox-unavailable")
+                return 125
             results.append(diagnose(args.probe, comparison))
         except (OSError, ValueError, boundary.BoundaryError, subprocess.SubprocessError):
+            if args.probe == "tls":
+                show_tls_result(125, "diagnostic-incomplete", "unknown")
+            elif args.probe == "keychain":
+                print("ipc audit classes=incomplete")
             results.append(125)
     return 125 if 125 in results else int(any(results))
 
