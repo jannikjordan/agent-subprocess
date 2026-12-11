@@ -692,6 +692,50 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    def test_ipc_waits_for_the_exact_end_witness(self):
+        open_window = [
+            {"eventMessage": "fixture:start"},
+            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"eventMessage": "other-window:end"},
+        ]
+        closed_window = [*open_window, {"eventMessage": "fixture:end"}]
+        with (
+            patch.object(probe, "log_events", side_effect=[open_window] * 3 + [closed_window]) as query,
+            patch.object(probe.time, "sleep"),
+        ):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, False), (["com.apple.securityd"], False))
+        self.assertEqual(query.call_count, 4)
+        self.assertTrue(all(call.args[:2] == ("start", "end") for call in query.call_args_list))
+
+    def test_ipc_does_not_retry_a_closed_window_with_log_loss(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        lost = [start, {"eventType": "lossEvent"}, end]
+        with (
+            patch.object(probe, "log_events", side_effect=[lost, [start, end]]) as query,
+            patch.object(probe.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
+                probe.ipc("start", "end", "fixture", 456, False)
+        query.assert_called_once()
+
+    def test_ipc_stops_at_the_witness_deadline(self):
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+            patch.object(probe, "IPC_LOG_SECONDS", 0.25),
+            patch.object(probe, "log_events", return_value=[]) as query,
+        ):
+            with self.assertRaisesRegex(ValueError, "did not include the end witness"):
+                probe.ipc("start", "end", "fixture", 456, False)
+        self.assertEqual(elapsed, 0.25)
+        self.assertEqual(query.call_count, 3)
+        self.assertTrue(all(call.kwargs["deadline"] == 0.25 for call in query.call_args_list))
+
     def test_native_ipc_window_requires_both_witnesses(self):
         pid = os.getpid()
         cases = (

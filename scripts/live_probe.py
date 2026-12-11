@@ -12,6 +12,8 @@ import time
 MAX_REPLY_BYTES = 64 * 1024
 MAX_LOG_BYTES = 2 * 1024 * 1024
 LOG_COMMAND = ("/usr/bin/log",)
+LOG_QUERY_SECONDS = 2
+IPC_LOG_SECONDS = 9
 KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
 TRUST_IPC = frozenset({
     "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd",
@@ -237,15 +239,15 @@ def ipc_from_events(events, marker, pid, authenticated):
     raise ValueError("Incomplete native diagnostic window")
 
 
-def log_events(start, end, *filters):
+def log_events(start, end, *filters, deadline):
     """Run one bounded log query with no raw diagnostic output to the supervisor."""
+    deadline = min(deadline, time.monotonic() + LOG_QUERY_SECONDS)
     with subprocess.Popen(
         [*LOG_COMMAND, "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
          "--style", "ndjson", *filters],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         data = bytearray()
-        deadline = time.monotonic() + 2
         fd = process.stdout.fileno()
         try:
             while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
@@ -257,7 +259,7 @@ def log_events(start, end, *filters):
                     raise ValueError("Native diagnostics exceeded their limit")
             else:
                 raise ValueError("Native diagnostics did not complete")
-            if process.wait(timeout=max(0.1, deadline - time.monotonic())):
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
                 raise ValueError("Native diagnostics are unavailable")
         finally:
             if process.poll() is None:
@@ -302,19 +304,25 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
     )
     if authenticated:
         predicate += " OR (eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
-    for _ in range(3):
-        context = log_events(start, end, "--predicate", predicate)
-        try:
-            services, issue = ipc_from_events(context, marker, pid, authenticated)
-        except ValueError:
-            time.sleep(0.1)
-            continue
-        if authenticated and not provider_trace:
-            # Claude uses the PID log query. Codex's provider auth witness comes from its stderr reader.
-            events = log_events(start, end, "--process", str(pid))
-            issue |= provider_auth_activity(events, pid)
-        return services, issue
-    raise ValueError("Native diagnostics did not include both witnesses")
+    # logger can exit before log show can see the end witness. Keep the window
+    # fixed while waiting for it, with time reserved for Claude's PID query.
+    deadline = time.monotonic() + IPC_LOG_SECONDS
+    query_provider = authenticated and not provider_trace
+    witness_deadline = deadline - LOG_QUERY_SECONDS if query_provider else deadline
+    while time.monotonic() < witness_deadline:
+        context = log_events(start, end, "--predicate", predicate, deadline=witness_deadline)
+        if any(event.get("eventMessage") == f"{marker}:end" for event in context):
+            break
+        time.sleep(min(0.1, max(0, witness_deadline - time.monotonic())))
+    else:
+        raise ValueError("Native diagnostics did not include the end witness")
+
+    services, issue = ipc_from_events(context, marker, pid, authenticated)
+    if query_provider:
+        # Codex's provider auth witness comes from its stderr reader.
+        events = log_events(start, end, "--process", str(pid), deadline=deadline)
+        issue |= provider_auth_activity(events, pid)
+    return services, issue
 
 
 if __name__ == "__main__":
