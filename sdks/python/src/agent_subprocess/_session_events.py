@@ -194,6 +194,7 @@ class SessionNotice(SessionEvent):
     method: str | None = field(default=None, repr=False)
     core_count: int | None = None
     sdk_count: int | None = None
+    message: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

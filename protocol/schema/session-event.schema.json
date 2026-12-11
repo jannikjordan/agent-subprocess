@@ -349,15 +349,17 @@
       "required": ["reason"],
       "properties": {
         "reason": {
-          "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. stream_truncated is reserved for the SDK.",
-          "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable"]
+          "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. guardian_warning: Codex reported an auto-review warning. stream_truncated is reserved for the SDK.",
+          "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning"]
         },
         "count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
-        "method": {"type": "string"}
+        "method": {"type": "string"},
+        "message": {"type": "string", "maxLength": 4096}
       },
       "allOf": [
         {"if": {"properties": {"reason": {"enum": ["events_discarded", "updates_dropped"]}}}, "then": {"required": ["count"]}},
-        {"if": {"properties": {"reason": {"const": "unsupported_request"}}}, "then": {"required": ["method"]}}
+        {"if": {"properties": {"reason": {"const": "unsupported_request"}}}, "then": {"required": ["method"]}},
+        {"if": {"properties": {"reason": {"const": "guardian_warning"}}}, "then": {"required": ["message"]}}
       ]
     },
     "command_result": {
