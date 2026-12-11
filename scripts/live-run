@@ -30,8 +30,10 @@ except ImportError:  # Windows: the harness is macOS only; the matcher still loa
 # not write bytecode, so a dry run leaves the checkout untouched.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import live_boundary  # noqa: E402
 import package  # noqa: E402
 
+overlaps = live_boundary.overlaps
 SUMMARY = __doc__
 STATE_DIR = "agent-subprocess-live-runs"
 RUN_NAME = re.compile(r"run-[0-9a-f]{8}")
@@ -48,7 +50,11 @@ LOCK_FILE = "live-cli.lock"
 STATE_FILE = "state.json"
 STATE_LOCK = "state.lock"
 ACTIVE_LOCK = "active.lock"
+SPAWN_LOCK = "spawn.lock"
+ELEVATED_LEASE = "elevated-lease"
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# POSIX opens FIFOs nonblocking so the guard can reject them before reading.
+NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # A sandboxed Codex may write /tmp besides its workspace and $TMPDIR.
 SHARED_TEMP = Path("/tmp")
 # The only cases that may answer a request for the whole session.
@@ -119,20 +125,6 @@ def protected_homes() -> dict[str, Path]:
     }
 
 
-def identity(path: Path) -> tuple[int, int] | None:
-    """The filesystem identity of an existing path, shared by all its aliases."""
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    return info.st_dev, info.st_ino
-
-
-def lineage(path: Path) -> set[tuple[int, int]]:
-    """The identities of `path` and its existing ancestors."""
-    return {key for key in map(identity, (path, *path.parents)) if key}
-
-
 def check_disjoint(path: Path) -> None:
     """Refuse a scratch location that contains or lies in a CLI home.
 
@@ -142,18 +134,6 @@ def check_disjoint(path: Path) -> None:
     for name, home in protected_homes().items():
         if overlaps(path, home):
             raise HarnessError(f"{label(path)} overlaps {name}.")
-
-
-def overlaps(path: Path, other: Path) -> bool:
-    """Whether one path is or contains the other, by name or by filesystem identity."""
-    path, other = path.resolve(), other.resolve()
-    return (
-        path == other
-        or other in path.parents
-        or path in other.parents
-        or identity(other) in lineage(path)
-        or identity(path) in lineage(other)
-    )
 
 
 def writable_roots(env: dict[str, str]) -> dict[str, Path]:
@@ -394,6 +374,12 @@ def file_lock(path: Path, mode: int):
         os.close(fd)
 
 
+def check_launch_interlock() -> None:
+    """Keep the stop flag outside the scratch tree and across supervisor restarts."""
+    if os.path.lexists(control_dir() / ELEVATED_LEASE):
+        raise HarnessError("The launch interlock is stopped.")
+
+
 class ConfigGuard:
     """Detect whether a launch changed the settings files it reads.
 
@@ -401,39 +387,83 @@ class ConfigGuard:
     content or hashes.
     """
 
-    def __init__(self, workspace: Path, env: dict[str, str]):
+    def __init__(self, workspace: Path, env: dict[str, str], extra: tuple[Path, ...] = ()):
         if not workspace.is_absolute():
             raise HarnessError("The launch workspace must be an absolute path.")
         claude, codex = config_homes(env)
-        self._paths = (
+        self.paths = (
             claude / "settings.json",
+            Path(env.get("HOME") or Path.home()) / ".claude.json",
+            claude / ".claude.json",
             workspace / ".claude" / "settings.json",
             workspace / ".claude" / "settings.local.json",
             codex / "config.toml",
+            *extra,
         )
         self._before: tuple | None = None
         self.unchanged: bool | None = None
 
     def _digests(self) -> tuple:
-        return tuple(
-            hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
-            for path in self._paths
-        )
+        digests = []
+        for path in self.paths:
+            try:
+                fd = os.open(path, os.O_RDONLY | NOFOLLOW | NONBLOCK)
+                with os.fdopen(fd, "rb") as file:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise HarnessError("The settings guard could not read a regular file.")
+                    digests.append(hashlib.file_digest(file, "sha256").digest())
+            except FileNotFoundError:
+                digests.append(None)
+            except OSError:
+                raise HarnessError("The settings guard could not read a configuration file.") from None
+        return tuple(digests)
 
     def __enter__(self) -> "ConfigGuard":
         self._before = self._digests()
         return self
 
     def __exit__(self, *exc) -> None:
-        self.unchanged = self._digests() == self._before
-        self._before = None
+        try:
+            self.unchanged = self._digests() == self._before
+        finally:
+            self._before = None
+
+
+@contextmanager
+def guard_launch(guard: ConfigGuard, fixture: bool):
+    """Keep both guard reads and stop publication ordered with the spawn gate."""
+    control = control_dir()
+    with file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX):
+        if not fixture:
+            check_launch_interlock()
+        try:
+            guard.__enter__()
+        except BaseException:
+            write_atomic(control / ELEVATED_LEASE, "guard failed\n")
+            raise
+    try:
+        yield
+    finally:
+        with file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX):
+            try:
+                guard.__exit__()
+            finally:
+                if guard.unchanged is not True:
+                    write_atomic(control / ELEVATED_LEASE, "guard failed\n")
 
 
 SUPERVISOR = """
-import os, signal, subprocess, sys
+import fcntl, os, signal, subprocess, sys
 status = int(sys.argv[1])
 try:
-    code = subprocess.Popen(sys.argv[2:]).wait()
+    gate = os.open(sys.argv[2], os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        # A guard may have published a stop since the driver started this supervisor.
+        provider = None if os.path.lexists(sys.argv[3]) else subprocess.Popen(sys.argv[4:])
+    finally:
+        os.close(gate)
+    code = provider.wait() if provider is not None else 126
 except OSError:
     code = 127
 # Drop the supervisor's copies of the pipes, so the driver sees their end.
@@ -511,12 +541,15 @@ class Launch:
     deadline and the end of the launch, so none of them can interleave.
     """
 
-    def __init__(self, run: "Run", guard: ConfigGuard, deadline: float, env: dict[str, str]):
+    def __init__(
+        self, run: "Run", guard: ConfigGuard, deadline: float, env: dict[str, str], fixture: bool,
+    ):
         self.guard = guard
         self.deadline = deadline
         self.timed_out = False
         self._run = run
         self._env = env
+        self._fixture = fixture
         self._codex_home = config_homes(env)[1]
         self._lock = threading.Lock()
         self._open = True
@@ -543,7 +576,11 @@ class Launch:
     ) -> Provider:
         """Start the launch's one provider with its environment in its own process group."""
         check_control_apart({"the provider directory": cwd})
-        with self._lock:
+        control = control_dir()
+        with self._lock, file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX):
+            if self._fixture:
+                raise HarnessError("Elevated fixtures use the Seatbelt launcher.")
+            check_launch_interlock()
             if not self._open or self.timed_out or self.remaining() <= 0:
                 raise HarnessError("The launch has ended.")
             if self._providers:
@@ -551,7 +588,8 @@ class Launch:
             status_read, status_write = os.pipe()
             try:
                 supervisor = subprocess.Popen(
-                    [sys.executable, "-I", "-c", SUPERVISOR, str(status_write), *argv],
+                    [sys.executable, "-I", "-c", SUPERVISOR, str(status_write),
+                     str(control / SPAWN_LOCK), str(control / ELEVATED_LEASE), *argv],
                     cwd=cwd,
                     env=self._env,
                     stdin=stdin,
@@ -686,16 +724,86 @@ class Run:
             raise HarnessError("The control state belongs to another run.")
         return run
 
-    @contextmanager
-    def launch(self, workspace: Path, env: dict[str, str]):
+    def launch(self, workspace: Path, env: dict[str, str], *, mode: str = "ask"):
         """Count one authenticated launch within the budget, guard its settings, bound its time.
 
         Yields a `Launch`; start providers with `Launch.start`. `finish`
         refuses to run while any launch block is open.
         """
-        guard = ConfigGuard(workspace, env)
+        if mode not in {"ask", "accept_edits", "plan"}:
+            raise HarnessError("The requested live mode has no established host controls.")
+        return self._launch(workspace, env)
+
+    def elevated_probe(self, workspace: Path, env: dict[str, str], probe, *, extra_config=()):
+        """Run a credential-free boundary probe under the exclusive launch lease."""
+        guard = ConfigGuard(workspace, env, extra_config)
+        homes = (Path.home(), Path(env.get("HOME") or Path.home()))
+        protected = (
+            *protected_homes().values(), *config_homes(env), control_dir(),
+            *(home / "Library" / "Keychains" for home in homes),
+        )
+        with self._launch(workspace, env, fixture=True, guard=guard) as launch:
+            unavailable = live_boundary.preflight()
+            if unavailable is not None:
+                raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
+            root = self.path
+            if not workspace.is_relative_to(root):
+                root = workspace.parent
+                if (
+                    workspace.name != "ws" or root.parent != self._elevated_codex_root()
+                    or not RUN_NAME.fullmatch(root.name)
+                ):
+                    raise HarnessError("The elevated workspace is outside designated scratch.")
+            if any(overlaps(root, path) for path in protected):
+                raise HarnessError("Scratch overlaps protected state.")
+            inventory = live_boundary.PathInventory(root, guard.paths, protected)
+            inventory.validate()
+            settled = probe(launch.deadline, inventory)
+            if launch.remaining() <= 0:
+                launch.timed_out = True
+                raise HarnessError("The elevated boundary missed the settlement deadline.")
+            if settled is not True:
+                raise HarnessError("The elevated boundary did not settle.")
+        if launch.unchanged is not True:
+            raise HarnessError("The settings guard stopped the launch.")
+
+    @contextmanager
+    def elevated_workspace(self, provider: str):
+        """Allocate disposable siblings inside the approved root for a wrapped probe."""
+        if provider == "codex":
+            parent = self._elevated_codex_root()
+        elif provider == "claude":
+            parent = self.path
+            check_scratch(parent)
+        else:
+            raise HarnessError("Unknown fixture provider.")
+        check_private(parent)
+        root = parent / f"run-{secrets.token_hex(4)}"
+        root.mkdir(mode=0o700)
+        for name in ("ws", "outside", "tmp", "home"):
+            (root / name).mkdir(mode=0o700)
+        yield root
+        check_launch_interlock()
+        shutil.rmtree(root)
+
+    def _elevated_codex_root(self) -> Path:
+        parent = self.codex_workspace
+        check_codex_workspace(parent)
+        if (
+            parent.resolve() != parent or (parent / ".git").is_symlink()
+            or not (parent / ".git").is_dir()
+        ):
+            raise HarnessError("The designated Codex scratch Git root is unavailable.")
+        return parent
+
+    @contextmanager
+    def _launch(self, workspace, env, *, fixture=False, guard=None):
+        guard = guard if guard is not None else ConfigGuard(workspace, env)
         check_control_apart({**writable_roots(env), "the workspace": workspace})
-        with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_SH):
+        lock_mode = fcntl.LOCK_EX if fixture else fcntl.LOCK_SH
+        lease = control_dir() / ELEVATED_LEASE
+        with file_lock(control_dir() / ACTIVE_LOCK, lock_mode):
+            check_launch_interlock()
             with self._update() as data:
                 deadline = data["started"] + data["max_minutes"] * 60
                 if data["launches"] >= data["max_launches"]:
@@ -703,19 +811,28 @@ class Run:
                 if time.time() >= deadline:
                     raise HarnessError(f"The run used its {data['max_minutes']} minutes.")
                 data["launches"] += 1
-            launch = Launch(self, guard, deadline, env)
+            if fixture:
+                write_atomic(lease, "unsettled\n")
+            launch = Launch(self, guard, deadline, env, fixture)
             try:
-                with guard:
+                with guard_launch(guard, fixture):
                     try:
                         yield launch
                     finally:
                         launch.close()
             finally:
+                launch._timer.cancel()
                 # A failed launch may still have changed settings; count it too.
+                if fixture and launch.remaining() <= 0:
+                    launch.timed_out = True
                 if not guard.unchanged or launch.timed_out:
                     with self._update() as data:
                         data["config_changes"] += not guard.unchanged
                         data["timeouts"] += launch.timed_out
+            if fixture and guard.unchanged is True:
+                if launch.timed_out:
+                    raise HarnessError("The elevated boundary missed the settlement deadline.")
+                lease.unlink()
 
 
 @dataclass(frozen=True)
@@ -1010,6 +1127,7 @@ def yes_no(value: bool) -> str:
 def start(holder: str, launches: int, minutes: int, dry_run: bool) -> None:
     """Take the lock, create the run directory and reset the Codex workspace."""
     check_control_apart(writable_roots(dict(os.environ)))
+    check_launch_interlock()
     state = state_dir()
     workspace = codex_workspace()
     check_codex_workspace(workspace)
@@ -1065,8 +1183,14 @@ def status(dry_run: bool) -> None:
             print(f"Minutes: {minutes:.0f} of {data['max_minutes']}")
             print(f"Launches that changed settings: {data['config_changes']}")
             print(f"Launches stopped at the deadline: {data['timeouts']}")
-    print(f"Claude Code signed in: {yes_no(claude_signed_in())}")
-    print(f"Codex signed in: {yes_no(codex_signed_in())}")
+    control = control_dir(create=True)
+    with (
+        file_lock(control / ACTIVE_LOCK, fcntl.LOCK_SH),
+        file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX),
+    ):
+        check_launch_interlock()
+        print(f"Claude Code signed in: {yes_no(claude_signed_in())}")
+        print(f"Codex signed in: {yes_no(codex_signed_in())}")
 
 
 def pending_threads(data: dict | None) -> list[dict]:
@@ -1090,6 +1214,7 @@ def finish(holder: str, dry_run: bool) -> None:
         return
     try:
         with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            check_launch_interlock()
             # Read under the lock: a launch records threads while it holds it shared.
             data = run.state() if os.path.lexists(state_file) else None
             if data and data["run"] != str(run.path):
@@ -1179,6 +1304,8 @@ def main() -> int:
         command.add_argument("--dry-run", action="store_true", help="print the steps only")
     args = parser.parse_args()
     try:
+        if fcntl is None and not args.dry_run:
+            raise HarnessError("Live CLI checks require POSIX file locks and process groups.")
         if args.command == "start":
             start(args.holder, args.launches, args.minutes, args.dry_run)
         elif args.command == "status":

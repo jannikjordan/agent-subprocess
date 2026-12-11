@@ -491,6 +491,7 @@ class StatusTest(ScratchTest):
         copy = self.root / "scripts"
         copy.mkdir()
         shutil.copy(SCRIPT, copy / "live-run")
+        shutil.copy(SCRIPT.parent / "live_boundary.py", copy / "live_boundary.py")
         shutil.copy(SCRIPT.parent / "package.py", copy / "package.py")
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
@@ -502,7 +503,10 @@ class StatusTest(ScratchTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Would read the lock", result.stdout)
         self.assertFalse(self.calls.exists())
-        self.assertEqual(sorted(path.name for path in copy.iterdir()), ["live-run", "package.py"])
+        self.assertEqual(
+            sorted(path.name for path in copy.iterdir()),
+            ["live-run", "live_boundary.py", "package.py"],
+        )
 
     def test_status_reports_the_holder_and_budget_use(self):
         self.harness("start", "--holder", "session-a", "--launches", "7", "--minutes", "30")
@@ -1012,6 +1016,20 @@ class ConfigGuardTest(unittest.TestCase):
 
     def test_unchanged_launch(self):
         self.assertTrue(self.guarded(lambda: (self.ws / "notes.txt").write_text("edit")))
+
+    def test_guard_detects_changes_without_o_nonblock(self):
+        with (
+            patch.dict(vars(os)),
+            patch.dict(sys.modules, {"fcntl": None}),
+            patch.object(sys, "path", sys.path.copy()),
+        ):
+            vars(os).pop("O_NONBLOCK", None)
+            vars(os).pop("O_NOFOLLOW", None)
+            portable = importlib.util.module_from_spec(SPEC)
+            LOADER.exec_module(portable)
+            with portable.ConfigGuard(self.ws, self.env) as guard:
+                (self.config / "settings.json").write_text("edited")
+        self.assertFalse(guard.unchanged)
 
     def test_the_forwarded_claude_config_dir_is_guarded(self):
         self.assertFalse(
