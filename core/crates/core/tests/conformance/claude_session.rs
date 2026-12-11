@@ -128,7 +128,17 @@ impl Workspace {
         request
     }
 
-    fn script(&self, mut steps: Vec<Value>, mode: &str, resume: bool) -> Value {
+    fn script(&self, steps: Vec<Value>, mode: &str, resume: bool) -> Value {
+        self.script_with_effort(steps, mode, resume, Some("low"))
+    }
+
+    fn script_with_effort(
+        &self,
+        mut steps: Vec<Value>,
+        mode: &str,
+        resume: bool,
+        effort: Option<&str>,
+    ) -> Value {
         steps.push(json!({"touch":output_marker(resume)}));
         let mut argv = vec![
             "--print",
@@ -144,9 +154,10 @@ impl Workspace {
             mode,
             "--model",
             "haiku",
-            "--effort",
-            "low",
         ];
+        if let Some(effort) = effort {
+            argv.extend(["--effort", effort]);
+        }
         if resume {
             let model = argv.iter().position(|arg| *arg == "--model").unwrap() + 1;
             argv[model] = "claude-haiku-5-5";
@@ -217,6 +228,12 @@ fn user(text: &str, id: &str) -> Value {
 
 fn init(mode: &str) -> Value {
     send(json!({"$template":"claude.system_init","permissionMode":mode}))
+}
+
+fn init_with_effort(mode: &str, effort: &str) -> Value {
+    let mut step = init(mode);
+    step["send"]["effort"] = json!(effort);
+    step
 }
 
 fn result() -> Value {
@@ -649,6 +666,7 @@ fn claude_mode_change_reaps_and_resumes_then_attests_again() {
     let work = Workspace::new();
     let input = json!({"file_path":"notes.txt","content":"first"});
     let mut first = initialize(Some("manual"));
+    // Both init reports omit effort. The exact launch arguments still require --effort low.
     first.extend([
         user("one", "default"),
         init("default"),
@@ -1454,21 +1472,23 @@ fn claude_reopen_refuses_when_the_effective_model_cannot_be_pinned() {
 
 #[test]
 fn claude_interrupt_ack_keeps_the_native_result_in_either_order() {
-    for (ack_first, terminal_reason, expected) in [
-        (true, None, "completed"),
-        (false, None, "completed"),
-        (true, Some("aborted_streaming"), "interrupted"),
-        (false, Some("aborted_streaming"), "interrupted"),
-        (true, Some("api_error"), "failed"),
-        (false, Some("api_error"), "failed"),
+    let interrupted = send(json!({"$template":"claude.result_interrupted",
+        "terminal_reason":"aborted_streaming"}));
+    let api_error = send(json!({"$template":"claude.result", "is_error":true,
+        "terminal_reason":"api_error", "api_error_status":503, "stop_reason":null,
+        "result":"Synthetic API error"}));
+    for (ack_first, terminal, expected) in [
+        (true, result(), "completed"),
+        (false, result(), "completed"),
+        (true, interrupted.clone(), "interrupted"),
+        (false, interrupted, "interrupted"),
+        (true, api_error.clone(), "failed"),
+        (false, api_error, "failed"),
     ] {
         let work = Workspace::new();
         let mut steps = initialize(Some("default"));
         let [request, ack] = interrupt(1);
         steps.extend([user("one", "default"), init("default"), request]);
-        let terminal = terminal_reason.map_or_else(result, |reason| {
-            send(json!({"$template":"claude.result_interrupted","terminal_reason":reason}))
-        });
         if ack_first {
             steps.extend([ack, terminal]);
         } else {
@@ -1664,19 +1684,97 @@ fn claude_queued_approval_is_revalidated_after_withdrawal_or_close() {
 }
 
 #[test]
+fn claude_rejects_a_conflicting_explicit_effort_on_first_launch() {
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    steps.extend([
+        user("one", "default"),
+        init_with_effort("default", "medium"),
+        result(),
+    ]);
+    let mut core = work.open(
+        &work.script(steps, "manual", false),
+        json!({"effort":"low"}),
+    );
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "one", "first");
+    finish_effort_mismatch(core);
+}
+
+fn finish_effort_mismatch(core: Core) {
+    finish_with(core, Some("unsupported_setting"), |frame| {
+        if frame["kind"] == "session" {
+            assert_ne!(frame["data"]["state"], "attested", "{frame}");
+        }
+    });
+}
+
+#[test]
+fn claude_reopen_learns_effort_and_rejects_later_drift() {
+    let work = Workspace::new();
+    let mut first = initialize(Some("default"));
+    first.extend([user("one", "default"), init("default"), result()]);
+    let mut core = work.open(
+        &work.script_with_effort(first, "manual", false, None),
+        json!({"effort":null}),
+    );
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "one", "first");
+    until(&core, |frame| frame["kind"] == "turn_finished");
+    work.wait_for_output(false);
+
+    let stage = |script| {
+        write_scenario(
+            &work.root.path.join("claude.scenario.json"),
+            &script,
+            "claude.observations.jsonl",
+        );
+    };
+    let mut second = initialize(Some("plan"));
+    second.extend([
+        user("two", ID),
+        init_with_effort("plan", "medium"),
+        result(),
+    ]);
+    stage(work.script_with_effort(second, "plan", true, None));
+    core.send(&json!({"type":"set_mode","command_id":"plan","approval_mode":"plan"}));
+    status(&core, "plan", true);
+    prompt(&mut core, "two", "second");
+    let attested = until(&core, |frame| {
+        frame["kind"] == "session" && frame["data"]["state"] == "attested"
+    });
+    assert_eq!(attested["data"]["approval_mode"], "plan");
+    let turn = until(&core, |frame| frame["kind"] == "turn_finished");
+    assert_eq!(turn["data"]["outcome"], "completed");
+    work.wait_for_output(true);
+
+    // Keep the model and native ID fixed so only the reported effort can fail attestation.
+    let mut third = initialize(Some("default"));
+    third.extend([
+        user("three", ID),
+        init_with_effort("default", "high"),
+        result(),
+    ]);
+    stage(work.script_with_effort(third, "manual", true, Some("medium")));
+    core.send(&json!({"type":"set_mode","command_id":"ask","approval_mode":"ask"}));
+    status(&core, "ask", true);
+    prompt(&mut core, "three", "third");
+    finish_effort_mismatch(core);
+}
+
+#[test]
 fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
     let work = Workspace::new();
     let mut steps = initialize(Some("default"));
-    let mut system = init("default");
-    system["send"]["effort"] = json!("medium");
-    steps.extend([user("one", "default"), system, result()]);
-    let mut script = work.script(steps, "manual", false);
-    let argv = script["session"]["expect_argv"]["equals"]
-        .as_array_mut()
-        .unwrap();
-    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
-    argv.drain(index..index + 2);
-    let mut core = work.open(&script, json!({"effort":null}));
+    steps.extend([
+        user("one", "default"),
+        init_with_effort("default", "medium"),
+        result(),
+    ]);
+    let mut core = work.open(
+        &work.script_with_effort(steps, "manual", false, None),
+        json!({"effort":null}),
+    );
     session(&core, "awaiting_attestation", "ask");
     prompt(&mut core, "one", "first");
     until(&core, |frame| frame["kind"] == "turn_finished");
@@ -1692,15 +1790,9 @@ fn claude_reopen_pins_reported_effort_and_refuses_a_changed_effective_model() {
         json!({"wait_for_file":"send-reopen-attestation"}),
         changed,
     ]);
-    let mut script = work.script(steps, "plan", true);
-    let argv = script["session"]["expect_argv"]["equals"]
-        .as_array_mut()
-        .unwrap();
-    let index = argv.iter().position(|arg| arg == "--effort").unwrap();
-    argv[index + 1] = json!("medium");
     write_scenario(
         &work.root.path.join("claude.scenario.json"),
-        &script,
+        &work.script_with_effort(steps, "plan", true, Some("medium")),
         "claude.observations.jsonl",
     );
 

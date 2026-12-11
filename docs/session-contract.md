@@ -136,7 +136,9 @@ The core checks `current_permission_mode` in Claude's `initialize` response
 before the first prompt. A matching report is required on resume, reopen,
 or in an elevated mode. A fresh session in a legacy mode may proceed
 without that report. The core checks the workspace, mode, and native
-session ID against Claude's `system/init`. When Claude reports it during the
+session ID against Claude's `system/init`. If Claude reports an effort that
+conflicts with the caller's explicit choice, the session fails attestation
+with `unsupported_setting`. When Claude sends `system/init` during the
 first turn, the prompt and hooks can run before that check even when
 the early mode matched. The core holds approvals until attestation and
 denies pending requests if attestation fails. Call

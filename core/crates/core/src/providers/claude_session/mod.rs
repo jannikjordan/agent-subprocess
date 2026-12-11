@@ -1117,13 +1117,16 @@ impl<'a> Connection<'a> {
     }
 
     fn observe_effort(&mut self, value: &Value) -> Result<()> {
+        // A provider report cannot replace the effort already pinned for this launch.
+        let pinned = self.settings.selection.effort.as_deref().or_else(|| {
+            self.effort
+                .as_deref()
+                .filter(|_| self.settings.generation > 1)
+        });
+        if !value.is_null() && pinned.is_some_and(|pinned| value.as_str() != Some(pinned)) {
+            return Err(selection_mismatch().into());
+        }
         if let Some(effort) = value.as_str().filter(|effort| super::is_token(effort)) {
-            if self.settings.generation > 1
-                && let Some(pinned) = self.effort.as_deref()
-                && pinned != effort
-            {
-                return Err(selection_mismatch().into());
-            }
             self.effort = Some(effort.to_owned());
         }
         Ok(())
@@ -1319,7 +1322,7 @@ impl<'a> Connection<'a> {
 fn selection_mismatch() -> Failure {
     Failure::new(
         "unsupported_setting",
-        "Claude changed the model or effort during reopen.",
+        "Claude reported a model or effort that differs from the session's selection.",
     )
 }
 
