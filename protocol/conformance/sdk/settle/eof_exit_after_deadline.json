@@ -3,17 +3,18 @@
   "description": "Stdout EOF and a core exit without finished after the deadline settle as timed_out.",
   "scope": "transport",
   "operation": "run",
-  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 1},
+  "request": {"provider": "codex", "prompt": {"text": "Follow the synthetic instructions."}, "deadline_seconds": 30},
   "core": {
     "scenario": {
       "stdin": "on_demand",
       "steps": [
         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
-        {"read_stdin": {"bytes": 1}},
+        {"read_stdin": {"lines": 1}},
         {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}},
-        {"sleep_ms": 2500}
+        {"wait_for_file": "deadline", "timeout_ms": 30000}
       ]
     }
   },
+  "control": {"deadline_after_started": {"seconds": 1, "touch_on_deadline": "deadline"}},
   "expect": {"result": {"status": "timed_out", "error": {"code": "timeout"}, "text": null}, "settle": {"armed_by": "deadline", "at": "eof_and_exit"}}
 }

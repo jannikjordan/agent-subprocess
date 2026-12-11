@@ -53,6 +53,11 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 /// until `resume` exists there, as if the core were descheduled across the
 /// deadline. Waits at most a minute.
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
+/// `<label>:<milliseconds>`: override post-exit pipe drain grace in debug tests
+/// and log when the deadline ends the drain.
+pub const DRAIN_GRACE: &str = "AGENT_SUBPROCESS_CORE_TEST_DRAIN_GRACE";
+/// The marker the core prints when a drain under that hook reaches its deadline.
+pub const DRAIN_DEADLINE_MARKER: &str = "test-hook: post-exit drain reached the deadline";
 /// A case directory for parking the writer after the first flushed turn start.
 pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 /// Saturate the legacy output history filter as soon as it is allocated.
@@ -68,6 +73,10 @@ pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CO
 
 pub(crate) fn session_control_timeout(label: &str) -> Option<std::time::Duration> {
     labeled_duration(SESSION_CONTROL_TIMEOUT, label)
+}
+
+pub(crate) fn drain_grace(label: &str) -> Option<std::time::Duration> {
+    labeled_duration(DRAIN_GRACE, label)
 }
 
 /// The marker the core prints on stderr when confinement dropped a candidate.
