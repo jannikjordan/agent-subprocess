@@ -86,6 +86,7 @@ ARCHIVE_RETRY_SECONDS = 20
 DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
+NATIVE_PROBE_SECONDS = 16
 RULE_GUARD_FAILED = 3
 
 
@@ -1344,6 +1345,7 @@ class ElevatedWatchdog:
     def _probe_call(self, invocation, kind):
         output = bytearray()
         codex_account = self.native.provider == "codex" and kind == "auth"
+        provider_deadline = min(self.deadline, time.monotonic() + NATIVE_PROBE_SECONDS)
 
         def drain(reader):
             with reader:
@@ -1353,9 +1355,6 @@ class ElevatedWatchdog:
         read, write = os.pipe()
         worker = threading.Thread(target=drain, args=(os.fdopen(read, "rb"),), daemon=True)
         worker.start()
-        budget = min(16, max(0, self.deadline - time.monotonic()))
-        timer = threading.Timer(budget, self.stopped.set)
-        timer.start()
         try:
             with ExitStack() as cleanup:
                 writer = cleanup.enter_context(os.fdopen(write, "wb"))
@@ -1369,13 +1368,12 @@ class ElevatedWatchdog:
                     self.liveness, invocation, [
                         null.fileno(), null.fileno() if codex_account else writer.fileno(),
                         writer.fileno() if kind == "auth" and not codex_account else null.fileno(),
-                    ], probe=kind, probe_scratch=scratch,
+                    ], probe=kind, probe_scratch=scratch, provider_deadline=provider_deadline,
                 )
         finally:
-            timer.cancel()
-            worker.join(timeout=1)
+            worker.join(timeout=min(1, max(0, self.deadline - time.monotonic())))
             self.unsettled_groups |= worker.is_alive()
-        if self.stopped.is_set() or self.unsettled_groups or len(output) > 65536:
+        if self.stopped.is_set() or self.unsettled_groups or len(output) > 65536 or time.monotonic() >= self.deadline:
             raise live_native.Unestablished(f"The native {kind} probe did not complete.")
         return code, output
 
@@ -1463,7 +1461,7 @@ class ElevatedWatchdog:
             if not self.unsettled_groups:
                 shutil.rmtree(scratch)
 
-    def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None):
+    def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None, provider_deadline=None):
         kind = probe or invocation_kind(invocation)
         if not self._admitting() or (self.row_blocked and kind != "archive"):
             return 126
@@ -1498,6 +1496,14 @@ class ElevatedWatchdog:
             if status == "archived":
                 self._record_archive(archive_entry)
                 return 0
+        timer = None
+        if provider_deadline is not None:
+            remaining = provider_deadline - time.monotonic()
+            if remaining <= 0:
+                self.stopped.set()
+                return code
+            timer = threading.Timer(remaining, self.stopped.set)
+            timer.start()
         try:
             inventory, reads = self.inventory, self.reads
             if archive:
@@ -1546,7 +1552,7 @@ class ElevatedWatchdog:
                     self.rollout_baseline = self.native.rollouts()
                 if audit_needed:
                     try:
-                        audit = live_native.begin_ipc()
+                        audit = live_native.begin_ipc(deadline=self.deadline)
                     except (OSError, subprocess.SubprocessError, live_native.Unestablished):
                         self._block(f"The native {kind} IPC audit could not be started.")
                         return 125
@@ -1596,7 +1602,7 @@ class ElevatedWatchdog:
                             lambda frame: self._observe(generation, "receive", frame),
                         ),
                     )
-                if self._admitting():
+                if self._admitting() and (provider_deadline is None or time.monotonic() < provider_deadline):
                     group.start()
                     released = True
             code = group.result(conn, self.stopped, flows)
@@ -1604,6 +1610,11 @@ class ElevatedWatchdog:
             self.stopped.set()
             raise
         finally:
+            # The provider has exited or been cancelled. Its timer must not expire during the log audit.
+            if timer is not None:
+                timer.cancel()
+                if time.monotonic() >= provider_deadline:
+                    self.stopped.set()
             group_stopped = False
             try:
                 if proxy is not None:

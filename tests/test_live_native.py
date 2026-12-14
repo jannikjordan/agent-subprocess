@@ -14,7 +14,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import test_live_run as base
 
@@ -515,32 +515,31 @@ start = sys.argv[sys.argv.index("--start") + 1]
 end = sys.argv[sys.argv.index("--end") + 1]
 assert (start, end) == ("2026-12-11 13:01:00", "2026-12-11 13:02:00")
 assert "--loss" in sys.argv
-if "--process" in sys.argv:
-    pid = int(sys.argv[sys.argv.index("--process") + 1])
-    assert pid == 456
-    print(json.dumps({"processID": pid, "eventMessage": "Refreshing token"}))
-else:
-    predicate = sys.argv[sys.argv.index("--predicate") + 1]
-    assert "(456) deny(" in predicate and 'process IN {' in predicate
-    for message in ("fixture:start", "Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd",
-                    "fixture:end"):
-        print(json.dumps({"eventMessage": message}))
+assert "--process" not in sys.argv
+predicate = sys.argv[sys.argv.index("--predicate") + 1]
+assert "(456) deny(" in predicate and 'process IN {' in predicate
+print(json.dumps({"eventMessage": "fixture:start"}))
+print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}))
+if "processID == 456" in predicate:
+    print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))
+print(json.dumps({"eventMessage": "fixture:end"}))
 """
         start, end = "2026-12-11 13:01:00", "2026-12-11 13:02:00"
         with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
             self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], True))
-        refused = source.replace("assert pid == 456", "sys.exit(1)")
+        refused = source.replace('    print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))',
+                                 "    sys.exit(1)")
         with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", refused)):
             with self.assertRaisesRegex(ValueError, "unavailable"):
                 probe.ipc(start, end, "fixture", 456, True)
             self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
                              (["com.apple.securityd"], False))
-        empty = source.replace('print(json.dumps({"processID": pid, "eventMessage": "Refreshing token"}))', "pass")
+        empty = source.replace('print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))', "pass")
         elapsed = 0.0
 
         def finish_wait(_seconds):
             nonlocal elapsed
-            elapsed += probe.IPC_WITNESS_SECONDS + probe.IPC_AUTH_LOG_SECONDS
+            elapsed += probe.IPC_QUERY_SECONDS
 
         for log in (empty, source.replace("Refreshing token", "thread/start completed"),
                     source.replace("Refreshing token", "log text quotes 'account/read'")):
@@ -593,14 +592,16 @@ else:
             {"eventMessage": "fixture:start", "timestamp": "2026-12-11 13:01:00"},
             {"eventMessage": "Showing authorization dialog", "processID": 450,
              "processImagePath": "/usr/libexec/SecurityAgent", "timestamp": "2026-12-11 13:01:01"},
+            {"eventMessage": "Quoted Sandbox: securityd(451) deny(1) mach-lookup com.apple.securityd"},
             {"eventMessage": "fixture:end", "timestamp": "2026-12-11 13:10:00"},
         ]
-        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, True), ([], True))
+        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, True, provider_trace=True), ([], True))
         with self.assertRaises(ValueError):
-            probe.ipc_from_events([events[0], {"eventType": "lossEvent"}, events[-1]], "fixture", 123, True)
+            probe.ipc_from_events([events[0], {"eventType": "lossEvent"}, events[-1]], "fixture", 123, True,
+                                  provider_trace=True)
         events[1]["eventMessage"] = "<private>"
         with self.assertRaises(ValueError):
-            probe.ipc_from_events(events, "fixture", 123, True)
+            probe.ipc_from_events(events, "fixture", 123, True, provider_trace=True)
 
     def test_probe_argv_selects_the_backend_and_exercises_tls_without_credentials(self):
         codex = SyntheticPlan("codex", self.run, self.home, self.executable)
@@ -848,6 +849,63 @@ assert sys.stdin.read() == ""
             self.assertEqual(logger.returncode, 0)
         self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset({"com.apple.securityd"}), True))
 
+    def test_native_preflight_budgets_provider_and_audit_separately(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.deadline = 22
+        watch.stopped = threading.Event()
+        watch.unsettled_groups = watch.archive_only = False
+        watch.row_blocked = watch.trace = None
+        watch.inventory = self.plan.inventory(())
+        watch.hosts = watch.reads = watch.argv = ()
+        watch.ipc = frozenset()
+        watch.liveness = 0
+        watch.ticket = self.root
+        watch.lock = threading.Lock()
+        watch._admitting = Mock(return_value=True)
+        watch._check_guard = Mock()
+        watch._reserve = Mock(return_value={})
+        watch._record = Mock()
+        elapsed = 0
+        timers = []
+
+        def timer(delay, callback):
+            entry = Mock(deadline=elapsed + delay, callback=callback, active=False)
+            entry.start.side_effect = lambda: setattr(entry, "active", True)
+            entry.cancel.side_effect = lambda: setattr(entry, "active", False)
+            timers.append(entry)
+            return entry
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            for entry in timers:
+                if entry.active and elapsed >= entry.deadline:
+                    entry.callback()
+                    entry.active = False
+
+        def audit(window, _pid, **_kwargs):
+            advance(10)
+            self.assertFalse(watch.stopped.is_set())
+            self.assertEqual(window.deadline, watch.deadline)
+            return frozenset(), False
+
+        proxy = Mock(port=12345, join=Mock(return_value=True), counts=Mock(return_value={"tunnels": 1, "rejected": 0}))
+        group = Mock(startup="acknowledged", provider_pid=456)
+        group.result.side_effect = lambda *_: advance(7) or 0
+        with (
+            patch.object(harness, "time", Mock(monotonic=lambda: elapsed)),
+            patch.object(harness.threading, "Timer", side_effect=timer),
+            patch.object(boundary, "ConnectProxy", return_value=proxy),
+            patch.object(boundary, "wrapped_command"),
+            patch.object(boundary, "ProviderGroup", return_value=group),
+            patch.object(native.IpcWindow, "emit"),
+            patch.object(native, "observe_ipc", side_effect=audit),
+        ):
+            self.assertEqual(watch._probe_call([], "tls_probe"), (0, b""))
+        self.assertEqual(elapsed, 17)
+        self.assertEqual([entry.deadline for entry in timers], [16])
+
     def test_native_inventory_sentinel(self):
         from test_live_modes import require_seatbelt, require_socket
 
@@ -885,35 +943,82 @@ assert sys.stdin.read() == ""
 
 class NativeIpcFixtureTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
-    def test_ipc_allows_slow_context_and_provider_log_queries(self):
+    def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
         source = """
 import json, sys, time
 time.sleep(float(sys.argv[1]))
-if "--process" in sys.argv:
-    print(json.dumps({"processID": 456, "eventMessage": "refresh token requested"}))
-else:
-    for message in ("fixture:start", "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd",
-                    "fixture:end"):
-        print(json.dumps({"eventMessage": message}))
+print(json.dumps({"eventMessage": "fixture:start"}))
+print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}))
+print(json.dumps({"processID": 456, "eventMessage": "refresh token requested"}))
+print(json.dumps({"eventMessage": "fixture:end"}))
 """
         command = (sys.executable, "-c", source, str(probe.LOG_QUERY_SECONDS + 0.1))
         with patch.object(probe, "LOG_COMMAND", command):
             self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), (["com.apple.securityd"], True))
 
-    @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_refuses_a_timed_out_query_even_after_both_witnesses(self):
-        source = """
-import json, time
-for edge in ("start", "end"):
-    print(json.dumps({"eventMessage": "fixture:" + edge}), flush=True)
-time.sleep(30)
-"""
+        elapsed = 0.0
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+        process.stdout.fileno.return_value = 15
+        witnesses = b'{"eventMessage":"fixture:start"}\n{"eventMessage":"fixture:end"}\n'
+        delivered = []
+
+        def read(_fd, _size):
+            delivered.append(witnesses)
+            return witnesses
+
+        def ready(fds, _write, _exception, timeout):
+            nonlocal elapsed
+            if not delivered:
+                return fds, [], []
+            self.assertEqual(delivered, [witnesses])
+            elapsed += timeout
+            return [], [], []
+
         with (
-            patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)),
-            patch.object(probe, "IPC_WITNESS_SECONDS", 0.5),
-            self.assertRaises(probe.LogQueryTimeout),
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe.os, "read", side_effect=read) as log_read,
+            patch.object(probe.select, "select", side_effect=ready),
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed)),
+            self.assertRaises(ValueError),
         ):
-            probe.ipc("start", "end", "fixture", 456, False)
+            probe.log_events("start", "end", deadline=0.25, query_timeout=None)
+        self.assertEqual(elapsed, 0.25)
+        log_read.assert_called_once_with(15, 8192)
+        process.stdout.close.assert_called_once()
+        process.kill.assert_called_once()
+
+    def test_log_query_bounds_cleanup_when_the_killed_child_cannot_be_reaped(self):
+        elapsed = 0.0
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+
+        def ready(_read, _write, _exception, timeout):
+            nonlocal elapsed
+            elapsed += timeout
+            return [], [], []
+
+        def wait(*, timeout):
+            nonlocal elapsed
+            process.stdout.close.assert_called_once()
+            process.kill.assert_called_once()
+            elapsed += timeout
+            raise subprocess.TimeoutExpired([], timeout)
+
+        process.wait.side_effect = wait
+        with (
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe.select, "select", side_effect=ready),
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed)),
+            self.assertRaises(ValueError),
+        ):
+            probe.log_events("start", "end", deadline=0.25)
+        process.wait.assert_called_once_with(timeout=probe.LOG_REAP_SECONDS)
+        process.__exit__.assert_not_called()
+        self.assertEqual(elapsed, 0.25 + probe.LOG_REAP_SECONDS)
 
     def test_ipc_waits_for_both_exact_witnesses_and_the_provider_channel(self):
         open_window = [
@@ -922,17 +1027,77 @@ time.sleep(30)
             {"eventMessage": "other-window:end"},
         ]
         closed_window = [*open_window, {"eventMessage": "fixture:end"}]
-        refresh = [{"processID": 456, "eventMessage": "refresh token requested"}]
-        responses = [open_window, closed_window[1:], closed_window, [], refresh]
+        refresh = {"processID": 456, "eventMessage": "refresh token requested"}
+        responses = [open_window, closed_window[1:], closed_window, [*open_window, refresh, closed_window[-1]]]
         with patch.object(probe, "log_events", side_effect=responses) as query, patch.object(probe.time, "sleep"):
             self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), (["com.apple.securityd"], True))
-        self.assertEqual([call.args[2] for call in query.call_args_list], ["--predicate"] * 3 + ["--process"] * 2)
-        self.assertTrue(all(call.args[:2] == ("start", "end") for call in query.call_args_list))
+        self.assertEqual(query.call_count, 4)
+        self.assertEqual(len({call.args for call in query.call_args_list}), 1)
+        self.assertEqual(query.call_args.args[:3], ("start", "end", "--predicate"))
+        self.assertIn("processID == 456", query.call_args.args[3])
+
+    def test_ipc_refuses_when_an_adverse_record_disappears_between_queries(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        denial = {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}
+        for adverse in (prompt, denial):
+            with self.subTest(adverse=adverse):
+                snapshots = iter([[start, adverse], [start, coverage, end]])
+
+                def query(_start, _end, filter_name, *_args, **_kwargs):
+                    return [coverage] if filter_name == "--process" else next(snapshots)
+
+                with (
+                    patch.object(probe, "log_events", side_effect=query),
+                    patch.object(probe.time, "sleep"),
+                    self.assertRaisesRegex(ValueError, "omitted earlier adverse evidence"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
+
+    def test_ipc_accounts_for_an_adverse_record_when_a_delayed_witness_places_it_outside(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        snapshots = [[start, coverage, prompt], [start, coverage, end, prompt]]
+        with patch.object(probe, "log_events", side_effect=snapshots), patch.object(probe.time, "sleep"):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+
+    def test_ipc_requires_provider_coverage_strictly_inside_the_witnesses(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        for snapshot in ([coverage, start, end], [start, end, coverage]):
+            with self.subTest(snapshot=snapshot):
+                elapsed = 0.0
+
+                def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def query(_start, _end, filter_name, *_args, **_kwargs):
+                    return [coverage] if filter_name == "--process" else snapshot
+
+                with (
+                    patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+                    patch.object(probe, "IPC_QUERY_SECONDS", 0.25, create=True),
+                    patch.object(probe, "log_events", side_effect=query),
+                    self.assertRaisesRegex(ValueError, "auth diagnostic channel"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
+
+    @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
+    def test_log_query_refuses_an_unterminated_final_record(self):
+        source = """import sys; sys.stdout.write('{"eventMessage": "fixture:end"}')"""
+        with (
+            patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)),
+            self.assertRaisesRegex(ValueError, "Invalid native diagnostics"),
+        ):
+            probe.log_events("start", "end", deadline=time.monotonic() + 10, query_timeout=None)
 
     def test_ipc_does_not_retry_a_window_with_log_loss(self):
         start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
         lost = [start, {"eventType": "lossEvent"}, end]
-        for events in (lost, lost[:-1], lost[1:]):
+        for events in (lost, lost[:-1], lost[1:], [start, end, lost[1]]):
             with (
                 self.subTest(events=events),
                 patch.object(probe, "log_events", side_effect=[events, [start, end]]) as query,
@@ -950,7 +1115,7 @@ time.sleep(30)
 
         with (
             patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
-            patch.object(probe, "IPC_WITNESS_SECONDS", 0.25),
+            patch.object(probe, "IPC_QUERY_SECONDS", 0.25),
             patch.object(probe, "log_events", return_value=[]) as query,
         ):
             with self.assertRaisesRegex(probe.IpcEvidencePending, "did not include both witnesses"):
@@ -960,7 +1125,7 @@ time.sleep(30)
         self.assertTrue(all(call.kwargs["deadline"] == 0.25 for call in query.call_args_list))
 
     def test_observe_ipc_reports_only_fixed_reasons_and_allows_the_full_probe_budget(self):
-        window = Mock(start="start", marker="fixture")
+        window = Mock(start="start", marker="fixture", deadline=None)
         result = subprocess.CompletedProcess([], probe.IPC_LOG_TIMEOUT, b"private fixture", b"private fixture")
         timeout = subprocess.TimeoutExpired([], 0, output=b"private fixture")
         cases = ((result, None, probe.IPC_ERRORS[probe.IPC_LOG_TIMEOUT]),
@@ -971,9 +1136,27 @@ time.sleep(30)
                 self.assertRaises(native.Unestablished) as failure,
             ):
                 native.observe_ipc(window, 456, auth=True)
-            self.assertGreater(run.call_args.kwargs["timeout"], probe.IPC_WITNESS_SECONDS + probe.IPC_AUTH_LOG_SECONDS)
+            self.assertGreater(run.call_args.kwargs["timeout"], probe.IPC_QUERY_SECONDS)
             self.assertTrue(str(failure.exception).endswith(reason))
             self.assertNotIn("private fixture", str(failure.exception))
+
+    def test_observe_ipc_shares_the_remaining_campaign_budget_with_the_probe(self):
+        elapsed = 10.0
+        window = native.IpcWindow("start", "fixture", deadline=12.0)
+        calls = []
+
+        def run(command, **kwargs):
+            nonlocal elapsed
+            calls.append((command, kwargs["timeout"]))
+            if command[0] == "/usr/bin/logger":
+                elapsed += 0.5
+                return subprocess.CompletedProcess(command, 0)
+            return subprocess.CompletedProcess(command, 0, stdout=b"[[], false]")
+
+        with patch.object(native, "time", Mock(monotonic=lambda: elapsed)), patch.object(native.subprocess, "run", run):
+            self.assertEqual(native.observe_ipc(window, 456), (frozenset(), False))
+        self.assertEqual([timeout for _, timeout in calls], [2.0, 1.5])
+        self.assertEqual(float(calls[-1][0][-1]), window.deadline - probe.IPC_PROBE_GRACE_SECONDS)
 
     def test_native_ipc_window_requires_both_witnesses(self):
         pid = os.getpid()
@@ -995,7 +1178,7 @@ time.sleep(30)
                             events.append({"eventMessage": message})
                         return subprocess.CompletedProcess(command, 0)
                     self.assertEqual(command[:5], [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), "ipc"])
-                    start, _, marker, child_pid, mode = command[5:]
+                    start, _, marker, child_pid, mode, _deadline = command[5:]
                     self.assertEqual((start, marker, child_pid, mode),
                                      (window.start, window.marker, str(pid), "auth" if auth else "fixture"))
                     try:

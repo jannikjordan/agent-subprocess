@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import uuid
 import warnings
@@ -23,6 +24,7 @@ import live_boundary as boundary
 from live_probe import (
     CODEX_TRACE_ENV as CODEX_TRACE_ENV,
     IPC_ERRORS,
+    IPC_PROBE_GRACE_SECONDS,
     IPC_PROBE_TIMEOUT,
     KEYCHAIN_IPC as KEYCHAIN_IPC,
     TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
@@ -165,18 +167,22 @@ class IpcWindow:
 
     start: str
     marker: str
+    deadline: float | None = None
 
     def emit(self, edge):
+        timeout = min(2, self.deadline - time.monotonic()) if self.deadline is not None else 2
+        if timeout <= 0:
+            raise Unestablished("The IPC witness deadline expired.")
         subprocess.run(
             ["/usr/bin/logger", "-t", "agent-subprocess-live", f"{self.marker}:{edge}"],
             env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=2,
+            check=True, timeout=timeout,
         )
 
 
-def begin_ipc():
+def begin_ipc(*, deadline=None):
     """Emit the first witness before the provider group may exec."""
-    audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}")
+    audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}", deadline)
     audit.emit("start")
     return audit
 
@@ -186,15 +192,25 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False):
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     incomplete = "The Keychain or trust IPC diagnostics were incomplete."
+    now = time.monotonic()
+    probe_deadline = now + IPC_PROBE_TIMEOUT
+    if window.deadline is not None:
+        probe_deadline = min(probe_deadline, window.deadline)
+    query_deadline = probe_deadline - IPC_PROBE_GRACE_SECONDS
+    if query_deadline <= now:
+        raise Unestablished(f"{incomplete} The probe deadline expired.")
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-             window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
+             window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture",
+             str(query_deadline)],
             env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=IPC_PROBE_TIMEOUT,
+            timeout=probe_deadline - now,
         )
     except subprocess.TimeoutExpired:
         raise Unestablished(f"{incomplete} The probe exceeded its deadline.") from None
+    if time.monotonic() >= probe_deadline:
+        raise Unestablished(f"{incomplete} The probe exceeded its deadline.")
     try:
         services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
         if type(issue) is bool and isinstance(services, list) and all(
