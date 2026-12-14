@@ -22,9 +22,10 @@
   Codex sessions on macOS through the Python SDK. `isolation=none` records
   that the runner adds no isolation. The Codex auto-review row still uses
   Codex's native `workspace-write` sandbox.
-- Maintainers can use `scripts/live-run start --elevated` for sandboxed
-  elevated checks, `scripts/live-elevated --dry-run` with fake CLIs, and
-  `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
+- Add maintainer tooling for sandboxed elevated checks: `scripts/live-run`
+  (`start --elevated`), `scripts/live-elevated` (with `--dry-run` for fake
+  CLIs) and `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
+  See each script's `--help` and [verification](docs/verification.md).
 - Allow ephemeral interactive sessions in the Python SDK with
   `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
   0.177.4.
