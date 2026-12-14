@@ -41,6 +41,8 @@ from live_probe import (
 # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/login/src/auth/manager.rs
 HOSTS = {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)}
 PROBE_SCRIPT = Path(__file__).with_name("live_probe.py").resolve()
+IPC_WITNESS_TIMEOUT = 2
+IPC_OBSERVATION_SECONDS = IPC_WITNESS_TIMEOUT + IPC_PROBE_TIMEOUT
 CLAUDE_FLAGS = (
     "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
@@ -170,7 +172,9 @@ class IpcWindow:
     deadline: float | None = None
 
     def emit(self, edge):
-        timeout = min(2, self.deadline - time.monotonic()) if self.deadline is not None else 2
+        timeout = IPC_WITNESS_TIMEOUT
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
         if timeout <= 0:
             raise Unestablished("The IPC witness deadline expired.")
         subprocess.run(

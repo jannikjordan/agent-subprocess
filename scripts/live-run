@@ -87,6 +87,13 @@ DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
 NATIVE_PROBE_SECONDS = 16
+WATCHDOG_SETTLE_SECONDS = 20
+# Help, backend, optional security fallback, TLS and its retry, sentinel and auth.
+# Five probes can audit IPC. Each probe can spend 10 s settling its group, 3 s
+# joining its proxy and 1 s draining its reply. Allow setup and final cleanup too.
+NATIVE_STARTUP_SECONDS = (
+    7 * (NATIVE_PROBE_SECONDS + 14) + 5 * live_native.IPC_OBSERVATION_SECONDS + WATCHDOG_SETTLE_SECONDS
+)
 RULE_GUARD_FAILED = 3
 
 
@@ -1063,10 +1070,11 @@ class ElevatedLaunch:
         except (OSError, ValueError):
             self._trace_failed = True
 
-    def _description(self):
+    def _description(self, *, startup_deadline=None):
         fixture = self.fixture
         return {
             "run": str(self.run.path), "row": self.row, "deadline": self.deadline,
+            "startup_deadline": self.deadline if startup_deadline is None else startup_deadline,
             "root": str(self.inventory.run), "config": list(map(str, self.inventory.config)),
             "protected": list(map(str, self.inventory.protected)),
             "state": list(map(str, self.inventory.state)),
@@ -1080,11 +1088,13 @@ class ElevatedLaunch:
     @contextmanager
     def watch(self, lease_lock):
         """Hold the lease in a child that survives the driver and takes over on EOF."""
+        startup_seconds = 5 if self.fixture is not None else 45 if self.archive_only else NATIVE_STARTUP_SECONDS
+        startup_deadline = min(self.deadline, time.monotonic() + startup_seconds)
         self.ticket.mkdir(mode=0o700)
         config = self.ticket / "fixture.json"
         lease = control_dir() / ELEVATED_LEASE
         publish_lease("starting", self.ticket, self.inventory.run)
-        write_atomic(config, json.dumps(self._description()))
+        write_atomic(config, json.dumps(self._description(startup_deadline=startup_deadline)))
         with ExitStack() as driver, ExitStack() as inherited:
             live_read, live_write = os.pipe()
             inherited.callback(os.close, live_read)
@@ -1121,9 +1131,9 @@ class ElevatedLaunch:
             ready_signal = None
             archive_failed = False
             try:
-                ready_timeout = min(45, max(0, self.deadline - time.monotonic())) if self.fixture is None else 5
+                ready_timeout = max(0, startup_deadline - time.monotonic())
                 ready, _, _ = select.select([ready_read], [], [], ready_timeout)
-                ready_signal = os.read(ready_read, 1) if ready else None
+                ready_signal = os.read(ready_read, 1) if ready and time.monotonic() < startup_deadline else None
                 started = ready_signal == b"+"
                 if started:
                     try:
@@ -1137,8 +1147,11 @@ class ElevatedLaunch:
             finally:
                 with suppress(BrokenPipeError):
                     os.write(live_write, b"+")
+                settle_timeout = WATCHDOG_SETTLE_SECONDS
+                if not started:
+                    settle_timeout = min(settle_timeout, max(0, startup_deadline - time.monotonic()))
                 try:
-                    code = watcher.wait(timeout=20)
+                    code = watcher.wait(timeout=settle_timeout)
                 except subprocess.TimeoutExpired:
                     if not started:
                         publish_lease("failed", self.ticket, self.inventory.run)
@@ -1201,7 +1214,8 @@ class ElevatedWatchdog:
         self.lease = control_dir() / ELEVATED_LEASE
         self.run = Run(Path(data["run"]))
         self.row = data["row"]
-        self.deadline = data["deadline"]
+        self.campaign_deadline = data["deadline"]
+        self.deadline = min(data.get("startup_deadline", self.campaign_deadline), self.campaign_deadline)
         root = Path(data["root"])
         config, protected, state = (tuple(map(Path, data[key])) for key in ("config", "protected", "state"))
         self.inventory = live_boundary.PathInventory(root, config, protected, state)
@@ -1747,9 +1761,12 @@ class ElevatedWatchdog:
                 listener.listen(8)
                 listening = True
                 startup_stage = "readiness acknowledgement"
+                if time.monotonic() >= self.deadline:
+                    raise live_native.Unestablished("The elevated watchdog reached its startup deadline.")
                 self._publish("active")
                 os.write(ready, b"+")
                 os.close(ready)
+                self.deadline = self.campaign_deadline
                 startup_stage = None
                 try:
                     while not self.stopped.is_set():

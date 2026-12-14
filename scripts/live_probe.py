@@ -260,22 +260,28 @@ class IpcEvidence:
     """Retain adverse records until a later snapshot accounts for them."""
 
     pending: Counter = field(default_factory=Counter)
-    confirmed: Counter = field(default_factory=Counter)
+    after_start: set[bytes] = field(default_factory=set)
+    before_end: set[bytes] = field(default_factory=set)
 
     def observe(self, adverse, events, start, end):
-        complete = start != -1 and end is not None
         missing = self.pending - adverse
         if missing:
             # A newly visible witness may prove that a pending record was outside the window.
-            outside = events[:start + 1]
+            missing -= Counter(
+                digest for digest in map(log_record_digest, events[:max(start, 0)]) if digest not in self.after_start
+            )
             if end is not None:
-                outside += events[end + 1:]
-            missing -= Counter(map(log_record_digest, outside))
-        if missing or self.confirmed - adverse:
+                missing -= Counter(
+                    digest for digest in map(log_record_digest, events[end + 1:]) if digest not in self.before_end
+                )
+        if missing:
             raise ValueError("A later native diagnostic snapshot omitted earlier adverse evidence")
-        self.pending = adverse
-        if complete:
-            self.confirmed = adverse
+        # A later snapshot can lack a witness that already constrained a record.
+        self.pending |= adverse
+        if start != -1:
+            self.after_start.update(adverse)
+        if end is not None:
+            self.before_end.update(adverse)
 
 
 def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False, seen=None):

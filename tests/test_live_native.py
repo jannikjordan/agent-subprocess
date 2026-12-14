@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 import uuid
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -906,6 +906,93 @@ assert sys.stdin.read() == ""
         self.assertEqual(elapsed, 17)
         self.assertEqual([entry.deadline for entry in timers], [16])
 
+    def test_native_readiness_shares_a_startup_deadline_for_all_probes_and_cleanup(self):
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
+        real_read, real_select = os.read, harness.select.select
+        for campaign_budget in (60, 50, 600):
+            with self.subTest(campaign_budget=campaign_budget):
+                now = 100
+                campaign_deadline = now + campaign_budget
+                with patch.object(harness, "control_dir", return_value=self.root):
+                    launch = harness.ElevatedLaunch(
+                        Mock(path=self.run), "C-F", campaign_deadline, self.plan.inventory(()),
+                        None, False, self.executable,
+                    )
+                listener = Mock()
+                channel, report = io.BytesIO(), io.StringIO()
+                child_process = Mock(stdout=channel)
+                phases = []
+                child = ready_fd = None
+
+                def probe_call(_args, kind):
+                    nonlocal now
+                    phases.append(kind)
+                    if kind in {"ipc_probe", "tls_probe", "auth"}:
+                        # Seven seconds for provider execution, ten for audit and one for cleanup.
+                        now = min(now + 18, child.deadline)
+                        if now == child.deadline:
+                            raise native.Unestablished("The fixture preflight reached its startup deadline.")
+                    return (1, b"") if kind == "ipc_probe" else (0, help_text if kind == "help" else b"")
+
+                def spawn(*_args, pass_fds, **_kwargs):
+                    nonlocal child, now, ready_fd
+                    now += 2
+                    ready_fd = os.dup(pass_fds[1])
+                    child = harness.ElevatedWatchdog(
+                        launch.ticket, os.dup(pass_fds[0]), harness.read_json(launch.ticket / "fixture.json"),
+                    )
+                    child.guard = MagicMock(unchanged=True)
+                    child._probe_call = probe_call
+                    child._native_sentinel = lambda: probe_call([], "boundary_probe")
+                    return child_process
+
+                def select(readers, writers, errors, timeout):
+                    if listener in readers:
+                        self.assertEqual(child.deadline, campaign_deadline)
+                        return [child.liveness], [], []
+                    if readers == [child.liveness]:
+                        return [], [], []
+                    driver_cutoff = now + timeout
+                    startup_cutoff = child.deadline
+                    with redirect_stdout(report):
+                        child_process.wait.return_value = child.watch(ready_fd)
+                    channel.write(report.getvalue().encode())
+                    channel.seek(0)
+                    self.assertEqual(driver_cutoff, startup_cutoff)
+                    if campaign_budget == 600:
+                        self.assertLess(startup_cutoff, campaign_deadline)
+                    return real_select(readers, writers, errors, 0) if now < driver_cutoff else ([], [], [])
+
+                timed_out = campaign_budget == 50
+                outcome = (self.assertRaisesRegex(native.Unestablished, "reached its startup deadline")
+                           if timed_out else nullcontext())
+                with (
+                    patch.object(harness, "time", Mock(monotonic=lambda: now)),
+                    patch.object(harness, "control_dir", return_value=self.root),
+                    patch.object(harness.subprocess, "Popen", side_effect=spawn),
+                    patch.object(harness.select, "select", side_effect=select),
+                    patch.object(harness.os, "read", side_effect=lambda fd, n: b"+" if fd == child.liveness
+                                 else real_read(fd, n)),
+                    patch.object(harness.socket, "socket", return_value=nullcontext(listener)),
+                    patch.object(native, "NativePlan", return_value=self.plan),
+                    patch.object(SyntheticPlan, "backend", return_value="file"),
+                    patch.object(native, "valid_auth", return_value=True),
+                ):
+                    try:
+                        with outcome, launch.watch(-1):
+                            self.assertFalse(timed_out)
+                            self.assertEqual(now, 156)
+                    finally:
+                        if child is not None:
+                            os.close(child.liveness)
+                        if ready_fd is not None:
+                            with suppress(OSError):
+                                os.close(ready_fd)
+                self.assertEqual(phases, ready_probes)
+                self.assertEqual(now, min(156, campaign_deadline))
+                child_process.wait.assert_called_once_with(timeout=0 if timed_out else 20)
+
     def test_native_inventory_sentinel(self):
         from test_live_modes import require_seatbelt, require_socket
 
@@ -1059,9 +1146,31 @@ print(json.dumps({"eventMessage": "fixture:end"}))
         start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
         coverage = {"processID": 456, "eventMessage": "authentication status"}
         prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
-        snapshots = [[start, coverage, prompt], [start, coverage, end, prompt]]
-        with patch.object(probe, "log_events", side_effect=snapshots), patch.object(probe.time, "sleep"):
-            self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+        cases = (([start, prompt], [start, coverage, end, prompt]),
+                 ([prompt, end], [prompt, start, coverage, end]))
+        for first, last in cases:
+            with (
+                self.subTest(first=first),
+                patch.object(probe, "log_events", side_effect=[first, last]),
+                patch.object(probe.time, "sleep"),
+            ):
+                self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+
+    def test_ipc_refuses_adverse_records_that_cross_an_already_observed_witness(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        cases = (([start, prompt], [prompt, start, coverage, end]),
+                 ([prompt, end], [start, coverage, end, prompt]))
+        for first, last in cases:
+            for middle in ([], [[prompt]]):
+                with (
+                    self.subTest(first=first, middle=middle),
+                    patch.object(probe, "log_events", side_effect=[first, *middle, last]),
+                    patch.object(probe.time, "sleep"),
+                    self.assertRaisesRegex(ValueError, "omitted earlier adverse evidence"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
 
     def test_ipc_requires_provider_coverage_strictly_inside_the_witnesses(self):
         start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
