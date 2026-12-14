@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
+
+### Release scope
+
+- **Elevated permission modes.** Interactive sessions in Python accept
+  `auto_review` and `full_access` for Claude Code and Codex. Release cores
+  list `interactive_auto_review` and `interactive_full_access` in provider
+  inventory. The library adds no isolation in these modes; see the entries
+  below.
+- **macOS.** Release builds and wheels cover Apple Silicon only.
 
 ### Added
 

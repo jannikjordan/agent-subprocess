@@ -154,7 +154,8 @@ and resume against a fake Codex App Server.
 
 1. Version 0.4.0 ships the Rust core and the Python SDK.
 2. Version 0.5.0 adds explicit resume and interactive sessions with
-   approvals in Python. JSON Schema output,
+   approvals in Python. Version 0.5.1 adds the `auto_review` and
+   `full_access` permission modes. JSON Schema output,
    opt-in live task reports and live Codex text deltas for restricted runs follow
    after 0.5.0.
 3. The C# SDK is planned after that, then Node.js.
