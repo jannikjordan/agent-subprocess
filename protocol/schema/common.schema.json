@@ -128,7 +128,10 @@
       },
       "allOf": [
         {
-          "if": {"properties": {"reason": {"const": "workspace_untrusted"}}, "required": ["reason"]},
+          "if": {
+            "properties": {"reason": {"enum": ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch"]}},
+            "required": ["reason"]
+          },
           "then": {"properties": {"code": {"const": "unsupported_setting"}}}
         },
         {
@@ -373,9 +376,11 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. workspace_untrusted refines unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. The other reasons refine invalid_request on approval replies.",
+      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. The other reasons refine invalid_request on approval replies.",
       "enum": [
         "workspace_untrusted",
+        "session_retention_mismatch",
+        "effort_mismatch",
         "request_not_pending",
         "wrong_kind",
         "decision_not_offered",

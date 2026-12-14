@@ -70,7 +70,7 @@ pub(crate) fn requirements() -> Launch {
         model: Some(String::new()),
         effort: Some(String::new()),
     };
-    launch("ask", &selection, Some(""), None)
+    launch("ask", &selection, Some(""), None, false)
 }
 
 fn launch(
@@ -78,6 +78,7 @@ fn launch(
     selection: &ModelSelection,
     resume: Option<&str>,
     title: Option<&str>,
+    ephemeral: bool,
 ) -> Launch {
     let mut args = [
         "--print",
@@ -94,6 +95,9 @@ fn launch(
     ]
     .map(str::to_owned)
     .to_vec();
+    if ephemeral {
+        args.push("--no-session-persistence".into());
+    }
     for (flag, value) in [
         ("--model", selection.model.as_deref()),
         ("--effort", selection.effort.as_deref()),
@@ -127,6 +131,9 @@ pub(crate) async fn prepare(
         return Err(invalid_title());
     }
     let mut requirements = requirements();
+    if request.ephemeral {
+        requirements.args.push("--no-session-persistence".into());
+    }
     if request.title.is_some() {
         requirements.args.push("--name".into());
     }
@@ -143,6 +150,12 @@ pub(crate) async fn prepare(
     .map_err(Error::into_failure)?;
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
+    }
+    if request.ephemeral {
+        installation
+            .require_ephemeral_session_version()
+            .await
+            .map_err(Error::into_failure)?;
     }
     let store = Store::new(
         Provider::Claude,
@@ -175,6 +188,7 @@ struct Settings {
     resume: Option<String>,
     title: Option<String>,
     generation: u64,
+    ephemeral: bool,
 }
 
 impl Settings {
@@ -217,6 +231,7 @@ impl Adapter for Claude {
             resume: request.resume.clone(),
             title: request.title.clone(),
             generation: 1,
+            ephemeral: request.ephemeral,
         };
         let (probe, cleanup) = settings.resume.as_ref().map_or((None, None), |id| {
             let (probe, cleanup) = handoff::prepare(
@@ -336,6 +351,7 @@ impl Claude {
                     .title
                     .as_deref()
                     .filter(|_| settings.generation == 1),
+                settings.ephemeral,
             );
             let mut argv = process::command(&self.executable, launch.argv());
             // S1 C2 established stdio routing for this hidden option.
@@ -1355,6 +1371,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         resume: None,
         title: None,
         generation: 1,
+        ephemeral: false,
     };
     let approval = json!({"type":"control_request","request_id":"startup-tool",
         "request":{"subtype":"can_use_tool","tool_name":"Write"}});

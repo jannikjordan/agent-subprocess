@@ -11,8 +11,9 @@ ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"decision_not_offered", "event_backlog_full", "field_not_allowed",
-    "request_not_pending", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
+ERROR_REASONS = frozenset({"decision_not_offered", "effort_mismatch", "event_backlog_full",
+    "field_not_allowed", "request_not_pending", "session_retention_mismatch",
+    "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
@@ -69,7 +70,7 @@ ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
     "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending", "wrong_kind"}),
     "permission_denied": frozenset({"unrestricted_ack_required"}),
-    "unsupported_setting": frozenset({"workspace_untrusted"}),
+    "unsupported_setting": frozenset({"effort_mismatch", "session_retention_mismatch", "workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256

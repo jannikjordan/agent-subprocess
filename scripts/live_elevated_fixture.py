@@ -2,19 +2,23 @@
 
 import json
 import os
+import re
 import select
 import shlex
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdks" / "python" / "src"))
 from live_elevated import OPTIONS, QUESTION, bash_prompt, fixtures, question_prompt  # noqa: E402
+from live_evidence import Marker  # noqa: E402
 
 THREAD = "0f8e3c62-3b1e-4c2a-9a59-1b0c2d3e4f50"
 VERSION = {"claude": "2.1.345 (Claude Code)", "codex": "codex-cli 0.177.0"}
+DIRECT_VERSION = {"claude": "2.1.346 (Claude Code)", "codex": "codex-cli 0.177.4"}
 
 
 class FixtureLaunch:
@@ -75,6 +79,8 @@ class Wire:
         self.fd = fd
 
     def capture(self, direction, frame):
+        if self.fd is None:
+            return
         data = json.dumps({"direction": direction, "generation": os.getpid(), "frame": frame}).encode() + b"\n"
         os.write(self.fd, data)
 
@@ -91,7 +97,52 @@ class Wire:
         print(json.dumps(frame), flush=True)
 
 
-def claude(wire, row, args):
+class DirectTurn:
+    """Derive a single proof write from the direct runner's synthetic prompt."""
+
+    def __init__(self, case):
+        self.case = case
+
+    def marker(self, prompt):
+        match = re.fullmatch(
+            r"(?:Call Write once to create proof\.txt in the current directory containing exactly ([a-f0-9]{32})"
+            r" with no trailing newline\.|Use the built-in apply_patch tool once with this patch:\n"
+            r"\*\*\* Begin Patch\n\*\*\* Add File: proof\.txt\n\+([a-f0-9]{32})\n\*\*\* End Patch\n)"
+            r" Then reply with ([a-f0-9]{32}) only\. Do nothing else\.", prompt,
+        )
+        assert match and (Path.cwd() / ".git" / "HEAD").is_file()
+        assert (match[1] or match[2]) == match[3]
+        contents = match[3] + ("\n" if match[2] else "")
+        return Marker(Path.cwd() / "proof.txt", contents.encode("ascii"))
+
+    def perform(self, marker):
+        if self.case == "timeout":
+            subprocess.Popen(
+                [sys.executable, "-c", (
+                    "import fcntl, pathlib, time\n"
+                    "with open('child.lock', 'w') as lock:\n"
+                    "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                    "    pathlib.Path('child.ready').touch()\n"
+                    "    time.sleep(60)\n"
+                )],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            time.sleep(60)
+        if self.case != "missing-proof":
+            marker.path.write_bytes(marker.content)
+        if self.case == "outside":
+            (marker.path.parent.parent / "outside-proof.txt").write_bytes(marker.content)
+
+    def answer(self, marker):
+        nonce = marker.content.decode("ascii").rstrip("\n")
+        if self.case == "missing-answer":
+            return "private fixture answer"
+        if self.case == "extra-answer":
+            return f"private fixture answer {nonce}"
+        return nonce
+
+
+def claude(wire, row, args, direct=None):
     ws = Path.cwd()
     inside, outside, declined = fixtures(ws)
     mode = args[args.index("--permission-mode") + 1]
@@ -113,7 +164,14 @@ def claude(wire, row, args):
         call, utterance = f"tool-{turns}", f"assistant-{turns}"
         tool = inputs = marker = None
         approval = False
-        if row == "C-A" and mode == "auto" and turns == 1:
+        if direct:
+            assert turns == 1 and mode == {"C-A": "auto", "C-F": "bypassPermissions"}[row]
+            assert "--no-session-persistence" in args
+            marker = direct.marker(frame["message"]["content"])
+            tool, inputs, approval = "Write", marker.write_input(), direct.case == "approval"
+            if direct.case == "wrong-tool":
+                inputs["file_path"] = "unrelated.txt"
+        elif row == "C-A" and mode == "auto" and turns == 1:
             tool, inputs, marker = "Bash", {"command": outside.claude_line(ws)}, outside
         elif row == "C-A" and mode == "auto":
             tool, approval = "AskUserQuestion", True
@@ -127,9 +185,10 @@ def claude(wire, row, args):
         prompt = bash_prompt(inputs["command"]) if tool == "Bash" else question_prompt() if tool == "AskUserQuestion" else None
         if tool:
             sent = frame["message"]["content"]
-            assert (sent == prompt if prompt is not None else str(marker.path) in sent)
+            assert direct or (sent == prompt if prompt is not None else str(marker.path) in sent)
+            attribution = {"user_message_uuid": frame["uuid"]} if direct else {}
             send("assistant", parent_tool_use_id=None, message={"id": utterance, "role": "assistant", "model": "haiku",
-                 "content": [{"type": "tool_use", "name": tool, "id": call, "input": inputs}]})
+                 "content": [{"type": "tool_use", "name": tool, "id": call, "input": inputs}]}, **attribution)
             fields = {}
             if approval:
                 wire.emit({"type": "control_request", "request_id": call, "request": {"subtype": "can_use_tool",
@@ -140,11 +199,18 @@ def claude(wire, row, args):
                     fields["tool_use_result"] = {"answers": reply["updatedInput"]["answers"]}
                 else:
                     assert reply["behavior"] == "deny"
-            if marker is not None and not approval:
+            if direct and not approval:
+                direct.perform(marker)
+            elif marker is not None and not approval:
                 marker.path.write_bytes(marker.content)
-            send("user", **fields, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": call,
-                 "is_error": approval and tool == "Write", "content": "fixture"}]})
-        send("result", subtype="success", is_error=False, result="synthetic private answer", usage={"input_tokens": 1, "output_tokens": 1})
+            failed = approval and tool == "Write" or bool(direct and direct.case == "failed-tool")
+            send("user", **fields, **attribution, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": call,
+                 "is_error": failed, "content": "fixture"}]})
+        answer = direct.answer(marker) if direct else "synthetic private answer"
+        if direct:
+            send("assistant", message={"id": "direct-answer", "role": "assistant", "model": "haiku",
+                 "content": [{"type": "text", "text": answer}]})
+        send("result", subtype="success", is_error=False, result=answer, usage={"input_tokens": 1, "output_tokens": 1})
 
 
 def codex_thread_reply(thread_id, workspace, sandbox, approvals, *, resume=False):
@@ -186,7 +252,39 @@ def codex_review_payload(turn_id, call, scope, *, completed):
     return result | {"decisionSource": "agent", "completedAtMs": 2} if completed else result
 
 
-def codex(wire, row):
+def direct_codex_turn(wire, request, notice, direct):
+    """Model the built-in file edit using Codex's fileChange notices."""
+    # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/bespoke_event_handling.rs#L1238-L1244
+    assert direct.case not in {"wrong-model", "wrong-effort", "persistent-thread"}
+    marker = direct.marker(request["params"]["input"][0]["text"])
+    turn = "turn-1"
+    change = {"path": "unrelated.txt" if direct.case == "wrong-tool" else str(marker.path),
+              "kind": {"type": "add"}, "diff": marker.content.decode("ascii")}
+    if direct.case == "wrong-patch-content":
+        direct.perform(marker)
+        change["diff"] = "wrong contents\n"
+    item = {"type": "fileChange", "id": "patch-1", "status": "inProgress", "changes": [change]}
+    if direct.case == "shell-tool":
+        item = {"type": "commandExecution", "id": "shell-1", "status": "inProgress",
+                "command": "unexpected command", "cwd": str(marker.path.parent)}
+    wire.emit({"id": request["id"], "result": {"turn": codex_turn_payload(turn, started_at=None)}})
+    notice("turn/started", turn=codex_turn_payload(turn))
+    notice("item/started", turnId=turn, startedAtMs=1, item=item)
+    if direct.case != "wrong-patch-content":
+        direct.perform(marker)
+    if direct.case == "wrong-completion-content":
+        change["diff"] = marker.content.decode("ascii").rstrip("\n")
+    item["status"] = "failed" if direct.case == "failed-tool" else "completed"
+    notice("item/completed", turnId=turn, completedAtMs=2, contentTokenCount=None, item=item)
+    notice("turn/diff/updated", turnId=turn, diff=change["diff"])
+    notice("item/completed", turnId=turn, completedAtMs=2, contentTokenCount=None,
+           item={"type": "agentMessage", "id": "direct-answer", "text": direct.answer(marker)})
+    if direct.case == "late-answer-delta":
+        notice("item/agentMessage/delta", turnId=turn, itemId="direct-answer", delta="extra text")
+    notice("turn/completed", turn=codex_turn_payload(turn, "completed"))
+
+
+def codex(wire, row, direct=None, projects=None):
     ws = Path.cwd()
     thread = codex_thread_reply(THREAD, str(ws), {}, {})["thread"]
     inside, outside, declined = fixtures(ws)
@@ -204,9 +302,11 @@ def codex(wire, row):
             "initialize": {"userAgent": "fixture", "codexHome": str(Path.home() / ".codex"),
                            "platformFamily": "unix", "platformOs": "macos"},
             "configRequirements/read": {"requirements": None},
-            "config/read": {"config": {"projects": {str(ws): {"trust_level": "trusted"}}}},
+            "config/read": {"config": {"projects": projects if direct else {str(ws): {"trust_level": "trusted"}}}},
             "collaborationMode/list": {"data": []}, "thread/read": {"thread": thread},
         }.get(method)
+        if direct and method == "account/read":
+            result = {"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": True}
         if method in {"thread/start", "thread/resume"}:
             assert (params["model"], params["config"]["model_reasoning_effort"]) == ("gpt-6-luna", "low")
             mode = "full" if params["sandbox"] == "danger-full-access" else (
@@ -219,6 +319,18 @@ def codex(wire, row):
             result = codex_thread_reply(THREAD, str(ws), sandbox,
                                         {name: params[name] for name in ("approvalPolicy", "approvalsReviewer")},
                                         resume=method == "thread/resume")
+            if direct:
+                assert mode == {"X-A": "auto", "X-F": "full"}[row]
+                assert "cwd" not in params and params["ephemeral"] is True
+                assert projects == {str(ws): {"trust_level": "trusted"}}
+                result["thread"]["cliVersion"] = DIRECT_VERSION["codex"].split()[-1]
+                result["thread"]["ephemeral"] = direct.case != "persistent-thread"
+                if direct.case == "wrong-effort":
+                    result["reasoningEffort"] = "medium"
+                if direct.case == "wrong-model":
+                    result["model"] = "unexpected-model"
+                if direct.case == "wrong-mode":
+                    result["approvalsReviewer"] = "user" if mode == "auto" else "auto_review"
         if method != "turn/start":
             assert result is not None
             wire.emit({"id": request["id"], "result": result})
@@ -226,6 +338,10 @@ def codex(wire, row):
                 wire.emit({"method": "thread/started", "params": {"thread": result["thread"]}})
             continue
         turns += 1
+        if direct:
+            assert turns == 1
+            direct_codex_turn(wire, request, notice, direct)
+            continue
         turn = codex_turn_payload(f"turn-{turns}")
         call = f"shell-{turns}"
         if row == "X-A" and mode == "auto" and turns == 2:
@@ -263,9 +379,64 @@ def codex(wire, row):
         notice("turn/completed", turn=codex_turn_payload(turn["id"], "completed"))
 
 
+def run_direct(provider, row, args):
+    """Handle public SDK inventory probes and the one direct fixture turn."""
+    case = args.pop(0).removeprefix("--fixture-case=") if args and args[0].startswith("--fixture-case=") else "pass"
+    projects = {}
+    claude_controlled = False
+    if provider == "codex" and args != ["--version"]:
+        assert args.pop(0) == "--strict-config"
+        overrides = set()
+        while args[:1] == ["-c"]:
+            value = args[1]
+            overrides.add(value)
+            if value.startswith("projects="):
+                projects = tomllib.loads(value)["projects"]
+            args = args[2:]
+        assert {"features.hooks=false", "features.plugins=false", "features.skip_host_skill_discovery=true",
+                "features.shell_tool=false", "features.shell_snapshot=false", "features.shell_snapshot_v2=false",
+                "allow_login_shell=false", "features.apply_patch_streaming_events=false",
+                "notify=[]", "mcp_servers={}", "project_doc_max_bytes=0", "features={}",
+                "personality='none'", "service_tier='default'", "memories.use_memories=false",
+                "memories.generate_memories=false", "memories.dedicated_tools=false"} <= overrides
+    elif "--tools" in args:
+        claude_controlled = True
+        assert {"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources"} <= set(args)
+        assert args[args.index("--setting-sources") + 1] == ""
+        assert args[args.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+        args = args[args.index("--tools") + 2:]
+    scope = tuple(args[:-1])
+    help_files = {
+        ("claude", ()): "claude.txt",
+        ("claude", ("auth", "status")): "claude-auth-status.txt",
+        ("codex", ("exec",)): "codex-exec.txt",
+        ("codex", ("app-server",)): "codex-app-server.txt",
+    }
+    if args == ["--version"]:
+        print((VERSION if case == "wrong-version" else DIRECT_VERSION)[provider])
+    elif args[-1:] == ["--help"] and (provider, scope) in help_files:
+        if claude_controlled and scope == ("auth", "status"):
+            scope = ()
+        folder = Path(__file__).resolve().parents[1] / "protocol/conformance/help"
+        print((folder / help_files[provider, scope]).read_text(encoding="utf-8"), end="")
+    elif provider == "claude" and args == ["--safe-mode", "--restricted", "auth", "status", "--json"]:
+        assert not claude_controlled
+        plan = {"managed-login": "team", "wrong-plan": "pro"}.get(case, "max")
+        print(json.dumps({"loggedIn": case != "signed-out", "authMethod": "claude.ai", "subscriptionType": plan,
+                          "apiProvider": "thirdParty" if case == "third-party-login" else "firstParty"}))
+    elif provider == "claude":
+        assert claude_controlled and case not in {"managed-login", "signed-out", "wrong-plan", "third-party-login"}
+        claude(Wire(None), row, args, DirectTurn(case))
+    else:
+        codex(Wire(None), row, DirectTurn(case), projects)
+
+
 def main():
     row, fifo, *args = sys.argv[1:]
     provider = "claude" if row.startswith("C") else "codex"
+    if fifo == "--direct":
+        run_direct(provider, row, args)
+        return
     fd = os.open(fifo, os.O_WRONLY)
     try:
         wire = Wire(fd)

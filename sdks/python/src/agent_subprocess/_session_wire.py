@@ -49,6 +49,7 @@ _REVIEW_ID_PREFIX = "review:"
 _REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
 _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
 PERMISSION_MODES_FEATURE = "interactive_permission_modes"
+EPHEMERAL_SESSIONS_FEATURE = "interactive_ephemeral"
 
 
 def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
@@ -82,6 +83,10 @@ def encode_open_session(
         raise _bad_request("The native session ID must be a lowercase canonical UUID.")
     if request.title is not None and not _is_nonempty_str(request.title):
         raise _bad_request("The session title must be nonempty text.")
+    if request.session not in ("persistent", "ephemeral"):
+        raise _bad_request("Select persistent or ephemeral session retention.")
+    if request.session == "ephemeral" and (request.resume_session_id is not None or request.title is not None):
+        raise _bad_request("Resume and titles require a persistent interactive session.")
 
     frame: dict[str, Any] = {
         "type": "open_session",
@@ -116,6 +121,8 @@ def encode_open_session(
         frame["env_passthrough"] = list(names)
     if request.trust_workspace is not None:
         frame["trust_workspace"] = request.trust_workspace
+    if request.session == "ephemeral":
+        frame["session"] = request.session
     frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
     return _encode(frame)
 
@@ -430,9 +437,10 @@ def _validate_event(frame: dict[str, Any]) -> None:
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask"):
+    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
+        self._ephemeral = ephemeral
         self._greeted = False
         self._finished = False
         self._sequence = 0
@@ -450,6 +458,8 @@ class SessionFrames:
             if "interactive" not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support interactive sessions.")
             check_permission_modes(self._approval_mode, hello.features)
+            if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
+                raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")
             self._greeted = True
             return hello
         record = frame["session"] if kind == "finished" else frame

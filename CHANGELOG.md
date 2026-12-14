@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Add `scripts/live-elevated-direct` to verify elevated Claude Code and
+  Codex sessions on macOS through the Python SDK. `isolation=none` records
+  that the runner adds no isolation. The Codex auto-review row still uses
+  Codex's native `workspace-write` sandbox.
+- Allow ephemeral interactive sessions in the Python SDK with
+  `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
+  0.177.4.
+
 ### Changed
 
 - macOS CI and release smoke tests run only on macOS 26 (Apple Silicon).

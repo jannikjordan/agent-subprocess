@@ -2423,8 +2423,8 @@ def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
     lock = held_lock(holder)
     run = Run(run_dir(lock))
     state_file = control_dir() / STATE_FILE
-    data = run.state() if os.path.lexists(state_file) else None
     if dry_run:
+        data = run.state() if os.path.lexists(state_file) else None
         print(
             f"Would archive {len(pending_threads(data))} Codex threads, remove "
             f"{label(run.path)} and release the lock."
@@ -2432,6 +2432,8 @@ def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
         return
     try:
         with file_lock(control_dir() / ACTIVE_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as lease_lock:
+            if held_lock(holder) != lock:
+                raise HarnessError("The live-cli campaign changed before finish acquired its lock.")
             check_launch_interlock()
             # Read under the lock: a launch records threads while it holds it shared.
             data = run.state() if os.path.lexists(state_file) else None
@@ -2465,9 +2467,9 @@ def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
                     ) from None
             if data:
                 state_file.unlink()
+            release_lock()
     except BlockingIOError:
         raise HarnessError("A launch is active; finish after it ends.") from None
-    release_lock()
     if data:
         print(
             f"Archived {len(data['codex_threads'])} Codex threads after {data['launches']} "

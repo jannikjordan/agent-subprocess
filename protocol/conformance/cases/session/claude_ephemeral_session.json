@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The verified Claude CLI starts an interactive print session with session persistence disabled.",
+  "requires": ["interactive", "interactive_ephemeral"],
+  "operation": "session",
+  "request": {"provider": "claude", "approval_mode": "ask", "session": "ephemeral"},
+  "fake": {
+    "claude": {
+      "version": "2.1.346 (Claude Code)",
+      "session": {
+        "expect_argv": {"contains": ["--no-session-persistence", "--print"]},
+        "script": [
+          {"expect": {"type": "control_request", "request_id": "initialize", "request": {"subtype": "initialize"}}},
+          {"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "initialize", "response": {"current_permission_mode": "default"}
+          }}}
+        ]
+      }
+    }
+  },
+  "script": [{"await_event": {"kind": "session", "data": {"state": "awaiting_attestation"}}}, {"close": {}}],
+  "expect": {
+    "result": {"status": "closed", "error": null, "native_session_id": null},
+    "events": {"kinds": ["session", "command_result", "finished"]},
+    "observed": {"claude": {"invocations": ["help", "version", "session"]}}
+  }
+}

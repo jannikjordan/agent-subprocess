@@ -25,6 +25,10 @@
     "acknowledge_unrestricted": {"$ref": "common.schema.json#/$defs/acknowledge_unrestricted"},
     "model": {"$ref": "common.schema.json#/$defs/optional_string"},
     "effort": {"$ref": "common.schema.json#/$defs/optional_string"},
+    "session": {
+      "description": "Interactive retention. Omission keeps the persistent default. Ephemeral requires interactive_ephemeral in hello.features and disallows resume and titles.",
+      "enum": ["persistent", "ephemeral"]
+    },
     "resume_session_id": {
       "description": "A native session ID to continue; a lowercase canonical UUID, else invalid_request.",
       "type": "string"
