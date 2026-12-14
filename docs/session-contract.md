@@ -142,8 +142,9 @@ servers need in `env_passthrough`, up to 64 distinct names.
 Version 0.5.0 supports the first three modes. For `auto_review` and
 `full_access`, check provider inventory for `interactive_auto_review` and
 `interactive_full_access`, respectively. The library adds no isolation in
-these modes. The app supplies any isolation it needs in addition to the
-selected provider policy. [Live evidence](verification.md#interactive-release-evidence)
+either elevated mode. Codex `auto_review` uses Codex's own `workspace-write`
+sandbox. Codex `full_access` disables Codex's sandbox. The app supplies
+any additional isolation it needs. [Live evidence](verification.md#interactive-release-evidence)
 
 Claude runs without a workspace trust dialog. Codex also checks its own
 trust configuration, using the workspace entry before the repository root.

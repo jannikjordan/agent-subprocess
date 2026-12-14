@@ -131,6 +131,7 @@ offer `auto_review` and `full_access`. Check `ProviderInfo.features` for
 mode. For each `full_access` request, pass `acknowledge_unrestricted=True`
 after getting the user's consent. The library adds no isolation in either
 elevated mode. Codex `auto_review` keeps Codex's `workspace-write` sandbox.
+Codex `full_access` disables Codex's sandbox.
 
 In Codex, both `ask` and `accept_edits` allow ordinary workspace writes
 without prompting. The core checks Codex workspace and permissions before

@@ -39,7 +39,6 @@ from live_native import NativePlan  # noqa: E402
 from package import ArgumentParser  # noqa: E402
 
 CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
-CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
 ROW_SECONDS = 180
 SELECTION = {"claude": ("haiku", None), "codex": ("gpt-6-luna", "low")}
 VERSION = re.compile(rb"(?:codex-cli )?([0-9]+\.[0-9]+\.[0-9]+)(?:[-+][a-zA-Z0-9.+-]+)?(?: \(Claude Code\))?")
@@ -496,12 +495,10 @@ def campaign(args, rows):
         return False
     os.environ[CORE_PATH] = str(core)
     with fixture_home(args.keep) if args.dry_run else nullcontext() as fixture:
-        # Debug candidate inventory only. Inherited fault and fixture hooks must
-        # never affect what this process records as live evidence.
+        # Inherited fault and fixture hooks can invalidate the evidence.
         for key in list(os.environ):
             if key.startswith("AGENT_SUBPROCESS_CORE_TEST_"):
                 del os.environ[key]
-        os.environ[CANDIDATE] = ",".join(":".join(harness.ELEVATED_ROWS[row]) for row in rows)
         if fixture is not None:
             os.environ["AGENT_SUBPROCESS_CORE_TEST_CONFINE"] = str(fixture)
         state = harness.state_dir()

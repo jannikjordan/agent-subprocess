@@ -1004,11 +1004,7 @@ fn full_access_requires_fresh_acknowledgement_and_workspace_trust() {
     let script = work.script(initialize(Some("default")), "manual", false);
     let before = work.records();
     let open_full_access = |mut extra: Value| {
-        extra
-            .as_object_mut()
-            .unwrap()
-            .entry("approval_mode")
-            .or_insert(json!("full_access"));
+        extra["approval_mode"] = json!("full_access");
         work.open(&script, extra)
     };
     for (extra, code) in [

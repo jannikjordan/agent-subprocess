@@ -108,8 +108,8 @@ release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
 them out of release inventory and refused them with `unsupported_setting`.
 On 2026-12-14, all four rows passed on macOS. Each completed a file-writing
-turn with one session launch and zero manual approvals.
-[`scripts/live-elevated-direct` at `45db5c8`](https://github.com/jannikjordan/agent-subprocess/blob/45db5c81787c94c1a134044bf75e954ed23eabad/scripts/live-elevated-direct)
+turn with one session launch and zero manual approvals. The run used
+revision `45db5c8`. [`scripts/live-elevated-direct`](../scripts/live-elevated-direct)
 
 | Row | Provider CLI | Model | Mode | Result |
 | --- | --- | --- | --- | --- |
