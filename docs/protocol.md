@@ -476,6 +476,17 @@ returns `session_busy`.
 `startup_timeout_seconds` (default 120) bounds the start until the session
 is ready; expiry finishes `timed_out` with `timeout`.
 
+The SDK sends `session: "ephemeral"` only when hello advertises
+`interactive_ephemeral`. Omission keeps the persistent default. An
+ephemeral session rejects resume, title changes, and approval mode
+changes that reopen the native session. Claude launch requires
+`--no-session-persistence` in the CLI help. Codex receives
+`thread/start.ephemeral: true` and must report an ephemeral thread with
+no on-disk path. If an effort was requested, Codex must report that
+effort before the thread becomes ready. A mismatch returns
+`unsupported_setting` with `session_retention_mismatch` or
+`effort_mismatch`.
+
 The approval modes are `ask`, `accept_edits`, `plan`, `auto_review` and
 `full_access`. Each open, resume or switch to an available `full_access`
 mode requires `acknowledge_unrestricted: true` on that frame. Omission or

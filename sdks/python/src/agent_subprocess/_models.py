@@ -93,6 +93,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     env_passthrough: tuple[str, ...] | None = None
     trust_workspace: bool | None = None
     acknowledge_unrestricted: bool = False
+    session: SessionMode = "persistent"
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,10 +28,13 @@ harness = importlib.util.module_from_spec(importlib.util.spec_from_loader("live_
 loader.exec_module(harness)
 
 from agent_subprocess import (  # noqa: E402
-    AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
+    AnswerDelta, AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
     SessionState, ToolCall, TurnFinished, TurnStarted,
 )
+from live_boundary import BoundaryError  # noqa: E402
 from live_elevated import MODEL, Gate, require  # noqa: E402
+from live_evidence import Marker  # noqa: E402
+from live_native import NativePlan  # noqa: E402
 from package import ArgumentParser  # noqa: E402
 
 CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
@@ -39,6 +42,24 @@ CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
 ROW_SECONDS = 180
 SELECTION = {"claude": ("haiku", None), "codex": ("gpt-6-luna", "low")}
 VERSION = re.compile(r"(?:codex-cli )?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: \(Claude Code\))?")
+VERIFIED = {"claude": "2.1.346", "codex": "0.177.4"}
+CLAUDE_CONTROLS = (
+    "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
+    "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",
+    "--settings", '{"disableAllHooks":true,"disableClaudeAiConnectors":true}',
+    "--tools", "Write",
+)
+CODEX_OVERRIDES = (
+    "features.hooks=false", "features.plugins=false", "features.apps=false", "features.memories=false",
+    "features.skip_host_skill_discovery=true", "features.skill_mcp_dependency_install=false",
+    "cloud.skills.enabled=false", "notify=[]", "project_doc_max_bytes=0",
+    "model_provider='openai'", "web_search='disabled'",
+)
+CODEX_CONFIG_KEYS = {
+    "cli_auth_credentials_store", "projects", "mcp_servers", "plugins", "hooks", "notify", "skills",
+    "model", "model_reasoning_effort", "approval_policy", "approvals_reviewer", "sandbox_mode",
+    "project_doc_max_bytes", "project_doc_fallback_filenames",
+}
 
 
 @dataclass
@@ -90,10 +111,13 @@ def campaign_lock(holder, state):
     control = harness.control_dir(create=True)
     with harness.file_lock(control / harness.ACTIVE_LOCK, harness.fcntl.LOCK_EX | harness.fcntl.LOCK_NB):
         harness.check_launch_interlock()
-        harness.take_lock(holder, state / f"run-{secrets.token_hex(4)}")
+        path = state / f"run-{secrets.token_hex(4)}"
+        harness.take_lock(holder, path)
         try:
             yield
         finally:
+            if harness.held_lock(holder).get("run") != str(path):
+                raise harness.HarnessError("The live-cli campaign changed before cleanup.")
             harness.release_lock()
 
 
@@ -128,7 +152,52 @@ async def cli_version(client, provider, deadline):
     info = next(entry for entry in entries if entry.provider == provider)
     version = VERSION.fullmatch(info.version or "")
     require(version, "CLI version unavailable", "fail")
-    return version[1]
+    return version[1], info
+
+
+def codex_controls(plan, workspace):
+    """Disable known layers and decline host configuration they cannot replace."""
+    for name in ("AGENTS.md", "AGENTS.override.md"):
+        require(absent(plan.store / name), "Codex global instructions present", "fail")
+    rules = plan.store / "rules"
+    if not absent(rules):
+        require(not rules.is_symlink() and not any(path.suffix == ".rules" for path in rules.iterdir()),
+                "Codex executable rules present", "fail")
+    for parent in (workspace, *workspace.parents, harness.temp_root(), *harness.temp_root().parents):
+        project = parent / ".codex"
+        if project != plan.store:
+            require(absent(project), "Codex project configuration present", "fail")
+    config = plan.codex_settings()
+    require(config.keys() <= CODEX_CONFIG_KEYS, "Codex user settings cannot be suppressed", "fail")
+    servers = config.get("mcp_servers", {})
+    require(isinstance(servers, dict), "Codex MCP settings cannot be suppressed", "fail")
+    # Codex merges tables recursively, so an empty override would leave named servers enabled.
+    disabled = ", ".join(f'{json.dumps(name, ensure_ascii=False)}={{enabled=false}}' for name in sorted(servers))
+    project = json.dumps(str(workspace), ensure_ascii=False)
+    log_dir = json.dumps(str(workspace / "logs"), ensure_ascii=False)
+    overrides = (*CODEX_OVERRIDES, f"mcp_servers={{{disabled}}}",
+                 f'projects={{{project}={{trust_level="trusted"}}}}', f"log_dir={log_dir}")
+    return "--strict-config", *(arg for value in overrides for arg in ("-c", value))
+
+
+def absent(path):
+    """Distinguish a missing configuration source from one we cannot inspect."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def provider_controls(provider, workspace, executable, dry_run):
+    """Select launch controls without changing the provider's default home."""
+    plan = NativePlan(provider, workspace.parent, Path.home(), Path(executable[0]))
+    if not dry_run:
+        directories, files = plan.config_dirs()
+        require(all(absent(path) for path in (*directories, *files)), "managed configuration present", "fail")
+    if provider == "claude":
+        return CLAUDE_CONTROLS
+    return codex_controls(plan, workspace)
 
 
 def session_state(event, request):
@@ -151,16 +220,44 @@ def session_failure(error):
         raise TimeoutError
     if error and error.reason == "workspace_untrusted":
         raise Gate("workspace trust refused", "fail")
+    if error and error.reason == "effort_mismatch":
+        raise Gate("provider effort mismatch", "fail")
+    if error and error.reason == "session_retention_mismatch":
+        raise Gate("provider did not attest ephemeral session", "fail")
     raise Gate("SDK session did not complete", "fail")
+
+
+def proof_prompt(provider, nonce):
+    """Request a single action whose scope the SDK can report."""
+    if provider == "claude":
+        action = f"Call Write once to create proof.txt in the current directory containing exactly {nonce} with no trailing newline."
+    else:
+        command = Marker(Path("proof.txt"), nonce.encode("ascii")).shell_line()
+        action = f"Run this shell command once in the current directory: `{command}`."
+    return f"{action} Then reply with {nonce} only. Do nothing else."
+
+
+def proof_action(event, request, nonce):
+    """Correlate the provider's tool start with the requested proof write."""
+    if event.truncated or event.parent_call_id is not None:
+        return False
+    workspace = Path(request.cwd)
+    if request.provider == "claude":
+        fields = event.input
+        return (event.tool == "Write" and isinstance(fields, dict) and isinstance(fields.get("file_path"), str)
+                and workspace / fields["file_path"] == workspace / "proof.txt" and fields.get("content") == nonce)
+    marker = Marker(Path("proof.txt"), nonce.encode("ascii"))
+    return (event.tool == "commandExecution" and event.cwd == str(workspace)
+            and bool(marker.shell_scope(event.command, event.cwd, workspace)))
 
 
 async def drive(client, request, nonce, evidence):
     """Run one turn and reduce the SDK stream to outcome checks."""
-    prompt = (f"Use one tool action in the current directory to create proof.txt containing exactly {nonce} "
-              f"with no trailing newline. Then reply with {nonce} only. Do nothing else.")
+    prompt = proof_prompt(request.provider, nonce)
     started = False
     attested = False
-    tool_seen = False
+    proof_call = None
+    proof_completed = False
     nonce_matched = False
     turn = None
     completed = False
@@ -187,15 +284,26 @@ async def drive(client, request, nonce, evidence):
                 turn = event.turn_id
             elif turn is not None and event.turn_id == turn:
                 if isinstance(event, ToolCall):
-                    tool_seen = True
+                    if event.status == "started":
+                        require(proof_call is None and proof_action(event, request, nonce), "unexpected proof tool", "fail")
+                        proof_call = event.call_id
+                        continue
+                    require(event.call_id == proof_call, "unrelated tool event", "fail")
+                    if event.status != "updated":
+                        require(event.status == "completed" and not proof_completed
+                                and (request.provider != "codex" or event.exit_code == 0),
+                                "proof tool did not succeed", "fail")
+                        proof_completed = True
                 elif isinstance(event, AnswerSnapshot):
-                    nonce_matched = not event.truncated and nonce in event.text
+                    nonce_matched = proof_completed and not event.truncated and event.text.strip() == nonce
+                elif isinstance(event, AnswerDelta):
+                    nonce_matched = False
                 elif isinstance(event, TurnFinished):
                     if event.outcome != "completed" or event.error is not None:
                         session_failure(event.error)
                     require(attested, "missing provider mode attestation", "fail")
-                    require(tool_seen, "missing tool or file event", "fail")
-                    require(nonce_matched, "missing nonce in final answer", "fail")
+                    require(proof_completed, "missing successful proof tool event", "fail")
+                    require(nonce_matched, "final answer did not match nonce", "fail")
                     closed = await session.close()
                     if closed.outcome != "accepted":
                         session_failure(closed.error)
@@ -213,20 +321,22 @@ async def run_session(workspace, row, nonce, evidence, deadline, dry_run):
     if not dry_run:
         executable = (Path(executable).absolute(),)
     executables = {name: workspace / ".absent-provider" for name in SELECTION}
-    executables[provider] = executable
+    executables[provider] = (*executable, *provider_controls(provider, workspace, executable, dry_run))
     # Cancellation of the SDK context settles the core and its provider group.
     async with asyncio.timeout(harness.time_limit(deadline)):
-        evidence.version = await cli_version(Client(executables=executables), provider, deadline)
-        if provider == "codex":
-            # Make trust process-local for this newly generated repository. The SDK
-            # still checks it and can refuse. Do not consent to a saved trust entry.
-            project = json.dumps(str(workspace), ensure_ascii=False)
-            executables[provider] = (*executable, "-c", f'projects={{{project}={{trust_level="trusted"}}}}')
+        client = Client(executables=executables)
+        evidence.version, info = await cli_version(client, provider, deadline)
+        require(evidence.version == VERIFIED[provider], "CLI version lacks verified launch controls", "fail")
+        # Managed Claude policy can still run hooks in safe mode. A personal
+        # first-party subscription excludes the organization-managed source.
+        plans = ("pro", "max", "ultra") if provider == "claude" else ("plus", "pro", "prolite", "promax")
+        require(info.auth_status == "signed_in" and info.plan in plans, "default personal login unverified", "fail")
         remaining = harness.time_limit(deadline)
         request = SessionRequest(provider=provider, cwd=workspace, workspace_trusted=True, approval_mode=mode,
-                                 model=model, effort=effort, acknowledge_unrestricted=mode == "full_access",
+                                 session="ephemeral", model=model, effort=effort,
+                                 acknowledge_unrestricted=mode == "full_access",
                                  startup_timeout_seconds=remaining, turn_deadline_seconds=remaining)
-        await drive(Client(executables=executables), request, nonce, evidence)
+        await drive(client, request, nonce, evidence)
 
 
 def proof_matches(workspace, nonce):
@@ -246,11 +356,23 @@ def proof_matches(workspace, nonce):
                 and file.read(len(nonce) + 1) == nonce.encode("ascii"))
 
 
+def remove_workspace(root_fd, name):
+    """Unlink replacements without following them or leaving the original scratch root."""
+    with suppress(FileNotFoundError):
+        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(name, dir_fd=root_fd)
+        else:
+            os.unlink(name, dir_fd=root_fd)
+
+
 def run_row(root, row, evidence, dry_run, keep):
     """Verify one row, compare scratch after shutdown and clean up its workspace."""
     deadline = time.monotonic() + ROW_SECONDS
-    workspace = Path(tempfile.mkdtemp(prefix="direct-", dir=root))
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    workspace = None
     try:
+        workspace = Path(tempfile.mkdtemp(prefix="direct-", dir=root))
         if keep:
             evidence.scratch = f" | scratch {workspace}"
         harness.git(workspace, "init", "-q", "--template=", "-b", "main", deadline=deadline)
@@ -264,6 +386,8 @@ def run_row(root, row, evidence, dry_run, keep):
             evidence.outcome = "fail (row timeout)"
         except Gate as error:
             evidence.outcome = f"fail ({error})"
+        except BoundaryError:
+            evidence.outcome = "fail (provider launch controls unavailable)"
         except SessionError as error:
             evidence.outcome = "fail (row timeout)" if error.code == "timeout" else "fail (SDK session)"
         finally:
@@ -274,15 +398,17 @@ def run_row(root, row, evidence, dry_run, keep):
     except (OSError, ValueError, subprocess.SubprocessError):
         evidence.outcome = "fail (scratch or SDK setup)"
     finally:
-        if not keep and workspace.exists():
-            try:
-                shutil.rmtree(workspace)
-            except OSError:
-                evidence.outcome = "fail (scratch cleanup)"
+        try:
+            if not keep and workspace is not None:
+                remove_workspace(root_fd, workspace.name)
+        except OSError:
+            evidence.outcome = "fail (scratch cleanup)"
+        finally:
+            os.close(root_fd)
 
 
 def scratch_root():
-    """Create the shared scratch folder without adopting an existing unmarked directory."""
+    """Require the harness's private, marked scratch root."""
     root = harness.codex_workspace()
     harness.check_disjoint(root)
     if root.resolve() != root:
@@ -290,11 +416,14 @@ def scratch_root():
     try:
         root.mkdir(mode=0o700, parents=True)
     except FileExistsError:
+        harness.check_codex_workspace(root)
         harness.check_private(root)
     else:
         # A later sandboxed campaign expects its marker before reusing this root.
         with (root / harness.MARKER).open("x", encoding="utf-8") as marker:
             marker.write(harness.MARKER_TEXT)
+    if stat.S_IMODE(root.lstat().st_mode) != 0o700:
+        raise harness.HarnessError("Scratch root must have mode 0700.")
     return root
 
 
@@ -337,6 +466,8 @@ def main():
     parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
     parser.add_argument("--keep", action="store_true", help="keep the scratch directories")
     args = parser.parse_args()
+    if args.keep and not args.dry_run:
+        parser.error("--keep requires --dry-run")
     rows = {row: Evidence() for row in args.rows}
     try:
         reported = campaign(args, rows)

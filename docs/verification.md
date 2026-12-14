@@ -137,10 +137,10 @@ anything from the user's configuration.
 
 `scripts/live-elevated-direct` runs the four elevated rows through the
 public Python SDK on an authorized maintainer Mac, using the default
-signed-in accounts. The elevated approval modes provide no isolation of
-their own. The direct runner adds no Seatbelt profile. A pass establishes
-that the requested mode can perform a file write and complete a turn.
-It provides no containment evidence.
+signed-in accounts. `isolation=none` means the runner adds no isolation,
+including Seatbelt. `X-A` still uses Codex's native `workspace-write`
+sandbox. A pass establishes that the requested mode can perform a file
+write and complete a turn. It provides no containment evidence.
 
 ```sh
 cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
@@ -152,24 +152,42 @@ four rows. Use `--rows` with a comma-separated selection from `C-A`,
 `C-F`, `X-A` and `X-F`. `C` selects Claude, `X` selects Codex, `A` selects
 `auto_review` and `F` selects `full_access`. Claude rows explicitly request
 Haiku, and Codex rows request `gpt-6-luna` with low effort. Codex receives
-a process-local trust setting for the disposable checkout. The SDK still
-checks trust and attests the provider's mode.
-[Codex configuration overrides](https://learn.chatgpt.com/docs/codex-sdk)
+a process-local trust setting for the disposable checkout. The SDK omits
+the `cwd` field that would let Codex persist trust and checks Codex's
+effective mode and effort before sending the prompt.
+[Codex 0.177.4 trust handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1465-L1502)
 
-Each row has 180 seconds to start a session, write the nonce to
-`proof.txt`, and reply with the nonce. The runner requires a tool event,
-normal completion, zero manual approvals and no observed change under
-the scratch root outside the row directory. At the deadline the SDK
-cancels the session and the core stops its provider process group.
+Launch controls were checked against Claude Code 2.1.346 and Codex
+CLI 0.177.4 help and provider documentation. The runner requires these
+versions for signed-in checks. Claude Code runs in safe mode with
+settings sources and MCP disabled. The runner refuses managed
+configuration or a login it cannot verify as personal. Codex overrides
+hooks, MCP servers, plugins, skills discovery, notifications and project
+instructions for the process. It refuses configurations it cannot
+suppress, including a global AGENTS file.
+[Claude Code safe mode](https://code.claude.com/docs/en/debug-your-config),
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[Codex 0.177.4 skill discovery](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/turn_context.rs#L1412-L1424)
+
+Each row has 180 seconds to start an ephemeral session, write the nonce
+to `proof.txt`, and reply with exactly the nonce after trimming
+surrounding whitespace. The runner requires a successful tool event for
+that write, normal completion, zero manual approvals and no observed
+change under the scratch root outside the row directory. At the deadline
+the SDK cancels the session and the core stops its provider process
+group. Claude uses `--no-session-persistence` and Codex must attest an
+ephemeral thread without a history path.
+[Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
+[Codex 0.177.4 thread start](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1340-L1352)
 
 Workspaces live under `~/Repository/temp/agent-subprocess-live/direct-*`
-and are removed after each row unless `--keep` is set. Use `--dry-run` for
-the same SDK path with fake CLIs and a disposable home. Reports use the
-same row format as the sandboxed campaign, with `isolation=none` added.
+and are removed after each live row. Use `--dry-run` for the same SDK path
+with fake CLIs and a disposable home, and `--keep` to retain fixture
+workspaces. Reports use the sandboxed campaign's row format with
+`isolation=none` added.
 The private report is `live-elevated-direct-*.txt` under the shared live
 state directory `$TMPDIR/agent-subprocess-live-runs/`. It records the
-version, result, session launch count and manual approvals. The CLIs
-may keep their own session history during live runs.
+version, result, session launch count and manual approvals.
 
 ### Sandboxed campaign
 

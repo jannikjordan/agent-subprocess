@@ -4,11 +4,12 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,12 +51,22 @@ class DirectElevatedTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(result.stdout.splitlines(), [
             f"{row}: fixture pass | version {version} | launches 1 | approvals 0 | isolation=none"
-            for row, version in (("C-A", "2.1.345"), ("C-F", "2.1.345"), ("X-A", "0.177.0"), ("X-F", "0.177.0"))
+            for row, version in (("C-A", "2.1.346"), ("C-F", "2.1.346"), ("X-A", "0.177.4"), ("X-F", "0.177.4"))
         ])
         self.assertEqual(list(self.base.iterdir()), [])
 
+    def test_keep_requires_dry_run(self):
+        result = subprocess.run(
+            [sys.executable, "-B", SCRIPT, "--keep", "--holder", "fixture"], capture_output=True,
+            text=True, timeout=5, check=False, env=os.environ | self.env,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--keep requires --dry-run", result.stderr)
+        self.assertEqual(list(self.base.iterdir()), [])
+
     def test_missing_answer_and_missing_file_are_distinct(self):
-        for case, reason in (("missing-answer", "missing nonce in final answer"),
+        for case, reason in (("missing-answer", "final answer did not match nonce"),
+                             ("extra-answer", "final answer did not match nonce"),
                              ("missing-proof", "missing nonce in proof.txt")):
             with self.subTest(case=case):
                 code, line = self.exercise("C-F", case)
@@ -68,11 +79,55 @@ class DirectElevatedTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fail (model or effort refused) | version unavailable | launches 0", line)
 
+    def test_unverified_cli_version_refuses_before_open(self):
+        code, line = self.exercise("X-A", "wrong-version")
+        self.assertEqual(code, 1)
+        self.assertIn("fail (CLI version lacks verified launch controls) | version 0.177.0 | launches 0", line)
+
+    def test_answer_delta_after_the_nonce_prevents_a_pass(self):
+        code, line = self.exercise("X-A", "late-answer-delta")
+        self.assertEqual(code, 1)
+        self.assertIn("fail (final answer did not match nonce)", line)
+
     def test_wrong_provider_model_refuses_before_the_turn(self):
         code, line = self.exercise("X-A", "wrong-model")
         self.assertEqual(code, 1)
         self.assertIn("fail (provider model mismatch)", line)
         self.assertNotIn("unexpected-model", line)
+
+    def test_codex_refuses_wrong_effort_and_persistent_thread_before_the_turn(self):
+        for case, reason in (("wrong-effort", "provider effort mismatch"),
+                             ("persistent-thread", "provider did not attest ephemeral session")):
+            with self.subTest(case=case):
+                code, line = self.exercise("X-A", case)
+                self.assertEqual(code, 1)
+                self.assertIn(f"fail ({reason})", line)
+
+    def test_rejects_unrelated_or_failed_proof_events(self):
+        for row in ("C-F", "X-F"):
+            for case, reason in (("wrong-tool", "unexpected proof tool"), ("failed-tool", "proof tool did not succeed")):
+                with self.subTest(row=row, case=case):
+                    code, line = self.exercise(row, case)
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"fail ({reason})", line)
+
+    def test_managed_claude_account_is_refused_before_open(self):
+        code, line = self.exercise("C-F", "managed-login")
+        self.assertEqual(code, 1)
+        self.assertIn("fail (default personal login unverified)", line)
+        self.assertIn("| launches 0 |", line)
+
+    def test_codex_suppresses_configured_mcp_and_refuses_global_instructions(self):
+        with (patch.dict(os.environ, self.env), patch.object(tempfile, "tempdir", str(self.base)),
+              direct.fixture_home(False)):
+            workspace = direct.scratch_root() / "direct-test"
+            workspace.mkdir()
+            plan = direct.NativePlan("codex", workspace.parent, Path.home(), Path(sys.executable))
+            (plan.store / "config.toml").write_text('[mcp_servers."fixture.name"]\ncommand = "unused"\n')
+            self.assertIn('mcp_servers={"fixture.name"={enabled=false}}', direct.codex_controls(plan, workspace))
+            (plan.store / "AGENTS.md").touch()
+            with self.assertRaisesRegex(direct.Gate, "global instructions present"):
+                direct.codex_controls(plan, workspace)
 
     def test_wrong_mode_cannot_pass_core_attestation(self):
         code, line = self.exercise("X-A", "wrong-mode")
@@ -106,6 +161,55 @@ class DirectElevatedTest(unittest.TestCase):
             with self.assertRaises(harness.HarnessError), direct.campaign_lock("direct", state):
                 self.fail("a direct campaign entered with the live-cli lock held")
             self.assertEqual(harness.read_lock()["holder"], "existing")
+
+    def test_stale_finish_cannot_release_a_replacement_campaign(self):
+        harness = direct.harness
+        with (patch.dict(os.environ, self.env), patch.object(tempfile, "tempdir", str(self.base)),
+              direct.fixture_home(False)):
+            state = harness.state_dir()
+            harness.take_lock("same-holder", state / "run-01234567")
+            file_lock = harness.file_lock
+
+            @contextmanager
+            def replace_before_lock(*args):
+                harness.release_lock()
+                harness.take_lock("same-holder", state / "run-89abcdef")
+                with file_lock(*args) as fd:
+                    yield fd
+
+            with (patch.object(harness, "file_lock", replace_before_lock),
+                  self.assertRaisesRegex(harness.HarnessError, "campaign changed")):
+                harness.finish("same-holder", False)
+            self.assertEqual(harness.read_lock()["run"], str(state / "run-89abcdef"))
+
+    def test_existing_scratch_requires_marker_and_private_mode(self):
+        root = self.base / "scratch"
+        root.mkdir(mode=0o700)
+        with patch.object(direct.harness, "codex_workspace", return_value=root):
+            with self.assertRaises(direct.harness.HarnessError):
+                direct.scratch_root()
+            (root / direct.harness.MARKER).write_text(direct.harness.MARKER_TEXT)
+            root.chmod(0o755)
+            with self.assertRaisesRegex(direct.harness.HarnessError, "mode 0700"):
+                direct.scratch_root()
+            root.chmod(0o700)
+            self.assertEqual(direct.scratch_root(), root)
+
+    def test_cleanup_removes_replacement_symlink_without_following_it(self):
+        root = self.base / "scratch"
+        root.mkdir()
+        target = self.base / "target"
+        target.mkdir()
+        (target / "sentinel").touch()
+
+        async def replace(workspace, *_):
+            shutil.rmtree(workspace)
+            workspace.symlink_to(target, target_is_directory=True)
+
+        with patch.object(direct, "run_session", replace):
+            direct.run_row(root, "C-F", direct.Evidence(), True, False)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertTrue((target / "sentinel").is_file())
 
     def test_timeout_cancels_the_provider_group(self):
         code, line = self.exercise("C-F", "timeout", keep=True, seconds=4)

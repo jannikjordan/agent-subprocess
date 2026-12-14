@@ -88,6 +88,7 @@ struct NativeSession {
     mode: String,
     resume: Option<String>,
     title: Option<String>,
+    ephemeral: bool,
 }
 
 enum Next {
@@ -122,6 +123,7 @@ impl Adapter for AppServer {
             mode: request.mode.clone(),
             resume: request.resume.clone(),
             title: request.title.clone(),
+            ephemeral: request.ephemeral,
         };
         transport::worker(
             events,
@@ -330,6 +332,9 @@ impl<'a> Connection<'a> {
             // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1440-L1477
             params.as_object_mut().expect("thread params").remove("cwd");
         }
+        if request.ephemeral {
+            params["ephemeral"] = json!(true);
+        }
         Self::verify_store(
             &connection.home,
             &server.store,
@@ -344,6 +349,17 @@ impl<'a> Connection<'a> {
             .settings
             .attest(&opened)
             .map_err(AttestationRefusal::failure)?;
+        if request.ephemeral
+            && (opened["thread"]["ephemeral"] != true
+                || opened["thread"].get("path") != Some(&Value::Null))
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex did not attest an ephemeral thread.",
+            )
+            .with_reason("session_retention_mismatch")
+            .into());
+        }
         let thread = opened["thread"]["id"]
             .as_str()
             .filter(|id| {
@@ -371,6 +387,17 @@ impl<'a> Connection<'a> {
         };
         if effective.model.as_deref().is_none_or(str::is_empty) {
             return Err(Failure::protocol("Codex returned an invalid effective model.").into());
+        }
+        if request.ephemeral
+            && request.selection.effort.is_some()
+            && request.selection.effort != effective.effort
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex reported a different effective effort.",
+            )
+            .with_reason("effort_mismatch")
+            .into());
         }
         if request.generation > 1 && request.selection != effective {
             return Err(Failure::new(

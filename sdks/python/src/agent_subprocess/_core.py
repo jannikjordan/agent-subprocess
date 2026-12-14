@@ -233,7 +233,10 @@ class SessionOperation:
         return encode_open_session(self.session_ref, self.request, self.executable)
 
     def inbound(self) -> SessionFrames:
-        return SessionFrames(self.session_ref, self.request.provider, approval_mode=self.request.approval_mode)
+        return SessionFrames(
+            self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
+            ephemeral=self.request.session == "ephemeral",
+        )
 
     def failure(self, error: RunError) -> Finished:
         status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")

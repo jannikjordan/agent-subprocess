@@ -5,8 +5,11 @@
 ### Added
 
 - Add `scripts/live-elevated-direct` to verify elevated Claude Code and
-  Codex sessions on macOS through the Python SDK. Elevated approval modes
-  provide no isolation of their own. The report records `isolation=none`.
+  Codex sessions on macOS through the Python SDK. `isolation=none` records
+  that the runner adds no isolation. The Codex auto-review row still uses
+  Codex's native `workspace-write` sandbox.
+- Allow ephemeral interactive sessions in the Python SDK with
+  `SessionRequest(session="ephemeral")`.
 
 ### Changed
 

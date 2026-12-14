@@ -47,6 +47,7 @@ pub(crate) struct OpenSession {
     pub(crate) selection: ModelSelection,
     pub(crate) title: Option<String>,
     pub(crate) resume: Option<String>,
+    pub(crate) ephemeral: bool,
     pub(crate) trust_workspace: bool,
     pub(crate) environment: Vec<(OsString, OsString)>,
     startup: f64,
@@ -151,6 +152,11 @@ impl OpenSession {
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
+        let ephemeral = match optional("session")?.as_deref() {
+            None | Some("persistent") => false,
+            Some("ephemeral") if title.is_none() && resume.is_none() => true,
+            _ => return Err(invalid()),
+        };
         if title.as_ref().is_some_and(String::is_empty)
             || resume.as_deref().is_some_and(|id| !is_session_id(id))
         {
@@ -179,6 +185,7 @@ impl OpenSession {
             selection,
             title,
             resume,
+            ephemeral,
             trust_workspace: frame.get("trust_workspace") == Some(&Value::Bool(true)),
             environment,
             startup: seconds(&frame, "startup_timeout_seconds")?.unwrap_or(120.0),
@@ -1492,6 +1499,7 @@ impl<'a> Session<'a> {
         let mode = (kind == "set_mode").then(|| mode_request(&frame));
         let rejection = match kind {
             _ if self.closing => session_closing(),
+            "set_title" | "set_mode" if self.request.ephemeral => unsupported(),
             "set_mode" if mode.as_ref().is_some_and(Result::is_err) => invalid(),
             "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => {
                 Failure::new("turn_active", "A turn is already running.")
@@ -2136,7 +2144,11 @@ impl<'a> Session<'a> {
                             .is_some_and(|(issued, _)| issued == id)
                 })
                 .ok_or_else(|| approval::rejected("request_not_pending"))?;
-            Ok((index, self.approvals[index].validate_reply(frame)?))
+            let reply = self.approvals[index].validate_reply(frame)?;
+            if self.request.ephemeral && reply.plan_exit_mode().is_some() {
+                return Err(unsupported());
+            }
+            Ok((index, reply))
         })();
         match result {
             Ok((index, reply)) => {
@@ -2410,6 +2422,7 @@ mod tests {
             },
             title: None,
             resume: None,
+            ephemeral: false,
             trust_workspace: false,
             environment: Vec::new(),
             startup: 120.0,

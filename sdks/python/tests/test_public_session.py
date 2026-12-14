@@ -144,14 +144,15 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         return [json.loads(line) for line in received.splitlines()]
 
     async def test_old_core_refuses_open_without_writing(self):
-        for features, mode in (
-            ((), "ask"), (("interactive",), "auto_review"), (("interactive",), "full_access"),
+        for features, mode, retention in (
+            ((), "ask", "persistent"), (("interactive",), "auto_review", "persistent"),
+            (("interactive",), "full_access", "persistent"), (("interactive",), "ask", "ephemeral"),
         ):
             with self.subTest(features=features, mode=mode):
                 script = Script(features=features)
                 script.steps.append(_EOF)
                 with patch.object(_core.CoreTransport, "_write", autospec=True) as write:
-                    session = await self.open(script, approval_mode=mode)
+                    session = await self.open(script, approval_mode=mode, session=retention)
                     event, = await self.events(session)
                     write.assert_not_called()
                 self.assertIsInstance(event, SessionFinished)

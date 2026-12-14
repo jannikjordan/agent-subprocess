@@ -89,6 +89,8 @@ class SessionWireTest(unittest.TestCase):
             {"env_passthrough": tuple(f"VAR_{i}" for i in range(65))},
             {"startup_timeout_seconds": float("inf")}, {"idle_close_seconds": 0},
             {"turn_deadline_seconds": True}, {"approval_timeout_seconds": float("nan")},
+            {"session": None}, {"session": "local"}, {"session": "ephemeral", "title": "temporary"},
+            {"session": "ephemeral", "resume_session_id": "abcdef00-0000-0000-0000-000000000000"},
         )
         for options in invalid:
             with self.subTest(options=options), self.assertRaises(WireError) as error:
@@ -100,6 +102,9 @@ class SessionWireTest(unittest.TestCase):
         self.assertEqual(frame["approval_mode"], "ask")
         self.assertEqual(frame["permissions"], "user_cli")
         self.assertNotIn("trust_workspace", frame)
+        self.assertNotIn("session", frame)
+        ephemeral = json.loads(encode_open_session("s1", replace(request, session="ephemeral")))
+        self.assertEqual(ephemeral["session"], "ephemeral")
 
     def test_extension_members_are_skipped_even_before_discriminators(self):
         decoder = SessionFrames("s1", "claude")
