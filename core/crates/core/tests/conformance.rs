@@ -46,6 +46,11 @@ use std::time::{Duration, Instant};
 const SHELL_RAN: &str = "shell-ran";
 
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
+const INTERACTIVE_FEATURES: [&str; 3] = [
+    "interactive",
+    "interactive_auto_review",
+    "interactive_full_access",
+];
 const SDK_QUEUE: usize = 128;
 /// Why a wire case is not run against a release core.
 const NEEDS_DEBUG_CORE: &str =

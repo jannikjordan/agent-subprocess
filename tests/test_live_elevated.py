@@ -318,14 +318,17 @@ class CampaignTest(base.ScratchTest):
         self.in_harness_env()
         return harness.Run.current()
 
-    def test_elevated_runner_dry_run_uses_candidate_sdk_and_prints_only_summaries(self):
+    def test_elevated_runner_dry_run_uses_public_sdk_and_prints_only_summaries(self):
         repository = base.SCRIPT.parent.parent
         core = Path(os.environ.get("AGENT_SUBPROCESS_CORE_PATH",
                                    repository / "core" / "target" / "debug" / "agent-subprocess-core"))
         if not core.is_file():
-            self.skipTest("build the debug candidate core for the public SDK dry run")
+            self.skipTest("build the debug core for the public SDK dry run")
         command = [sys.executable, base.SCRIPT.with_name("live-elevated")]
-        env = self.env | {"AGENT_SUBPROCESS_CORE_PATH": str(core.resolve())}
+        env = self.env | {
+            "AGENT_SUBPROCESS_CORE_PATH": str(core.resolve()),
+            "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "claude:interactive,codex:interactive",
+        }
         help_result = subprocess.run([*command, "--help"], cwd=repository, env=env, capture_output=True, check=True)
         self.assertRegex(help_result.stdout, rb"^Verify the four elevated provider rows[^\n]*\n\nUsage: live-elevated")
         self.assertIn(b"--dry-run", help_result.stdout)
@@ -374,8 +377,7 @@ class CampaignTest(base.ScratchTest):
         repository = base.SCRIPT.parent.parent
         core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH", str(repository / "core/target/debug/agent-subprocess-core"))
         executable = runpy.run_path(str(base.SCRIPT.with_name("live-elevated")))["campaign"].__globals__
-        candidate = "claude:auto_review,claude:full_access,codex:auto_review,codex:full_access"
-        self.enterContext(patch.dict(os.environ, {executable["CORE_PATH"]: core, executable["CANDIDATE"]: candidate}))
+        self.enterContext(patch.dict(os.environ, {executable["CORE_PATH"]: core}))
         self.enterContext(redirect_stdout(io.StringIO()))
         return executable
 
@@ -384,7 +386,7 @@ class CampaignTest(base.ScratchTest):
 
         executable = self.runner()
         if not Path(os.environ[executable["CORE_PATH"]]).is_file():
-            self.skipTest("build the debug candidate core for the public SDK dry run")
+            self.skipTest("build the debug core for the public SDK dry run")
         turn, generations = Drive.turn, executable["FixtureLaunch"].generations
 
         async def late_marker(driver, prompt, *args, **kwargs):
@@ -1339,14 +1341,13 @@ else:
     def core(self):
         core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH")
         if not core or not Path(core).is_file():
-            self.skipTest("set AGENT_SUBPROCESS_CORE_PATH to the debug candidate core")
+            self.skipTest("set AGENT_SUBPROCESS_CORE_PATH to the debug core")
         self.env["AGENT_SUBPROCESS_CORE_TEST_CONFINE"] = str(self.root)
 
     def test_native_sdk_open_narrow_resume_and_helpers_are_counted(self):
         run, provider = self.native()
         self.core()
         self.enterContext(patch.dict(os.environ, {
-            "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE": "claude:auto_review,codex:full_access",
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
         }))
         with run.elevated_workspace("claude") as root:
@@ -1406,7 +1407,6 @@ else:
         unrelated = self.root / "unrelated"
         unrelated.write_bytes(b"protected")
         conflicts = {
-            "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE": "codex:full_access",
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
             "OPENAI_API_KEY": "synthetic", "OPENAI_BASE_URL": "https://unrelated.invalid/", "NO_PROXY": "*",
             "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:2",
@@ -1606,7 +1606,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["_fixture_watchdog"]:
         sys.exit(harness.ElevatedWatchdog(ticket, liveness, harness.read_json(ticket / "fixture.json"), *trace).watch(ready))
 elif __name__ == "__main__" and sys.argv[1:2] == ["_fixture_driver"]:
     run = harness.Run.current()
-    os.environ["AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"] = "claude:auto_review"
     with local_upstream(int(sys.argv[3])), run.elevated_workspace("claude") as root:
         with run.launch(root / "ws", {}, row="C-A", fixture=fixture_for(Path(sys.argv[2]), hold=True)) as launch:
             asyncio.run(sdk_session(launch.executable, root / "ws", hold=True))

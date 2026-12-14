@@ -31,7 +31,6 @@ from live_native import Unestablished  # noqa: E402
 from package import ArgumentParser  # noqa: E402
 
 CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
-CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
 VERSION = re.compile(rb"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?")
 
 
@@ -53,7 +52,7 @@ def fixture_home(enabled, deadline):
         try:
             os.environ.clear()
             os.environ.update({"HOME": str(home), "TMPDIR": str(tmp), "PATH": os.defpath, CORE_PATH: saved[CORE_PATH],
-                               CANDIDATE: saved[CANDIDATE], "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(base)})
+                               "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(base)})
             ws = harness.codex_workspace()
             ws.mkdir(mode=0o700, parents=True)
             (ws / harness.MARKER).write_text(harness.MARKER_TEXT)
@@ -128,7 +127,7 @@ def run_row(run, row, deadline, dry_run, termination):
     except (TimeoutError, subprocess.TimeoutExpired):
         outcome = "unestablished (campaign deadline)"
     except SessionError:
-        outcome = "unestablished (public SDK session or candidate core)"
+        outcome = "unestablished (public SDK session)"
     except harness.HarnessError as error:
         message = str(error)
         if message.startswith("Seatbelt unavailable:"):
@@ -202,7 +201,6 @@ def main():
     rows = {}
     if core.is_file() and os.access(core, os.X_OK) and harness.fcntl is not None:
         os.environ[CORE_PATH] = str(core)
-        os.environ[CANDIDATE] = ",".join(f"{provider}:{mode}" for provider, mode in harness.ELEVATED_ROWS.values())
         try:
             with redirect_stdout(io.StringIO()):
                 rows = campaign(args.holder, args.dry_run)
@@ -210,7 +208,7 @@ def main():
             pass
     for row in harness.ELEVATED_ROWS:
         outcome, cli_version, generations, approvals = rows.get(
-            row, ("unestablished (debug candidate core or campaign setup)", "unavailable", 0, 0),
+            row, ("unestablished (core unavailable or campaign setup)", "unavailable", 0, 0),
         )
         fixture = "fixture " if args.dry_run else ""
         print(f"{row}: {fixture}{outcome} | version {cli_version} | launches {generations} | approvals {approvals}")

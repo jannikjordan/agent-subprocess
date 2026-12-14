@@ -98,13 +98,11 @@ rows guard against SDK defects and protect the provider processes.
   requesting `auto_review` or `full_access`. Without it, the SDK returns
   `unsupported_setting` locally and sends no frame. Provider inventory lists
   `interactive_auto_review` and `interactive_full_access` only for verified
-  provider modes. Both adapters have fake CLI coverage for these modes.
-  Version 0.5.0 release cores omit both inventory features for both
-  providers and return `unsupported_setting` before launch or mode switch.
-  The live test host lacked authorized controls for per-process credential
-  isolation and confirmation of descendant exit. The separate Codex `ask`
-  cold-resume check passed, including the metadata read that attests the
-  local workspace and exact runtime roots. [Verification](verification.md#interactive-release-evidence)
+  provider modes. Version 0.5.1 advertises both features for compatible
+  Claude Code and Codex installations. Version 0.5.0 omits both and returns
+  `unsupported_setting` before launch or mode switch. The core adds no
+  isolation in either elevated mode. Codex `auto_review` uses Codex's own
+  `workspace-write` sandbox. [Verification](verification.md#interactive-release-evidence)
 
 ## Handshake
 

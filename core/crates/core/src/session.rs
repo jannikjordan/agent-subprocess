@@ -91,7 +91,7 @@ fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) -> Result<(
         return Ok(());
     }
     if !evidence::permission_mode_feature(mode)
-        .is_some_and(|feature| evidence::supports_permission_mode(provider, mode, feature))
+        .is_some_and(|feature| evidence::supports(provider, feature))
     {
         return Err(Failure::new(
             "unsupported_setting",

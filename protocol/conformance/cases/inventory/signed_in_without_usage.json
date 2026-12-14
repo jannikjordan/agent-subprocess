@@ -41,7 +41,7 @@
         "executable": "fake",
         "version": "codex-cli 0.171.0",
         "compatible": true,
-        "features": ["interactive"],
+        "features": ["interactive", "interactive_auto_review", "interactive_full_access"],
         "auth_status": "signed_in",
         "plan": "prolite",
         "limits": [],

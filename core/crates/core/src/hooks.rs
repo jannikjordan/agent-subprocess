@@ -140,15 +140,11 @@ pub fn gate_delay(label: &str, argv: &[OsString]) -> Option<std::time::Duration>
 
 /// Whether the evidence row of `provider` and `feature` is switched off.
 pub fn evidence_off(provider: &str, feature: &str) -> bool {
-    listed_pair(EVIDENCE_OFF, provider, feature)
-}
-
-pub(crate) fn listed_pair(hook: &str, provider: &str, setting: &str) -> bool {
-    get(hook)
+    get(EVIDENCE_OFF)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| {
             value
                 .split(',')
-                .any(|row| row.split_once(':') == Some((provider, setting)))
+                .any(|row| row.split_once(':') == Some((provider, feature)))
         })
 }

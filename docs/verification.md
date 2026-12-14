@@ -105,13 +105,26 @@ release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 
 ## Interactive release evidence
 
-Both adapters implement `auto_review` and `full_access` and cover them
-with fake CLI tests. Version 0.5.0 keeps all four provider/mode pairs out
-of release inventory. The host lacked authorized controls to grant
-credentials to the provider process alone and to track and confirm exit
-of all descendants, including detached ones. The four elevated live
-checks remain unverified. Release conformance checks both providers'
-inventory and `unsupported_setting` refusals using fake executables.
+Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
+them out of release inventory and refused them with `unsupported_setting`.
+On 2026-12-14, all four rows passed on macOS. Each completed a file-writing
+turn with one session launch and zero manual approvals. The run used
+revision `45db5c8`. [`scripts/live-elevated-direct`](../scripts/live-elevated-direct)
+
+| Row | Provider CLI | Model | Mode | Result |
+| --- | --- | --- | --- | --- |
+| `C-A` | Claude Code `2.1.346` | Haiku | `auto_review` | Pass |
+| `C-F` | Claude Code `2.1.346` | Haiku | `full_access` | Pass |
+| `X-A` | Codex CLI `0.177.4` | `gpt-6-luna` (low) | `auto_review` | Pass |
+| `X-F` | Codex CLI `0.177.4` | `gpt-6-luna` (low) | `full_access` | Pass |
+
+All four rows recorded `isolation=none`. The runner and the library add no
+isolation. Codex `auto_review` still uses Codex's own `workspace-write`
+sandbox. The app supplies any independent isolation it needs. The live
+checks covered a single turn per mode. Fake CLI tests also cover resume,
+mode switches and approval handling. Release conformance checks inventory
+and session admission. Debug conformance switches off evidence rows to
+verify `unsupported_setting` before launch or mode switch.
 
 The separate Codex `ask` cold-resume check passed on CLI 0.177.0. A fresh
 App Server resumed the native thread ID. Its resume response included
@@ -316,7 +329,8 @@ Keep the record if any of that evidence is missing. Once recovery is
 verified, the authorized maintainer may clear the record while holding the
 live-cli and exclusive launch locks. The harness has no automatic reset.
 These probes use a synthetic broker and fixture processes. Signed-in
-elevated launches require separately verified host controls.
+elevated launches in this sandboxed campaign require separately verified
+host controls.
 
 A check driver loads the script as a module for the parts that run inside
 its own process:
