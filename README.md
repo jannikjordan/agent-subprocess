@@ -85,7 +85,7 @@ has the PowerShell version.
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.4.0
+git checkout v0.5.1
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"

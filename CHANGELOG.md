@@ -22,6 +22,9 @@
   Codex sessions on macOS through the Python SDK. `isolation=none` records
   that the runner adds no isolation. The Codex auto-review row still uses
   Codex's native `workspace-write` sandbox.
+- Maintainers can use `scripts/live-run start --elevated` for sandboxed
+  elevated checks, `scripts/live-elevated --dry-run` with fake CLIs, and
+  `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
 - Allow ephemeral interactive sessions in the Python SDK with
   `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
   0.177.4.
@@ -29,11 +32,15 @@
 ### Changed
 
 - macOS CI and release smoke tests run only on macOS 26 (Apple Silicon).
+- Unpickling a `SessionRequest` from 0.5.0 restores `session="persistent"`.
 
 ### Removed
 
 - macOS Intel (x86_64) core builds and Python wheels are no longer published.
   macOS releases support Apple Silicon only.
+- The core no longer discovers the Codex npm package's native binary on
+  Intel macOS. With a source-built core, use an absolute path in
+  `executables` to select the binary. [Binary discovery](docs/providers.md#binary-discovery)
 
 ## 0.5.0
 
