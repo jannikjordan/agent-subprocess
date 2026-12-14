@@ -133,6 +133,46 @@ write their own session stores. Evidence records versions, outcomes and
 counts, never transcripts, session or thread IDs, titles, file contents or
 anything from the user's configuration.
 
+### Direct elevated checks
+
+`scripts/live-elevated-direct` runs the four elevated rows through the
+public Python SDK on an authorized maintainer Mac, using the default
+signed-in accounts. The elevated approval modes provide no isolation of
+their own. The direct runner adds no Seatbelt profile. A pass establishes
+that the requested mode can perform a file write and complete a turn.
+It provides no containment evidence.
+
+```sh
+cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+scripts/live-elevated-direct --holder <session>
+```
+
+The runner takes the shared `live-cli` campaign lock. It defaults to all
+four rows. Use `--rows` with a comma-separated selection from `C-A`,
+`C-F`, `X-A` and `X-F`. `C` selects Claude, `X` selects Codex, `A` selects
+`auto_review` and `F` selects `full_access`. Claude rows explicitly request
+Haiku, and Codex rows request `gpt-6-luna` with low effort. Codex receives
+a process-local trust setting for the disposable checkout. The SDK still
+checks trust and attests the provider's mode.
+[Codex configuration overrides](https://learn.chatgpt.com/docs/codex-sdk)
+
+Each row has 180 seconds to start a session, write the nonce to
+`proof.txt`, and reply with the nonce. The runner requires a tool event,
+normal completion, zero manual approvals and no observed change under
+the scratch root outside the row directory. At the deadline the SDK
+cancels the session and the core stops its provider process group.
+
+Workspaces live under `~/Repository/temp/agent-subprocess-live/direct-*`
+and are removed after each row unless `--keep` is set. Use `--dry-run` for
+the same SDK path with fake CLIs and a disposable home. Reports use the
+same row format as the sandboxed campaign, with `isolation=none` added.
+The private report is `live-elevated-direct-*.txt` under the shared live
+state directory `$TMPDIR/agent-subprocess-live-runs/`. It records the
+version, result, session launch count and manual approvals. The CLIs
+may keep their own session history during live runs.
+
+### Sandboxed campaign
+
 `scripts/live-run` prepares and cleans up a run:
 
 ```sh

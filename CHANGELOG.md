@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Add `scripts/live-elevated-direct` to verify elevated Claude Code and
+  Codex sessions on macOS through the Python SDK. Elevated approval modes
+  provide no isolation of their own. The report records `isolation=none`.
+
 ### Changed
 
 - macOS CI and release smoke tests run only on macOS 26 (Apple Silicon).

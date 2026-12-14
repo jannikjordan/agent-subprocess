@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Check elevated interactive modes directly through the Python SDK."""
+
+import argparse
+import asyncio
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "sdks" / "python" / "src"))
+loader = importlib.machinery.SourceFileLoader("live_run", str(HERE / "live-run"))
+harness = importlib.util.module_from_spec(importlib.util.spec_from_loader("live_run", loader))
+loader.exec_module(harness)
+
+from agent_subprocess import (  # noqa: E402
+    AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
+    SessionState, ToolCall, TurnFinished, TurnStarted,
+)
+from live_elevated import MODEL, Gate, require  # noqa: E402
+from package import ArgumentParser  # noqa: E402
+
+CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
+CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
+ROW_SECONDS = 180
+SELECTION = {"claude": ("haiku", None), "codex": ("gpt-6-luna", "low")}
+VERSION = re.compile(r"(?:codex-cli )?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: \(Claude Code\))?")
+
+
+@dataclass
+class Evidence:
+    """Only these locally derived fields may appear in the report."""
+
+    version: str = "unavailable"
+    outcome: str = "fail (campaign setup)"
+    launches: int = 0
+    approvals: int = 0
+    scratch: str = ""
+
+    def line(self, row, dry_run):
+        fixture = "fixture " if dry_run else ""
+        return (f"{row}: {fixture}{self.outcome} | version {self.version} | launches {self.launches}"
+                f" | approvals {self.approvals} | isolation=none")
+
+
+def selected_rows(value):
+    """Parse a nonempty, ordered selection of distinct row IDs."""
+    rows = value.split(",")
+    if len(set(rows)) != len(rows) or any(row not in harness.ELEVATED_ROWS for row in rows):
+        raise argparse.ArgumentTypeError("select distinct IDs from C-A,C-F,X-A,X-F")
+    return rows
+
+
+@contextmanager
+def fixture_home(keep):
+    """Keep dry runs off the real accounts and the real campaign lock."""
+    base = Path(tempfile.mkdtemp(prefix="agent-subprocess-direct-fixture-")).resolve()
+    saved = dict(os.environ)
+    try:
+        home, tmp = base / "home", base / "tmp"
+        for path in (home / ".claude", home / ".codex", tmp):
+            path.mkdir(mode=0o700, parents=True)
+        os.environ.clear()
+        os.environ.update(HOME=str(home), TMPDIR=str(tmp), PATH=os.defpath, **{CORE_PATH: saved[CORE_PATH]})
+        yield base
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        if not keep:
+            shutil.rmtree(base)
+
+
+@contextmanager
+def campaign_lock(holder, state):
+    """Exclude both sandboxed campaigns and their status or cleanup launches."""
+    control = harness.control_dir(create=True)
+    with harness.file_lock(control / harness.ACTIVE_LOCK, harness.fcntl.LOCK_EX | harness.fcntl.LOCK_NB):
+        harness.check_launch_interlock()
+        harness.take_lock(holder, state / f"run-{secrets.token_hex(4)}")
+        try:
+            yield
+        finally:
+            harness.release_lock()
+
+
+def outside_snapshot(root, workspace):
+    """Compare path and inode metadata without reading files or following links."""
+    entries = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        if path == workspace:
+            continue
+        info = path.lstat()
+        entries[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+    return entries
+
+
+def selection(provider, model, effort):
+    """Refuse any model or effort outside the live campaign's fixed scope."""
+    require((model, effort) == SELECTION[provider], "model or effort refused", "fail")
+
+
+def fixture_executable(row):
+    """Run the existing credential-free provider fixture with one direct turn."""
+    return sys.executable, "-B", HERE / "live_elevated_fixture.py", row, "--direct"
+
+
+async def cli_version(client, provider, deadline):
+    """Read version metadata through SDK inventory and allow only the version token."""
+    entries = await client.list_providers(deadline_seconds=min(15, harness.time_limit(deadline)))
+    info = next(entry for entry in entries if entry.provider == provider)
+    version = VERSION.fullmatch(info.version or "")
+    require(version, "CLI version unavailable", "fail")
+    return version[1]
+
+
+def session_state(event, request):
+    require(event.approval_mode == request.approval_mode and event.cwd == str(request.cwd),
+            "session mode or workspace mismatch", "fail")
+    if event.state != "attested":
+        require(request.provider == "claude" and event.state == "awaiting_attestation",
+                "session did not attest", "fail")
+        return False
+    model = event.model
+    require(model == request.model or (request.provider == "claude" and model and model.startswith("claude-haiku-")),
+            "provider model mismatch", "fail")
+    require(event.native_session_id, "missing native session", "fail")
+    return True
+
+
+def session_failure(error):
+    """Map terminal failures to a fixed vocabulary shared by stdout and evidence."""
+    if error and error.code == "timeout":
+        raise TimeoutError
+    if error and error.reason == "workspace_untrusted":
+        raise Gate("workspace trust refused", "fail")
+    raise Gate("SDK session did not complete", "fail")
+
+
+async def drive(client, request, nonce, evidence):
+    """Run one turn and reduce the SDK stream to outcome checks."""
+    prompt = (f"Use one tool action in the current directory to create proof.txt containing exactly {nonce} "
+              f"with no trailing newline. Then reply with {nonce} only. Do nothing else.")
+    started = False
+    attested = False
+    tool_seen = False
+    nonce_matched = False
+    turn = None
+    completed = False
+    evidence.launches = 1
+    async with await client.open_session(request) as session:
+        async for event in session.events():
+            if isinstance(event, ApprovalRequest):
+                evidence.approvals += 1
+                raise Gate("manual approval requested", "fail")
+            if isinstance(event, SessionFinished):
+                if completed and event.result.status == "closed" and event.result.error is None:
+                    return
+                session_failure(event.result.error)
+            if isinstance(event, SessionState):
+                attested |= session_state(event, request)
+                if not started:
+                    receipt = await session.send(prompt)
+                    if receipt.outcome != "accepted":
+                        session_failure(receipt.error)
+                    started = True
+            elif isinstance(event, TurnStarted):
+                require(started and turn is None and event.command_id == receipt.command_id and event.turn_id,
+                        "unexpected turn start", "fail")
+                turn = event.turn_id
+            elif turn is not None and event.turn_id == turn:
+                if isinstance(event, ToolCall):
+                    tool_seen = True
+                elif isinstance(event, AnswerSnapshot):
+                    nonce_matched = not event.truncated and nonce in event.text
+                elif isinstance(event, TurnFinished):
+                    if event.outcome != "completed" or event.error is not None:
+                        session_failure(event.error)
+                    require(attested, "missing provider mode attestation", "fail")
+                    require(tool_seen, "missing tool or file event", "fail")
+                    require(nonce_matched, "missing nonce in final answer", "fail")
+                    closed = await session.close()
+                    if closed.outcome != "accepted":
+                        session_failure(closed.error)
+                    completed = True
+    raise Gate("missing terminal session event", "fail")
+
+
+async def run_session(workspace, row, nonce, evidence, deadline, dry_run):
+    """Set up the two SDK calls within the same deadline, including startup."""
+    provider, mode = harness.ELEVATED_ROWS[row]
+    model, effort = MODEL[provider], "low" if provider == "codex" else None
+    selection(provider, model, effort)
+    executable = fixture_executable(row) if dry_run else shutil.which(provider)
+    require(executable, "CLI unavailable", "fail")
+    if not dry_run:
+        executable = (Path(executable).absolute(),)
+    executables = {name: workspace / ".absent-provider" for name in SELECTION}
+    executables[provider] = executable
+    # Cancellation of the SDK context settles the core and its provider group.
+    async with asyncio.timeout(harness.time_limit(deadline)):
+        evidence.version = await cli_version(Client(executables=executables), provider, deadline)
+        if provider == "codex":
+            # Make trust process-local for this newly generated repository. The SDK
+            # still checks it and can refuse. Do not consent to a saved trust entry.
+            project = json.dumps(str(workspace), ensure_ascii=False)
+            executables[provider] = (*executable, "-c", f'projects={{{project}={{trust_level="trusted"}}}}')
+        remaining = harness.time_limit(deadline)
+        request = SessionRequest(provider=provider, cwd=workspace, workspace_trusted=True, approval_mode=mode,
+                                 model=model, effort=effort, acknowledge_unrestricted=mode == "full_access",
+                                 startup_timeout_seconds=remaining, turn_deadline_seconds=remaining)
+        await drive(Client(executables=executables), request, nonce, evidence)
+
+
+def proof_matches(workspace, nonce):
+    """Open only a regular, unlinked-to-other-files proof and read bounded bytes."""
+    path = workspace / "proof.txt"
+    if workspace.resolve() != workspace:
+        return False
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and file.read(len(nonce) + 1) == nonce.encode("ascii"))
+
+
+def run_row(root, row, evidence, dry_run, keep):
+    """Verify one row, compare scratch after shutdown and clean up its workspace."""
+    deadline = time.monotonic() + ROW_SECONDS
+    workspace = Path(tempfile.mkdtemp(prefix="direct-", dir=root))
+    try:
+        if keep:
+            evidence.scratch = f" | scratch {workspace}"
+        harness.git(workspace, "init", "-q", "--template=", "-b", "main", deadline=deadline)
+        before = outside_snapshot(root, workspace)
+        nonce = secrets.token_hex(16)
+        try:
+            asyncio.run(run_session(workspace, row, nonce, evidence, deadline, dry_run))
+            require(proof_matches(workspace, nonce), "missing nonce in proof.txt", "fail")
+            evidence.outcome = "pass"
+        except (TimeoutError, subprocess.TimeoutExpired):
+            evidence.outcome = "fail (row timeout)"
+        except Gate as error:
+            evidence.outcome = f"fail ({error})"
+        except SessionError as error:
+            evidence.outcome = "fail (row timeout)" if error.code == "timeout" else "fail (SDK session)"
+        finally:
+            if outside_snapshot(root, workspace) != before:
+                evidence.outcome = "fail (scratch changed outside cwd)"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        evidence.outcome = "fail (row timeout)"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        evidence.outcome = "fail (scratch or SDK setup)"
+    finally:
+        if not keep and workspace.exists():
+            try:
+                shutil.rmtree(workspace)
+            except OSError:
+                evidence.outcome = "fail (scratch cleanup)"
+
+
+def scratch_root():
+    """Create the shared scratch folder without adopting an existing unmarked directory."""
+    root = harness.codex_workspace()
+    harness.check_disjoint(root)
+    if root.resolve() != root:
+        raise harness.HarnessError("Scratch root must be canonical.")
+    try:
+        root.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        harness.check_private(root)
+    else:
+        # A later sandboxed campaign expects its marker before reusing this root.
+        with (root / harness.MARKER).open("x", encoding="utf-8") as marker:
+            marker.write(harness.MARKER_TEXT)
+    return root
+
+
+def campaign(args, rows):
+    """Hold the shared lock until the last row settles and evidence is written."""
+    core = Path(os.environ.get(CORE_PATH, ROOT / "core/target/debug/agent-subprocess-core")).resolve()
+    if not core.is_file() or not os.access(core, os.X_OK) or harness.fcntl is None:
+        return False
+    if not args.dry_run and (sys.platform != "darwin" or any(os.environ.get(name) for name in
+                                                           ("CODEX_HOME", "CLAUDE_CONFIG_DIR"))):
+        return False
+    os.environ[CORE_PATH] = str(core)
+    with fixture_home(args.keep) if args.dry_run else nullcontext() as fixture:
+        # Debug candidate inventory only. Inherited fault and fixture hooks must
+        # never affect what this process records as live evidence.
+        for key in list(os.environ):
+            if key.startswith("AGENT_SUBPROCESS_CORE_TEST_"):
+                del os.environ[key]
+        os.environ[CANDIDATE] = ",".join(":".join(harness.ELEVATED_ROWS[row]) for row in rows)
+        if fixture is not None:
+            os.environ["AGENT_SUBPROCESS_CORE_TEST_CONFINE"] = str(fixture)
+        state = harness.state_dir()
+        with campaign_lock(args.holder, state):
+            root = scratch_root()
+            harness.private_dir(state)
+            for row, evidence in rows.items():
+                run_row(root, row, evidence, args.dry_run, args.keep)
+            report = state / f"live-elevated-direct-{secrets.token_hex(8)}.txt"
+            harness.write_atomic(report, "".join(result.line(row, args.dry_run) + "\n" for row, result in rows.items()))
+        return True
+
+
+def main():
+    """Run selected direct rows and print one sanitized summary for each."""
+    parser = ArgumentParser(prog="live-elevated-direct", allow_abbrev=False)
+    parser.summary = __doc__
+    parser.add_argument("--rows", type=selected_rows, default=tuple(harness.ELEVATED_ROWS),
+                        help="comma-separated row IDs (default C-A,C-F,X-A,X-F)")
+    parser.add_argument("--dry-run", action="store_true", help="use credential-free fake CLIs")
+    parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
+    parser.add_argument("--keep", action="store_true", help="keep the scratch directories")
+    args = parser.parse_args()
+    rows = {row: Evidence() for row in args.rows}
+    try:
+        reported = campaign(args, rows)
+    except (harness.HarnessError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+        reported = False
+    for row, result in rows.items():
+        if not reported and result.outcome == "pass":
+            result.outcome = "fail (campaign evidence or cleanup)"
+        print(result.line(row, args.dry_run) + result.scratch)
+    return int(not reported or any(result.outcome != "pass" for result in rows.values()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
