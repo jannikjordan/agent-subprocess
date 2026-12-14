@@ -6,7 +6,6 @@ import importlib.machinery
 import importlib.util
 import io
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -27,7 +26,7 @@ from agent_subprocess import SessionError  # noqa: E402
 from live_boundary import BoundaryError  # noqa: E402
 from live_elevated import CLASSIFIER_GATE, Drive, Gate, require  # noqa: E402
 from live_elevated_fixture import FixtureLaunch  # noqa: E402
-from live_native import KEYCHAIN_IPC, TRUST_IPC, Unestablished  # noqa: E402
+from live_native import KEYCHAIN_IPC, TRUST_IPC, Unestablished, version_token  # noqa: E402
 from live_probe import (  # noqa: E402
     ACCOUNT_INIT_ERROR_CLASSES, ACCOUNT_PROBE_STEPS, valid_denial_classes, valid_permission_details,
 )
@@ -35,7 +34,6 @@ from package import ArgumentParser  # noqa: E402
 
 CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
 CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
-VERSION = re.compile(rb"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?")
 
 
 @contextmanager
@@ -70,8 +68,12 @@ def fixture_home(enabled, deadline):
 def version(launch):
     """Allow only the version token through the runner's output boundary."""
     probe = launch.invoke(["--version"], read_stdout=True)
-    match = VERSION.fullmatch(probe.stdout.strip()) if probe.returncode == 0 else None
-    return match[1].decode("ascii") if match else "unavailable"
+    return version_token(probe.stdout) if probe.returncode == 0 else None
+
+
+def observed_version(receipts):
+    """Recover version evidence even if the watchdog refused a later stage."""
+    return next((entry["cli_version"] for entry in reversed(receipts) if "cli_version" in entry), "unavailable")
 
 
 class Termination:
@@ -123,7 +125,10 @@ def run_row(run, row, deadline, dry_run, termination, *, probe_only=False):
                 termination.check(deadline)
                 if not probe_only:
                     stage = "cli-version"
-                    cli_version = version(launch)
+                    cli_version = version(launch) if dry_run else observed_version([
+                        entry for entry in run.state()["generations"] if entry["row"] == row
+                    ])
+                    cli_version = cli_version or "unavailable"
                     require(cli_version != "unavailable", "CLI version")
                     require(provider != "codex" or cli_version == "0.177.0", "Codex executable rule loader version")
                     stage = "sdk-session"
@@ -170,10 +175,10 @@ def run_row(run, row, deadline, dry_run, termination, *, probe_only=False):
 
 
 def probe_audits(receipts):
-    """Reduce signed-out IPC receipts to fixed classes and numeric status."""
+    """Reduce IPC and auth receipts to fixed classes and numeric status."""
     for entry in receipts:
         kind = entry.get("kind")
-        if kind in {"ipc_probe", "security_probe"}:
+        if kind in {"ipc_probe", "security_probe", "auth"}:
             observed = entry.get("ipc")
             if observed is None:
                 verdict = "unverified"
@@ -185,7 +190,8 @@ def probe_audits(receipts):
             details = ""
             if type(code) is int:
                 details = f" (exit={code}, blocked={'yes' if entry.get('probe_blocked') else 'no'}"
-                step = ACCOUNT_PROBE_STEPS.get(code) if kind == "ipc_probe" and entry.get("row") in {"X-A", "X-F"} else None
+                codex = kind in {"auth", "ipc_probe"} and entry.get("row") in {"X-A", "X-F"}
+                step = ACCOUNT_PROBE_STEPS.get(code) if codex else None
                 if step:
                     details += f", step={step}"
                 error_class = entry.get("probe_error_class")
@@ -250,6 +256,8 @@ def campaign(holder, dry_run, *, probe_only=False):
                             detail = "campaign cleanup" if cleanup == "campaign-cleanup" else f"campaign cleanup {cleanup}"
                             outcome = f"unestablished ({detail})" if outcome == "pass" else f"{outcome} ({detail})"
                         receipts = [entry for entry in totals["generations"] if entry["row"] == row]
+                        if version == "unavailable":
+                            version = observed_version(receipts)
                         audits = tuple(probe_audits(receipts))
                         rows[row] = outcome, version, len(receipts), approvals, stage or cleanup, audits
     finally:

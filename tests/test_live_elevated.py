@@ -884,6 +884,77 @@ for path in (home / "other", Path.cwd() / "outside", home.parent.parent / "tmp" 
             )
             subprocess.run(command, cwd=root / "ws", env={"CODEX_HOME": str(home)}, check=True, timeout=5)
 
+    def test_codex_auth_bundle_replays_the_signed_in_profile_with_no_login(self):
+        self.in_harness_env()
+        codex = self.root / "fixture-codex"
+        codex.write_text(f"#!{PYTHON}\n" + TRACE_FIXTURE + """
+from pathlib import Path
+import json, os, sys
+
+home = Path(os.environ["HOME"])
+store = home / ".codex"
+identity = store / "installation_id"
+assert "CODEX_HOME" not in os.environ
+assert set(store.iterdir()) == {identity}
+assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+assert identity.stat().st_mode & 0o777 == 0o600
+identity.chmod(0o644)
+init = json.loads(input())
+print(json.dumps({"id": init["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+account = json.loads(input())
+assert account["params"] == {"refreshToken": False}
+trace_request(account)
+print(f"Fixture diagnostic path {home}", file=sys.stderr)
+print(json.dumps({"id": account["id"], "result": {
+    "account": None, "requiresOpenaiAuth": True, "privateFixture": "rpc-payload-sentinel",
+}}), flush=True)
+assert sys.stdin.read() == ""
+""")
+        codex.chmod(0o700)
+        seatbelt = self.root / "fixture-sandbox-exec"
+        seatbelt.write_text("""#!/bin/sh
+shift 2
+while [ "$1" = -D ]; do shift 2; done
+exec "$@"
+""")
+        seatbelt.chmod(0o700)
+        bundle = self.root / "auth bundle"
+        proxy = Mock(port=12345)
+        with (
+            patch.object(native_plan, "native_binary", return_value=codex),
+            patch.object(boundary, "SEATBELT", str(seatbelt)),
+            patch.object(boundary, "ConnectProxy", return_value=proxy),
+            redirect_stdout(io.StringIO()),
+        ):
+            harness.dump_codex_backend(bundle, "file", auth_replay=True)
+        launch = json.loads((bundle / "launch.json").read_text())
+        self.assertIn("auth-replay", launch["argv"])
+        self.assertNotIn("auth.json", " ".join(launch["argv"]))
+        self.assertNotIn("CODEX_HOME", launch["env"])
+        fixture_id = Path(launch["env"]["HOME"]) / ".codex" / "installation_id"
+        profile = (bundle / "profile.sb").read_text()
+        keys = [arg.split("=")[0] for arg in launch["argv"] if arg.endswith(f"={fixture_id}")]
+        rules = {line.split(" (literal ")[0] for line in profile.splitlines()
+                 if any(f'"{key}"' in line for key in keys)}
+        self.assertEqual(rules, {
+            "(allow file-read*", "(allow file-write-data file-write-mode", "(deny file-write-create file-write-unlink",
+        })
+        console = io.StringIO()
+        with (
+            patch.object(boundary, "ConnectProxy", return_value=Mock()),
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(sys, "argv", [str(bundle / "run.py")]),
+            redirect_stdout(console),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(str(bundle / "run.py"), run_name="__main__")
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(console.getvalue().splitlines()[0], "probe_exit=1 stage=probe-auth/account-read")
+        self.assertIn("Fixture diagnostic path $HOME", console.getvalue())
+        self.assertNotIn("rpc-payload-sentinel", console.getvalue())
+        self.assertFalse((bundle / "native-stderr.log").exists())
+
     def test_security_probe_renders_no_mach_grants_and_audits_provider_pid_in_both_modes(self):
         run = self.begin()
         render = boundary.wrapped_command
@@ -963,6 +1034,20 @@ for path in (home / "other", Path.cwd() / "outside", home.parent.parent / "tmp" 
             run.launch.side_effect = error
             result = executable["run_row"](run, "X-A", time.monotonic() + 10, False, executable["Termination"]())
             self.assertEqual(result[4], expected)
+
+    def test_auth_failure_preserves_version_and_startup_diagnostics(self):
+        executable = self.runner()
+        receipts = [
+            {"kind": "version", "cli_version": "0.177.4"},
+            {"kind": "auth", "row": "X-A", "ipc": [], "probe_exit": 81,
+             "probe_error_class": "permission-denied", "probe_permission_path": "none",
+             "probe_permission_verb": "none"},
+        ]
+        self.assertEqual(executable["observed_version"](receipts), "0.177.4")
+        self.assertEqual(tuple(executable["probe_audits"](receipts)), (
+            "auth=none (exit=81, blocked=no, step=initialize, error=permission-denied, "
+            "stderr-path=none, stderr-op=none, denials=unverified)",
+        ))
 
     def test_watchdog_reports_startup_stage_without_exception_details(self):
         run = self.begin()
@@ -1168,6 +1253,8 @@ else:
     if (store / "auth.json").exists():
         installation_id = store / "installation_id"
         with open(os.open(installation_id, os.O_CREAT | os.O_RDWR, 0o644), "r+b") as file:
+            if installation_id.stat().st_mode & 0o777 != 0o644:
+                os.fchmod(file.fileno(), 0o644)
             value = file.read()
             assert value == b"12345678-1234-1234-1234-123456789abc"
             file.seek(0)
@@ -1232,6 +1319,7 @@ else:
             watcher.native.credential.chmod(0o600)
             installation_id = watcher.native.store / "installation_id"
             installation_id.write_bytes(b"12345678-1234-1234-1234-123456789abc")
+            installation_id.chmod(0o600)
             watcher.guard.paths = watcher.native.guarded_paths()
             watcher.guard.__enter__()
             proxy = Mock(port=12345)

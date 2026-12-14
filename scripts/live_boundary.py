@@ -384,9 +384,9 @@ def wrapped_command(
     for path in inventory.state_files:
         rule("allow file-read* file-write*", path)
     if inventory.installation_id is not None:
-        # Codex passes O_CREAT when opening the existing ID for in-place access.
-        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/runtime-agent-instance/src/installation_id.rs#L15-L27
-        rule("allow file-write-data", inventory.installation_id)
+        # Codex opens the existing ID in place and normalizes its mode to 0644.
+        # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/runtime-agent-instance/src/installation_id.rs#L19-L48
+        rule("allow file-write-data file-write-mode", inventory.installation_id)
         rule("deny file-write-create file-write-unlink", inventory.installation_id)
     for path in (*inventory.config, *inventory.auth, run / "ws" / ".claude",
                  run / "ws" / ".codex", run / "ws" / ".git"):

@@ -276,10 +276,11 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False, permissi
     """Read account type without requesting tokens or forwarding any payload."""
     # https://learn.chatgpt.com/docs/app-server#1-check-auth-state
     deadline = deadline if deadline is not None else time.monotonic() + 6
+    diagnostic = signed_out or bool(permission_context)
     try:
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
-        if signed_out:
+        if diagnostic:
             return ACCOUNT_SPAWN_FAILED
         raise
     with process:
@@ -296,7 +297,7 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False, permissi
                     try:
                         verdict.append(read_auth_trace(
                             stream.fileno(), deadline, {"account/read"},
-                            startup_errors=startup_errors if signed_out else None, permission_context=permission_context,
+                            startup_errors=startup_errors if diagnostic else None, permission_context=permission_context,
                             stderr_copy=stderr_copy,
                         ))
                     except OSError:
@@ -333,14 +334,16 @@ def account(argv, *, deadline=None, signed_out=False, report_pid=False, permissi
                 and isinstance(info, dict) and info.get("type") == "chatgpt"
             ))
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-            if signed_out:
-                if phase == ACCOUNT_INITIALIZE_FAILED and report_pid:
+            if diagnostic:
+                if phase == ACCOUNT_INITIALIZE_FAILED:
                     if process.poll() is None:
                         process.kill()
                     if stderr_copy is not None:
                         process.wait(timeout=1)
                     if reader is not None:
                         reader.join(timeout=0.25)
+                    if not report_pid:
+                        return phase
                     if isinstance(error, AccountRpcError):
                         error_class = error.error_class
                     else:
@@ -800,6 +803,19 @@ if __name__ == "__main__":
             code = account(sys.argv[6:], deadline=float(sys.argv[2]), signed_out=True, report_pid=True,
                            permission_context=(run, probe_home, home),
                            stderr_copy=sys.stderr.buffer if sys.argv[1] == "backend-trace" else None)
+        elif sys.argv[1:2] in (["auth-probe"], ["auth-replay"]):
+            run, store, home = map(Path, sys.argv[3:6])
+            replay = sys.argv[1] == "auth-replay"
+            if replay and (
+                home != run.parent / "auth-home" or Path.cwd() != run / "ws" or store != home / ".codex"
+                or os.environ.get("HOME") != str(home) or "CODEX_HOME" in os.environ
+                or home.is_symlink() or store.is_symlink() or set(home.iterdir()) != {store}
+                or set(store.iterdir()) != {store / "installation_id"} or (store / "installation_id").is_symlink()
+            ):
+                raise ValueError("The auth replay requires a disposable home without credentials.")
+            code = account(sys.argv[6:], deadline=float(sys.argv[2]), report_pid=not replay,
+                           permission_context=(run, store, home),
+                           stderr_copy=sys.stderr.buffer if replay else None)
         elif sys.argv[1:2] == ["backend-startup-checks"]:
             backend_startup_checks(sys.argv[2:])
             code = 0

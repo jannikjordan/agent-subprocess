@@ -637,7 +637,7 @@ class NativeInventoryTest(unittest.TestCase):
         params = {arg.split("=", 1)[0] for arg in argv if arg.startswith("PATH") and arg.endswith(f"={path}")}
         lines = {line for line in text.splitlines() if any(f'"{param}"' in line for param in params)}
         self.assertEqual({line.split(' (literal ')[0] for line in lines}, {
-            "(allow file-read*", "(allow file-write-data", "(deny file-write-create file-write-unlink",
+            "(allow file-read*", "(allow file-write-data file-write-mode", "(deny file-write-create file-write-unlink",
         })
 
     def test_codex_profile_confines_shared_state_and_leaves_auth_config_read_only(self):

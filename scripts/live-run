@@ -90,7 +90,7 @@ DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
 RULE_GUARD_FAILED = 3
 WATCHDOG_STAGES = frozenset({
-    "native-plan", "configuration-guard", "socket-bind", "native-preflight", "probe-help",
+    "native-plan", "configuration-guard", "socket-bind", "native-preflight", "probe-help", "probe-version",
     "backend-selection", "probe-backend", "probe-keychain", "probe-tls", "native-state",
     "probe-boundary", "probe-auth", "archive-preflight", "socket-listen", "readiness", "watchdog-settlement",
 })
@@ -1080,6 +1080,7 @@ def show_codex_backend(row_root):
 
 CODEX_PROBE_DRIVER = """\
 import argparse
+import io
 import json
 import os
 import shutil
@@ -1094,8 +1095,8 @@ bundle = Path(__file__).resolve().parent
 launch = json.loads((bundle / "launch.json").read_text(encoding="utf-8"))
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(launch["reducer"]).parent))
-from live_boundary import CODEX_BOOT_DBS, ConnectProxy, ProviderGroup
-from live_probe import ACCOUNT_INITIALIZE_FAILED
+from live_boundary import CODEX_BOOT_DBS, BoundaryError, ConnectProxy, ProviderGroup
+from live_probe import ACCOUNT_INITIALIZE_FAILED, ACCOUNT_PROBE_STEPS, TRACE_ERRORS
 
 CHECK_INSTALLATION_ID = '''
 import fcntl
@@ -1145,22 +1146,20 @@ def run_command(command, seconds, stderr=2):
     return code
 
 
-def run_traced(command, seconds, path):
+def run_traced(command, seconds, target):
     # Keep the trace outside Seatbelt's writable roots. Only its pipe is inherited.
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as target:
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
-            worker = threading.Thread(target=shutil.copyfileobj, args=(reader, target), daemon=True)
-            worker.start()
-            try:
-                return run_command(command, seconds, writer.fileno())
-            finally:
-                writer.close()
-                worker.join(timeout=5)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        worker = threading.Thread(target=shutil.copyfileobj, args=(reader, target), daemon=True)
+        worker.start()
+        try:
+            return run_command(command, seconds, writer.fileno())
+        finally:
+            writer.close()
+            worker.join(timeout=5)
 
 
-def show_trace_tail(path, host_home):
+def show_trace_tail(lines, host_home):
     roots = {}
     for root, label in ((Path.home(), "$HOME"), (Path(host_home), "$HOME"), (bundle, "$BUNDLE")):
         for alias in (str(root), str(root.resolve())):
@@ -1168,9 +1167,6 @@ def show_trace_tail(path, host_home):
             roots["/System/Volumes/Data" + alias] = label
             if alias.startswith(("/private/var/", "/private/tmp/")):
                 roots[alias.removeprefix("/private")] = label
-    with path.open(encoding="utf-8", errors="replace") as stream:
-        lines = deque(stream, maxlen=30)
-    print(f"native_stderr={path.name} tail_lines={len(lines)}", flush=True)
     for line in lines:
         for root in sorted(roots, key=len, reverse=True):
             line = line.replace(root, roots[root])
@@ -1178,28 +1174,49 @@ def show_trace_tail(path, host_home):
         print("".join(char for char in line.rstrip("\\r\\n") if char.isprintable() or char == "\\t"))
 
 
-parser = argparse.ArgumentParser(description="Replay the signed-out Codex backend probe.")
+parser = argparse.ArgumentParser(description="Replay a Codex startup probe with a disposable home.")
 parser.add_argument("--trace", action="store_true", help="save native stderr and show a redacted tail")
 options = parser.parse_args()
 argv, env = launch["argv"], launch["env"]
-home, tmp = Path(env["CODEX_HOME"]), Path(env["TMPDIR"])
-if home.is_symlink() or tmp.is_symlink() or set(home.iterdir()) != {tmp} or any(tmp.iterdir()):
+auth_replay = launch.get("auth_replay", False)
+home, tmp = Path(env.get("CODEX_HOME", env["HOME"])), Path(env["TMPDIR"])
+if home.is_symlink() or tmp.is_symlink() or any(tmp.iterdir()) or (not auth_replay and set(home.iterdir()) != {tmp}):
     raise SystemExit("Generate a fresh bundle for each startup probe.")
 try:
     proxy = ConnectProxy((), port=launch["port"])
 except OSError:
+    if auth_replay:
+        print("probe_exit=125 stage=probe-auth/proxy", flush=True)
+        sys.exit(125)
     raise SystemExit("Could not bind the recorded loopback port. Generate a fresh bundle.") from None
 try:
     seconds = launch["seconds"]
     reducer_index = argv.index(launch["reducer"])
     _, _, _, _, host_home, *native_argv = argv[reducer_index + 1:]
     argv[reducer_index + 2] = str(time.monotonic() + seconds)
+    if auth_replay:
+        if options.trace:
+            env["RUST_LOG"] = "trace"
+        capture = io.BytesIO()
+        try:
+            code = run_traced(argv, seconds, capture)
+            stage = ACCOUNT_PROBE_STEPS.get(code, "trace" if code in TRACE_ERRORS else "account-read")
+        except (BoundaryError, OSError, SystemExit):
+            code, stage = 125, "seatbelt-launch"
+        print(f"probe_exit={code} stage=probe-auth/{stage}", flush=True)
+        show_trace_tail(capture.getvalue().decode("utf-8", errors="replace").splitlines()[-30:], host_home)
+        sys.exit(code if code >= 0 else 128 - code)
     if options.trace:
         argv[reducer_index + 1] = "backend-trace"
         env["RUST_LOG"] = "trace"
         path = bundle / "native-stderr.log"
-        code = run_traced(argv, seconds, path)
-        show_trace_tail(path, host_home)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as target:
+            code = run_traced(argv, seconds, target)
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            lines = deque(stream, maxlen=30)
+        print(f"native_stderr={path.name} tail_lines={len(lines)}", flush=True)
+        show_trace_tail(lines, host_home)
     else:
         code = run_command(argv, seconds)
     identity = home / "installation_id"
@@ -1234,24 +1251,26 @@ sys.exit(code if code >= 0 else 128 - code)
 """
 
 
-def write_codex_probe_bundle(out, probe, backend, inventory, port):
+def write_codex_probe_bundle(out, probe, backend, inventory, port, *, auth_replay=False):
     """Render the campaign's argv, profile and environment into a private bundle."""
     seconds = live_native.ACCOUNT_SECONDS
     deadline = time.monotonic() + seconds
     command = live_boundary.wrapped_command(
-        out / "profile.sb", probe.argv(backend, deadline), probe.inventory(inventory),
+        out / "profile.sb", probe.argv(backend, deadline, replay=True) if auth_replay else probe.argv(backend, deadline),
+        probe.inventory(inventory),
         port=port, reads=probe.reads, startup=True,
     )
     launch = {
         "argv": command, "cwd": str(probe.plan.run / "ws"), "env": probe.environment(port),
         "port": port, "reducer": str(live_native.PROBE_SCRIPT), "deadline": str(deadline), "seconds": seconds,
+        "auth_replay": auth_replay,
     }
     (out / "launch.json").write_text(json.dumps(launch, indent=2) + "\n", encoding="utf-8")
     (out / "run.py").write_text(CODEX_PROBE_DRIVER, encoding="utf-8")
 
 
-def dump_codex_backend(out, backend):
-    """Build a signed-out probe bundle without opening a campaign or running Codex."""
+def dump_codex_backend(out, backend, *, auth_replay=False):
+    """Build a credential-free probe bundle without opening a campaign or running Codex."""
     out = out.parent.resolve() / out.name
     check_scratch(out)
     check_control_apart({"the probe bundle": out})
@@ -1264,20 +1283,32 @@ def dump_codex_backend(out, backend):
         root.mkdir(mode=0o700)
         for name in ELEVATED_ROW_DIRS:
             (root / name).mkdir(mode=0o700)
-        plan = watchdog_plan("codex", root, executable)
-        probe = live_native.CodexBackendProbe(plan, root / "home" / f"codex-probe-{secrets.token_hex(8)}")
-        probe.home.mkdir(mode=0o700)
-        probe.tmp.mkdir(mode=0o700)
         protected = (*protected_homes().values(), Path.home() / CONTROL_DIR)
+        if auth_replay:
+            plan = live_native.NativePlan("codex", root, out / "auth-home", executable)
+            plan.home.mkdir(mode=0o700)
+            plan.store.mkdir(mode=0o700)
+            fixture_id = plan.store / "installation_id"
+            fixture_id.touch(mode=0o600, exist_ok=False)
+            fixture_id.write_text(str(uuid.uuid4()), encoding="ascii")
+            scratch = root / "tmp" / f"account-{secrets.token_hex(8)}"
+            scratch.mkdir(mode=0o700)
+            probe = live_native.CodexAuthProbe(plan, scratch)
+        else:
+            plan = watchdog_plan("codex", root, executable)
+            probe = live_native.CodexBackendProbe(plan, root / "home" / f"codex-probe-{secrets.token_hex(8)}")
+            probe.home.mkdir(mode=0o700)
+            probe.tmp.mkdir(mode=0o700)
+        inventory = plan.inventory(protected, signed_in=auth_replay)
         proxy = live_boundary.ConnectProxy(())
         try:
-            write_codex_probe_bundle(out, probe, backend, plan.inventory(protected), proxy.port)
+            write_codex_probe_bundle(out, probe, backend, inventory, proxy.port, auth_replay=auth_replay)
         finally:
             proxy.close()
     except (OSError, live_boundary.BoundaryError):
         shutil.rmtree(out)
-        raise HarnessError("The signed-out Codex probe bundle could not be written.") from None
-    print(f"Wrote the signed-out Codex probe bundle to {label(out)}.")
+        raise HarnessError("The credential-free Codex probe bundle could not be written.") from None
+    print(f"Wrote the credential-free Codex probe bundle to {label(out)}.")
 
 
 def publish_lease(status, ticket, root):
@@ -1795,6 +1826,7 @@ class ElevatedWatchdog:
             return 126
         group = proxy = receipt = profile = trace = codex_probe_home = None
         backend_probe = None
+        auth_probe = None
         probe_installation_id = None
         code = 126
         released = False
@@ -1815,7 +1847,7 @@ class ElevatedWatchdog:
         def observe_account_frame(frame):
             if set(frame) == {"pid"}:
                 probe_pids.append(frame["pid"])
-            elif kind == "ipc_probe" and not account_errors and isinstance(frame.get("error_class"), str) and (
+            elif not account_errors and isinstance(frame.get("error_class"), str) and (
                 frame["error_class"] in live_probe.ACCOUNT_INIT_ERROR_CLASSES
             ) and (
                 set(frame) == {"error_class"} or (
@@ -1877,17 +1909,14 @@ class ElevatedWatchdog:
                     )
                     reads = (*reads, *backend_probe.reads)
                 elif codex_account:
-                    backend = "keyring" if self.backend == "keychain" else "file"
                     if probe_scratch is None:
                         raise live_native.Unestablished("The account probe has no private diagnostics directory.")
-                    inventory = replace(inventory, probe_scratch=probe_scratch, state=(),
-                                        state_roots=(), shared_state=(), state_files=())
-                    argv = [
-                        str(Path(sys.executable).resolve()), "-I", "-B", str(live_native.PROBE_SCRIPT), "account",
-                        str(min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS)),
-                        *self.native.account_argv(backend, probe_scratch),
-                    ]
-                    reads = (*reads, live_native.PROBE_SCRIPT, self.native.executable)
+                    auth_probe = live_native.CodexAuthProbe(self.native, probe_scratch)
+                    inventory = auth_probe.inventory(inventory)
+                    argv = auth_probe.argv(
+                        self.backend, min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS),
+                    )
+                    reads = (*reads, *auth_probe.reads)
                 elif kind == "security_probe":
                     argv = ["/usr/bin/security", *invocation]
                 elif kind == "tls_probe":
@@ -1929,6 +1958,8 @@ class ElevatedWatchdog:
                     return code
                 if backend_probe is not None:
                     env = backend_probe.environment(proxy.port)
+                elif auth_probe is not None:
+                    env = auth_probe.environment(proxy.port)
                 else:
                     env = (
                         self.native.environment(proxy.port, native=signed_in or archive) if native
@@ -1938,9 +1969,7 @@ class ElevatedWatchdog:
                         env["HOME"] = str(codex_probe_home.paths[0])
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     env["CLAUDE_CONFIG_DIR"] = str(self.inventory.run / "tmp" / "ipc-claude")
-                if probe_scratch is not None:
-                    env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(probe_scratch)))
-                if provider_trace and backend_probe is None:
+                if provider_trace and backend_probe is None and auth_probe is None:
                     env.update(live_native.CODEX_TRACE_ENV)
                 if codex_session:
                     try:
@@ -2082,10 +2111,10 @@ class ElevatedWatchdog:
                     counts["auth_trace"] = live_native.TRACE_ERRORS.get(trace_code, trace_code)
                 if native and kind in {"ipc_probe", "security_probe", "auth"}:
                     counts["backend"] = self.backend
-                if native and kind in {"ipc_probe", "security_probe"}:
+                if native and kind in {"ipc_probe", "security_probe", "auth"}:
                     counts["probe_exit"] = code
                     counts["probe_blocked"] = self.row_blocked is not None
-                if codex_account and kind == "ipc_probe" and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
+                if codex_account and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
                     diagnostic = account_errors[0] if account_errors else {"error_class": "unclassified"}
                     counts.update({f"probe_{key}": value for key, value in diagnostic.items()})
                     if probe_installation_id is not None:
@@ -2157,6 +2186,14 @@ class ElevatedWatchdog:
                         self.rollout_baseline = self.native.rollouts()
                         self._reconcile_rollouts()
                     else:
+                        if not self.probe_only:
+                            self.preflight_stage = "probe-version"
+                            code, output = self._probe_call(["--version"], "version")
+                            version = live_native.version_token(output) if code == 0 else None
+                            if version is None:
+                                raise live_native.Unestablished("The installed CLI version was not established.")
+                            with self.run._update() as data:
+                                data["generations"][-1]["cli_version"] = version
                         self._native_gate()
                 startup_stage = "socket-listen"
                 startup_reason = "provider socket listen"
@@ -3048,8 +3085,8 @@ def main() -> int:
     finish_parser.add_argument("--holder", required=True, help="session that owns the run")
     backend_parser = commands.add_parser("probe-codex-backend", help="show the watchdog's default backend checks")
     backend_parser.add_argument("--row-root", type=Path, help="inspect an existing Codex row root")
-    dump_parser = commands.add_parser("dump-probe-profile", help="write a signed-out probe replay bundle")
-    dump_parser.add_argument("probe", choices=("codex-backend",))
+    dump_parser = commands.add_parser("dump-probe-profile", help="write a credential-free probe replay bundle")
+    dump_parser.add_argument("probe", choices=("codex-backend", "codex-auth"))
     dump_parser.add_argument("--out", type=Path, required=True, help="fresh private bundle directory")
     dump_parser.add_argument("--backend", choices=("file", "keychain"), default="file", help="campaign backend")
     recovery_parser = commands.add_parser("recover", help="inspect or clear a retained elevated interlock")
@@ -3081,9 +3118,9 @@ def main() -> int:
                 show_codex_backend(args.row_root)
         elif args.command == "dump-probe-profile":
             if args.dry_run:
-                print("Write a private signed-out Codex probe bundle for manual Seatbelt replay.")
+                print("Write a private credential-free Codex probe bundle for manual Seatbelt replay.")
             else:
-                dump_codex_backend(args.out, args.backend)
+                dump_codex_backend(args.out, args.backend, auth_replay=args.probe == "codex-auth")
         else:
             try:
                 finish(args.holder, args.dry_run)

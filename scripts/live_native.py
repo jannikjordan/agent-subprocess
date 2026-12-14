@@ -78,6 +78,13 @@ CODEX_CONTROLS = (
 )
 CONFIG_LIMIT = 2 * 1024 * 1024
 ACCOUNT_SECONDS = 6
+CLI_VERSION = re.compile(rb"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?")
+
+
+def version_token(data):
+    """Keep only the installed provider's version token."""
+    match = CLI_VERSION.fullmatch(data.strip())
+    return match[1].decode("ascii") if match else None
 
 
 class Unestablished(boundary.BoundaryError):
@@ -833,6 +840,38 @@ class CodexBackendProbe:
         return {
             **self.plan.environment(port), "HOME": str(self.home), "CODEX_HOME": str(self.home),
             **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.tmp)), **CODEX_TRACE_ENV,
+        }
+
+
+@dataclass(frozen=True)
+class CodexAuthProbe:
+    """Share the signed-in auth profile with a credential-free replay."""
+
+    plan: NativePlan
+    scratch: Path
+
+    @property
+    def reads(self):
+        return PROBE_SCRIPT, self.plan.executable
+
+    def inventory(self, inventory):
+        """Retain the existing ID and isolate all required database writes."""
+        return replace(inventory, probe_scratch=self.scratch, state=(), state_roots=(), shared_state=(), state_files=())
+
+    def argv(self, backend, deadline, *, replay=False):
+        """Run the same App Server protocol with the requested credential backend."""
+        return [
+            str(Path(sys.executable).resolve()), "-I", "-B", str(PROBE_SCRIPT),
+            "auth-replay" if replay else "auth-probe", str(deadline),
+            *map(str, (self.plan.run, self.plan.store, self.plan.home)),
+            *self.plan.account_argv("keyring" if backend == "keychain" else "file", self.scratch),
+        ]
+
+    def environment(self, port):
+        """Keep Codex's default HOME and relocate the transient files."""
+        return {
+            **self.plan.environment(port, native=True),
+            **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.scratch)), **CODEX_TRACE_ENV,
         }
 
 

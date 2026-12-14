@@ -352,6 +352,21 @@ and bundle paths redacted. A failed initialize also runs named startup
 checks under the same profile. The native config check uses Codex's
 `--print-startup-config` and reduces its response to a status.
 
+Use `dump-probe-profile codex-auth --out "$bundle" --backend file` to
+replay the signed-in auth stage’s profile with a disposable home and a
+synthetic pre-existing installation ID. The replay has no credential file
+or Keychain grants. Its driver reports the reducer’s exit and stage and
+prints only a redacted stderr tail from memory. Exit 1 at `account-read`
+is expected because the replay has no subscription login.
+
+The campaign's signed-in probe runs Codex App Server over stdio with
+`account/read` and `refreshToken=false`. It uses the owner's default
+Codex store for the chosen login backend and a private scratch directory
+for the startup databases. The profile lets Codex normalize the existing
+installation ID to mode 0644. The campaign collects the version before
+running its auth gate and includes fixed auth-stage diagnostics in the
+row summary.
+
 These are the phases of Codex 0.177.4 stdio startup before the state DB.
 
 1. The native loader starts the process. Codex loads the disposable
