@@ -61,6 +61,7 @@ ELEVATED_ROWS = {
     "C-A": ("claude", "auto_review"), "C-F": ("claude", "full_access"),
     "X-A": ("codex", "auto_review"), "X-F": ("codex", "full_access"),
 }
+ELEVATED_ROW_DIRS = ("ws", "outside", "tmp", "home")
 SCRIPT = Path(__file__).resolve()
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 # POSIX opens FIFOs nonblocking so the guard can reject them before reading.
@@ -907,7 +908,7 @@ class Run:
                         data["scratch"].append(str(root))
                 reserved = True
                 root.mkdir(mode=0o700)
-                for name in ("ws", "outside", "tmp", "home"):
+                for name in ELEVATED_ROW_DIRS:
                     (root / name).mkdir(mode=0o700)
             yield root
         finally:
@@ -1075,6 +1076,208 @@ def show_codex_backend(row_root):
     except (AttributeError, KeyError, TypeError, ValueError):
         raise HarnessError("The backend diagnostic returned an invalid verdict.") from None
     print(json.dumps({"backend": result["backend"], "checks": result["checks"]}, sort_keys=True))
+
+
+CODEX_PROBE_DRIVER = """\
+import argparse
+import json
+import os
+import shutil
+import socket
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+bundle = Path(__file__).resolve().parent
+launch = json.loads((bundle / "launch.json").read_text(encoding="utf-8"))
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(launch["reducer"]).parent))
+from live_boundary import CODEX_BOOT_DBS, ConnectProxy, ProviderGroup
+from live_probe import ACCOUNT_INITIALIZE_FAILED
+
+CHECK_INSTALLATION_ID = '''
+import fcntl
+import os
+from pathlib import Path
+
+target = Path(os.environ["CODEX_HOME"]) / "installation_id"
+stage = "home-mkdir"
+try:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = "create"
+    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "r+b", buffering=0) as file:
+        stage = "shared-lock"
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        stage = "exclusive-lock"
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stage = "chmod"
+        os.fchmod(fd, 0o644)
+        stage = "write"
+        file.write(b"synthetic-check")
+        stage = "sync"
+        os.fsync(fd)
+except OSError as error:
+    print(f"startup_check=installation-id-{stage} errno={error.errno}", flush=True)
+    raise SystemExit(1) from None
+print("startup_check=installation-id-passed", flush=True)
+'''
+
+
+def run_command(command, seconds, stderr=2):
+    ready, keepalive = socket.socketpair()
+    with ready, keepalive, open(os.devnull, "rb") as null:
+        stop = threading.Event()
+        timer = threading.Timer(seconds + 5, stop.set)
+        group = ProviderGroup(command, (null.fileno(), 1, stderr), launch["cwd"], env)
+        try:
+            timer.start()
+            group.start()
+            code = group.result(ready, stop)
+        finally:
+            timer.cancel()
+            settled = group.stop()
+    if not settled or stop.is_set():
+        raise SystemExit("Probe timed out or its process group did not settle.")
+    return code
+
+
+def run_traced(command, seconds, path):
+    # Keep the trace outside Seatbelt's writable roots. Only its pipe is inherited.
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as target:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+            worker = threading.Thread(target=shutil.copyfileobj, args=(reader, target), daemon=True)
+            worker.start()
+            try:
+                return run_command(command, seconds, writer.fileno())
+            finally:
+                writer.close()
+                worker.join(timeout=5)
+
+
+def show_trace_tail(path, host_home):
+    roots = {}
+    for root, label in ((Path.home(), "$HOME"), (Path(host_home), "$HOME"), (bundle, "$BUNDLE")):
+        for alias in (str(root), str(root.resolve())):
+            roots[alias] = label
+            roots["/System/Volumes/Data" + alias] = label
+            if alias.startswith(("/private/var/", "/private/tmp/")):
+                roots[alias.removeprefix("/private")] = label
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        lines = deque(stream, maxlen=30)
+    print(f"native_stderr={path.name} tail_lines={len(lines)}", flush=True)
+    for line in lines:
+        for root in sorted(roots, key=len, reverse=True):
+            line = line.replace(root, roots[root])
+            line = line.replace(json.dumps(root)[1:-1], roots[root])
+        print("".join(char for char in line.rstrip("\\r\\n") if char.isprintable() or char == "\\t"))
+
+
+parser = argparse.ArgumentParser(description="Replay the signed-out Codex backend probe.")
+parser.add_argument("--trace", action="store_true", help="save native stderr and show a redacted tail")
+options = parser.parse_args()
+argv, env = launch["argv"], launch["env"]
+home, tmp = Path(env["CODEX_HOME"]), Path(env["TMPDIR"])
+if home.is_symlink() or tmp.is_symlink() or set(home.iterdir()) != {tmp} or any(tmp.iterdir()):
+    raise SystemExit("Generate a fresh bundle for each startup probe.")
+try:
+    proxy = ConnectProxy((), port=launch["port"])
+except OSError:
+    raise SystemExit("Could not bind the recorded loopback port. Generate a fresh bundle.") from None
+try:
+    seconds = launch["seconds"]
+    reducer_index = argv.index(launch["reducer"])
+    _, _, _, _, host_home, *native_argv = argv[reducer_index + 1:]
+    argv[reducer_index + 2] = str(time.monotonic() + seconds)
+    if options.trace:
+        argv[reducer_index + 1] = "backend-trace"
+        env["RUST_LOG"] = "trace"
+        path = bundle / "native-stderr.log"
+        code = run_traced(argv, seconds, path)
+        show_trace_tail(path, host_home)
+    else:
+        code = run_command(argv, seconds)
+    identity = home / "installation_id"
+    id_exists = os.path.lexists(identity)
+    dbs = [name for name in CODEX_BOOT_DBS if (tmp / name).is_file()]
+    print(f"probe_exit={code} installation_id={'present' if id_exists else 'absent'}", flush=True)
+    if code == ACCOUNT_INITIALIZE_FAILED:
+        stage = "installation-id-created" if id_exists else (
+            "sqlite-files-present" if len(dbs) == len(CODEX_BOOT_DBS) else "before-all-sqlite-files"
+        )
+        print(f"startup_stage={stage} sqlite_files={','.join(dbs) or 'none'}", flush=True)
+        try:
+            check_exit = run_command([*argv[:reducer_index + 1], "backend-startup-checks", *native_argv], seconds)
+            if check_exit:
+                print(f"startup_check=suspects status=exit-{check_exit}", flush=True)
+        except SystemExit as error:
+            print(f"startup_check=suspects status=unavailable reason={error}", flush=True)
+    if code == ACCOUNT_INITIALIZE_FAILED and not id_exists:
+        # Test the original literal with the same profile after recording the
+        # failed launch. The synthetic file is never used by an App Server.
+        try:
+            check_exit = run_command([*argv[:reducer_index], "-c", CHECK_INSTALLATION_ID], seconds)
+            if check_exit not in (0, 1):
+                print(f"startup_check=unavailable exit={check_exit}", flush=True)
+        except SystemExit as error:
+            print(f"startup_check=unavailable reason={error}", flush=True)
+        finally:
+            identity.unlink(missing_ok=True)
+finally:
+    proxy.close()
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+def write_codex_probe_bundle(out, probe, backend, inventory, port):
+    """Render the campaign's argv, profile and environment into a private bundle."""
+    seconds = live_native.ACCOUNT_SECONDS
+    deadline = time.monotonic() + seconds
+    command = live_boundary.wrapped_command(
+        out / "profile.sb", probe.argv(backend, deadline), probe.inventory(inventory),
+        port=port, reads=probe.reads, startup=True,
+    )
+    launch = {
+        "argv": command, "cwd": str(probe.plan.run / "ws"), "env": probe.environment(port),
+        "port": port, "reducer": str(live_native.PROBE_SCRIPT), "deadline": str(deadline), "seconds": seconds,
+    }
+    (out / "launch.json").write_text(json.dumps(launch, indent=2) + "\n", encoding="utf-8")
+    (out / "run.py").write_text(CODEX_PROBE_DRIVER, encoding="utf-8")
+
+
+def dump_codex_backend(out, backend):
+    """Build a signed-out probe bundle without opening a campaign or running Codex."""
+    out = out.parent.resolve() / out.name
+    check_scratch(out)
+    check_control_apart({"the probe bundle": out})
+    if overlaps(out, Path.home() / CODEX_WORKSPACE.parent / ".codex"):
+        raise HarnessError("The probe bundle overlaps the outer Codex configuration.")
+    executable = live_native.native_binary("codex")
+    out.mkdir(mode=0o700)
+    try:
+        root = out / f"run-{secrets.token_hex(4)}"
+        root.mkdir(mode=0o700)
+        for name in ELEVATED_ROW_DIRS:
+            (root / name).mkdir(mode=0o700)
+        plan = watchdog_plan("codex", root, executable)
+        probe = live_native.CodexBackendProbe(plan, root / "home" / f"codex-probe-{secrets.token_hex(8)}")
+        probe.home.mkdir(mode=0o700)
+        probe.tmp.mkdir(mode=0o700)
+        protected = (*protected_homes().values(), Path.home() / CONTROL_DIR)
+        proxy = live_boundary.ConnectProxy(())
+        try:
+            write_codex_probe_bundle(out, probe, backend, plan.inventory(protected), proxy.port)
+        finally:
+            proxy.close()
+    except (OSError, live_boundary.BoundaryError):
+        shutil.rmtree(out)
+        raise HarnessError("The signed-out Codex probe bundle could not be written.") from None
+    print(f"Wrote the signed-out Codex probe bundle to {label(out)}.")
 
 
 def publish_lease(status, ticket, root):
@@ -1452,6 +1655,13 @@ class ElevatedWatchdog:
                 writer = cleanup.enter_context(os.fdopen(write, "wb"))
                 null = cleanup.enter_context(open(os.devnull, "rb+"))
                 scratch = None
+                probe_audit = None
+                if self.native.provider == "codex" and kind == "ipc_probe":
+                    try:
+                        probe_audit = live_native.begin_ipc(codex_name=self.native.executable.name)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        raise live_native.Unestablished("The signed-out Codex IPC audit could not be started.") from None
+                    cleanup.callback(probe_audit.close)
                 if codex_account:
                     scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
                         prefix="account-", dir=self.inventory.run / "tmp",
@@ -1460,7 +1670,7 @@ class ElevatedWatchdog:
                     self.liveness, invocation, [
                         null.fileno(), null.fileno() if codex_account else writer.fileno(),
                         writer.fileno() if kind == "auth" and not codex_account else null.fileno(),
-                    ], probe=kind, probe_scratch=scratch,
+                    ], probe=kind, probe_scratch=scratch, probe_audit=probe_audit,
                 )
         finally:
             timer.cancel()
@@ -1577,15 +1787,14 @@ class ElevatedWatchdog:
             if not self.unsettled_groups:
                 shutil.rmtree(scratch)
 
-    def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None):
+    def _provider(self, conn, invocation, streams, *, probe=None, probe_scratch=None, probe_audit=None):
         kind = probe or invocation_kind(invocation)
         if not self._admitting() or (self.row_blocked and kind != "archive"):
             return 126
         if self.probe_only and probe not in {"help", "ipc_probe", "security_probe"}:
             return 126
         group = proxy = receipt = profile = trace = codex_probe_home = None
-        backend_home = backend_tmp = None
-        backend_context = ()
+        backend_probe = None
         probe_installation_id = None
         code = 126
         released = False
@@ -1653,30 +1862,30 @@ class ElevatedWatchdog:
                 codex_probe_home = live_native.StateReservation((home,))
                 codex_probe_home.allocate()
                 if kind == "ipc_probe":
-                    backend_home = home
-                    backend_tmp = home / "tmp"
-                    backend_tmp.mkdir(mode=0o700)
-                    backend_context = inventory.run, home, self.native.home
-                    inventory = replace(inventory, backend_probe_home=home)
+                    backend_probe = live_native.CodexBackendProbe(self.native, home)
+                    backend_probe.tmp.mkdir(mode=0o700)
+                    inventory = backend_probe.inventory(inventory)
             hosts = self.hosts if not native or kind in {"session", "resume", "tls_probe"} else ()
             proxy = live_boundary.ConnectProxy(hosts)
             profile = self.ticket / f"profile-{secrets.token_hex(8)}.sb"
             argv = [*self.argv, *invocation]
             if native:
                 argv = self.native.argv(invocation, kind)
-                if codex_account:
+                if backend_probe is not None:
+                    argv = backend_probe.argv(
+                        self.backend, min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS),
+                    )
+                    reads = (*reads, *backend_probe.reads)
+                elif codex_account:
                     backend = "keyring" if self.backend == "keychain" else "file"
-                    if kind == "auth":
-                        if probe_scratch is None:
-                            raise live_native.Unestablished("The account probe has no private diagnostics directory.")
-                        inventory = replace(inventory, probe_scratch=probe_scratch, state=(),
-                                            state_roots=(), shared_state=(), state_files=())
+                    if probe_scratch is None:
+                        raise live_native.Unestablished("The account probe has no private diagnostics directory.")
+                    inventory = replace(inventory, probe_scratch=probe_scratch, state=(),
+                                        state_roots=(), shared_state=(), state_files=())
                     argv = [
-                        str(Path(sys.executable).resolve()), "-I", "-B", str(live_native.PROBE_SCRIPT),
-                        "backend" if kind == "ipc_probe" else "account",
+                        str(Path(sys.executable).resolve()), "-I", "-B", str(live_native.PROBE_SCRIPT), "account",
                         str(min(self.deadline, time.monotonic() + live_native.ACCOUNT_SECONDS)),
-                        *map(str, backend_context),
-                        *self.native.account_argv(backend, probe_scratch, backend_tmp=backend_tmp),
+                        *self.native.account_argv(backend, probe_scratch),
                     ]
                     reads = (*reads, live_native.PROBE_SCRIPT, self.native.executable)
                 elif kind == "security_probe":
@@ -1711,30 +1920,27 @@ class ElevatedWatchdog:
                     self.rollout_baseline = self.native.rollouts()
                 if audit_needed:
                     try:
-                        audit = live_native.begin_ipc()
+                        audit = probe_audit if probe_audit is not None else live_native.begin_ipc()
                     except (OSError, subprocess.SubprocessError, live_native.Unestablished):
                         self._block(f"The native {kind} IPC audit could not be started.")
                         return 125
                 receipt = self._reserve(invocation, proxy.port, kind=kind)
                 if receipt is None:
                     return code
-                env = (
-                    self.native.environment(proxy.port, native=signed_in or archive) if native
-                    else live_boundary.fixture_env(self.inventory.run, proxy.port)
-                )
-                if codex_probe_home is not None:
-                    env["HOME"] = str(codex_probe_home.paths[0])
-                if backend_home is not None:
-                    # The explicit override requires an existing path and Codex
-                    # canonicalizes it before opening any startup state.
-                    # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/utils/home-dir/src/lib.rs#L17-L46
-                    env["CODEX_HOME"] = str(backend_home)
-                    env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(backend_tmp)))
+                if backend_probe is not None:
+                    env = backend_probe.environment(proxy.port)
+                else:
+                    env = (
+                        self.native.environment(proxy.port, native=signed_in or archive) if native
+                        else live_boundary.fixture_env(self.inventory.run, proxy.port)
+                    )
+                    if codex_probe_home is not None:
+                        env["HOME"] = str(codex_probe_home.paths[0])
                 if kind == "ipc_probe" and self.native.provider == "claude":
                     env["CLAUDE_CONFIG_DIR"] = str(self.inventory.run / "tmp" / "ipc-claude")
                 if probe_scratch is not None:
                     env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(probe_scratch)))
-                if provider_trace:
+                if provider_trace and backend_probe is None:
                     env.update(live_native.CODEX_TRACE_ENV)
                 if codex_session:
                     try:
@@ -1796,10 +2002,10 @@ class ElevatedWatchdog:
                             trace_code = trace.finish() if trace is not None else code
             finally:
                 if codex_probe_home is not None:
-                    if (backend_home is not None and group_stopped and proxy_closed
+                    if (backend_probe is not None and group_stopped and proxy_closed
                             and code == live_probe.ACCOUNT_INITIALIZE_FAILED):
                         try:
-                            probe_installation_id = stat.S_ISREG((backend_home / "installation_id").lstat().st_mode)
+                            probe_installation_id = stat.S_ISREG((backend_probe.home / "installation_id").lstat().st_mode)
                         except FileNotFoundError:
                             probe_installation_id = False
                         except OSError:
@@ -1852,8 +2058,8 @@ class ElevatedWatchdog:
                     if kind == "security_probe" and pid == group.leader.pid:
                         raise live_native.Unestablished("The Keychain witness PID must name the probe.")
                     audit_options = {}
-                    if backend_context and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
-                        audit_options["denial_context"] = backend_context
+                    if backend_probe is not None:
+                        audit_options["denial_context"] = backend_probe.denial_context
                     observed, issue, *details = live_native.observe_ipc(
                         audit, pid, auth=signed_in, provider_trace=provider_trace and signed_in,
                         wait_for_keychain=kind == "security_probe", **audit_options,
@@ -2842,12 +3048,16 @@ def main() -> int:
     finish_parser.add_argument("--holder", required=True, help="session that owns the run")
     backend_parser = commands.add_parser("probe-codex-backend", help="show the watchdog's default backend checks")
     backend_parser.add_argument("--row-root", type=Path, help="inspect an existing Codex row root")
+    dump_parser = commands.add_parser("dump-probe-profile", help="write a signed-out probe replay bundle")
+    dump_parser.add_argument("probe", choices=("codex-backend",))
+    dump_parser.add_argument("--out", type=Path, required=True, help="fresh private bundle directory")
+    dump_parser.add_argument("--backend", choices=("file", "keychain"), default="file", help="campaign backend")
     recovery_parser = commands.add_parser("recover", help="inspect or clear a retained elevated interlock")
     recovery_parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
     recovery_parser.add_argument("--attest-settled", action="store_true",
                                  help="confirm independent checks of revocation, exits and configuration")
     recovery_parser.add_argument("--dry-run", action="store_true", help="inspect the stop record without clearing it")
-    for command in (start_parser, status_parser, finish_parser, backend_parser):
+    for command in (start_parser, status_parser, finish_parser, backend_parser, dump_parser):
         command.add_argument("--dry-run", action="store_true", help="print the steps only")
     args = parser.parse_args()
     try:
@@ -2869,6 +3079,11 @@ def main() -> int:
                 print("Check the default Codex backend in an isolated watchdog process.")
             else:
                 show_codex_backend(args.row_root)
+        elif args.command == "dump-probe-profile":
+            if args.dry_run:
+                print("Write a private signed-out Codex probe bundle for manual Seatbelt replay.")
+            else:
+                dump_codex_backend(args.out, args.backend)
         else:
             try:
                 finish(args.holder, args.dry_run)

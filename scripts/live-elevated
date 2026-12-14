@@ -195,9 +195,11 @@ def probe_audits(receipts):
                     path, verb = entry.get("probe_permission_path"), entry.get("probe_permission_verb")
                     if valid_permission_details(path, verb):
                         details += f", stderr-path={path}, stderr-op={verb}"
+                if step == "initialize" or "probe_denials" in entry:
                     denials = entry.get("probe_denials")
                     denial_summary = (",".join(denials) or "none") if valid_denial_classes(denials) else "unverified"
                     details += f", denials={denial_summary}"
+                if step == "initialize":
                     installation_id = entry.get("probe_installation_id")
                     if type(installation_id) is bool:
                         details += f", installation-id={'present' if installation_id else 'absent'}"

@@ -303,6 +303,91 @@ first matching line. Codex help, version, and signed-out backend probes use
 a disposable home that the watchdog removes after settlement. The signed-out
 probe sets `CODEX_HOME` explicitly and allows writes to its exact
 installation ID and private temp subtree.
+Native Codex profiles grant the named disk-space query used by SQLite
+and read access to the exact package manifest if present. Package
+discovery also gets metadata access to the two exact helper and
+resource directories. Codex gets metadata access to `/etc` and
+`/private/etc` so it can resolve the macOS alias. It gets read access to
+the exact `codex/config.toml`, `codex/requirements.toml` and
+`codex/managed_config.toml` files under both spellings. A bare startup
+permission error is reported as `managed-config-denied` if opening one
+of those admin paths also returns a permission error. The elevated
+campaign separately requires a host without managed configuration.
+The campaign subscribes to the Seatbelt log before starting the
+signed-out Codex probe and reduces records for the App Server PID
+within that window.
+
+Open a terminal on the macOS host and start the Seatbelt log stream.
+
+```sh
+/usr/bin/log stream --predicate 'sender == "Sandbox"'
+```
+
+From the checkout in a second terminal, generate a fresh bundle and run it.
+
+```sh
+bundle="$(mktemp -d "${TMPDIR:-/tmp}/codex-backend.XXXXXX")/probe"
+python3 -B scripts/live-run dump-probe-profile codex-backend --out "$bundle" --backend file
+python3 -I -B "$bundle/run.py"
+```
+
+Use `--backend keychain` if the campaign selected that backend. The exporter
+uses the argument to select the probe's backend without looking up a login.
+The bundle contains `profile.sb`, `launch.json` with the Seatbelt command,
+its working directory and clean environment, and `run.py`. The driver
+binds a loopback proxy that rejects every destination, refreshes the
+reducer deadline and runs the command with the captured profile. The
+campaign reducer sends the same requests and prints the native PID and
+any fixed error labels. Exit 1 means signed out. On exit 81, the driver
+reports which startup files appeared. If the installation ID is absent,
+a second process under the same profile checks the exact file creation,
+locking, mode change and write, then the driver removes the test file.
+Use a fresh bundle for each cold start. Keep the bundle on the host
+because its files contain absolute paths.
+
+Run `python3 -I -B "$bundle/run.py" --trace` on a fresh bundle to set
+`RUST_LOG=trace` for the native App Server. The driver saves native stderr
+to the private `native-stderr.log` and prints its last 30 lines with home
+and bundle paths redacted. A failed initialize also runs named startup
+checks under the same profile. The native config check uses Codex's
+`--print-startup-config` and reduces its response to a status.
+
+These are the phases of Codex 0.177.4 stdio startup before the state DB.
+
+1. The native loader starts the process. Codex loads the disposable
+   home’s optional `.env`, discovers its package layout, and tries to
+   create and chmod its arg0 helper directory, take its lock and make
+   helper symlinks. Alias setup errors become warnings. It then builds
+   the runtime and parses the CLI flags.
+   [Arg0 startup](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/arg0/src/lib.rs#L150-L237)
+2. The App Server validates the stdio transport settings, resolves and
+   canonicalizes `CODEX_HOME`, determines the startup working directory
+   and runtime executable paths, then loads local, project and managed
+   configuration. Managed startup loads the selected auth store,
+   resolves managed configuration and reloads the effective settings.
+   The server validates and initializes auth again and synchronizes the
+   default client residency setting.
+   [App Server startup](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/lib.rs#L487-L579)
+   [Managed startup](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/config_manager.rs#L486-L550)
+3. Codex prepares code-mode and HTTP options, discovers environments
+   from the disposable home or environment variables, and prepares
+   telemetry before calling SQLite initialization. On stdio the daemon
+   `setrlimit`, socket startup lock and daemon stderr file maintenance
+   are skipped. The standard local environment does not spawn an exec
+   helper during discovery. SQLite initializes before the stderr trace
+   subscriber is installed, so a failed pre-DB launch can produce only
+   warnings and the final native error even with tracing enabled.
+   [CLI stdio dispatch](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/cli/src/main.rs#L1282-L1327)
+   [Environment discovery](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/src/environment.rs#L180-L206)
+   [State and tracing initialization](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/lib.rs#L580-L734)
+
+The config layer reader can propagate a permission error without the
+path. `CODEX_HOME` lookup and the environment config reader add path
+context to their errors. The reduced probe error class alone cannot
+identify the failing operation.
+[Config layer I/O](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/loader/layer_io.rs#L140-L179)
+[Home lookup](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/utils/home-dir/src/lib.rs#L20-L45)
+[Environment config I/O](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec-server/src/environment_toml.rs#L312-L326)
 
 A check driver loads the script as a module for the parts that run inside
 its own process:

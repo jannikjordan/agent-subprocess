@@ -20,6 +20,8 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from live_probe import CODEX_MANAGED_CONFIG_CANONICAL, CODEX_MANAGED_CONFIG_PATHS
+
 SEATBELT = "/usr/bin/sandbox-exec"
 LOOPBACK = "127.0.0.1"
 PREFLIGHT = "(version 1)\n(allow default)\n"
@@ -34,6 +36,7 @@ BASE = """(version 1)
 """
 CONNECT = re.compile(rb"CONNECT ([a-z0-9.-]+:443) HTTP/1\.[01]")
 WIRE_LIMIT = 128 * 1024
+CODEX_PACKAGE_DIRS = ("codex-path", "codex-resources")
 # App Server opens these databases even with the features disabled. The diagnostics DB is optional.
 # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/runtime.rs#L134-L218
 # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/sqlite.rs#L45-L50
@@ -166,6 +169,7 @@ class PathInventory:
     backend_probe_home: Path | None = None
     installation_id: Path | None = None
     icu_executable: Path | None = None
+    codex_executable: Path | None = None
 
     def protects(self, path: Path) -> bool:
         """Check overlaps in either direction before admitting a read or write grant."""
@@ -239,6 +243,13 @@ class PathInventory:
                 raise BoundaryError("A state root is outside the claimed store or overlaps protected data")
 
 
+def codex_package_manifest(executable):
+    """Return the manifest location for Codex's packaged bin/ layout."""
+    if executable.parent.name == "bin":
+        return executable.parent.parent / "codex-package.json"
+    return None
+
+
 def wrapped_command(
     profile, argv, inventory, *, port, reads=(), fixture_socket=None, startup=False, tls_probe=False,
 ) -> list[str]:
@@ -292,6 +303,35 @@ def wrapped_command(
         exact_reads += (inventory.installation_id,)
     for path in (executable, *exact_reads):
         rule("allow file-read*", path)
+    if inventory.codex_executable in (executable, *reads):
+        # macOS system.sb uses this exact operation for statfs. SQLite's
+        # Apple VFS requires fstatfs when opening a database.
+        # https://github.com/sqlite/sqlite/blob/master/src/os_unix.c#L6415-L6419
+        rules.append('(allow system-info (info-type "vfs.disk-space"))')
+        # Codex propagates lookup errors other than ENOENT. /etc is a symlink
+        # on macOS, so retain both spellings and grant only these exact files.
+        # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/loader/mod.rs#L118-L165
+        for directory in ("/etc", "/private/etc"):
+            rules.append(f'(allow file-read-metadata (literal "{directory}"))')
+        for path in (*CODEX_MANAGED_CONFIG_PATHS, *CODEX_MANAGED_CONFIG_CANONICAL):
+            rules.append(f'(allow file-read-metadata file-read-data (literal "{path}"))')
+        # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/install-context/src/lib.rs#L252-L265
+        manifest = codex_package_manifest(inventory.codex_executable)
+        if manifest is not None and os.path.lexists(manifest):
+            with profile_step("codex-package-manifest"):
+                check_input(manifest)
+                plain(manifest)
+            rule("allow file-read-metadata file-read-data", manifest)
+            for name in CODEX_PACKAGE_DIRS:
+                # InstallContext only calls is_dir here. Individual resources
+                # require their own grants if a later operation needs them.
+                directory = manifest.with_name(name)
+                if directory.is_dir():
+                    with profile_step("codex-package-directory"):
+                        plain(directory)
+                        if inventory.protects(directory):
+                            raise BoundaryError("A package directory overlaps protected state")
+                    rule("allow file-read-metadata", directory)
     tls_config = Path("/private/etc/ssl/openssl.cnf") if tls_probe and executable == Path("/usr/bin/curl") else None
     if tls_config is not None:
         # Apple's curl 8.7.1 aborts before CONNECT if LibreSSL cannot read
@@ -747,12 +787,12 @@ class LocalServer(socketserver.TCPServer):
 class ConnectProxy:
     """An exact HTTPS CONNECT allowlist, with no TLS interception."""
 
-    def __init__(self, hosts: tuple[str, ...]):
+    def __init__(self, hosts: tuple[str, ...], *, port=0):
         self._routes = {f"{host}:443".encode(): public_route(host) for host in hosts}
         self._counts = {"tunnels": 0, "rejected": 0}
         self._connect_received = self._host_allowed = self._client_tunnel_data = False
         self._count_lock = threading.Lock()
-        self._server = LocalServer((LOOPBACK, 0), self._tunnel)
+        self._server = LocalServer((LOOPBACK, port), self._tunnel)
 
     def counts(self):
         """Return aggregate CONNECT activity without destinations or payloads."""

@@ -12,22 +12,28 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import uuid
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import live_boundary as boundary
 from live_probe import (
+    CODEX_MANAGED_CONFIG_NAMES,
     CODEX_TRACE_ENV as CODEX_TRACE_ENV,
+    DENIAL_LOG_GRACE_SECONDS,
     KEYCHAIN_IPC as KEYCHAIN_IPC,
+    LOG_QUERY_SECONDS,
+    SandboxDenialStream,
     TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
     TRACE_ERRORS as TRACE_ERRORS,
     TRACE_NO_EOF,
     TRUST_IPC as TRUST_IPC,
     auth_issue as auth_issue,
+    ipc_from_events,
     valid_denial_classes,
 )
 
@@ -172,6 +178,7 @@ class IpcWindow:
 
     start: str
     marker: str
+    stream: SandboxDenialStream | None = None
 
     def emit(self, edge):
         subprocess.run(
@@ -180,16 +187,44 @@ class IpcWindow:
             check=True, timeout=2,
         )
 
+    def close(self):
+        """Release the live diagnostic reader when the probe settles."""
+        if self.stream is not None:
+            self.stream.close()
 
-def begin_ipc():
+
+def begin_ipc(*, codex_name=None):
     """Emit the first witness before the provider group may exec."""
     audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}")
-    audit.emit("start")
-    return audit
+    if codex_name is None:
+        audit.emit("start")
+        return audit
+    audit = replace(audit, stream=SandboxDenialStream(audit.marker, codex_name))
+    try:
+        deadline = time.monotonic() + LOG_QUERY_SECONDS
+        # A marker seen by the subscriber proves startup before Codex can exec.
+        while time.monotonic() < deadline:
+            audit.emit("start")
+            if audit.stream.until("start", min(deadline, time.monotonic() + 0.1)):
+                return audit
+        raise Unestablished("The live Seatbelt log stream was not ready.")
+    except BaseException:
+        audit.close()
+        raise
 
 
 def observe_ipc(window, pid, *, auth=False, provider_trace=False, wait_for_keychain=False, denial_context=()):
     """Return exact IPC names, the auth verdict, and optional redacted denials."""
+    if window.stream is not None:
+        # Give delayed kernel reports time to arrive before closing the live window.
+        time.sleep(DENIAL_LOG_GRACE_SECONDS)
+        window.emit("end")
+        if not window.stream.until("end", time.monotonic() + LOG_QUERY_SECONDS):
+            raise Unestablished("The live Seatbelt log stream did not include its end witness.")
+        services, issue, denials = ipc_from_events(
+            window.stream.events, window.marker, pid, False, denial_context=denial_context, sandbox_stream=True,
+        )
+        return frozenset(services), issue, denials
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     mode = ("codex-denials" if denial_context else "trace" if provider_trace else "auth" if auth
@@ -377,7 +412,7 @@ class NativePlan:
         # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/config/src/loader/mod.rs#L1880-L1885
         home_id = boundary.identity(self.home)
         return (
-            self.store / "config.toml", self.managed / "config.toml", self.managed / "requirements.toml",
+            self.store / "config.toml", *(self.managed / name for name in CODEX_MANAGED_CONFIG_NAMES),
             ws / "config.toml",
             *(parent / ".codex" / "config.toml" for parent in (ws, *ws.parents)
               if parent != self.home and (home_id is None or boundary.identity(parent) != home_id)),
@@ -662,6 +697,7 @@ class NativePlan:
             state_roots=state, state_store=self.store, keychains=keychains,
             shared_state=dirs, state_files=files, mach=tuple(sorted(ipc)), installation_id=installation_id,
             icu_executable=self.executable if self.provider == "claude" else None,
+            codex_executable=self.executable if self.provider == "codex" else None,
         )
 
     def environment(self, port, *, native=False):
@@ -754,6 +790,50 @@ class NativePlan:
         return kind == "resume" and invocation == [
             *CLAUDE_SDK_ARGS, "--permission-mode", "manual", "--model", "haiku", "--resume", self.session,
         ]
+
+
+@dataclass(frozen=True)
+class CodexBackendProbe:
+    """Share the signed-out reducer command and environment with manual replay."""
+
+    plan: NativePlan
+    home: Path
+
+    @property
+    def tmp(self):
+        return self.home / "tmp"
+
+    @property
+    def context(self):
+        return self.plan.run, self.home, self.plan.home
+
+    @property
+    def denial_context(self):
+        manifest = boundary.codex_package_manifest(self.plan.executable)
+        return (*self.context, manifest) if manifest is not None else self.context
+
+    @property
+    def reads(self):
+        return PROBE_SCRIPT, self.plan.executable
+
+    def inventory(self, inventory):
+        """Grant writes only to the same disposable startup paths."""
+        return replace(inventory, backend_probe_home=self.home)
+
+    def argv(self, backend, deadline):
+        """Invoke the campaign reducer with the selected synthetic backend."""
+        return [
+            str(Path(sys.executable).resolve()), "-I", "-B", str(PROBE_SCRIPT), "backend", str(deadline),
+            *map(str, self.context),
+            *self.plan.account_argv("keyring" if backend == "keychain" else "file", backend_tmp=self.tmp),
+        ]
+
+    def environment(self, port):
+        """Keep Codex's home and startup state inside the probe's inventory."""
+        return {
+            **self.plan.environment(port), "HOME": str(self.home), "CODEX_HOME": str(self.home),
+            **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(self.tmp)), **CODEX_TRACE_ENV,
+        }
 
 
 def rollout_header(path):

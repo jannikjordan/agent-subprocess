@@ -670,10 +670,14 @@ for name in ("apply_patch", "applypatch"):
             watcher.row = "X-A"
             watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
             watcher.backend = "file"
+            watcher.reads = ()
             proxy = Mock(port=12345)
             proxy.join.return_value = True
             proxy.counts.return_value = {"tunnels": 0, "rejected": 0}
             render = boundary.wrapped_command
+            bundle = self.root / "probe-bundle"
+            bundle.mkdir()
+            provider_group = boundary.ProviderGroup
 
             def wrap(profile, argv, inventory, **settings):
                 home = inventory.backend_probe_home
@@ -684,6 +688,18 @@ for name in ("apply_patch", "applypatch"):
                 self.assertIn(f"sqlite_home={json.dumps(str(tmp))}", argv)
                 self.assertIn(f"log_dir={json.dumps(str(tmp / 'disabled-logs'))}", argv)
                 command = render(profile, argv, inventory, **settings)
+                probe = native_plan.CodexBackendProbe(watcher.native, home)
+                with patch.object(boundary, "wrapped_command", render):
+                    harness.write_codex_probe_bundle(
+                        bundle, probe, watcher.backend, watcher.native.inventory(watcher.inventory.protected),
+                        proxy.port,
+                    )
+                launch = json.loads((bundle / "launch.json").read_text())
+                self.assertEqual((bundle / "profile.sb").read_bytes(), profile.read_bytes())
+                exported = launch["argv"]
+                exported[2] = str(profile)
+                exported[exported.index(launch["deadline"])] = argv[5]
+                self.assertEqual(exported, command)
                 params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
                 keys = {path: name for name, path in params.items()}
                 writes = [line for line in profile.read_text().splitlines() if line.startswith("(allow file-write")]
@@ -706,13 +722,18 @@ raise SystemExit(81)
             with (
                 patch.object(boundary, "ConnectProxy", return_value=proxy),
                 patch.object(boundary, "wrapped_command", side_effect=wrap),
+                patch.object(boundary, "ProviderGroup", wraps=provider_group) as group,
                 patch.object(native_plan, "observe_ipc", return_value=(
                     frozenset(), False, ["file-write-create:sqlite"],
                 )) as audit,
             ):
                 self.assertEqual(watcher._probe_call([], "ipc_probe")[0], 81)
-            run_root, probe_home, host_home = audit.call_args.kwargs["denial_context"]
+            launch = json.loads((bundle / "launch.json").read_text())
+            self.assertEqual((launch["cwd"], launch["env"]), (str(group.call_args.args[2]), group.call_args.args[3]))
+            run_root, probe_home, host_home, *manifest = audit.call_args.kwargs["denial_context"]
             self.assertEqual((run_root, probe_home.parent, host_home), (root, root / "home", self.home))
+            expected_manifest = boundary.codex_package_manifest(PYTHON)
+            self.assertEqual(manifest, [expected_manifest] if expected_manifest else [])
             self.assertFalse(probe_home.exists())
             record = run.state()["generations"][-1]
             self.assertEqual(record["probe_error_class"], "sqlite")
@@ -727,6 +748,98 @@ raise SystemExit(81)
         redacted = next(executable["probe_audits"]([record]))
         self.assertIn("denials=unverified,", redacted)
         self.assertNotIn("stderr-op=", redacted)
+        record.update(probe_error_class="managed-config-denied", probe_permission_path="managed-config",
+                      probe_permission_verb="open", probe_denials=["file-read-metadata:system-etc"])
+        self.assertIn(
+            "error=managed-config-denied, stderr-path=managed-config, stderr-op=open",
+            next(executable["probe_audits"]([record])),
+        )
+
+    def test_dump_codex_backend_replays_initialize_with_only_the_synthetic_environment(self):
+        self.in_harness_env()
+        codex = self.root / "fixture-codex"
+        codex.write_text(f"#!{PYTHON}\nHOST_HOME = {str(self.home)!r}\n" + """
+import json, os, sys
+from pathlib import Path
+
+assert 'cli_auth_credentials_store="keyring"' in sys.argv
+assert "OPENAI_API_KEY" not in os.environ
+assert os.environ.get("RUST_LOG") == "trace"
+assert Path.cwd().name == "ws"
+assert os.environ["HOME"] == os.environ["CODEX_HOME"]
+if "--print-startup-config" in sys.argv:
+    assert sys.argv[1] == "app-server" and "--listen" not in sys.argv
+    print(json.dumps({"configRequirements": {}}))
+    raise SystemExit(0)
+assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+assert json.loads(sys.stdin.readline()) == {
+    "id": 1, "method": "initialize",
+    "params": {"clientInfo": {"name": "agent-subprocess-live", "version": "1"}},
+}
+for name in ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite"):
+    (Path(os.environ["TMPDIR"]) / name).touch()
+for index in range(35):
+    print(f"TRACE_{index:02} {os.environ['HOME']} {HOST_HOME}", file=sys.stderr)
+print("Permission denied", file=sys.stderr)
+""")
+        codex.chmod(0o700)
+        seatbelt = self.root / "fixture-sandbox-exec"
+        seatbelt.write_text("""#!/bin/sh
+[ "$1" = -f ] && [ -f "$2" ] || exit 99
+shift 2
+while [ "$1" = -D ]; do shift 2; done
+exec "$@"
+""")
+        seatbelt.chmod(0o700)
+        bundle = self.root / "probe bundle"
+        args = ["live-run", "dump-probe-profile", "codex-backend", "--out", str(bundle), "--backend", "keychain"]
+        proxy = Mock(port=12345)
+        stream = io.StringIO()
+        with (
+            patch.object(sys, "argv", args),
+            patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-secret"}),
+            patch.object(native_plan, "native_binary", return_value=codex),
+            patch.object(native_plan.NativePlan, "backend", side_effect=AssertionError("Read credential settings")),
+            patch.object(boundary, "SEATBELT", str(seatbelt)),
+            patch.object(boundary, "ConnectProxy", return_value=proxy),
+            redirect_stdout(stream), redirect_stderr(stream),
+        ):
+            self.assertEqual(harness.main(), 0)
+            self.assertEqual(harness.main(), 1)
+        self.assertIn("File exists", stream.getvalue())
+        self.assertEqual(bundle.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("synthetic-secret", (bundle / "launch.json").read_text())
+        # The sandbox can forbid binding a real proxy. Keep the driver and
+        # process chain intact and replace only the local listener.
+        with (
+            patch.object(boundary, "ConnectProxy", return_value=Mock()) as replay_proxy,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn,
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(sys, "argv", [str(bundle / "run.py"), "--trace"]),
+            redirect_stdout(stream),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(str(bundle / "run.py"), run_name="__main__")
+        replay_proxy.assert_called_once_with((), port=12345)
+        self.assertEqual(result.exception.code, 81)
+        self.assertEqual(spawn.call_count, 3)
+        self.assertNotIn("OPENAI_API_KEY", spawn.call_args_list[0].kwargs["env"])
+        self.assertEqual(spawn.call_args_list[0].kwargs["env"]["RUST_LOG"], "trace")
+        self.assertIn("installation-id-{stage}", spawn.call_args.args[0][-1])
+        self.assertIn("probe_exit=81 installation_id=absent", stream.getvalue())
+        self.assertIn("startup_stage=sqlite-files-present", stream.getvalue())
+        self.assertIn("tail_lines=30", stream.getvalue())
+        self.assertNotIn("TRACE_05", stream.getvalue())
+        self.assertIn("TRACE_06 $BUNDLE/", stream.getvalue())
+        self.assertTrue(any(line.endswith(" $HOME") for line in stream.getvalue().splitlines() if "TRACE_34" in line))
+        self.assertNotIn(str(self.home), stream.getvalue())
+        self.assertNotIn(str(bundle), stream.getvalue())
+        raw_log = bundle / "native-stderr.log"
+        self.assertEqual(raw_log.stat().st_mode & 0o777, 0o600)
+        self.assertIn("TRACE_00", raw_log.read_text())
+        self.assertIn(str(bundle), raw_log.read_text())
+        home = Path(json.loads((bundle / "launch.json").read_text())["env"]["CODEX_HOME"])
+        self.assertFalse((home / "installation_id").exists())
 
     def test_codex_backend_seatbelt_confines_startup_writes(self):
         require_seatbelt(self)
@@ -739,6 +852,20 @@ raise SystemExit(81)
 import fcntl, os
 from pathlib import Path
 home = Path(os.environ["CODEX_HOME"])
+os.statvfs(home)
+for root in (Path("/etc"), Path("/private/etc")):
+    root.stat()
+    for name in ("config.toml", "managed_config.toml", "requirements.toml"):
+        try:
+            (root / "codex" / name).stat()
+        except FileNotFoundError:
+            pass
+try:
+    os.close(os.open("/etc/hosts", os.O_RDONLY))
+except PermissionError:
+    pass
+else:
+    raise AssertionError("An unrelated /etc file was readable")
 with open(os.open(home / "installation_id", os.O_CREAT | os.O_RDWR, 0o600), "r+b") as identity:
     fcntl.flock(identity, fcntl.LOCK_EX)
     identity.write(b"synthetic")
@@ -753,7 +880,7 @@ for path in (home / "other", Path.cwd() / "outside", home.parent.parent / "tmp" 
 """
             command = boundary.wrapped_command(
                 self.control / "backend-fixture.sb", fixture_exec(source),
-                boundary.PathInventory(root, (), backend_probe_home=home), port=12345,
+                boundary.PathInventory(root, (), backend_probe_home=home, codex_executable=PYTHON), port=12345,
             )
             subprocess.run(command, cwd=root / "ws", env={"CODEX_HOME": str(home)}, check=True, timeout=5)
 
@@ -1139,8 +1266,11 @@ else:
                     self.assertEqual(inventory.installation_id, installation_id)
                 return command if native else boundary.acknowledged_command(argv)
 
-            def audit(_window, pid, *, auth, provider_trace, wait_for_keychain):
+            def audit(_window, pid, *, auth, provider_trace, wait_for_keychain, denial_context=()):
                 self.assertFalse(wait_for_keychain)
+                if denial_context:
+                    self.assertFalse(auth)
+                    return frozenset(), False, []
                 if auth:
                     self.assertTrue(provider_trace)
                     scratch, = (root / "tmp").glob("account-*")

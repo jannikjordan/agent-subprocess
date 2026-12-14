@@ -1,5 +1,6 @@
 """Regression tests for the native elevated launch interlock."""
 
+import errno
 import io
 import json
 import os
@@ -672,6 +673,69 @@ class NativeInventoryTest(unittest.TestCase):
                     f'"{key}"' in line for key in keys
                 ) for line in text.splitlines()))
 
+    def test_codex_package_reads_and_disk_info_are_exact_and_codex_only(self):
+        executable = self.root / "package" / "bin" / "codex"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        manifest = executable.parent.parent / "codex-package.json"
+        manifest.touch()
+        neighbor = manifest.with_name("neighbor.json")
+        neighbor.touch()
+        package_dirs = tuple(manifest.with_name(name) for name in ("codex-path", "codex-resources"))
+        for directory in package_dirs:
+            directory.mkdir()
+            (directory / "child").touch()
+        disk_allow = '(allow system-info (info-type "vfs.disk-space"))'
+        for provider in ("codex", "claude"):
+            plan = SyntheticPlan(provider, self.run, self.home, executable)
+            profile = self.root / f"{provider}-manifest.sb"
+            command = boundary.wrapped_command(
+                profile, [str(executable)], plan.inventory((self.home,)), port=12345,
+            )
+            text = profile.read_text()
+            keys = [arg.split("=")[0] for arg in command if arg.endswith(f"={manifest}")]
+            if provider == "codex":
+                self.assertEqual(len(keys), 1)
+                self.assertEqual([line for line in text.splitlines() if f'"{keys[0]}"' in line], [
+                    f'(allow file-read-metadata file-read-data (literal (param "{keys[0]}")))',
+                ])
+                self.assertEqual([line for line in text.splitlines() if line.startswith("(allow system-info")],
+                                 [disk_allow])
+            else:
+                self.assertFalse(keys)
+                self.assertNotIn(disk_allow, text)
+            for directory in package_dirs:
+                selectors = [arg.split("=")[0] for arg in command if arg.endswith(f"={directory}")]
+                if provider == "codex":
+                    self.assertEqual(len(selectors), 1)
+                    self.assertEqual([line for line in text.splitlines() if f'"{selectors[0]}"' in line], [
+                        f'(allow file-read-metadata (literal (param "{selectors[0]}")))',
+                    ])
+                else:
+                    self.assertFalse(selectors)
+                self.assertFalse(any(arg.endswith(f"={directory / 'child'}") for arg in command))
+            self.assertFalse(any(arg.endswith(f"={neighbor}") for arg in command))
+            etc_rules = {line for line in text.splitlines() if '(literal "/etc' in line
+                         or '(literal "/private/etc' in line}
+            expected = {f'(allow file-read-metadata (literal "{root}"))' for root in ("/etc", "/private/etc")}
+            expected.update(
+                f'(allow file-read-metadata file-read-data (literal "{root}/codex/{name}"))'
+                for root in ("/etc", "/private/etc")
+                for name in ("config.toml", "requirements.toml", "managed_config.toml")
+            )
+            self.assertEqual(etc_rules, expected if provider == "codex" else set())
+            params = {name: path for name, path in (arg.split("=", 1) for arg in command if arg.startswith("PATH"))}
+            for name, path in params.items():
+                if path == "/private/etc" or path.startswith("/private/etc/"):
+                    self.assertNotIn(f'(subpath (param "{name}"))', text)
+        manifest.unlink()
+        manifest.symlink_to(neighbor)
+        with self.assertRaisesRegex(boundary.ProfileBuildError, "canonical"):
+            boundary.wrapped_command(
+                self.root / "aliased.sb", [str(executable)],
+                SyntheticPlan("codex", self.run, self.home, executable).inventory((self.home,)), port=12345,
+            )
+
     def test_keychain_probe_does_not_request_password_data(self):
         sec, cf = Mock(), Mock()
         sec.SecKeychainGetUserInteractionAllowed.return_value = 0
@@ -726,6 +790,55 @@ for message in (
                 ([], False, ["file-read-data:home", "file-write-create:sqlite",
                              "file-write-data:probe-home", "other-op:other"]),
             )
+
+    def test_codex_live_log_captures_startup_denials_without_using_log_history(self):
+        run = PurePosixPath("/private/tmp/run-fixture")
+        probe_home = run / "home" / "codex-probe-fixture"
+        manifest = PurePosixPath("/opt/fixture/codex-package.json")
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            process = Mock(stdout=reader, **{"poll.return_value": None})
+
+            def emit(window, edge):
+                def event(message, pid=0):
+                    writer.write(json.dumps({"eventMessage": message, "processID": pid}).encode() + b"\n")
+
+                if edge == "start":
+                    event("Sandbox: codex(456) deny(1) file-read-data /private/var/folders/old")
+                    event(f"{window.marker}:start")
+                    return
+                event("Sandbox: codex(456) deny(1) system-info vfs.disk-space")
+                event(f"2 duplicate reports for Sandbox: codex(456) deny(1) file-read-metadata {manifest}")
+                event(f"Sandbox: codex(456) deny(1) file-read-metadata {manifest.with_name('codex-path')}")
+                event(f"Sandbox: codex(456) deny(1) file-read-metadata {manifest.with_name('codex-resources')}")
+                event("Sandbox: codex(456) deny(1) file-read-data /etc/codex/config.toml")
+                event("Sandbox: codex(457) deny(1) file-read-data /private/var/folders/wrong-pid")
+                event("Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd", pid=456)
+                event(f"{window.marker}:end")
+                event("Sandbox: codex(456) deny(1) file-read-data /etc/ssl/openssl.cnf")
+
+            with (
+                patch.object(probe.subprocess, "Popen", return_value=process) as spawn,
+                patch.object(native.IpcWindow, "emit", autospec=True, side_effect=emit),
+                patch.object(native.subprocess, "run", side_effect=AssertionError("Queried log history")),
+                patch.object(native.time, "sleep"),
+            ):
+                window = native.begin_ipc(codex_name="codex")
+                try:
+                    services, issue, denials = native.observe_ipc(
+                        window, 456, denial_context=(run, probe_home, PurePosixPath("/Users/fixture"), manifest),
+                    )
+                finally:
+                    window.close()
+            self.assertEqual((services, issue, denials), (
+                frozenset(), False, ["file-read-data:managed-config", "file-read-metadata:codex-package.json",
+                                     "file-read-metadata:codex-path",
+                                     "file-read-metadata:codex-resources", "system-info:vfs.disk-space"],
+            ))
+            self.assertIn("stream", spawn.call_args.args[0])
+            self.assertIn('sender == "Sandbox"', spawn.call_args.args[0][-1])
+            process.kill.assert_called_once_with()
+            self.assertFalse(window.stream.events)
 
     def test_ipc_query_collects_provider_refresh_and_kernel_denial(self):
         source = """
@@ -906,6 +1019,9 @@ if case == "permissions":
 if case == "unnamed":
     sys.stderr.write("Error: Permission denied (os error 13)")
     sys.exit(0)
+if case == "managed":
+    print('open "/etc/codex/requirements.toml": Operation not permitted (os error 1)', file=sys.stderr)
+    sys.exit(1)
 if case == "rpc":
     print(json.dumps({"id": init["id"], "error": {"code": -32602, "message": "private fixture"}}), flush=True)
     sys.exit(0)
@@ -933,6 +1049,9 @@ sys.exit(42 if case == "shutdown" else 0)
             ("unnamed", probe.ACCOUNT_INITIALIZE_FAILED, {
                 "error_class": "permission-denied", "permission_path": "none", "permission_verb": "none",
             }),
+            ("managed", probe.ACCOUNT_INITIALIZE_FAILED, {
+                "error_class": "managed-config-denied", "permission_path": "managed-config", "permission_verb": "open",
+            }),
             ("rpc", probe.ACCOUNT_INITIALIZE_FAILED, {"error_class": "rpc-invalid-params"}),
             ("read", probe.ACCOUNT_READ_FAILED, None),
             ("shutdown", probe.ACCOUNT_SHUTDOWN_FAILED, None),
@@ -951,6 +1070,33 @@ sys.exit(42 if case == "shutdown" else 0)
                 self.assertEqual(frames, [] if diagnostic is None else [diagnostic])
                 self.assertEqual(result.stderr, b"")
         self.assertEqual(probe.account([str(self.root / "missing")], signed_out=True), probe.ACCOUNT_SPAWN_FAILED)
+
+    def test_signed_out_probe_checks_managed_paths_for_a_bare_eperm(self):
+        codex_home = self.run / "home"
+        capture = io.StringIO()
+        original_open = os.open
+
+        def open_path(path, flags, *args, **kwargs):
+            if path == Path("/etc/codex/config.toml"):
+                raise FileNotFoundError(errno.ENOENT, "fixture")
+            if path == Path("/etc/codex/requirements.toml"):
+                raise PermissionError(errno.EPERM, "fixture")
+            return original_open(path, flags, *args, **kwargs)
+
+        with (
+            patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}),
+            patch.object(probe.os, "open", side_effect=open_path),
+            redirect_stdout(capture),
+        ):
+            code = probe.account(
+                [sys.executable, "-I", "-B", "-c",
+                 "import sys; input(); print('Error: Operation not permitted (os error 1)', file=sys.stderr)"],
+                signed_out=True, report_pid=True, permission_context=(self.run, codex_home, self.home),
+            )
+        self.assertEqual(code, probe.ACCOUNT_INITIALIZE_FAILED)
+        self.assertEqual(json.loads(capture.getvalue().splitlines()[-1]), {
+            "error_class": "managed-config-denied", "permission_path": "managed-config", "permission_verb": "open",
+        })
 
     def test_permission_error_details_recognize_only_fixed_path_and_verb_labels(self):
         run = PurePosixPath("/Users/fixture/work/run")
