@@ -22,6 +22,8 @@ from pathlib import Path
 import live_boundary as boundary
 from live_probe import (
     CODEX_TRACE_ENV as CODEX_TRACE_ENV,
+    IPC_ERRORS,
+    IPC_PROBE_TIMEOUT,
     KEYCHAIN_IPC as KEYCHAIN_IPC,
     TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
     TRACE_ERRORS as TRACE_ERRORS,
@@ -183,11 +185,16 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-         window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
-        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-    )
+    incomplete = "The Keychain or trust IPC diagnostics were incomplete."
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
+             window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=IPC_PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise Unestablished(f"{incomplete} The probe exceeded its deadline.") from None
     try:
         services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
         if type(issue) is bool and isinstance(services, list) and all(
@@ -196,7 +203,8 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False):
             return frozenset(services), issue
     except (TypeError, ValueError):
         pass
-    raise Unestablished("The Keychain or trust IPC diagnostics were incomplete.")
+    reason = IPC_ERRORS.get(result.returncode)
+    raise Unestablished(f"{incomplete} {reason}" if reason else incomplete)
 
 
 class CodexTracePipe:

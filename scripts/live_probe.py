@@ -13,7 +13,15 @@ MAX_REPLY_BYTES = 64 * 1024
 MAX_LOG_BYTES = 2 * 1024 * 1024
 LOG_COMMAND = ("/usr/bin/log",)
 LOG_QUERY_SECONDS = 2
-IPC_LOG_SECONDS = 9
+IPC_WITNESS_SECONDS = 9
+IPC_AUTH_LOG_SECONDS = 4
+# Leave time for the probe to start and reap a timed-out log command.
+IPC_PROBE_TIMEOUT = IPC_WITNESS_SECONDS + IPC_AUTH_LOG_SECONDS + 1
+IPC_LOG_TIMEOUT, IPC_EVIDENCE_MISSING = 80, 81
+IPC_ERRORS = {
+    IPC_LOG_TIMEOUT: "A unified log query exceeded its deadline.",
+    IPC_EVIDENCE_MISSING: "The unified log did not deliver the required witnesses.",
+}
 KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
 TRUST_IPC = frozenset({
     "com.apple.trustd", "com.apple.trustd.agent", "com.apple.ocspd",
@@ -38,6 +46,17 @@ LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
 HELPER_DENIAL = (
     r"Sandbox: (?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\) deny\(\d+\) mach-lookup "
 )
+
+
+class LogQueryTimeout(ValueError):
+    """The log command did not finish within the query budget."""
+
+    def __init__(self):
+        super().__init__(IPC_ERRORS[IPC_LOG_TIMEOUT])
+
+
+class IpcEvidencePending(ValueError):
+    """A complete query returned no evidence of the required coverage."""
 
 
 def reply_frames(stream, deadline):
@@ -199,10 +218,15 @@ def auth_issue(value):
     ) is not None
 
 
+def log_loss(event, message):
+    """Recognize both structured and textual reports of unified log loss."""
+    return event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I) is not None
+
+
 def ipc_from_events(events, marker, pid, authenticated):
     """Reduce only the events between the two native witnesses."""
     services = set()
-    inside = issue = False
+    inside = issue = loss_before_start = False
     denied = re.compile(r"\(" + str(pid) + r"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)")
     for event in events:
         if not isinstance(event, dict):
@@ -214,10 +238,12 @@ def ipc_from_events(events, marker, pid, authenticated):
             inside = True
             continue
         if not inside:
+            # Without a start witness, this loss cannot be placed outside the window.
+            loss_before_start |= log_loss(event, message)
             continue
         if message == f"{marker}:end":
             return sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
-        if event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I):
+        if log_loss(event, message):
             break
         if message.startswith("Sandbox: "):
             services.update(denied.findall(message))
@@ -236,12 +262,18 @@ def ipc_from_events(events, marker, pid, authenticated):
             issue |= auth_issue(message.encode()) or (
                 helper and re.search(r"prompt|dialog|user interaction", message, re.I) is not None
             )
+    else:
+        if inside or not loss_before_start:
+            raise IpcEvidencePending("Native diagnostics did not include both witnesses")
     raise ValueError("Incomplete native diagnostic window")
 
 
-def log_events(start, end, *filters, deadline):
+def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
     """Run one bounded log query with no raw diagnostic output to the supervisor."""
-    deadline = min(deadline, time.monotonic() + LOG_QUERY_SECONDS)
+    if query_timeout is not None:
+        deadline = min(deadline, time.monotonic() + query_timeout)
+    if time.monotonic() >= deadline:
+        raise LogQueryTimeout
     with subprocess.Popen(
         [*LOG_COMMAND, "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
          "--style", "ndjson", *filters],
@@ -250,23 +282,27 @@ def log_events(start, end, *filters, deadline):
         data = bytearray()
         fd = process.stdout.fileno()
         try:
-            while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            while (remaining := deadline - time.monotonic()) > 0 and select.select([fd], [], [], remaining)[0]:
                 chunk = os.read(fd, 8192)
                 if not chunk:
                     break
                 data.extend(chunk)
-                if len(data) > MAX_LOG_BYTES or time.monotonic() >= deadline:
+                if len(data) > MAX_LOG_BYTES:
                     raise ValueError("Native diagnostics exceeded their limit")
             else:
-                raise ValueError("Native diagnostics did not complete")
+                raise LogQueryTimeout
             if process.wait(timeout=max(0, deadline - time.monotonic())):
                 raise ValueError("Native diagnostics are unavailable")
+        except subprocess.TimeoutExpired:
+            raise LogQueryTimeout from None
         finally:
             if process.poll() is None:
                 process.kill()
     events = [json.loads(line) for line in data.splitlines()]
     if not all(isinstance(event, dict) for event in events):
         raise ValueError("Invalid native diagnostics")
+    if time.monotonic() >= deadline:
+        raise LogQueryTimeout
     return events
 
 
@@ -275,10 +311,7 @@ def provider_auth_activity(events, pid):
     issue = covered = False
     for event in events:
         message = event.get("eventMessage", "")
-        if (
-            not isinstance(message, str) or event.get("eventType") in {"lossEvent", "droppedEvent"}
-            or re.search(LOG_LOSS, message, re.I)
-        ):
+        if not isinstance(message, str) or log_loss(event, message):
             raise ValueError("Incomplete provider diagnostics")
         if message:
             if event.get("processID") != pid or "<private>" in message:
@@ -287,8 +320,24 @@ def provider_auth_activity(events, pid):
             issue |= rejected
             covered |= rejected or AUTH_CHANNEL.search(message) is not None
     if not covered:
-        raise ValueError("The provider auth diagnostic channel was not observed")
+        raise IpcEvidencePending("The provider auth diagnostic channel was not observed")
     return issue
+
+
+def wait_for_ipc_evidence(start, end, *filters, deadline, reduce_events):
+    """Poll a fixed window when complete queries have yet to show coverage."""
+    while True:
+        events = log_events(start, end, *filters, deadline=deadline, query_timeout=None)
+        try:
+            verdict = reduce_events(events)
+        except IpcEvidencePending:
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if time.monotonic() >= deadline:
+                raise LogQueryTimeout
+            return verdict
 
 
 def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
@@ -304,24 +353,19 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False):
     )
     if authenticated:
         predicate += " OR (eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
-    # logger can exit before log show can see the end witness. Keep the window
-    # fixed while waiting for it, with time reserved for Claude's PID query.
-    deadline = time.monotonic() + IPC_LOG_SECONDS
-    query_provider = authenticated and not provider_trace
-    witness_deadline = deadline - LOG_QUERY_SECONDS if query_provider else deadline
-    while time.monotonic() < witness_deadline:
-        context = log_events(start, end, "--predicate", predicate, deadline=witness_deadline)
-        if any(event.get("eventMessage") == f"{marker}:end" for event in context):
-            break
-        time.sleep(min(0.1, max(0, witness_deadline - time.monotonic())))
-    else:
-        raise ValueError("Native diagnostics did not include the end witness")
-
-    services, issue = ipc_from_events(context, marker, pid, authenticated)
-    if query_provider:
+    # A query may finish before log ingestion or spend the whole phase scanning.
+    # Reserve time for the PID query without shortening the witness search.
+    witness_deadline = time.monotonic() + IPC_WITNESS_SECONDS
+    services, issue = wait_for_ipc_evidence(
+        start, end, "--predicate", predicate, deadline=witness_deadline,
+        reduce_events=lambda events: ipc_from_events(events, marker, pid, authenticated),
+    )
+    if authenticated and not provider_trace:
         # Codex's provider auth witness comes from its stderr reader.
-        events = log_events(start, end, "--process", str(pid), deadline=deadline)
-        issue |= provider_auth_activity(events, pid)
+        issue |= wait_for_ipc_evidence(
+            start, end, "--process", str(pid), deadline=witness_deadline + IPC_AUTH_LOG_SECONDS,
+            reduce_events=lambda events: provider_auth_activity(events, pid),
+        )
     return services, issue
 
 
@@ -338,6 +382,10 @@ if __name__ == "__main__":
                            signed_out=sys.argv[1] == "backend", report_pid=True)
         else:
             code = account(sys.argv[1:])
+    except LogQueryTimeout:
+        code = IPC_LOG_TIMEOUT
+    except IpcEvidencePending:
+        code = IPC_EVIDENCE_MISSING
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         code = 125
     sys.exit(code)
