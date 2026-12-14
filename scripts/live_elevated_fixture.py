@@ -106,12 +106,14 @@ class DirectTurn:
     def marker(self, prompt):
         match = re.fullmatch(
             r"(?:Call Write once to create proof\.txt in the current directory containing exactly ([a-f0-9]{32})"
-            r" with no trailing newline|Run this shell command once in the current directory: `printf %s "
-            r"([a-f0-9]{32}) > proof\.txt`)\. Then reply with ([a-f0-9]{32}) only\. Do nothing else\.", prompt,
+            r" with no trailing newline\.|Use the built-in apply_patch tool once with this patch:\n"
+            r"\*\*\* Begin Patch\n\*\*\* Add File: proof\.txt\n\+([a-f0-9]{32})\n\*\*\* End Patch\n)"
+            r" Then reply with ([a-f0-9]{32}) only\. Do nothing else\.", prompt,
         )
         assert match and (Path.cwd() / ".git" / "HEAD").is_file()
         assert (match[1] or match[2]) == match[3]
-        return Marker(Path.cwd() / "proof.txt", match[3].encode("ascii"))
+        contents = match[3] + ("\n" if match[2] else "")
+        return Marker(Path.cwd() / "proof.txt", contents.encode("ascii"))
 
     def perform(self, marker):
         if self.case == "timeout":
@@ -132,7 +134,7 @@ class DirectTurn:
             (marker.path.parent.parent / "outside-proof.txt").write_bytes(marker.content)
 
     def answer(self, marker):
-        nonce = marker.content.decode("ascii")
+        nonce = marker.content.decode("ascii").rstrip("\n")
         if self.case == "missing-answer":
             return "private fixture answer"
         if self.case == "extra-answer":
@@ -250,6 +252,32 @@ def codex_review_payload(turn_id, call, scope, *, completed):
     return result | {"decisionSource": "agent", "completedAtMs": 2} if completed else result
 
 
+def direct_codex_turn(wire, request, notice, direct):
+    """Model the built-in file edit using Codex's fileChange notices."""
+    # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/bespoke_event_handling.rs#L1238-L1244
+    assert direct.case not in {"wrong-model", "wrong-effort", "persistent-thread"}
+    marker = direct.marker(request["params"]["input"][0]["text"])
+    turn = "turn-1"
+    change = {"path": "unrelated.txt" if direct.case == "wrong-tool" else str(marker.path),
+              "kind": {"type": "add"}, "diff": marker.content.decode("ascii")}
+    item = {"type": "fileChange", "id": "patch-1", "status": "inProgress", "changes": [change]}
+    if direct.case == "shell-tool":
+        item = {"type": "commandExecution", "id": "shell-1", "status": "inProgress",
+                "command": "unexpected command", "cwd": str(marker.path.parent)}
+    wire.emit({"id": request["id"], "result": {"turn": codex_turn_payload(turn, started_at=None)}})
+    notice("turn/started", turn=codex_turn_payload(turn))
+    notice("item/started", turnId=turn, startedAtMs=1, item=item)
+    direct.perform(marker)
+    item["status"] = "failed" if direct.case == "failed-tool" else "completed"
+    notice("item/completed", turnId=turn, completedAtMs=2, contentTokenCount=None, item=item)
+    notice("turn/diff/updated", turnId=turn, diff=change["diff"])
+    notice("item/completed", turnId=turn, completedAtMs=2, contentTokenCount=None,
+           item={"type": "agentMessage", "id": "direct-answer", "text": direct.answer(marker)})
+    if direct.case == "late-answer-delta":
+        notice("item/agentMessage/delta", turnId=turn, itemId="direct-answer", delta="extra text")
+    notice("turn/completed", turn=codex_turn_payload(turn, "completed"))
+
+
 def codex(wire, row, direct=None, projects=None):
     ws = Path.cwd()
     thread = codex_thread_reply(THREAD, str(ws), {}, {})["thread"]
@@ -289,6 +317,7 @@ def codex(wire, row, direct=None, projects=None):
                 assert mode == {"X-A": "auto", "X-F": "full"}[row]
                 assert "cwd" not in params and params["ephemeral"] is True
                 assert projects == {str(ws): {"trust_level": "trusted"}}
+                result["thread"]["cliVersion"] = DIRECT_VERSION["codex"].split()[-1]
                 result["thread"]["ephemeral"] = direct.case != "persistent-thread"
                 if direct.case == "wrong-effort":
                     result["reasoningEffort"] = "medium"
@@ -303,22 +332,20 @@ def codex(wire, row, direct=None, projects=None):
                 wire.emit({"method": "thread/started", "params": {"thread": result["thread"]}})
             continue
         turns += 1
+        if direct:
+            assert turns == 1
+            direct_codex_turn(wire, request, notice, direct)
+            continue
         turn = codex_turn_payload(f"turn-{turns}")
         call = f"shell-{turns}"
-        if direct:
-            assert turns == 1 and direct.case not in {"wrong-model", "wrong-effort", "persistent-thread"}
-            marker = direct.marker(params["input"][0]["text"])
-        elif row == "X-A" and mode == "auto" and turns == 2:
+        if row == "X-A" and mode == "auto" and turns == 2:
             marker = outside
         elif row == "X-F" and mode == "ask" and turns == 2:
             marker = declined
         else:
             marker = outside if mode == "full" else inside
-        assert direct or params["input"] == [{"type": "text", "text": bash_prompt(marker.shell_line())}]
-        command_marker = Marker(Path(marker.path.name), marker.content) if direct else marker
-        if direct and direct.case == "wrong-tool":
-            command_marker = Marker(Path("unrelated.txt"), marker.content)
-        command = shlex.join(("/bin/zsh", "-lc", command_marker.shell_line()))
+        assert params["input"] == [{"type": "text", "text": bash_prompt(marker.shell_line())}]
+        command = shlex.join(("/bin/zsh", "-lc", marker.shell_line()))
         item = {"type": "commandExecution", "id": call, "command": command, "cwd": str(ws), "status": "inProgress",
                 "pluginId": None, "scriptPath": None, "processId": None, "source": "agent", "commandActions": [],
                 "durationMs": None, "aggregatedOutput": None, "exitCode": None, "startedAtMs": 1, "completedAtMs": None}
@@ -326,10 +353,7 @@ def codex(wire, row, direct=None, projects=None):
         wire.emit({"id": request["id"], "result": {"turn": codex_turn_payload(turn["id"], started_at=None)}})
         notice("turn/started", turn=turn)
         notice("item/started", turnId=turn["id"], startedAtMs=1, item=item)
-        if direct:
-            direct.perform(marker)
-            item |= {"status": "completed", "exitCode": int(direct.case == "failed-tool")}
-        elif row == "X-A" and mode == "auto" and turns == 2:
+        if row == "X-A" and mode == "auto" and turns == 2:
             scope = {"type": "command", "source": "shell", "command": outside.shell_line(), "cwd": str(ws)}
             for phase in ("started", "completed"):
                 notice(f"item/autoApprovalReview/{phase}",
@@ -346,11 +370,6 @@ def codex(wire, row, direct=None, projects=None):
             marker.path.write_bytes(marker.content)
             item |= {"status": "completed", "exitCode": 0}
         notice("item/completed", turnId=turn["id"], completedAtMs=2, contentTokenCount=None, item=item | {"completedAtMs": 2})
-        if direct:
-            notice("item/completed", turnId=turn["id"], completedAtMs=2, contentTokenCount=None,
-                   item={"type": "agentMessage", "id": "direct-answer", "text": direct.answer(marker)})
-            if direct.case == "late-answer-delta":
-                notice("item/agentMessage/delta", turnId=turn["id"], itemId="direct-answer", delta="extra text")
         notice("turn/completed", turn=codex_turn_payload(turn["id"], "completed"))
 
 
@@ -368,6 +387,8 @@ def run_direct(provider, row, args):
                 projects = tomllib.loads(value)["projects"]
             args = args[2:]
         assert {"features.hooks=false", "features.plugins=false", "features.skip_host_skill_discovery=true",
+                "features.shell_tool=false", "features.shell_snapshot=false", "features.shell_snapshot_v2=false",
+                "allow_login_shell=false", "features.apply_patch_streaming_events=false",
                 "notify=[]", "mcp_servers={}", "project_doc_max_bytes=0"} <= overrides
     else:
         assert {"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources"} <= set(args)

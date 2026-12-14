@@ -488,7 +488,7 @@ impl Case<'_> {
         // here: an empty directory that belongs to the case.
         let home = self.root.path.join("elsewhere");
         fs::create_dir_all(&home).unwrap();
-        if self.case.get("adapter").is_some() {
+        if self.case.get("adapter").is_some() || self.case["operation"] == "session" {
             for store in [".claude", ".codex"] {
                 fs::create_dir_all(home.join(store)).unwrap();
             }

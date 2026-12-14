@@ -1,8 +1,8 @@
 //! Decide whether an installed CLI accepts the invocations an operation
 //! launches.
 //!
-//! Only the binary's own help decides: it has to declare the options of every
-//! launch. The version is metadata for the provider inventory.
+//! The binary's help must declare the options of every launch. Ephemeral
+//! interactive sessions also require a version with verified retention.
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Exit, Invocation, Reply, Stop, command, run_child};
@@ -237,6 +237,22 @@ impl<'a> Installation<'a> {
             .ok()
             .filter(|line| version_output_matches(self.provider, line))
             .map(str::to_owned))
+    }
+
+    /// Require the CLI release whose interactive retention behavior was checked.
+    pub(crate) async fn require_ephemeral_session_version(&self) -> Result<()> {
+        let verified = match self.provider {
+            Provider::Claude => "2.1.346 (Claude Code)",
+            Provider::Codex => "codex-cli 0.177.4",
+        };
+        if self.read_version().await?.as_deref() != Some(verified) {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Ephemeral interactive sessions require a CLI version with verified retention.",
+            )
+            .into());
+        }
+        Ok(())
     }
 
     async fn read_help(&self, scope: &[String]) -> Result<Option<Help>> {

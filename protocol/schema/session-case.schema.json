@@ -16,6 +16,7 @@
         "workspace_trusted": {"description": "Defaults to true.", "type": "boolean"},
         "model": {"type": "string"},
         "effort": {"type": "string"},
+        "session": {"enum": ["persistent", "ephemeral"]},
         "resume_session_id": {"type": "string"},
         "title": {"type": "string"},
         "startup_timeout_seconds": {"type": "number"},

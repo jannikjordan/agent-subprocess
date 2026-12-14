@@ -151,6 +151,12 @@ pub(crate) async fn prepare(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
     }
+    if request.ephemeral {
+        installation
+            .require_ephemeral_session_version()
+            .await
+            .map_err(Error::into_failure)?;
+    }
     let store = Store::new(
         Provider::Claude,
         Provider::Claude.store(&request.environment, cwd),

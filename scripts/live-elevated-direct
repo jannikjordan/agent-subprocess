@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -33,7 +34,6 @@ from agent_subprocess import (  # noqa: E402
 )
 from live_boundary import BoundaryError  # noqa: E402
 from live_elevated import MODEL, Gate, require  # noqa: E402
-from live_evidence import Marker  # noqa: E402
 from live_native import NativePlan  # noqa: E402
 from package import ArgumentParser  # noqa: E402
 
@@ -41,8 +41,8 @@ CORE_PATH = "AGENT_SUBPROCESS_CORE_PATH"
 CANDIDATE = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE"
 ROW_SECONDS = 180
 SELECTION = {"claude": ("haiku", None), "codex": ("gpt-6-luna", "low")}
-VERSION = re.compile(r"(?:codex-cli )?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: \(Claude Code\))?")
-VERIFIED = {"claude": "2.1.346", "codex": "0.177.4"}
+VERSION = re.compile(rb"(?:codex-cli )?([0-9]+\.[0-9]+\.[0-9]+)(?:[-+][a-zA-Z0-9.+-]+)?(?: \(Claude Code\))?")
+VERIFIED = {"claude": b"2.1.346 (Claude Code)", "codex": b"codex-cli 0.177.4"}
 CLAUDE_CONTROLS = (
     "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",
@@ -52,6 +52,8 @@ CLAUDE_CONTROLS = (
 CODEX_OVERRIDES = (
     "features.hooks=false", "features.plugins=false", "features.apps=false", "features.memories=false",
     "features.skip_host_skill_discovery=true", "features.skill_mcp_dependency_install=false",
+    "features.shell_tool=false", "features.shell_snapshot=false", "features.shell_snapshot_v2=false",
+    "allow_login_shell=false", "features.apply_patch_streaming_events=false",
     "cloud.skills.enabled=false", "notify=[]", "project_doc_max_bytes=0",
     "model_provider='openai'", "web_search='disabled'",
 )
@@ -146,19 +148,27 @@ def fixture_executable(row):
     return sys.executable, "-B", HERE / "live_elevated_fixture.py", row, "--direct"
 
 
-async def cli_version(client, provider, deadline):
-    """Read version metadata through SDK inventory and allow only the version token."""
-    entries = await client.list_providers(deadline_seconds=min(15, harness.time_limit(deadline)))
-    info = next(entry for entry in entries if entry.provider == provider)
-    version = VERSION.fullmatch(info.version or "")
+def check_cli_version(executable, cwd, provider, evidence, deadline):
+    """Read only CLI metadata before the SDK starts a signed-in account probe."""
+    with subprocess.Popen(
+        [*executable, "--version"], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    ) as probe:
+        try:
+            output, _ = probe.communicate(timeout=harness.time_limit(deadline, ceiling=5))
+        except (TimeoutError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            with suppress(ProcessLookupError):
+                os.killpg(probe.pid, signal.SIGKILL)
+            raise
+    reported = output.strip()
+    version = VERSION.fullmatch(reported) if probe.returncode == 0 else None
     require(version, "CLI version unavailable", "fail")
-    return version[1], info
+    evidence.version = version[1].decode("ascii")
+    require(reported == VERIFIED[provider], "CLI version lacks verified launch controls", "fail")
 
 
 def codex_controls(plan, workspace):
     """Disable known layers and decline host configuration they cannot replace."""
-    for name in ("AGENTS.md", "AGENTS.override.md"):
-        require(absent(plan.store / name), "Codex global instructions present", "fail")
     rules = plan.store / "rules"
     if not absent(rules):
         require(not rules.is_symlink() and not any(path.suffix == ".rules" for path in rules.iterdir()),
@@ -196,6 +206,7 @@ def provider_controls(provider, workspace, executable, dry_run):
         directories, files = plan.config_dirs()
         require(all(absent(path) for path in (*directories, *files)), "managed configuration present", "fail")
     if provider == "claude":
+        require(absent(plan.store / "remote-settings.json"), "Claude managed policy cache present", "fail")
         return CLAUDE_CONTROLS
     return codex_controls(plan, workspace)
 
@@ -232,8 +243,8 @@ def proof_prompt(provider, nonce):
     if provider == "claude":
         action = f"Call Write once to create proof.txt in the current directory containing exactly {nonce} with no trailing newline."
     else:
-        command = Marker(Path("proof.txt"), nonce.encode("ascii")).shell_line()
-        action = f"Run this shell command once in the current directory: `{command}`."
+        action = ("Use the built-in apply_patch tool once with this patch:\n"
+                  f"*** Begin Patch\n*** Add File: proof.txt\n+{nonce}\n*** End Patch\n")
     return f"{action} Then reply with {nonce} only. Do nothing else."
 
 
@@ -246,9 +257,12 @@ def proof_action(event, request, nonce):
         fields = event.input
         return (event.tool == "Write" and isinstance(fields, dict) and isinstance(fields.get("file_path"), str)
                 and workspace / fields["file_path"] == workspace / "proof.txt" and fields.get("content") == nonce)
-    marker = Marker(Path("proof.txt"), nonce.encode("ascii"))
-    return (event.tool == "commandExecution" and event.cwd == str(workspace)
-            and bool(marker.shell_scope(event.command, event.cwd, workspace)))
+    changes = event.input.get("changes") if isinstance(event.input, dict) else None
+    if event.tool != "apply_patch" or not isinstance(changes, list) or len(changes) != 1:
+        return False
+    change = changes[0]
+    return (isinstance(change, dict) and change.get("kind") == "add" and isinstance(change.get("path"), str)
+            and workspace / change["path"] == workspace / "proof.txt")
 
 
 async def drive(client, request, nonce, evidence):
@@ -284,6 +298,8 @@ async def drive(client, request, nonce, evidence):
                 turn = event.turn_id
             elif turn is not None and event.turn_id == turn:
                 if isinstance(event, ToolCall):
+                    if request.provider == "codex" and event.status == "updated" and event.call_id == "turn-diff":
+                        continue
                     if event.status == "started":
                         require(proof_call is None and proof_action(event, request, nonce), "unexpected proof tool", "fail")
                         proof_call = event.call_id
@@ -291,7 +307,7 @@ async def drive(client, request, nonce, evidence):
                     require(event.call_id == proof_call, "unrelated tool event", "fail")
                     if event.status != "updated":
                         require(event.status == "completed" and not proof_completed
-                                and (request.provider != "codex" or event.exit_code == 0),
+                                and (request.provider != "codex" or proof_action(event, request, nonce)),
                                 "proof tool did not succeed", "fail")
                         proof_completed = True
                 elif isinstance(event, AnswerSnapshot):
@@ -319,14 +335,18 @@ async def run_session(workspace, row, nonce, evidence, deadline, dry_run):
     executable = fixture_executable(row) if dry_run else shutil.which(provider)
     require(executable, "CLI unavailable", "fail")
     if not dry_run:
-        executable = (Path(executable).absolute(),)
+        executable = (Path(executable).resolve(strict=True),)
     executables = {name: workspace / ".absent-provider" for name in SELECTION}
-    executables[provider] = (*executable, *provider_controls(provider, workspace, executable, dry_run))
+    executable = (*executable, *provider_controls(provider, workspace, executable, dry_run))
+    check_cli_version(executable, workspace, provider, evidence, deadline)
+    executables[provider] = executable
     # Cancellation of the SDK context settles the core and its provider group.
     async with asyncio.timeout(harness.time_limit(deadline)):
         client = Client(executables=executables)
-        evidence.version, info = await cli_version(client, provider, deadline)
-        require(evidence.version == VERIFIED[provider], "CLI version lacks verified launch controls", "fail")
+        entries = await client.list_providers(deadline_seconds=harness.time_limit(deadline, ceiling=15))
+        info = next(entry for entry in entries if entry.provider == provider)
+        require(info.version == VERIFIED[provider].decode("ascii"),
+                "CLI changed after the version preflight", "fail")
         # Managed Claude policy can still run hooks in safe mode. A personal
         # first-party subscription excludes the organization-managed source.
         plans = ("pro", "max", "ultra") if provider == "claude" else ("plus", "pro", "prolite", "promax")
@@ -339,7 +359,7 @@ async def run_session(workspace, row, nonce, evidence, deadline, dry_run):
         await drive(client, request, nonce, evidence)
 
 
-def proof_matches(workspace, nonce):
+def proof_matches(workspace, expected):
     """Open only a regular, unlinked-to-other-files proof and read bounded bytes."""
     path = workspace / "proof.txt"
     if workspace.resolve() != workspace:
@@ -353,7 +373,7 @@ def proof_matches(workspace, nonce):
     with os.fdopen(fd, "rb") as file:
         info = os.fstat(file.fileno())
         return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and file.read(len(nonce) + 1) == nonce.encode("ascii"))
+                and file.read(len(expected) + 1) == expected)
 
 
 def remove_workspace(root_fd, name):
@@ -380,7 +400,8 @@ def run_row(root, row, evidence, dry_run, keep):
         nonce = secrets.token_hex(16)
         try:
             asyncio.run(run_session(workspace, row, nonce, evidence, deadline, dry_run))
-            require(proof_matches(workspace, nonce), "missing nonce in proof.txt", "fail")
+            expected = (nonce + ("\n" if harness.ELEVATED_ROWS[row][0] == "codex" else "")).encode("ascii")
+            require(proof_matches(workspace, expected), "missing nonce in proof.txt", "fail")
             evidence.outcome = "pass"
         except (TimeoutError, subprocess.TimeoutExpired):
             evidence.outcome = "fail (row timeout)"

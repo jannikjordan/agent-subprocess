@@ -9,7 +9,8 @@
   that the runner adds no isolation. The Codex auto-review row still uses
   Codex's native `workspace-write` sandbox.
 - Allow ephemeral interactive sessions in the Python SDK with
-  `SessionRequest(session="ephemeral")`.
+  `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
+  0.177.4.
 
 ### Changed
 

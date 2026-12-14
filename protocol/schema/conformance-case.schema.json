@@ -358,7 +358,8 @@
                 ]
               }
             ]
-          }
+          },
+          "operation": {"const": "run"}
         }
       },
       "then": {
@@ -371,6 +372,23 @@
               "const": "session"
             }
           }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["request"],
+        "properties": {
+          "operation": {"const": "session"},
+          "request": {
+            "required": ["session"],
+            "properties": {"session": {"const": "ephemeral"}}
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "requires": {"contains": {"const": "interactive_ephemeral"}}
         }
       }
     },
@@ -786,7 +804,8 @@
               "help",
               "account",
               "usage",
-              "run"
+              "run",
+              "session"
             ]
           }
         },
@@ -1133,6 +1152,7 @@
         "session",
         "reports",
         "interactive",
+        "interactive_ephemeral",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

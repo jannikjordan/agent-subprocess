@@ -79,10 +79,13 @@ class DirectElevatedTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fail (model or effort refused) | version unavailable | launches 0", line)
 
-    def test_unverified_cli_version_refuses_before_open(self):
-        code, line = self.exercise("X-A", "wrong-version")
-        self.assertEqual(code, 1)
-        self.assertIn("fail (CLI version lacks verified launch controls) | version 0.177.0 | launches 0", line)
+    def test_unverified_cli_version_refuses_before_inventory(self):
+        for row, version in (("C-F", "2.1.345"), ("X-A", "0.177.0")):
+            with self.subTest(row=row), patch.object(direct, "Client") as client:
+                code, line = self.exercise(row, "wrong-version")
+                self.assertEqual(code, 1)
+                self.assertIn(f"fail (CLI version lacks verified launch controls) | version {version} | launches 0", line)
+                client.assert_not_called()
 
     def test_answer_delta_after_the_nonce_prevents_a_pass(self):
         code, line = self.exercise("X-A", "late-answer-delta")
@@ -111,22 +114,52 @@ class DirectElevatedTest(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn(f"fail ({reason})", line)
 
+    def test_codex_rejects_shell_proof(self):
+        code, line = self.exercise("X-A", "shell-tool")
+        self.assertEqual(code, 1)
+        self.assertIn("fail (unexpected proof tool)", line)
+
     def test_managed_claude_account_is_refused_before_open(self):
         code, line = self.exercise("C-F", "managed-login")
         self.assertEqual(code, 1)
         self.assertIn("fail (default personal login unverified)", line)
         self.assertIn("| launches 0 |", line)
 
-    def test_codex_suppresses_configured_mcp_and_refuses_global_instructions(self):
+    def test_claude_refuses_cached_managed_policy_before_any_cli_launch(self):
+        @contextmanager
+        def cached_policy(keep):
+            with fixture_home(keep):
+                (Path.home() / ".claude/remote-settings.json").symlink_to("missing-policy")
+                yield
+
+        fixture_home = direct.fixture_home
+        with (patch.object(direct, "fixture_home", cached_policy),
+              patch.object(direct, "check_cli_version") as version,
+              patch.object(direct, "Client") as client):
+            code, line = self.exercise("C-F")
+        self.assertEqual(code, 1)
+        self.assertIn("fail (Claude managed policy cache present) | version unavailable | launches 0", line)
+        version.assert_not_called()
+        client.assert_not_called()
+
+    def test_codex_accepts_global_instructions_and_disables_configured_mcp(self):
         with (patch.dict(os.environ, self.env), patch.object(tempfile, "tempdir", str(self.base)),
               direct.fixture_home(False)):
             workspace = direct.scratch_root() / "direct-test"
             workspace.mkdir()
             plan = direct.NativePlan("codex", workspace.parent, Path.home(), Path(sys.executable))
             (plan.store / "config.toml").write_text('[mcp_servers."fixture.name"]\ncommand = "unused"\n')
-            self.assertIn('mcp_servers={"fixture.name"={enabled=false}}', direct.codex_controls(plan, workspace))
             (plan.store / "AGENTS.md").touch()
-            with self.assertRaisesRegex(direct.Gate, "global instructions present"):
+            (plan.store / "AGENTS.override.md").touch()
+            self.assertIn('mcp_servers={"fixture.name"={enabled=false}}', direct.codex_controls(plan, workspace))
+            rules = plan.store / "rules"
+            rules.mkdir()
+            (rules / "default.rules").touch()
+            with self.assertRaisesRegex(direct.Gate, "rules present"):
+                direct.codex_controls(plan, workspace)
+            (rules / "default.rules").unlink()
+            (workspace / ".codex").mkdir()
+            with self.assertRaisesRegex(direct.Gate, "project configuration present"):
                 direct.codex_controls(plan, workspace)
 
     def test_wrong_mode_cannot_pass_core_attestation(self):
@@ -142,7 +175,7 @@ class DirectElevatedTest(unittest.TestCase):
         self.assertTrue((workspace.parent / "outside-proof.txt").is_file())
         evidence, = self.base.glob("*/tmp/agent-subprocess-live-runs/live-elevated-direct-*.txt")
         self.assertEqual(evidence.read_text(), line.split(" | scratch ")[0] + "\n")
-        self.assertNotIn((workspace / "proof.txt").read_text(), evidence.read_text())
+        self.assertNotIn((workspace / "proof.txt").read_text().strip(), evidence.read_text())
         self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
         self.assertFalse((workspace.parents[3] / ".agent-subprocess-live/live-cli.lock").exists())
 

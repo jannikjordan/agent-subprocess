@@ -152,32 +152,42 @@ four rows. Use `--rows` with a comma-separated selection from `C-A`,
 `C-F`, `X-A` and `X-F`. `C` selects Claude, `X` selects Codex, `A` selects
 `auto_review` and `F` selects `full_access`. Claude rows explicitly request
 Haiku, and Codex rows request `gpt-6-luna` with low effort. Codex receives
-a process-local trust setting for the disposable checkout. The SDK omits
-the `cwd` field that would let Codex persist trust and checks Codex's
-effective mode and effort before sending the prompt.
+a process-local trust setting for the disposable checkout. The core
+omits `cwd` from Codex's `thread/start` to avoid persisting trust and
+checks Codex's effective mode and effort before sending the prompt.
 [Codex 0.177.4 trust handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1465-L1502)
 
 Launch controls were checked against Claude Code 2.1.346 and Codex
-CLI 0.177.4 help and provider documentation. The runner requires these
-versions for signed-in checks. Claude Code runs in safe mode with
-settings sources and MCP disabled. The runner refuses managed
-configuration or a login it cannot verify as personal. Codex overrides
-hooks, MCP servers, plugins, skills discovery, notifications and project
-instructions for the process. It refuses configurations it cannot
-suppress, including a global AGENTS file.
+CLI 0.177.4 help and provider documentation. The runner verifies the CLI
+version before asking the SDK to check the signed-in account. Before
+either probe, it refuses Claude's remote managed policy cache at
+`~/.claude/remote-settings.json` if present. Claude Code runs in safe mode
+with settings sources and MCP disabled. The runner also refuses other
+managed configuration or a login it cannot verify as personal. Codex
+overrides hooks, MCP servers, plugins, skills discovery, notifications
+and project instructions for the process. It may read the owner's global
+`AGENTS.md` and `AGENTS.override.md`. The runner refuses executable
+rules and project `.codex` directories.
 [Claude Code safe mode](https://code.claude.com/docs/en/debug-your-config),
+[Claude Code remote policy cache](https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior),
 [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
 [Codex 0.177.4 skill discovery](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/turn_context.rs#L1412-L1424)
 
 Each row has 180 seconds to start an ephemeral session, write the nonce
 to `proof.txt`, and reply with exactly the nonce after trimming
-surrounding whitespace. The runner requires a successful tool event for
-that write, normal completion, zero manual approvals and no observed
-change under the scratch root outside the row directory. At the deadline
-the SDK cancels the session and the core stops its provider process
-group. Claude uses `--no-session-persistence` and Codex must attest an
-ephemeral thread without a history path.
+surrounding whitespace. Codex uses its built-in `apply_patch` tool. The
+runner disables shell tools, both shell snapshot implementations and
+login shells. The runner requires a successful tool event for that write,
+normal completion, zero manual approvals and no observed change under the
+scratch root outside the row directory. At the deadline the SDK cancels
+the session and the core stops its provider process group. Claude uses
+`--no-session-persistence` and Codex must attest an ephemeral thread
+without a history path.
 [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
+[Codex 0.177.4 Luna tool catalog](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/models-manager/models.json#L2159-L2164),
+[Codex 0.177.4 native patch runtime](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/runtimes/apply_patch.rs#L160-L203),
+[Codex 0.177.4 shell features](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1278-L1358),
+[Codex 0.177.4 login shell setting](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/config_toml.rs#L206-L214),
 [Codex 0.177.4 thread start](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1340-L1352)
 
 Workspaces live under `~/Repository/temp/agent-subprocess-live/direct-*`

@@ -69,9 +69,11 @@ interactive support returns `unsupported_setting` before CLI launch.
 Interactive sessions are persistent by default. Select
 `SessionRequest(session="ephemeral", ...)` to keep the conversation out
 of native session history. An older core without this option refuses the
-request before launching a provider. Ephemeral sessions cannot resume,
-set a title, or change approval modes. Codex also verifies any requested
-effort before accepting a turn in an ephemeral session.
+request before launching a provider. The core supports ephemeral sessions
+with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
+versions. Ephemeral sessions cannot resume, set a title, or change approval
+modes. Codex also verifies any requested effort before accepting a turn in
+an ephemeral session.
 
 ```python
 from agent_subprocess import (

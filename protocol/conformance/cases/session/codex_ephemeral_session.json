@@ -1,0 +1,50 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "The verified Codex app-server starts an ephemeral thread with no history path and attests the requested effort.",
+  "requires": ["interactive", "interactive_ephemeral"],
+  "operation": "session",
+  "request": {
+    "provider": "codex", "approval_mode": "ask", "session": "ephemeral",
+    "model": "gpt-6-luna", "effort": "low", "trust_workspace": true
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.177.4",
+      "session": {
+        "script": [
+          {"expect": {"id": 1, "method": "initialize"}},
+          {"send": {"$template": "codex.initialize_response", "id": 1, "result": {
+            "codexHome": {"$concat": [{"$var": "cwd"}, "/../elsewhere/.codex"]}
+          }}},
+          {"expect": {"method": "initialized"}},
+          {"expect": {"id": 2, "method": "configRequirements/read"}},
+          {"send": {"id": 2, "result": {"requirements": null}}},
+          {"expect": {"id": 3, "method": "config/read"}},
+          {"send": {"id": 3, "result": {"config": {"projects": {}}}}},
+          {"expect": {"id": 4, "method": "thread/start", "params": {"ephemeral": true}}},
+          {"send": {"id": 4, "result": {
+            "thread": {
+              "id": {"$var": "thread_id"}, "ephemeral": true, "path": null, "cwd": {"$var": "cwd"},
+              "environments": [{"environmentId": "local", "cwd": {"$var": "cwd"}, "runtimeWorkspaceRoots": [{"$var": "cwd"}]}]
+            },
+            "cwd": {"$var": "cwd"}, "runtimeWorkspaceRoots": [{"$var": "cwd"}],
+            "model": "gpt-6-luna", "reasoningEffort": "low", "activePermissionProfile": null,
+            "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "sandbox": {"type": "workspaceWrite", "networkAccess": false, "writableRoots": [],
+              "excludeTmpdirEnvVar": true, "excludeSlashTmp": false}
+          }}},
+          {"expect": {"id": 5, "method": "config/read"}},
+          {"send": {"id": 5, "result": {"config": {"projects": {}}}}},
+          {"expect": {"id": 6, "method": "collaborationMode/list"}},
+          {"send": {"id": 6, "result": {"data": []}}}
+        ]
+      }
+    }
+  },
+  "script": [{"await_event": {"kind": "session", "data": {"state": "attested"}}}, {"close": {}}],
+  "expect": {
+    "result": {"status": "closed", "error": null},
+    "events": {"kinds": ["session", "command_result", "finished"]},
+    "observed": {"codex": {"invocations": ["help", "version", "session"]}}
+  }
+}
