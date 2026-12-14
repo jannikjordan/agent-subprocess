@@ -1182,6 +1182,13 @@ auth_replay = launch.get("auth_replay", False)
 home, tmp = Path(env.get("CODEX_HOME", env["HOME"])), Path(env["TMPDIR"])
 if home.is_symlink() or tmp.is_symlink() or any(tmp.iterdir()) or (not auth_replay and set(home.iterdir()) != {tmp}):
     raise SystemExit("Generate a fresh bundle for each startup probe.")
+if auth_replay:
+    store = home / ".codex"
+    identity = store / "installation_id"
+    if (home != bundle / "auth-home" or store.is_symlink() or identity.is_symlink()
+            or set(home.iterdir()) != {store} or set(store.iterdir()) != {identity}):
+        print("probe_exit=125 stage=probe-auth/replay-layout", flush=True)
+        sys.exit(125)
 try:
     proxy = ConnectProxy((), port=launch["port"])
 except OSError:
@@ -1200,7 +1207,9 @@ try:
         capture = io.BytesIO()
         try:
             code = run_traced(argv, seconds, capture)
-            stage = ACCOUNT_PROBE_STEPS.get(code, "trace" if code in TRACE_ERRORS else "account-read")
+            stage = ACCOUNT_PROBE_STEPS.get(code)
+            if stage is None:
+                stage = "trace" if code in TRACE_ERRORS else "account-read" if code in (0, 1) else "reducer"
         except (BoundaryError, OSError, SystemExit):
             code, stage = 125, "seatbelt-launch"
         print(f"probe_exit={code} stage=probe-auth/{stage}", flush=True)
@@ -1687,11 +1696,13 @@ class ElevatedWatchdog:
                 null = cleanup.enter_context(open(os.devnull, "rb+"))
                 scratch = None
                 probe_audit = None
-                if self.native.provider == "codex" and kind == "ipc_probe":
+                if self.native.provider == "codex" and kind in {"ipc_probe", "auth"}:
                     try:
-                        probe_audit = live_native.begin_ipc(codex_name=self.native.executable.name)
+                        probe_audit = live_native.begin_ipc(
+                            codex_name=self.native.executable.name, authenticated=codex_account,
+                        )
                     except (OSError, ValueError, subprocess.SubprocessError):
-                        raise live_native.Unestablished("The signed-out Codex IPC audit could not be started.") from None
+                        raise live_native.Unestablished("The Codex probe IPC audit could not be started.") from None
                     cleanup.callback(probe_audit.close)
                 if codex_account:
                     scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
@@ -2089,6 +2100,8 @@ class ElevatedWatchdog:
                     audit_options = {}
                     if backend_probe is not None:
                         audit_options["denial_context"] = backend_probe.denial_context
+                    if auth_probe is not None:
+                        audit_options["denial_context"] = auth_probe.denial_context
                     observed, issue, *details = live_native.observe_ipc(
                         audit, pid, auth=signed_in, provider_trace=provider_trace and signed_in,
                         wait_for_keychain=kind == "security_probe", **audit_options,
@@ -2116,6 +2129,11 @@ class ElevatedWatchdog:
                     counts["probe_blocked"] = self.row_blocked is not None
                 if codex_account and code == live_probe.ACCOUNT_INITIALIZE_FAILED:
                     diagnostic = account_errors[0] if account_errors else {"error_class": "unclassified"}
+                    if auth_probe is not None and diagnostic["error_class"] == "unclassified" and any(
+                        item.partition(":")[2] in live_probe.CODEX_AUTH_DENIAL_TARGETS
+                        for item in counts.get("probe_denials", ())
+                    ):
+                        diagnostic = {"error_class": "initialize-with-sandbox-denials"}
                     counts.update({f"probe_{key}": value for key, value in diagnostic.items()})
                     if probe_installation_id is not None:
                         counts["probe_installation_id"] = probe_installation_id

@@ -60,7 +60,7 @@ ACCOUNT_STARTUP_ERRORS = (
     ("permission-denied", rb"permission denied|operation not permitted|read-only file system|\b(?:EPERM|EACCES)\b"),
 )
 ACCOUNT_INIT_ERROR_CLASSES = frozenset({
-    "rpc-error", "unclassified", "managed-config-denied", *ACCOUNT_RPC_ERRORS.values(),
+    "rpc-error", "unclassified", "managed-config-denied", "initialize-with-sandbox-denials", *ACCOUNT_RPC_ERRORS.values(),
     *(label for label, _ in ACCOUNT_STARTUP_ERRORS),
 })
 PERMISSION_PATHS = frozenset({
@@ -100,9 +100,11 @@ DENIAL_OPS = frozenset({
 DENIAL_TARGETS = frozenset({
     "sqlite", "installation-id", "probe-home", "probe-log-dir", "workspace", "run-tmp", "run-root",
     "home", "private-var-folders", "system-ssl-config", "system-etc", "managed-config", "vfs.disk-space",
-    "codex-package.json", "codex-path", "codex-resources", "other",
+    "codex-package.json", "codex-path", "codex-resources", "codex-arg0", "codex-bin", "codex-code-mode-host",
+    "urandom", "other",
 })
 DENIAL_LIMIT = 12
+CODEX_AUTH_DENIAL_TARGETS = frozenset({"codex-arg0", "codex-bin", "codex-code-mode-host", "urandom"})
 
 
 def reply_frames(stream, deadline):
@@ -540,6 +542,16 @@ def denial_target(target, run, probe_home, home, manifest=None):
         return "codex-package.json"
     if manifest is not None and path.parent == manifest.parent and path.name in {"codex-path", "codex-resources"}:
         return path.name
+    if manifest is not None:
+        bin_dir = manifest.parent / "bin"
+        if path == bin_dir:
+            return "codex-bin"
+        if path == bin_dir / "codex-code-mode-host":
+            return "codex-code-mode-host"
+    if path == PurePosixPath("/dev/urandom"):
+        return "urandom"
+    if path.is_relative_to(home / ".codex" / "tmp" / "arg0-macos"):
+        return "codex-arg0"
     if path.is_relative_to(run):
         if path.name == "installation_id":
             return "installation-id"
@@ -594,8 +606,9 @@ def ipc_from_events(events, marker, pid, authenticated, *, denial_context=(), sa
                        "file-read-data:codex-package.json", "file-read-metadata:codex-path",
                        "file-read-metadata:codex-resources", "file-read-metadata:managed-config",
                        "file-read-data:managed-config"}
-            named = sorted(denials & startup)
-            return *verdict, sorted(named + sorted(denials - startup)[:DENIAL_LIMIT - len(named)])
+            named = sorted(item for item in denials if item in startup
+                           or item.partition(":")[2] in CODEX_AUTH_DENIAL_TARGETS)[:DENIAL_LIMIT]
+            return *verdict, sorted(named + sorted(denials - set(named))[:DENIAL_LIMIT - len(named)])
         if event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I):
             break
         # A live stream already selected sender == "Sandbox" at the source.
@@ -627,13 +640,20 @@ def ipc_from_events(events, marker, pid, authenticated, *, denial_context=(), sa
 class SandboxDenialStream:
     """Collect a bounded window of live kernel records without persisting payloads."""
 
-    def __init__(self, marker, process_name):
+    def __init__(self, marker, process_name, *, authenticated=False):
         subject = json.dumps(f"Sandbox: {process_name}(")
         predicate = (
             f'(sender == "Sandbox" AND eventMessage CONTAINS {subject})'
             f' OR eventMessage == "{marker}:start" OR eventMessage == "{marker}:end"'
             f' OR eventMessage MATCHES[c] ".*{LOG_LOSS}.*"'
         )
+        if authenticated:
+            helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
+            subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
+            predicate += (
+                f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
+                f" OR ({KERNEL_SANDBOX} AND eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
+            )
         self.marker = marker
         self.events = []
         self.pending = b""
@@ -809,8 +829,7 @@ if __name__ == "__main__":
             if replay and (
                 home != run.parent / "auth-home" or Path.cwd() != run / "ws" or store != home / ".codex"
                 or os.environ.get("HOME") != str(home) or "CODEX_HOME" in os.environ
-                or home.is_symlink() or store.is_symlink() or set(home.iterdir()) != {store}
-                or set(store.iterdir()) != {store / "installation_id"} or (store / "installation_id").is_symlink()
+                or home.is_symlink() or store.is_symlink() or (store / "installation_id").is_symlink()
             ):
                 raise ValueError("The auth replay requires a disposable home without credentials.")
             code = account(sys.argv[6:], deadline=float(sys.argv[2]), report_pid=not replay,

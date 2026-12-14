@@ -736,6 +736,50 @@ class NativeInventoryTest(unittest.TestCase):
                 SyntheticPlan("codex", self.run, self.home, executable).inventory((self.home,)), port=12345,
             )
 
+    def test_codex_signed_in_startup_grants_are_scoped(self):
+        executable = self.root / "package" / "bin" / "codex"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        (executable.parent.parent / "codex-package.json").touch()
+        helper = executable.with_name("codex-code-mode-host")
+        helper.touch()
+        for provider, signed_in in (("codex", True), ("codex", False), ("claude", True)):
+            with self.subTest(provider=provider, signed_in=signed_in):
+                plan = SyntheticPlan(provider, self.run, self.home, executable)
+                if provider == "codex":
+                    (plan.store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+                profile = self.root / f"{provider}-{signed_in}.sb"
+                command = boundary.wrapped_command(
+                    profile, [str(executable)], plan.inventory((plan.store,), signed_in=signed_in), port=12345,
+                )
+                text = profile.read_text()
+                params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+
+                def grants(path):
+                    return {line.replace(f'(param "{key}")', '"fixture"')
+                            for key, value in params.items() if value == str(path)
+                            for line in text.splitlines() if f'"{key}"' in line}
+
+                tmp = plan.store / "tmp"
+                if provider == "codex" and signed_in:
+                    self.assertIn('(allow file-read-data (literal "/dev/urandom"))', text)
+                    self.assertEqual(grants(tmp), {'(allow file-read-metadata file-write-create (literal "fixture"))'})
+                    self.assertEqual(grants(tmp / "arg0-macos"), {
+                        '(allow file-read-metadata file-read-data file-write-create file-write-data file-write-mode '
+                        'file-write-unlink (subpath "fixture"))', '(deny file-write-unlink (literal "fixture"))',
+                    })
+                    self.assertIn('(allow file-read-metadata file-read-data (literal "fixture"))',
+                                  grants(executable.parent))
+                    self.assertEqual(grants(helper), {'(allow file-read-metadata (literal "fixture"))'})
+                else:
+                    self.assertNotIn("/dev/urandom", text)
+                    self.assertFalse(grants(tmp) | grants(tmp / "arg0-macos") | grants(helper))
+                    self.assertNotIn('(allow file-read-metadata file-read-data (literal "fixture"))',
+                                     grants(executable.parent))
+                self.assertFalse(any("(subpath " in line for line in grants(executable.parent)))
+                self.assertNotIn("/private/etc/passwd", text)
+                self.assertNotIn("opendirectoryd", text)
+
     def test_keychain_probe_does_not_request_password_data(self):
         sec, cf = Mock(), Mock()
         sec.SecKeychainGetUserInteractionAllowed.return_value = 0
@@ -794,14 +838,15 @@ for message in (
     def test_codex_live_log_captures_startup_denials_without_using_log_history(self):
         run = PurePosixPath("/private/tmp/run-fixture")
         probe_home = run / "home" / "codex-probe-fixture"
+        home = PurePosixPath("/Users/fixture")
         manifest = PurePosixPath("/opt/fixture/codex-package.json")
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             process = Mock(stdout=reader, **{"poll.return_value": None})
 
             def emit(window, edge):
-                def event(message, pid=0):
-                    writer.write(json.dumps({"eventMessage": message, "processID": pid}).encode() + b"\n")
+                def event(message, pid=0, **source):
+                    writer.write(json.dumps({"eventMessage": message, "processID": pid, **source}).encode() + b"\n")
 
                 if edge == "start":
                     event("Sandbox: codex(456) deny(1) file-read-data /private/var/folders/old")
@@ -812,8 +857,13 @@ for message in (
                 event(f"Sandbox: codex(456) deny(1) file-read-metadata {manifest.with_name('codex-path')}")
                 event(f"Sandbox: codex(456) deny(1) file-read-metadata {manifest.with_name('codex-resources')}")
                 event("Sandbox: codex(456) deny(1) file-read-data /etc/codex/config.toml")
+                event("Sandbox: codex(456) deny(1) file-read-data /dev/urandom")
+                event(f"Sandbox: codex(456) deny(1) file-read-data {manifest.parent / 'bin'}")
+                event(f"Sandbox: codex(456) deny(1) file-read-metadata {manifest.parent / 'bin/codex-code-mode-host'}")
+                event(f"Sandbox: codex(456) deny(1) file-read-metadata {home / '.codex/tmp/arg0-macos'}")
                 event("Sandbox: codex(457) deny(1) file-read-data /private/var/folders/wrong-pid")
                 event("Sandbox: codex(456) deny(1) mach-lookup com.apple.securityd", pid=456)
+                event("Showing authorization dialog", pid=450, processImagePath="/usr/libexec/SecurityAgent")
                 event(f"{window.marker}:end")
                 event("Sandbox: codex(456) deny(1) file-read-data /etc/ssl/openssl.cnf")
 
@@ -823,20 +873,23 @@ for message in (
                 patch.object(native.subprocess, "run", side_effect=AssertionError("Queried log history")),
                 patch.object(native.time, "sleep"),
             ):
-                window = native.begin_ipc(codex_name="codex")
+                window = native.begin_ipc(codex_name="codex", authenticated=True)
                 try:
                     services, issue, denials = native.observe_ipc(
-                        window, 456, denial_context=(run, probe_home, PurePosixPath("/Users/fixture"), manifest),
+                        window, 456, auth=True, provider_trace=True, denial_context=(run, probe_home, home, manifest),
                     )
                 finally:
                     window.close()
             self.assertEqual((services, issue, denials), (
-                frozenset(), False, ["file-read-data:managed-config", "file-read-metadata:codex-package.json",
-                                     "file-read-metadata:codex-path",
+                frozenset(), True, ["file-read-data:codex-bin", "file-read-data:managed-config",
+                                     "file-read-data:urandom", "file-read-metadata:codex-arg0",
+                                     "file-read-metadata:codex-code-mode-host",
+                                     "file-read-metadata:codex-package.json", "file-read-metadata:codex-path",
                                      "file-read-metadata:codex-resources", "system-info:vfs.disk-space"],
             ))
             self.assertIn("stream", spawn.call_args.args[0])
             self.assertIn('sender == "Sandbox"', spawn.call_args.args[0][-1])
+            self.assertIn('process IN {', spawn.call_args.args[0][-1])
             process.kill.assert_called_once_with()
             self.assertFalse(window.stream.events)
 

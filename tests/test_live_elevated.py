@@ -954,6 +954,19 @@ exec "$@"
         self.assertIn("Fixture diagnostic path $HOME", console.getvalue())
         self.assertNotIn("rpc-payload-sentinel", console.getvalue())
         self.assertFalse((bundle / "native-stderr.log").exists())
+        (fixture_id.parent / "unexpected").touch()
+        console = io.StringIO()
+        with (
+            patch.object(boundary, "ConnectProxy") as proxy,
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(sys, "argv", [str(bundle / "run.py")]),
+            redirect_stdout(console),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(str(bundle / "run.py"), run_name="__main__")
+        proxy.assert_not_called()
+        self.assertEqual(result.exception.code, 125)
+        self.assertEqual(console.getvalue(), "probe_exit=125 stage=probe-auth/replay-layout\n")
 
     def test_security_probe_renders_no_mach_grants_and_audits_provider_pid_in_both_modes(self):
         run = self.begin()
@@ -1048,6 +1061,44 @@ exec "$@"
             "auth=none (exit=81, blocked=no, step=initialize, error=permission-denied, "
             "stderr-path=none, stderr-op=none, denials=unverified)",
         ))
+
+    def test_codex_auth_failure_records_native_startup_denials(self):
+        run = self.begin()
+        with run.elevated_workspace("codex") as root:
+            watcher = self.watchdog(run, root)
+            watcher.row = "X-A"
+            watcher.native = native_plan.NativePlan("codex", root, self.home, PYTHON)
+            watcher.backend = "file"
+            watcher.reads = ()
+            store = watcher.native.store
+            store.mkdir(exist_ok=True)
+            (store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+            watcher.inventory = watcher.native.inventory((store,), signed_in=True)
+            proxy = Mock(port=12345, **{"join.return_value": True,
+                                       "counts.return_value": {"tunnels": 0, "rejected": 0}})
+            command = fixture_exec("""
+import json, sys
+print(json.dumps({"pid": 456}), flush=True)
+print(json.dumps({"error_class": "unclassified"}), flush=True)
+sys.exit(81)
+""")
+            denials = ["file-read-data:urandom", "file-read-metadata:codex-arg0"]
+            with (
+                patch.object(boundary, "ConnectProxy", return_value=proxy),
+                patch.object(boundary, "wrapped_command", return_value=command),
+                patch.object(native_plan, "observe_ipc", return_value=(frozenset(), False, denials)) as audit,
+                patch.object(native_plan, "begin_ipc", return_value=Mock()) as begin,
+            ):
+                self.assertEqual(watcher._probe_call([], "auth"), (81, b""))
+            begin.assert_called_once_with(codex_name=PYTHON.name, authenticated=True)
+            self.assertEqual(audit.call_args.args[1], 456)
+            self.assertTrue(audit.call_args.kwargs["auth"])
+            self.assertEqual(audit.call_args.kwargs["denial_context"][2], self.home)
+            record = run.state()["generations"][-1]
+            self.assertEqual(tuple(self.runner()["probe_audits"]([record])), (
+                "auth=none (exit=81, blocked=no, step=initialize, error=initialize-with-sandbox-denials, "
+                "denials=file-read-data:urandom,file-read-metadata:codex-arg0)",
+            ))
 
     def test_watchdog_reports_startup_stage_without_exception_details(self):
         run = self.begin()
@@ -1356,8 +1407,7 @@ else:
 
             def audit(_window, pid, *, auth, provider_trace, wait_for_keychain, denial_context=()):
                 self.assertFalse(wait_for_keychain)
-                if denial_context:
-                    self.assertFalse(auth)
+                if denial_context and not auth:
                     return frozenset(), False, []
                 if auth:
                     self.assertTrue(provider_trace)
@@ -1370,7 +1420,7 @@ else:
                     else:
                         self.assertEqual(pid, int((scratch / "provider.pid").read_text()))
                     seen_accounts.append(pid)
-                return frozenset(), False
+                return (frozenset(), False, []) if denial_context else (frozenset(), False)
 
             def no_credential_files():
                 for file in self.root.rglob("*"):

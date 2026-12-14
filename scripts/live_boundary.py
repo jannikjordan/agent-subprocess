@@ -332,6 +332,30 @@ def wrapped_command(
                         if inventory.protects(directory):
                             raise BoundaryError("A package directory overlaps protected state")
                     rule("allow file-read-metadata", directory)
+            if inventory.installation_id is not None:
+                # The packaged launcher probes the bin directory and a specific optional helper.
+                bin_dir = inventory.codex_executable.parent
+                rule("allow file-read-metadata file-read-data", bin_dir)
+                helper = bin_dir / "codex-code-mode-host"
+                if not helper.is_symlink():
+                    rule("allow file-read-metadata", helper)
+        if inventory.installation_id is not None:
+            rules.append('(allow file-read-data (literal "/dev/urandom"))')
+            # Only the arg0 namespace needs helper files and cleanup on macOS.
+            # https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/arg0/src/lib.rs#L352-L399
+            tmp = inventory.state_store / "tmp"
+            arg0 = tmp / "arg0-macos"
+            with profile_step("codex-arg0"):
+                for directory in (tmp, arg0):
+                    plain(directory)
+                    if directory.exists() and not directory.is_dir():
+                        raise BoundaryError("A Codex helper location is not a directory")
+            rule("allow file-read-metadata file-write-create", tmp)
+            rule(
+                "allow file-read-metadata file-read-data file-write-create file-write-data file-write-mode "
+                "file-write-unlink", arg0, "subpath",
+            )
+            rule("deny file-write-unlink", arg0)
     tls_config = Path("/private/etc/ssl/openssl.cnf") if tls_probe and executable == Path("/usr/bin/curl") else None
     if tls_config is not None:
         # Apple's curl 8.7.1 aborts before CONNECT if LibreSSL cannot read

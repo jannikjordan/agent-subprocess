@@ -200,13 +200,13 @@ class IpcWindow:
             self.stream.close()
 
 
-def begin_ipc(*, codex_name=None):
+def begin_ipc(*, codex_name=None, authenticated=False):
     """Emit the first witness before the provider group may exec."""
     audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}")
     if codex_name is None:
         audit.emit("start")
         return audit
-    audit = replace(audit, stream=SandboxDenialStream(audit.marker, codex_name))
+    audit = replace(audit, stream=SandboxDenialStream(audit.marker, codex_name, authenticated=authenticated))
     try:
         deadline = time.monotonic() + LOG_QUERY_SECONDS
         # A marker seen by the subscriber proves startup before Codex can exec.
@@ -229,7 +229,7 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False, wait_for_keych
         if not window.stream.until("end", time.monotonic() + LOG_QUERY_SECONDS):
             raise Unestablished("The live Seatbelt log stream did not include its end witness.")
         services, issue, denials = ipc_from_events(
-            window.stream.events, window.marker, pid, False, denial_context=denial_context, sandbox_stream=True,
+            window.stream.events, window.marker, pid, auth, denial_context=denial_context, sandbox_stream=True,
         )
         return frozenset(services), issue, denials
     window.emit("end")
@@ -853,6 +853,12 @@ class CodexAuthProbe:
     @property
     def reads(self):
         return PROBE_SCRIPT, self.plan.executable
+
+    @property
+    def denial_context(self):
+        manifest = boundary.codex_package_manifest(self.plan.executable)
+        paths = (self.plan.run, self.scratch, self.plan.home)
+        return (*paths, manifest) if manifest is not None else paths
 
     def inventory(self, inventory):
         """Retain the existing ID and isolate all required database writes."""

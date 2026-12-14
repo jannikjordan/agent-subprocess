@@ -313,9 +313,9 @@ the exact `codex/config.toml`, `codex/requirements.toml` and
 permission error is reported as `managed-config-denied` if opening one
 of those admin paths also returns a permission error. The elevated
 campaign separately requires a host without managed configuration.
-The campaign subscribes to the Seatbelt log before starting the
-signed-out Codex probe and reduces records for the App Server PID
-within that window.
+The campaign subscribes to the Seatbelt log before starting either
+Codex probe and reduces records for the App Server PID within that
+window. The signed-in probe also watches for Keychain helper activity.
 
 Open a terminal on the macOS host and start the Seatbelt log stream.
 
@@ -365,7 +365,13 @@ Codex store for the chosen login backend and a private scratch directory
 for the startup databases. The profile lets Codex normalize the existing
 installation ID to mode 0644. The campaign collects the version before
 running its auth gate and includes fixed auth-stage diagnostics in the
-row summary.
+row summary. Signed-in Codex can create the exact `tmp` directory and
+manage helpers under `tmp/arg0-macos`. The profile also allows reading
+`/dev/urandom`, listing the exact packaged `bin` directory, and checking
+metadata for its optional `codex-code-mode-host`. If initialization
+fails without a specific error and the audit sees a denial on one of
+these targets, the row reports `initialize-with-sandbox-denials` and
+the redacted denial list.
 
 These are the phases of Codex 0.177.4 stdio startup before the state DB.
 
