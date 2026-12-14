@@ -469,7 +469,7 @@ impl Case<'_> {
     }
 
     fn core_env(&self) -> Vec<(String, String)> {
-        let host_env: Vec<(String, String)> = self.setup()["host_env"]
+        let mut host_env: Vec<(String, String)> = self.setup()["host_env"]
             .as_object()
             .map(|env| {
                 env.iter()
@@ -492,6 +492,14 @@ impl Case<'_> {
             for store in [".claude", ".codex"] {
                 fs::create_dir_all(home.join(store)).unwrap();
             }
+        }
+        if self.case["operation"] == "session" && self.case["request"]["provider"] == "codex" {
+            // Release Codex sessions on Windows use the real profile folder
+            // unless CODEX_HOME is set. USERPROFILE only confines discovery.
+            host_env.push((
+                "CODEX_HOME".to_owned(),
+                home.join(".codex").into_os_string().into_string().unwrap(),
+            ));
         }
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }

@@ -13,9 +13,7 @@
       "session": {
         "script": [
           {"expect": {"id": 1, "method": "initialize"}},
-          {"send": {"$template": "codex.initialize_response", "id": 1, "result": {
-            "codexHome": {"$concat": [{"$var": "cwd"}, "/../elsewhere/.codex"]}
-          }}},
+          {"send": {"$template": "codex.initialize_response", "id": 1}},
           {"expect": {"method": "initialized"}},
           {"expect": {"id": 2, "method": "configRequirements/read"}},
           {"send": {"id": 2, "result": {"requirements": null}}},

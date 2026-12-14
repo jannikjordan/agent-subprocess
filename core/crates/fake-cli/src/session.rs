@@ -46,9 +46,13 @@ const TEMPLATES: &str = include_str!("templates.json");
 fn default_vars() -> Map<String, Value> {
     let cwd = std::env::current_dir()
         .map_or_else(|_| String::new(), |dir| dir.to_string_lossy().into_owned());
+    let codex_home = std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .unwrap_or_else(|| "/synthetic/codex-home".to_owned());
     let defaults = json!({
         "cwd": cwd,
-        "codex_home": "/synthetic/codex-home",
+        "codex_home": codex_home,
         "session_id": "00000000-0000-4000-8000-00000000c1a0",
         "thread_id": "00000000-0000-7000-8000-00000000c0de",
         "turn_id": "00000000-0000-7000-8000-0000000000a1",
