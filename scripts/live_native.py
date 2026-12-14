@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import uuid
 import warnings
@@ -22,6 +23,9 @@ from pathlib import Path
 import live_boundary as boundary
 from live_probe import (
     CODEX_TRACE_ENV as CODEX_TRACE_ENV,
+    IPC_ERRORS,
+    IPC_PROBE_GRACE_SECONDS,
+    IPC_PROBE_TIMEOUT,
     KEYCHAIN_IPC as KEYCHAIN_IPC,
     TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
     TRACE_ERRORS as TRACE_ERRORS,
@@ -37,6 +41,8 @@ from live_probe import (
 # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/login/src/auth/manager.rs
 HOSTS = {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)}
 PROBE_SCRIPT = Path(__file__).with_name("live_probe.py").resolve()
+IPC_WITNESS_TIMEOUT = 2
+IPC_OBSERVATION_SECONDS = IPC_WITNESS_TIMEOUT + IPC_PROBE_TIMEOUT
 CLAUDE_FLAGS = (
     "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
@@ -163,18 +169,24 @@ class IpcWindow:
 
     start: str
     marker: str
+    deadline: float | None = None
 
     def emit(self, edge):
+        timeout = IPC_WITNESS_TIMEOUT
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+        if timeout <= 0:
+            raise Unestablished("The IPC witness deadline expired.")
         subprocess.run(
             ["/usr/bin/logger", "-t", "agent-subprocess-live", f"{self.marker}:{edge}"],
             env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=2,
+            check=True, timeout=timeout,
         )
 
 
-def begin_ipc():
+def begin_ipc(*, deadline=None):
     """Emit the first witness before the provider group may exec."""
-    audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}")
+    audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}", deadline)
     audit.emit("start")
     return audit
 
@@ -183,11 +195,26 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-         window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture"],
-        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-    )
+    incomplete = "The Keychain or trust IPC diagnostics were incomplete."
+    now = time.monotonic()
+    probe_deadline = now + IPC_PROBE_TIMEOUT
+    if window.deadline is not None:
+        probe_deadline = min(probe_deadline, window.deadline)
+    query_deadline = probe_deadline - IPC_PROBE_GRACE_SECONDS
+    if query_deadline <= now:
+        raise Unestablished(f"{incomplete} The probe deadline expired.")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
+             window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture",
+             str(query_deadline)],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=probe_deadline - now,
+        )
+    except subprocess.TimeoutExpired:
+        raise Unestablished(f"{incomplete} The probe exceeded its deadline.") from None
+    if time.monotonic() >= probe_deadline:
+        raise Unestablished(f"{incomplete} The probe exceeded its deadline.")
     try:
         services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
         if type(issue) is bool and isinstance(services, list) and all(
@@ -196,7 +223,8 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False):
             return frozenset(services), issue
     except (TypeError, ValueError):
         pass
-    raise Unestablished("The Keychain or trust IPC diagnostics were incomplete.")
+    reason = IPC_ERRORS.get(result.returncode)
+    raise Unestablished(f"{incomplete} {reason}" if reason else incomplete)
 
 
 class CodexTracePipe:
