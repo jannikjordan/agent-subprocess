@@ -260,6 +260,9 @@ def direct_codex_turn(wire, request, notice, direct):
     turn = "turn-1"
     change = {"path": "unrelated.txt" if direct.case == "wrong-tool" else str(marker.path),
               "kind": {"type": "add"}, "diff": marker.content.decode("ascii")}
+    if direct.case == "wrong-patch-content":
+        direct.perform(marker)
+        change["diff"] = "wrong contents\n"
     item = {"type": "fileChange", "id": "patch-1", "status": "inProgress", "changes": [change]}
     if direct.case == "shell-tool":
         item = {"type": "commandExecution", "id": "shell-1", "status": "inProgress",
@@ -267,7 +270,10 @@ def direct_codex_turn(wire, request, notice, direct):
     wire.emit({"id": request["id"], "result": {"turn": codex_turn_payload(turn, started_at=None)}})
     notice("turn/started", turn=codex_turn_payload(turn))
     notice("item/started", turnId=turn, startedAtMs=1, item=item)
-    direct.perform(marker)
+    if direct.case != "wrong-patch-content":
+        direct.perform(marker)
+    if direct.case == "wrong-completion-content":
+        change["diff"] = marker.content.decode("ascii").rstrip("\n")
     item["status"] = "failed" if direct.case == "failed-tool" else "completed"
     notice("item/completed", turnId=turn, completedAtMs=2, contentTokenCount=None, item=item)
     notice("turn/diff/updated", turnId=turn, diff=change["diff"])
@@ -377,7 +383,8 @@ def run_direct(provider, row, args):
     """Handle public SDK inventory probes and the one direct fixture turn."""
     case = args.pop(0).removeprefix("--fixture-case=") if args and args[0].startswith("--fixture-case=") else "pass"
     projects = {}
-    if provider == "codex":
+    claude_controlled = False
+    if provider == "codex" and args != ["--version"]:
         assert args.pop(0) == "--strict-config"
         overrides = set()
         while args[:1] == ["-c"]:
@@ -389,8 +396,11 @@ def run_direct(provider, row, args):
         assert {"features.hooks=false", "features.plugins=false", "features.skip_host_skill_discovery=true",
                 "features.shell_tool=false", "features.shell_snapshot=false", "features.shell_snapshot_v2=false",
                 "allow_login_shell=false", "features.apply_patch_streaming_events=false",
-                "notify=[]", "mcp_servers={}", "project_doc_max_bytes=0"} <= overrides
-    else:
+                "notify=[]", "mcp_servers={}", "project_doc_max_bytes=0", "features={}",
+                "personality='none'", "service_tier='default'", "memories.use_memories=false",
+                "memories.generate_memories=false", "memories.dedicated_tools=false"} <= overrides
+    elif "--tools" in args:
+        claude_controlled = True
         assert {"--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources"} <= set(args)
         assert args[args.index("--setting-sources") + 1] == ""
         assert args[args.index("--mcp-config") + 1] == '{"mcpServers":{}}'
@@ -405,12 +415,17 @@ def run_direct(provider, row, args):
     if args == ["--version"]:
         print((VERSION if case == "wrong-version" else DIRECT_VERSION)[provider])
     elif args[-1:] == ["--help"] and (provider, scope) in help_files:
+        if claude_controlled and scope == ("auth", "status"):
+            scope = ()
         folder = Path(__file__).resolve().parents[1] / "protocol/conformance/help"
         print((folder / help_files[provider, scope]).read_text(encoding="utf-8"), end="")
     elif provider == "claude" and args == ["--safe-mode", "--restricted", "auth", "status", "--json"]:
-        print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "team" if case == "managed-login" else "ultra",
-                          "apiProvider": "firstParty"}))
+        assert not claude_controlled
+        plan = {"managed-login": "team", "wrong-plan": "pro"}.get(case, "max")
+        print(json.dumps({"loggedIn": case != "signed-out", "authMethod": "claude.ai", "subscriptionType": plan,
+                          "apiProvider": "thirdParty" if case == "third-party-login" else "firstParty"}))
     elif provider == "claude":
+        assert claude_controlled and case not in {"managed-login", "signed-out", "wrong-plan", "third-party-login"}
         claude(Wire(None), row, args, DirectTurn(case))
     else:
         codex(Wire(None), row, DirectTurn(case), projects)

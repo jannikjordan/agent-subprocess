@@ -87,6 +87,37 @@ class DirectElevatedTest(unittest.TestCase):
                 self.assertIn(f"fail (CLI version lacks verified launch controls) | version {version} | launches 0", line)
                 client.assert_not_called()
 
+    def test_version_probe_uses_metadata_environment_only(self):
+        source = """
+import os
+# macOS can inject this when launching a binary with an explicit environment.
+assert set(os.environ) - {'__CF_USER_TEXT_ENCODING'} == {
+    'HOME', 'LC_CTYPE', 'PATH', 'DO_NOT_TRACK', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+    'CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED',
+}
+assert os.environ['HOME'] == '/synthetic-home'
+assert os.environ['PATH'] == '/bin:/usr/bin'
+assert os.environ['DO_NOT_TRACK'] == '1'
+assert os.environ['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] == '1'
+assert os.environ['CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'] == '1'
+print('codex-cli 0.177.4')
+"""
+        environment = {"HOME": "/synthetic-home", "LC_CTYPE": "C", "PATH": ".:/bin::relative:/usr/bin",
+                       "OPENAI_API_KEY": "synthetic-token", "DO_NOT_TRACK": "0", "CODEX_HOME": "/ignored"}
+        evidence = direct.Evidence()
+        with patch.dict(os.environ, environment, clear=True):
+            direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", evidence,
+                                     direct.time.monotonic() + 5)
+        self.assertEqual(evidence.version, "0.177.4")
+
+    def test_version_probe_rejects_stdout_over_its_byte_limit(self):
+        source = f"import sys; sys.stdout.write('codex-cli 0.177.4' + ' ' * {direct.MAX_VERSION_BYTES})"
+        evidence = direct.Evidence()
+        with self.assertRaisesRegex(direct.Gate, "CLI version unavailable"):
+            direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", evidence,
+                                     direct.time.monotonic() + 5)
+        self.assertEqual(evidence.version, "unavailable")
+
     def test_answer_delta_after_the_nonce_prevents_a_pass(self):
         code, line = self.exercise("X-A", "late-answer-delta")
         self.assertEqual(code, 1)
@@ -119,11 +150,28 @@ class DirectElevatedTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fail (unexpected proof tool)", line)
 
-    def test_managed_claude_account_is_refused_before_open(self):
-        code, line = self.exercise("C-F", "managed-login")
-        self.assertEqual(code, 1)
-        self.assertIn("fail (default personal login unverified)", line)
-        self.assertIn("| launches 0 |", line)
+    def test_codex_requires_exact_patch_contents_in_start_and_completion(self):
+        for case, reason in (("wrong-patch-content", "unexpected proof tool"),
+                             ("wrong-completion-content", "proof tool did not succeed")):
+            with self.subTest(case=case):
+                code, line = self.exercise("X-F", case, keep=True)
+                self.assertEqual(code, 1)
+                self.assertIn(f"fail ({reason})", line)
+                workspace = Path(line.strip().rsplit(" | scratch ", 1)[1])
+                self.assertRegex((workspace / "proof.txt").read_bytes(), rb"\A[0-9a-f]{32}\n\Z")
+
+    def test_claude_max_login_uses_restricted_inventory_without_session_flags(self):
+        code, line = self.exercise("C-F")
+        self.assertEqual(code, 0)
+        self.assertIn("fixture pass | version 2.1.346 | launches 1", line)
+
+    def test_other_claude_accounts_are_refused_before_open(self):
+        for case in ("managed-login", "signed-out", "wrong-plan", "third-party-login"):
+            with self.subTest(case=case):
+                code, line = self.exercise("C-F", case)
+                self.assertEqual(code, 1)
+                self.assertIn("fail (default personal login unverified)", line)
+                self.assertIn("| launches 0 |", line)
 
     def test_claude_refuses_cached_managed_policy_before_any_cli_launch(self):
         @contextmanager
@@ -160,6 +208,44 @@ class DirectElevatedTest(unittest.TestCase):
             (rules / "default.rules").unlink()
             (workspace / ".codex").mkdir()
             with self.assertRaisesRegex(direct.Gate, "project configuration present"):
+                direct.codex_controls(plan, workspace)
+
+    def test_codex_handles_reviewed_settings_without_forwarding_custom_values(self):
+        with (patch.dict(os.environ, self.env), patch.object(tempfile, "tempdir", str(self.base)),
+              direct.fixture_home(False)):
+            workspace = direct.scratch_root() / "direct-test"
+            workspace.mkdir()
+            plan = direct.NativePlan("codex", workspace.parent, Path.home(), Path(sys.executable))
+            config = plan.store / "config.toml"
+            config.write_text("""
+personality = "friendly"
+service_tier = "fast"
+[desktop]
+synthetic = "client data"
+[tui]
+theme = "synthetic theme"
+[features]
+shell_tool = true
+skip_host_skill_discovery = false
+multi_agent = true
+[memories]
+generate_memories = true
+use_memories = true
+dedicated_tools = true
+[marketplaces.fixture]
+source_type = "git"
+source = "https://example.invalid/synthetic-marketplace"
+auto_update = true
+""")
+            args = direct.codex_controls(plan, workspace)
+            self.assertIn('features={"multi_agent"=false, "shell_tool"=false, "skip_host_skill_discovery"=false}', args)
+            self.assertIn("features.skip_host_skill_discovery=true", args)
+            self.assertTrue({"personality='none'", "service_tier='default'", "features.plugins=false",
+                             "memories.generate_memories=false", "memories.use_memories=false",
+                             "memories.dedicated_tools=false"} <= set(args))
+            self.assertNotIn("synthetic", " ".join(args))
+            config.write_text("[features.code_mode]\nenabled = true\n")
+            with self.assertRaisesRegex(direct.Gate, "structured feature settings"):
                 direct.codex_controls(plan, workspace)
 
     def test_wrong_mode_cannot_pass_core_attestation(self):

@@ -159,19 +159,32 @@ checks Codex's effective mode and effort before sending the prompt.
 
 Launch controls were checked against Claude Code 2.1.346 and Codex
 CLI 0.177.4 help and provider documentation. The runner verifies the CLI
-version before asking the SDK to check the signed-in account. Before
-either probe, it refuses Claude's remote managed policy cache at
+version before asking the SDK to check the signed-in account. The
+version probe uses the core's metadata environment and caps stdout at
+1 KiB. Before either probe, the runner refuses Claude's remote managed policy cache at
 `~/.claude/remote-settings.json` if present. Claude Code runs in safe mode
 with settings sources and MCP disabled. The runner also refuses other
-managed configuration or a login it cannot verify as personal. Codex
-overrides hooks, MCP servers, plugins, skills discovery, notifications
-and project instructions for the process. It may read the owner's global
+managed configuration. Claude inventory uses the SDK's restricted
+`auth status` command and requires a signed-in first-party Max account.
+The runner adds Claude's print-mode flags only for the interactive
+session. Codex overrides hooks, MCP servers, plugins, skills discovery,
+notifications and project instructions. It may read the owner's global
 `AGENTS.md` and `AGENTS.override.md`. The runner refuses executable
 rules and project `.codex` directories.
 [Claude Code safe mode](https://code.claude.com/docs/en/debug-your-config),
 [Claude Code remote policy cache](https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior),
 [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
 [Codex 0.177.4 skill discovery](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/turn_context.rs#L1412-L1424)
+
+| Codex setting | Direct runner handling |
+| --- | --- |
+| `desktop` | Allow desktop client preferences. [Config field](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/config_toml.rs#L519-L521) |
+| `tui` | Allow terminal UI preferences. This run uses the stdio server. [UI config](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L4835-L4859) |
+| `service_tier` | Select `default` for inference. [Tier resolution](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L4223-L4242), [default value](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/config_types.rs#L508) |
+| `personality` | Set `personality='none'`. [Personality values](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/config_types.rs#L318-L324) |
+| `memories` | Disable memory generation, use, tools and external memory import. [Memory options](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/types.rs#L316-L330), [feature keys](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1600-L1610) |
+| `marketplaces` | Disable plugins with `features.plugins=false`, which also stops marketplace sync and upgrades. [Plugin config](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L1866-L1877), [startup gate](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core-plugins/src/manager.rs#L3046-L3074) |
+| `features` | Disable configured boolean switches, then apply the runner's required switches. Refuse structured features because Codex keeps their other fields when a boolean override changes the switch. [Feature schema](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1020-L1064), [merge rules](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/merge.rs#L86-L103) |
 
 Each row has 180 seconds to start an ephemeral session, write the nonce
 to `proof.txt`, and reply with exactly the nonce after trimming
@@ -186,6 +199,7 @@ without a history path.
 [Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
 [Codex 0.177.4 Luna tool catalog](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/models-manager/models.json#L2159-L2164),
 [Codex 0.177.4 native patch runtime](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/runtimes/apply_patch.rs#L160-L203),
+[Codex 0.177.4 file change payload](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/item_builders.rs#L329-L354),
 [Codex 0.177.4 shell features](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1278-L1358),
 [Codex 0.177.4 login shell setting](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/config_toml.rs#L206-L214),
 [Codex 0.177.4 thread start](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1340-L1352)
