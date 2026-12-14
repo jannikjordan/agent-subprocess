@@ -4,6 +4,11 @@
 
 ### Added
 
+- Enable interactive `auto_review` and `full_access` for Claude Code and
+  Codex, verified on Claude Code 2.1.346 and Codex CLI 0.177.4. The library
+  adds no isolation in either mode. The app supplies any independent
+  isolation it needs. Codex `auto_review` still uses Codex's own
+  `workspace-write` sandbox.
 - Add `scripts/live-elevated-direct` to verify elevated Claude Code and
   Codex sessions on macOS through the Python SDK. `isolation=none` records
   that the runner adds no isolation. The Codex auto-review row still uses

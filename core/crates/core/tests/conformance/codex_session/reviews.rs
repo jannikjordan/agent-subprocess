@@ -19,15 +19,6 @@ fn review(work: &Workspace, id: usize, completed: bool) -> Value {
     notification
 }
 
-fn review_workspace() -> Workspace {
-    let mut work = Workspace::new();
-    work.env.push((
-        hooks::PERMISSION_MODE_CANDIDATE.into(),
-        "codex:auto_review".into(),
-    ));
-    work
-}
-
 fn start_review_turn(work: &Workspace, body: Vec<Value>) -> Core {
     let mut opened = attested(work, false);
     opened["result"]["approvalsReviewer"] = json!("auto_review");
@@ -51,7 +42,7 @@ fn codex_saturated_reviews_account_for_exact_discards_and_drain_a_native_refusal
     if hooks_ignored() {
         return;
     }
-    let mut work = review_workspace();
+    let mut work = Workspace::new();
     work.env.push((
         hooks::WRITER_GATE.into(),
         work.root.path.clone().into_os_string(),
@@ -128,7 +119,7 @@ fn codex_review_history_reports_two_distinct_discards_and_ignores_a_replay() {
     if hooks_ignored() {
         return;
     }
-    let work = review_workspace();
+    let work = Workspace::new();
     let (limit, batch) = (1024, 128);
     let mut steps = Vec::new();
     for boundary in (batch..=limit).step_by(batch) {
@@ -187,7 +178,7 @@ fn codex_review_over_action_budget_stays_ineligible_after_budget_is_freed() {
     if hooks_ignored() {
         return;
     }
-    let work = review_workspace();
+    let work = Workspace::new();
     let sized_review = |id, completed, target: &str, count| {
         let mut frame = review(&work, id, completed);
         let params = &mut frame["send"]["params"];

@@ -10,27 +10,15 @@ use crate::providers::Provider;
 
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
-pub(crate) const PERMISSION_MODES: [(&str, &str); 2] = [
-    ("auto_review", "interactive_auto_review"),
-    ("full_access", "interactive_full_access"),
-];
+const AUTO_REVIEW: &str = "interactive_auto_review";
+const FULL_ACCESS: &str = "interactive_full_access";
+pub(crate) const PERMISSION_MODES: [(&str, &str); 2] =
+    [("auto_review", AUTO_REVIEW), ("full_access", FULL_ACCESS)];
 
 pub(crate) fn permission_mode_feature(mode: &str) -> Option<&'static str> {
     PERMISSION_MODES
         .iter()
         .find_map(|&(name, feature)| (name == mode).then_some(feature))
-}
-
-/// A candidate can substitute for missing evidence only for an implemented mode.
-pub(crate) fn supports_permission_mode(provider: Provider, mode: &str, feature: &str) -> bool {
-    #[cfg(debug_assertions)]
-    let candidate = hooks::listed_pair(hooks::PERMISSION_MODE_CANDIDATE, provider.name(), mode);
-    #[cfg(not(debug_assertions))]
-    let candidate = {
-        let _ = mode;
-        false
-    };
-    supports_or_candidate(provider, feature, candidate)
 }
 
 /// The outcome of one live check.
@@ -41,7 +29,7 @@ struct Row {
     evidence: &'static str,
 }
 
-const ROWS: [Row; 4] = [
+const ROWS: [Row; 8] = [
     // S0 C3: a persistent run resumed from its own and from another directory.
     Row {
         provider: Provider::Claude,
@@ -68,25 +56,42 @@ const ROWS: [Row; 4] = [
         passed: true,
         evidence: "I3b A4 and X-L passed on Codex CLI 0.177.0",
     },
+    Row {
+        provider: Provider::Claude,
+        feature: AUTO_REVIEW,
+        passed: true,
+        evidence: "live-elevated-direct C-A passed on Claude Code 2.1.346",
+    },
+    Row {
+        provider: Provider::Claude,
+        feature: FULL_ACCESS,
+        passed: true,
+        evidence: "live-elevated-direct C-F passed on Claude Code 2.1.346",
+    },
+    Row {
+        provider: Provider::Codex,
+        feature: AUTO_REVIEW,
+        passed: true,
+        evidence: "live-elevated-direct X-A passed on Codex CLI 0.177.4",
+    },
+    Row {
+        provider: Provider::Codex,
+        feature: FULL_ACCESS,
+        passed: true,
+        evidence: "live-elevated-direct X-F passed on Codex CLI 0.177.4",
+    },
 ];
 
 /// Whether the evidence lets `provider` use `feature`. The debug-only
 /// `EVIDENCE_OFF` hook switches rows off to test the refusal.
 pub fn supports(provider: Provider, feature: &str) -> bool {
-    supports_or_candidate(provider, feature, false)
-}
-
-fn supports_or_candidate(provider: Provider, feature: &str, candidate: bool) -> bool {
     let mut rows = ROWS
         .iter()
         .filter(|row| row.provider == provider && row.feature == feature)
         .peekable();
     !hooks::evidence_off(provider.name(), feature)
-        && if rows.peek().is_some() {
-            rows.all(|row| row.passed && !row.evidence.is_empty())
-        } else {
-            candidate
-        }
+        && rows.peek().is_some()
+        && rows.all(|row| row.passed && !row.evidence.is_empty())
 }
 
 #[cfg(test)]

@@ -58,8 +58,6 @@ pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FILTER";
 /// `<provider>:<feature>[,...]`: treat those evidence rows as not passed.
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
-/// `<provider>:<mode>[,...]`: make those permission modes available without a live row.
-pub const PERMISSION_MODE_CANDIDATE: &str = "AGENT_SUBPROCESS_CORE_TEST_PERMISSION_MODE_CANDIDATE";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
 /// `<label>:<milliseconds>`: shorten a native session control deadline in tests.

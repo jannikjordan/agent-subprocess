@@ -1,11 +1,9 @@
 use super::{review, *};
 
-pub(super) const CANDIDATES: &str = "claude:auto_review,claude:full_access";
 const FOREIGN_ID: &str = "00000000-0000-4000-8000-000000000c1b";
 
-fn candidate() -> Workspace {
+fn elevated_workspace() -> Workspace {
     let mut work = Workspace::new();
-    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, CANDIDATES);
     work.test_env(RESERVED, "1");
     work
 }
@@ -38,7 +36,7 @@ fn user_frames(work: &Workspace) -> Vec<Value> {
 }
 
 #[test]
-fn claude_candidate_modes_select_native_argv_on_open_and_resume() {
+fn claude_elevated_modes_select_native_argv_on_open_and_resume() {
     if hooks_ignored() {
         return;
     }
@@ -47,7 +45,7 @@ fn claude_candidate_modes_select_native_argv_on_open_and_resume() {
         ("full_access", "bypassPermissions"),
     ] {
         for resume in [false, true] {
-            let work = candidate();
+            let work = elevated_workspace();
             let mut steps = initialize(Some(native));
             steps.extend([
                 user("hello", if resume { ID } else { "default" }),
@@ -109,10 +107,7 @@ fn claude_cold_resume_needs_initialize_mode_even_with_a_later_bypass_report() {
 }
 
 #[test]
-fn claude_candidate_modes_refuse_ambiguous_initialize_reports_before_user_input() {
-    if hooks_ignored() {
-        return;
-    }
+fn claude_elevated_modes_refuse_ambiguous_initialize_reports_before_user_input() {
     for (mode, native, actual) in [
         ("auto_review", "auto", None),
         ("auto_review", "auto", Some("default")),
@@ -120,7 +115,7 @@ fn claude_candidate_modes_refuse_ambiguous_initialize_reports_before_user_input(
         ("full_access", "bypassPermissions", Some("unknown")),
         ("full_access", "bypassPermissions", Some("auto")),
     ] {
-        let work = candidate();
+        let work = elevated_workspace();
         let mut steps = initialize(actual);
         steps.insert(1, init(native));
         let mut core = work.open(&work.script(steps, native, false), request(mode, false));
@@ -136,12 +131,12 @@ fn mode_status(mode: &str) -> Value {
 }
 
 #[test]
-fn claude_early_candidate_init_claims_the_session_before_user_input() {
+fn claude_early_elevated_init_claims_the_session_before_user_input() {
     if hooks_ignored() {
         return;
     }
     for before_response in [true, false] {
-        let work = candidate();
+        let work = elevated_workspace();
         let mut holder = work.open(
             &work.script(initialize(Some("default")), "manual", true),
             request("ask", true),
@@ -222,7 +217,7 @@ fn claude_mode_drift_denies_held_published_and_arriving_approvals() {
         (false, foreign_init.clone()),
         (true, foreign_init),
     ] {
-        let work = candidate();
+        let work = elevated_workspace();
         let input = json!({"file_path":"notes.txt"});
         let mut steps = initialize(Some("auto"));
         if !published {
@@ -288,7 +283,7 @@ fn claude_reopens_opt_in_modes_with_the_same_claim_and_fresh_approvals() {
     if hooks_ignored() {
         return;
     }
-    let mut work = candidate();
+    let mut work = elevated_workspace();
     work.gate("claude-reopen-config-checked");
     let input = json!({"file_path":"notes.txt","content":"synthetic"});
     let mut first = initialize(Some("auto"));
@@ -420,7 +415,7 @@ fn claude_reopen_refuses_missing_initialize_mode_before_next_user_input() {
     if hooks_ignored() {
         return;
     }
-    let work = candidate();
+    let work = elevated_workspace();
     let mut first = initialize(Some("bypassPermissions"));
     first.extend([user("one", "default"), init("bypassPermissions"), result()]);
     let mut core = work.open(

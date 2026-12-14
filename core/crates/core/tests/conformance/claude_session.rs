@@ -474,7 +474,7 @@ fn claude_help_gates_inventory_and_launch_and_hidden_flag_rejection_is_safe() {
         assert_eq!(
             frame["providers"][1]["features"],
             if interactive {
-                json!(["interactive"])
+                json!(super::INTERACTIVE_FEATURES)
             } else {
                 Value::Null
             }
@@ -934,14 +934,15 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
 }
 
 #[test]
-fn unverified_claude_permission_modes_never_probe_the_provider() {
-    let mut work = Workspace::new();
+fn claude_evidence_off_refuses_elevated_opens_before_probing() {
     if hooks_ignored() {
-        work.test_env(
-            hooks::PERMISSION_MODE_CANDIDATE,
-            "claude:full_access,claude:auto_review",
-        );
+        return;
     }
+    let mut work = Workspace::new();
+    work.test_env(
+        hooks::EVIDENCE_OFF,
+        "claude:interactive_auto_review,claude:interactive_full_access",
+    );
     let mut script = work.script(initialize(Some("default")), "manual", false);
     signed_in(&mut script);
     let executable = fake_override(&work.root.path, "claude", &script);
@@ -964,8 +965,7 @@ fn unverified_claude_permission_modes_never_probe_the_provider() {
 
 #[test]
 fn malformed_permission_opens_fail_before_discovery() {
-    let mut work = Workspace::new();
-    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
+    let work = Workspace::new();
     let script = work.script(initialize(Some("default")), "manual", false);
     let mut request = work.open_request(
         &script,
@@ -978,12 +978,7 @@ fn malformed_permission_opens_fail_before_discovery() {
     finish(core, Some("invalid_request"), "session");
     assert!(work.records().is_empty());
 
-    let mode = if hooks_ignored() {
-        "ask"
-    } else {
-        "full_access"
-    };
-    request["approval_mode"] = json!(mode);
+    request["approval_mode"] = json!("full_access");
     for field in ["workspace_trusted", "trust_workspace"] {
         request.as_object_mut().unwrap().remove(field);
         let base = request.to_string();
@@ -1004,19 +999,9 @@ fn malformed_permission_opens_fail_before_discovery() {
 }
 
 #[test]
-fn permission_mode_candidate_requires_fresh_acknowledgement_and_workspace_trust() {
-    if hooks_ignored() {
-        return;
-    }
-    let mut work = Workspace::new();
-    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
-    let mut script = work.script(initialize(Some("default")), "manual", false);
-    signed_in(&mut script);
-    let executable = fake_override(&work.root.path, "claude", &script);
-    assert_eq!(
-        inventory(&work, json!(executable))["features"],
-        json!(["interactive"])
-    );
+fn full_access_requires_fresh_acknowledgement_and_workspace_trust() {
+    let work = Workspace::new();
+    let script = work.script(initialize(Some("default")), "manual", false);
     let before = work.records();
     let open_full_access = |mut extra: Value| {
         extra
@@ -1027,14 +1012,6 @@ fn permission_mode_candidate_requires_fresh_acknowledgement_and_workspace_trust(
         work.open(&script, extra)
     };
     for (extra, code) in [
-        (
-            json!({"approval_mode":"auto_review"}),
-            "unsupported_setting",
-        ),
-        (
-            json!({"provider":"codex","acknowledge_unrestricted":true}),
-            "unsupported_setting",
-        ),
         (json!({}), "permission_denied"),
         (
             json!({"acknowledge_unrestricted":false}),
@@ -1071,7 +1048,7 @@ fn rejected_permission_switches_leave_the_original_provider_usable() {
         return;
     }
     let mut work = Workspace::new();
-    work.test_env(hooks::PERMISSION_MODE_CANDIDATE, "claude:full_access");
+    work.test_env(hooks::EVIDENCE_OFF, "claude:interactive_auto_review");
     let mut steps = initialize(Some("default"));
     steps.extend([
         user("one", "default"),
@@ -1217,7 +1194,7 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
             .unwrap(),
     );
     let entry = inventory(&work, Value::Null);
-    assert_eq!(entry["features"], json!(["interactive"]));
+    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
     assert_eq!(entry["compatible"], true);
     assert_eq!(entry["version"], "2.1.340 (Claude Code)");
     assert_eq!(entry["auth_status"], "signed_in");
@@ -2092,7 +2069,7 @@ fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
     let entry = &result["providers"][1];
     assert_eq!(entry["compatible"], false);
     assert_eq!(entry["error"]["code"], "timeout");
-    assert_eq!(entry["features"], json!(["interactive"]));
+    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     let probes = observations(&interactive.join("records.jsonl")).unwrap();
     assert_eq!(

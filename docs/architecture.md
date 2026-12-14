@@ -123,11 +123,11 @@ Rules:
   with `turn_active`; the app waits for `turn_finished` or interrupts the
   active turn. Every event of a turn
   carries its `turn_id`, and `turn_finished` closes it exactly once.
-- **Approval modes.** `ask`, `accept_edits` and `plan`. A mode change is
-  accepted between turns and reopens the provider process on the same native
-  session, so narrowing a mode never keeps an older grant. Bypass and
-  automatic-review modes, and the CLI flags that enable them, are refused
-  with `unsupported_setting`.
+- **Approval modes.** `ask`, `accept_edits` and `plan` shipped in 0.5.0.
+  Version 0.5.1 adds `auto_review` and `full_access` for both providers. The
+  core adds no isolation in either mode. A mode change is accepted between
+  turns and reopens the provider process on the same native session, so
+  narrowing a mode never keeps an older grant.
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.
   - Codex, before the first prompt: the thread response must show the
