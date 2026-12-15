@@ -212,10 +212,10 @@ process, expiring outstanding approval IDs and process-scoped grants.
 ### Resume and hand off
 
 Interactive chats are persistent by default. To keep a chat out of native
-session history on Claude Code 2.1.346 or Codex CLI 0.177.4, pass
-`session="ephemeral"` in `SessionRequest`. Choose the approval mode at
-open. Ephemeral chat cannot resume, set a title or change approval modes.
-The app manages its own transcript in either case.
+session history, pass `session="ephemeral"` in `SessionRequest` with a
+[supported CLI version](session-contract.md#interactive-sessions). Choose
+the approval mode at open. Ephemeral chat cannot resume, set a title or
+change approval modes. The app manages its own transcript in either case.
 
 For a persistent chat, save the native UUID from
 `SessionState.native_session_id` alongside the provider, workspace, store

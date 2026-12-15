@@ -2557,6 +2557,53 @@ fn an_old_sdk_can_run_with_the_interactive_seam_present() {
     Case { case: &case, root }.run().unwrap();
 }
 
+#[test]
+fn ephemeral_sessions_check_the_complete_version_banner() {
+    let fixtures = repository().join("protocol/conformance/cases/session");
+    let mut failures = Vec::new();
+    for (provider, minimum, newer) in [
+        ("claude", "2.1.346", "2.1.1000"),
+        ("codex", "0.177.4", "0.178.1000000000"),
+    ] {
+        let fixture = |name| -> Value {
+            let path = fixtures.join(format!("{provider}_ephemeral_{name}.json"));
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        let open = fixture("session");
+        let refuse = fixture("unverified_version");
+        let banner = |version: &str| match provider {
+            "claude" => format!("{version} (Claude Code)"),
+            _ => format!("codex-cli {version}"),
+        };
+        // The fake appends LF, so a trailing CR here produces CRLF.
+        for (output, accepted) in [
+            (banner(minimum), true),
+            (format!("{}\r", banner(minimum)), true),
+            (banner(&format!("{minimum}+build.1")), false),
+            (banner(&format!("0{minimum}")), false),
+            (format!(" {} ", banner(minimum)), false),
+            (format!("\n{}\n", banner(minimum)), false),
+            (banner(newer), true),
+            (banner("3.0.4294967296"), false),
+        ] {
+            let mut case = if accepted {
+                open.clone()
+            } else {
+                refuse.clone()
+            };
+            case["fake"][provider]["version"] = json!(output);
+            let case = Case {
+                case: &case,
+                root: TempDir::new("ephemeral-banner"),
+            };
+            if let Err(error) = case.session() {
+                failures.push(format!("{output:?}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A seam case joins the release skip set like a hook case, while a case
 /// that only needs a production feature the build lacks stays a feature
 /// skip, which a strict release comparison rejects.

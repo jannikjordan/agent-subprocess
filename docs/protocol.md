@@ -485,8 +485,8 @@ The SDK sends `session: "ephemeral"` only when hello advertises
 without writing the request. Omission keeps the persistent default.
 Combining an ephemeral open with `resume_session_id` or `title` returns
 `invalid_request`. An open ephemeral session rejects `set_title` and
-`set_mode` with `unsupported_operation`. The core requires a verified CLI
-version for ephemeral sessions (Claude Code 2.1.346 or Codex CLI 0.177.4).
+`set_mode` with `unsupported_operation`. Ephemeral sessions check the
+[CLI version and banner](session-contract.md#interactive-sessions).
 Claude launch also requires `--no-session-persistence` in the CLI help.
 Codex receives `thread/start.ephemeral: true` and must report an ephemeral
 thread with no on-disk path. If an effort was requested, Codex must report that

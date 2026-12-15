@@ -66,13 +66,19 @@ effort as you would for a run. Check `ProviderInfo.features` for
 Codex CLI installations. A disabled provider or an older core without
 interactive support returns `unsupported_setting` before CLI launch.
 
-Interactive sessions are persistent by default. In 0.5.1, select
+Interactive sessions are persistent by default. Since 0.5.1, select
 `SessionRequest(session="ephemeral", ...)` to keep the conversation out
 of native session history. An older core without this option refuses the
-request before launching a provider. The core supports ephemeral sessions
-with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
-versions with `unsupported_setting`. An ephemeral request with
-`resume_session_id` or `title` fails with `invalid_request`. During the chat,
+request before launching a provider. Ephemeral sessions require Claude Code
+2.1.346 or newer, or Codex CLI 0.177.4 or newer. The core returns
+`unsupported_setting` if the version is older or the banner is invalid.
+The banner must be exactly `X.Y.Z (Claude Code)` or `codex-cli X.Y.Z`,
+with an optional final LF or CRLF. Each component is a decimal unsigned
+32-bit integer without leading zeros. Suffixes, surrounding whitespace
+and extra lines make the banner invalid.
+
+An ephemeral request with `resume_session_id` or `title` fails with
+`invalid_request`. During the chat,
 `set_title()` and `set_approval_mode()` return a rejected command result
 with `unsupported_operation`. Codex verifies any requested effort before
 accepting a turn in an ephemeral session.
