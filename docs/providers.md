@@ -257,15 +257,22 @@ residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interac
 
 ## Task reports
 
-No route has a live receipt yet, so every `reports` request returns
-`unsupported_setting` before any CLI starts. Each cell qualifies on its
-own with a local candidate build and the test-only timing observer
-(`sdks/python/tests/_report_timing.py`): a public report must arrive
-before the core receives the final answer's completion. Codex must also
-complete an intermediate message with a different item ID first. The
-candidate build carries the cell's row in the static evidence table. The
-debug fixture bypass (`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never
-counts as live evidence.
+On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
+on Apple Silicon macOS with codex-cli 0.177.4 (`gpt-6-luna`, low
+effort). Every other route returns `unsupported_setting` for `reports`
+before any CLI starts. Claude Code routes are not verified yet: with
+Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
+instructed report line, and the persistent run delivered its report after
+the final answer's completion. Claude resume stays off until the
+persistent step it starts from passes.
+
+Each cell qualifies on its own with a local candidate build and the
+test-only timing observer (`sdks/python/tests/_report_timing.py`): a
+public report must arrive before the core receives the final answer's
+completion. Codex must also complete an intermediate message with a
+different item ID first. The candidate build carries the cell's row in
+the static evidence table. The debug fixture bypass
+(`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as live evidence.
 
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec

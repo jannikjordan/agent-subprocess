@@ -155,8 +155,16 @@ const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
     ),
 ];
 
-// No task report route has a live receipt yet (R2c.2 qualifies each cell).
-const REPORT_ROUTES: &[(RunRoute, &str)] = &[];
+// Each enabled row needs a passing R2c.2 receipt for its exact cell.
+const REPORT_ROUTES: &[(RunRoute, &str)] = &[(
+    RunRoute {
+        provider: Provider::Codex,
+        platform: Platform::Darwin,
+        permission: Permission::PromptOnly,
+        retention: Retention::Ephemeral,
+    },
+    "2026-12-15 macOS live receipt, codex-cli 0.177.4, gpt-6-luna low",
+)];
 
 /// A run opt-in a request may carry. Each feature's name, evidence rows and
 /// CLI option (`flag`, in providers) are mapped once, exhaustively.
@@ -268,7 +276,10 @@ mod tests {
                             supports_route(RunOptIn::OutputSchema, route, None),
                             verified
                         );
-                        assert!(!supports_route(RunOptIn::Reports, route, None));
+                        assert_eq!(
+                            supports_route(RunOptIn::Reports, route, None),
+                            verified && provider == Provider::Codex
+                        );
                     }
                 }
             }
