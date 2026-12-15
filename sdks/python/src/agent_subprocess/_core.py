@@ -171,7 +171,7 @@ class RunOperation:
         return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider, opt_ins)
+        return InboundFrames(self.run_id, self.request.provider, opt_ins, self.request.reports)
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")

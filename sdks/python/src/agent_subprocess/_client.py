@@ -17,12 +17,14 @@ from . import _protocol_tables
 from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
-    SessionRequest,
+    SessionRequest, TaskReport,
 )
 from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
+# Opt-ins whose refusal before launch raises RunSettingError from `wait`.
+_SETTING_OPT_INS = frozenset({"output_schema", "reports"})
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -66,11 +68,12 @@ class Session:
                 return
 
     async def wait(self) -> RunResult:
-        """Return the terminal result, or raise on a refused schema setting."""
+        """Return the terminal result, or raise on a refused schema or reports setting."""
         finished = await asyncio.shield(self._result)
         result = finished.result
         assert isinstance(result, RunResult)
-        if "output_schema" in finished.opt_ins and result.error and result.error.code == "unsupported_setting":
+        refusable = finished.opt_ins & _SETTING_OPT_INS
+        if refusable and result.error and result.error.code == "unsupported_setting":
             raise RunSettingError(result.error.code, result.error.message)
         return result
 
@@ -84,7 +87,7 @@ class Session:
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.
         if isinstance(frame, RunEvent):
-            self._emit(frame.kind, frame.text, frame.activity)
+            self._emit(frame.kind, frame.text, frame.activity, report=frame.report)
 
     def _emit(
         self,
@@ -93,6 +96,7 @@ class Session:
         activity: str | None = None,
         result: RunResult | None = None,
         *,
+        report: TaskReport | None = None,
         required: bool = False,
     ) -> None:
         """Queue an event under the public sequence; past the bound only required ones."""
@@ -101,7 +105,10 @@ class Session:
             return
         self._sequence += 1
         self._queue.put_nowait(
-            RunEvent(self.run_id, self._provider, self._sequence, kind, text, activity, result)
+            RunEvent(
+                self.run_id, self._provider, self._sequence, kind, text, activity, result,
+                report,
+            )
         )
 
     def _publish(self, finished: Finished) -> None:

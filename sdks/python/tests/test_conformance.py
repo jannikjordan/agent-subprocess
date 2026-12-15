@@ -36,7 +36,10 @@ from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
-from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunSettingError, SessionError, SessionFailure
+from agent_subprocess import (
+    Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionError, SessionFailure,
+)
 from agent_subprocess import _client, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
@@ -94,7 +97,14 @@ def excluded_tags(case: dict) -> list[str]:
 def opt_in_fields(spec: dict) -> dict:
     """The case request's opt-in fields, as RunRequest keywords."""
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+    if "reports" in fields:
+        fields["reports"] = report_spec(fields["reports"])
     return {**fields, **exact_schema_fields(spec)}
+
+
+def report_spec(fixture: dict) -> ReportSpec:
+    """Adapt the case schema's `reports.reports` array to the public types."""
+    return ReportSpec(tuple(ReportType(item["name"], item["fields"]) for item in fixture["reports"]))
 
 
 def exact_schema_fields(spec: dict) -> dict:
@@ -269,6 +279,48 @@ def json_equal(actual, expected, *, exact: bool = False) -> bool:
             json_equal(a, b, exact=exact) for a, b in zip(actual, expected)
         )
     return type(actual) is type(expected) and actual == expected
+
+
+FIXTURE_ACCOUNTS = {
+    "codex": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
+    "claude": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"},
+}
+
+
+def report_scenario(provider: str, marker: str) -> dict:
+    """A fake run whose first primary message reports before the final answer."""
+    if provider == "codex":
+        def item(item_id, phase, text):
+            return {"emit": {"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "phase": phase, "text": text}}}
+        steps = [item("progress", "commentary", marker + "\nChecking."), item("final", "final_answer", "Done."),
+                 {"emit": {"type": "turn.completed"}}]
+        return {"expect_argv": {"contains": ["--config", "--ephemeral"]}, "steps": steps}
+
+    def stream(event):
+        return {"emit": {"type": "stream_event", "parent_tool_use_id": None, "event": event}}
+    text = marker + "\nDone."
+    steps = [
+        {"emit": {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}},
+        stream({"type": "message_start", "message": {"id": "primary"}}),
+        stream({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        stream({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        # The completed message arrives while its block is open, as in R2a's reconciliation.
+        {"emit": {"type": "assistant", "parent_tool_use_id": None, "uuid": "01234567-89ab-cdef-0123-456789abcdef",
+                  "message": {"id": "primary", "content": [{"type": "text", "text": text}]}}},
+        stream({"type": "content_block_stop", "index": 0}),
+        stream({"type": "message_stop"}),
+        {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": text}},
+    ]
+    return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
+
+
+def refused_opt_in(request: RunRequest, code: str | None) -> str | None:
+    """The opt-in a refusal names when it raises RunSettingError, else None."""
+    if code != "unsupported_setting":
+        return None
+    if request.output_schema is not None:
+        return "output_schema"
+    return "reports" if request.reports is not None else None
 
 
 def event_view(event) -> dict:
@@ -542,6 +594,45 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
             await self.check(case)
 
+    @needs_debug_core
+    async def test_reports_through_real_core(self):
+        """The fixture route carries typed reports end to end and keeps every refusal."""
+        marker = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
+        report = {"name": "checks_finished", "fields": {"passed": True, "count": 2}}
+        spec = {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]}
+        for provider in PROVIDERS:
+            # Claude reports its init as activity before the primary message.
+            head = [{"kind": "started"}, *[{"kind": "activity"}] * (provider == "claude"),
+                    {"kind": "report", "report": report}]
+            with self.subTest(provider=provider):
+                await self.report_case(provider, report_scenario(provider, marker), spec, {
+                    "result": {"status": "succeeded", "error": None, "text": "Done."},
+                    "events": {"head": head},
+                })
+            for problem, request, code in (
+                ("invalid spec", {"reports": [{"name": "bad name", "fields": {"n": "integer"}}]}, "invalid_request"),
+                ("disabled evidence", spec, "unsupported_setting"),
+            ):
+                with self.subTest(provider=provider, problem=problem):
+                    await self.report_case(provider, report_scenario(provider, marker), request, {
+                        "result": {"status": "failed", "error": {"code": code}, "text": None},
+                        "events": {"kinds": ["finished"]},
+                        "observed": {provider: {"invocations": []}},
+                    }, disabled=problem == "disabled evidence")
+
+    async def report_case(self, provider, run, reports, expect, *, disabled=False):
+        hooks = {HOOK_PREFIX + "SCHEMA_CLI": str(fake_cli())}
+        if disabled:
+            hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":reports"
+        case = {
+            "operation": "run", "requires": ["reports"], "setup": {"host_env": hooks},
+            "request": {"provider": provider, "prompt": {"text": "Report the synthetic milestone."}, "reports": reports},
+            "fake": {provider: {"account": {"result": FIXTURE_ACCOUNTS[provider]}, "run": run}},
+            "expect": expect,
+        }
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+            await self.check(case)
+
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
         self.fake = fake_cli()
@@ -670,7 +761,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control, on_terminal, *, setting_error=False):
+    async def drive(self, client, request, control, on_terminal, *, setting_error=None):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
@@ -706,7 +797,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             error = refusal.exception
             result = events[-1].result
             self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
-            self.assertIn("output_schema", error.message)
+            self.assertIn(setting_error, error.message)
             self.assertNotIn("started", [event.kind for event in events])
         else:
             result = await session.wait()
@@ -740,7 +831,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         with self.confined_discovery(setup):
             events, result = await self.drive(
                 client, request, case.get("control", {}), lambda: self.assert_released(locks),
-                setting_error=request.output_schema is not None and code == "unsupported_setting",
+                setting_error=refused_opt_in(request, code),
             )
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
@@ -793,7 +884,7 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"output_schema"})):
             self.assertEqual(missing_features(case), ["reports"])
-        self.assertEqual(exclusion(case), FEATURE_SKIPPED)
+            self.assertEqual(exclusion(case), FEATURE_SKIPPED)
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])
             self.assertIsNone(exclusion(case))
@@ -838,9 +929,13 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         hook = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
         seam = {"operation": "session", "requires": ["session", *CORE_FEATURES["debug_only"]]}
         # Both core kinds, whichever this run expects: the release smoke sets EXPECT_CORE.
+        without_reports = _case_outcomes.SUPPORTED_FEATURES - {"reports"}
         for case in (hook, seam):
             for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
-                with self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release):
+                with (
+                    self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release),
+                    patch.object(_case_outcomes, "SUPPORTED_FEATURES", without_reports),
+                ):
                     self.assertEqual(exclusion(case), reason)
                     for operation in RUST_ONLY:
                         self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)

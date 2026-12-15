@@ -11,6 +11,8 @@ from ._models import (
     ProviderInfo,
     RateLimitKind,
     RateLimitWindow,
+    ReportSpec,
+    ReportType,
     RunError,
     RunEvent,
     RunRequest,
@@ -19,6 +21,7 @@ from ._models import (
     RunStatus,
     SessionMode,
     SessionRequest,
+    TaskReport,
     UsageStatus,
 )
 from ._session_api import AssistantSession
@@ -55,6 +58,8 @@ __all__ = [
     "ProviderInfo",
     "RateLimitKind",
     "RateLimitWindow",
+    "ReportSpec",
+    "ReportType",
     "RunError",
     "RunEvent",
     "RunRequest",
@@ -63,6 +68,7 @@ __all__ = [
     "RunStatus",
     "Session",
     "SessionMode",
+    "TaskReport",
     "UsageStatus",
     "AnswerDelta",
     "AnswerSnapshot",

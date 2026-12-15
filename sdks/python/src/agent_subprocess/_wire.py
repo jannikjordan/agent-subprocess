@@ -29,10 +29,13 @@ from ._models import (
     Provider,
     ProviderInfo,
     RateLimitWindow,
+    ReportSpec,
+    ReportType,
     RunError,
     RunEvent,
     RunRequest,
     RunResult,
+    TaskReport,
     _ModelSelection,
 )
 from ._session_events import SessionResult
@@ -42,6 +45,12 @@ MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
 MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
 MAX_SCHEMA_BYTES = 16 * 1024
 MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024
+# A report spec of 16 types with 16 fields each stays far below this.
+MAX_REPORT_SPEC_BYTES = 64 * 1024
+# The core rebuilds a report from a marker line of at most 4 KiB; its
+# normalized numbers can grow, so the frame check allows some headroom.
+MAX_REPORT_BYTES = 16 * 1024
+MAX_REPORT_STRING_BYTES = 1024
 _MAX_EXACT_CONTAINERS = 32
 _MAX_EXACT_VALUES = 65_536
 _MAX_NUMBER_BYTES = 64
@@ -65,6 +74,15 @@ _OPT_IN_FIELDS = {
     "session": "session",
     "resume_session_id": "session",
     "reports": "reports",
+}
+# The exact values each declared report field type accepts (S1a numbers:
+# integral values decode to int, fractions to Decimal; bool is distinct).
+_REPORT_CHECKS: dict[str, Callable[[object], bool]] = {
+    "string": lambda value: type(value) is str
+    and len(value.encode("utf-8", "surrogatepass")) <= MAX_REPORT_STRING_BYTES,
+    "number": lambda value: type(value) in (int, Decimal),
+    "integer": lambda value: type(value) is int,
+    "boolean": lambda value: type(value) is bool,
 }
 # Values a core sends only for a request that carried the opt-in field named
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
@@ -232,7 +250,25 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         snapshot = _snapshot_exact_object(schema, MAX_SCHEMA_BYTES)
         line = _outbound_line(line[:-2] + b',"output_schema":' + snapshot.compact() + b"}")
         opt_ins["output_schema"] = None
+    if request.reports is not None:
+        spec = _report_spec(request.reports)
+        line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
+        opt_ins["reports"] = None
     return line, frozenset(opt_ins)
+
+
+def _report_spec(spec: object) -> bytes:
+    """Encode the frozen report types; the core checks names, counts and kinds."""
+    types = spec.reports if isinstance(spec, ReportSpec) else None
+    if not isinstance(types, tuple) or not all(
+        isinstance(kind, ReportType) and isinstance(kind.name, str)
+        and isinstance(kind.fields, Mapping)
+        and all(isinstance(value, str) for value in kind.fields.values())
+        for kind in types
+    ):
+        raise _bad_request("Describe reports with a ReportSpec of named ReportType entries.")
+    value = {"reports": [{"name": kind.name, "fields": kind.fields} for kind in types]}
+    return _snapshot_exact_object(value, MAX_REPORT_SPEC_BYTES).compact()
 
 
 def encode_list_providers(
@@ -1078,8 +1114,7 @@ _EVENT = {
     "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
     "text": Field(_is_optional_str, required=False),
     "activity": Field(_is_optional_str, required=False),
-    # Known so an unsolicited one is refused; its feature decodes it.
-    "report": Field(lambda value: True, required=False),
+    "report": Field(_is_object, required=False, inner=ExactPayload(MAX_REPORT_BYTES)),
 }
 # `finished` differs by operation. The other operation's member is forbidden
 # and `truncated` belongs to runs only, so an inventory skips it like any
@@ -1288,9 +1323,14 @@ class InboundFrames:
         run_id: str | None = None,
         provider: Provider | None = None,
         opt_ins: frozenset[str] = frozenset(),
+        reports: ReportSpec | None = None,
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
         self._opt_ins = opt_ins
+        # The request's frozen types, so every report is checked against them.
+        self._reports = {} if reports is None else {
+            kind.name: dict(kind.fields) for kind in reports.reports
+        }
         self._operation = "inventory" if self._run is None else "run"
         self._greeted = False
         self._finished = False
@@ -1341,8 +1381,27 @@ class InboundFrames:
             frame["kind"] == "activity" and activity is None
         ):
             raise _bad_frame("The core sent an invalid activity event.")
+        report = None
+        if frame["kind"] == "report" or "report" in frame:
+            report = self._report(frame, text, activity)
         self._last_sequence = sequence
-        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity)
+        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report)
+
+    def _report(self, frame: dict[str, Any], text: str | None, activity: str | None) -> TaskReport:
+        """Accept only a report of a declared type, alone on a report event."""
+        payload = frame["report"].value() if "report" in frame else None
+        if frame["kind"] != "report" or text is not None or activity is not None or not (
+            isinstance(payload, dict) and payload.keys() == {"name", "fields"}
+            and isinstance(payload["fields"], dict)
+        ):
+            raise _bad_frame("The core sent an invalid report event.")
+        declared = self._reports.get(payload["name"]) if isinstance(payload["name"], str) else None
+        fields = payload["fields"]
+        if declared is None or fields.keys() != declared.keys() or not all(
+            _REPORT_CHECKS[declared[name]](value) for name, value in fields.items()
+        ):
+            raise _bad_frame("The core sent a report the request did not declare.")
+        return TaskReport(payload["name"], fields)
 
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:

@@ -50,7 +50,7 @@ from _transport_clock import TransportClock
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, SessionRequest, _core, _session_api, _wire
 from agent_subprocess._wire import CANCEL_FRAME, Finished
 from _session_cases import subset
-from test_conformance import PROVIDERS, _CaseMixin, exact_schema_fields, exact_vectors
+from test_conformance import PROVIDERS, _CaseMixin, exact_schema_fields, exact_vectors, opt_in_fields
 
 RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
@@ -85,14 +85,9 @@ def one_of(*values) -> frozenset:
 # unchecked. Lists apply their spec to each item.
 ERROR = keys("code", "message_contains")
 RESULT = keys("status", "text", "text_repeat", "structured_output_json", error=ERROR)
-EVENT = keys("kind", "text", "activity")
+EVENT = keys("kind", "text", "activity", "report")
 CANCEL = keys("at", "after_file")
 CASE = ("$schema", "description", "scope", "requires")
-
-
-def session_fields(request: dict) -> dict:
-    """The case request's session settings, as RunRequest keywords."""
-    return {key: request[key] for key in ("session", "resume_session_id") if key in request}
 
 
 SUPPORTED = {
@@ -101,7 +96,7 @@ SUPPORTED = {
         operation=one_of("run", "list_providers"),
         request=keys(
             "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
-            prompt=keys("text", repeat=keys("text", "count")),
+            "reports", prompt=keys("text", repeat=keys("text", "count")),
         ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
@@ -128,7 +123,7 @@ SUPPORTED = {
         *CASE,
         operation=one_of("run"),
         request=keys(
-            "provider", "deadline_seconds", "session", "resume_session_id", "output_schema_json",
+            "provider", "deadline_seconds", "session", "resume_session_id", "output_schema_json", "reports",
             prompt=keys("text"),
         ),
         core=keys("scenario"),
@@ -636,8 +631,7 @@ class _TransportCase(_CoreCase):
             self.root,
             Prompt.text(text),
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
-            **session_fields(request),
-            **exact_schema_fields(request),
+            **opt_in_fields(request),
         )
         if "opt_in" in request:
             return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
@@ -1120,8 +1114,7 @@ class _PublicRunCase(_PublicCase):
             self.root,
             Prompt.text(spec["prompt"]["text"]),
             deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
-            **session_fields(spec),
-            **exact_schema_fields(spec),
+            **opt_in_fields(spec),
         )
         bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
         session, events, result = await self.run_public(

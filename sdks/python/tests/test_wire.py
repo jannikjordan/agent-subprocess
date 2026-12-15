@@ -595,6 +595,17 @@ class ExactSnapshotTest(unittest.TestCase):
         numbers = ExactPayloadTest.decode(snapshot.compact())["nested"]
         self.assertEqual(numbers[1:3], [decimal.Decimal("1.2e-308"), decimal.Decimal("1.25")])
 
+    def test_run_frame_carries_the_report_spec_and_its_opt_in(self):
+        from agent_subprocess import ReportSpec, ReportType
+
+        run = request(reports=ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),)))
+        frame, opt_ins = _core.RunOperation("r1", run).prepare(100)
+        self.assertEqual(opt_ins, frozenset({"reports"}))
+        self.assertTrue(frame.endswith(
+            b',"reports":{"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]}}\n'))
+        self.assertEqual(json.loads(frame)["type"], "run")
+        self.assertNotIn(b'"reports"', encode_run("r1", request()))
+
     def test_run_frame_snapshots_the_schema_once(self):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
