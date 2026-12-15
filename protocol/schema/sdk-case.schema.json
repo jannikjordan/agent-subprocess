@@ -42,10 +42,6 @@
       }
     },
     {
-      "if": {"properties": {"operation": {"const": "run"}, "request": {"required": ["output_schema_json"]}}},
-      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "output_schema"}}}}
-    },
-    {
       "if": {"properties": {"operation": {"const": "list_providers"}}},
       "then": {
         "properties": {
@@ -214,7 +210,6 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
-      "not": {"required": ["output_schema_json", "opt_in"]},
       "required": ["provider", "prompt"],
       "properties": {
         "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
@@ -248,7 +243,6 @@
         "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0},
         "session": {"description": "RunRequest.session.", "enum": ["ephemeral", "persistent"]},
         "resume_session_id": {"description": "RunRequest.resume_session_id.", "type": "string"},
-        "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"},
         "opt_in": {
           "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
           "type": "array",
@@ -288,7 +282,6 @@
         "status": {"$ref": "common.schema.json#/$defs/run_status"},
         "error": {"$ref": "#/$defs/error"},
         "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"},
-        "structured_output_json": {"$ref": "conformance-case.schema.json#/$defs/structured_output_json"},
         "text_repeat": {
           "description": "The expected text of a succeeded result as a repeated string, for an answer too large to write out. Excludes text.",
           "type": "object",
@@ -420,11 +413,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "fields"],
-      "properties": {
-        "type": {"enum": ["run", "list_providers"]},
-        "fields": {"type": "object", "not": {"required": ["output_schema"]}},
-        "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"}
-      }
+      "properties": {"type": {"enum": ["run", "list_providers"]}, "fields": {"type": "object"}}
     }
   }
 }

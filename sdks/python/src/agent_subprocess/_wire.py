@@ -40,13 +40,6 @@ from ._session_events import SessionResult
 PROTOCOL_VERSION = 1
 MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
 MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
-MAX_SCHEMA_BYTES = 16 * 1024
-MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024
-_MAX_EXACT_CONTAINERS = 32
-_MAX_EXACT_VALUES = 65_536
-_MAX_NUMBER_BYTES = 64
-_MIN_INTEGER = -(2**63)
-_MAX_INTEGER = 2**63 - 1
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
 CANCEL_FRAME = b'{"type":"cancel"}\n'
@@ -324,7 +317,6 @@ _TOKEN = re.compile(
     r"|(\[(?:[ \t\n\r]*\[)*+)|(\](?:[ \t\n\r]*\])*+)|([{},:]))"
 )
 _WHITESPACE = re.compile(r"[ \t\n\r]*")
-_EXACT_NUMBER = re.compile(_NUMBER)
 
 
 def _skip_space(text: str, pos: int) -> int:
@@ -351,17 +343,6 @@ class _JsonBuilder:
         self.append(container)
         self.containers.append(container)
 
-    def read_key(self, text: str, start: int, end: int) -> None:
-        self.key, _ = _scalar_value(text, start)
-
-    def read_scalar(self, text: str, start: int, end: int, is_string: bool) -> None:
-        value, _ = _scalar_value(text, start)
-        self.append(value)
-
-    def push_arrays(self, count: int) -> None:
-        for _ in range(count):
-            self.push([])
-
 
 def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int:
     """Scan a JSON value, optionally retaining each of its parsed tokens."""
@@ -381,15 +362,16 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
             state = "value"
         elif state in ("key", "object_start") and kind == 1:
             if builder is not None:
-                builder.read_key(text, match.start(1), match.end(1))
+                builder.key, _ = _scalar_value(text, match.start(1))
             state = "colon"
         elif state == "after" and punct == ",":
             state = "key" if stack.endswith(b"{") else "value"
         elif opening and kind == 3:
             count = text.count("[", match.start(3), match.end(3))
-            if builder is not None:
-                builder.push_arrays(count)
             stack += b"[" * count
+            if builder is not None:
+                for _ in range(count):
+                    builder.push([])
             state = "array_start"
         elif opening and punct == "{":
             stack += b"{"
@@ -398,7 +380,8 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
             state = "object_start"
         elif opening and kind in (1, 2):
             if builder is not None:
-                builder.read_scalar(text, match.start(kind), match.end(kind), kind == 1)
+                value, _ = _scalar_value(text, match.start(kind))
+                builder.append(value)
             if not stack:
                 return pos
             state = "after"
@@ -466,179 +449,6 @@ def _scalar_value(text: str, pos: int) -> tuple[Any, int]:
     return value, end
 
 
-def _read_exact_number(token: str) -> int | Decimal:
-    """Check the wire bounds before converting a number to its public type."""
-    if len(token) > _MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
-        raise _Syntax
-    _, _, explicit = token.lower().partition("e")
-    if explicit and abs(int(explicit)) > 999:
-        raise _Syntax
-    value = _parse_decimal(token)
-    if value.is_zero():
-        return 0
-    adjusted = value.adjusted()
-    digits = value.as_tuple().digits
-    # Strip trailing zeros without rounding in the caller's decimal context.
-    significant = len(digits)
-    while digits[significant - 1] == 0:
-        significant -= 1
-    if significant > 34 or not -308 <= adjusted <= 18:
-        raise _Syntax
-    if not _MIN_INTEGER <= value <= _MAX_INTEGER:
-        raise _Syntax
-    if adjusted >= significant - 1:
-        return int(value)
-    return value
-
-
-def _exact_string(text: str) -> bytes:
-    return json.dumps(text, ensure_ascii=False).encode("utf-8")
-
-
-@dataclass(slots=True)
-class _ExactBudget:
-    remaining: int
-    values_left: int = _MAX_EXACT_VALUES
-
-    def charge_value(self) -> None:
-        self.values_left -= 1
-        if self.values_left < 0:
-            raise _Syntax
-
-    def consume(self, size: int) -> None:
-        self.remaining -= size
-        if self.remaining < 0:
-            raise _Syntax
-
-
-class _ExactJsonBuilder(_JsonBuilder):
-    """Keep the original numeric widths for the compact byte budget."""
-
-    def __init__(self, byte_limit: int) -> None:
-        super().__init__()
-        self.budget = _ExactBudget(byte_limit)
-
-    def _read_string(self, text: str, start: int, end: int) -> str:
-        # A JSON escape consumes at most six input bytes per compact byte.
-        if end - start > 6 * self.budget.remaining + 2:
-            raise _Syntax
-        value, _ = _DECODER.raw_decode(text, start)
-        self.budget.consume(len(_exact_string(value)))
-        return value
-
-    def read_key(self, text: str, start: int, end: int) -> None:
-        key = self._read_string(text, start, end)
-        parent = self.containers[-1]
-        if key in parent:
-            raise _Syntax
-        self.budget.consume(1 + bool(parent))  # colon and any comma
-        self.key = key
-
-    def append(self, value: Any) -> None:
-        self.budget.charge_value()
-        if self.containers and isinstance(parent := self.containers[-1], list) and parent:
-            self.budget.consume(1)
-        super().append(value)
-
-    def read_scalar(self, text: str, start: int, end: int, is_string: bool) -> None:
-        if is_string:
-            self.append(self._read_string(text, start, end))
-        elif text[start] in "-0123456789":
-            if end - start > _MAX_NUMBER_BYTES:
-                raise _Syntax
-            value = _read_exact_number(text[start:end])
-            self.budget.consume(end - start if value != 0 else 1)
-            self.append(value)
-        else:
-            self.budget.consume(end - start)
-            super().read_scalar(text, start, end, is_string)
-
-    def push(self, container: dict | list) -> None:
-        if len(self.containers) == _MAX_EXACT_CONTAINERS:
-            raise _Syntax
-        self.budget.consume(2)  # includes the closing delimiter
-        super().push(container)
-
-    def push_arrays(self, count: int) -> None:
-        if count > _MAX_EXACT_CONTAINERS - len(self.containers):
-            raise _Syntax
-        super().push_arrays(count)
-
-
-def _snapshot_exact_object(source: object, byte_limit: int) -> bytes:
-    """Read caller-owned mappings once and return a bounded wire snapshot."""
-    data = bytearray()
-    budget = _ExactBudget(byte_limit)
-    active: set[int] = set()
-
-    def write(chunk: bytes) -> None:
-        budget.consume(len(chunk))
-        data.extend(chunk)
-
-    def write_string(value: str) -> None:
-        if len(value) + 2 > budget.remaining:
-            raise _Syntax
-        write(_exact_string(value))
-
-    def write_mapping(value: Mapping, depth: int) -> None:
-        write(b"{")
-        seen: set[str] = set()
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise _Syntax
-            key = str.__str__(key)
-            if key in seen:
-                raise _Syntax
-            if seen:
-                write(b",")
-            write_string(key)
-            seen.add(key)
-            write(b":")
-            visit(item, depth + 1)
-        write(b"}")
-
-    def write_array(value: list | tuple, depth: int) -> None:
-        write(b"[")
-        for index, item in enumerate(value):
-            if index:
-                write(b",")
-            visit(item, depth + 1)
-        write(b"]")
-
-    def visit(value: object, depth: int) -> None:
-        budget.charge_value()
-        if isinstance(value, (Mapping, list, tuple)):
-            if id(value) in active or depth == _MAX_EXACT_CONTAINERS:
-                raise _Syntax
-            active.add(id(value))
-            if isinstance(value, Mapping):
-                write_mapping(value, depth)
-            else:
-                write_array(value, depth)
-            active.remove(id(value))
-        elif isinstance(value, str):
-            write_string(str.__str__(value))
-        elif value is None or type(value) is bool:
-            write(json.dumps(value).encode("ascii"))
-        elif type(value) in (int, float, Decimal):
-            if type(value) is int and not _MIN_INTEGER <= value <= _MAX_INTEGER:
-                raise _Syntax
-            token = str(value)
-            number = _read_exact_number(token)
-            write(b"0" if number == 0 else token.encode("ascii"))
-        else:
-            raise _Syntax
-
-    try:
-        if isinstance(source, Mapping):
-            visit(source, 0)
-            return bytes(data)
-    except Exception:
-        # Iterating a custom mapping can execute caller code and raise.
-        pass
-    raise _bad_request("The request payload must be a strict JSON object within its limits.")
-
-
 Check = Callable[[object], bool]
 
 
@@ -650,19 +460,9 @@ class ByMember:
     fields: Mapping[str, "Field"]
 
 
-@dataclass(frozen=True, slots=True)
-class ExactPayload:
-    """A strict nested JSON field with an inclusive compact byte limit."""
-
-    byte_limit: int
-
-
 # A field can hold a shaped object, an array of shaped objects or scalars,
-# strict JSON, or arbitrary JSON (True).
-Inner = (
-    Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | ExactPayload
-    | Literal[True]
-)
+# or arbitrary JSON (True).
+Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | Literal[True]
 
 
 @dataclass(frozen=True, slots=True)
@@ -710,8 +510,8 @@ def _value(
         return _members(text, pos, inner, budget)
     if isinstance(inner, tuple) and text.startswith("[", pos):
         return _items(text, pos, inner[0], budget)
-    if inner is True or isinstance(inner, ExactPayload):
-        builder = _JsonBuilder() if inner is True else _ExactJsonBuilder(inner.byte_limit)
+    if inner is True:
+        builder = _JsonBuilder()
         end = _skip_value(text, pos, builder)
         return builder.value, end
     if text.startswith(("{", "["), pos):
@@ -748,8 +548,6 @@ def _store(
     """Decode a known member into `members`, or skip an unknown one."""
     if field is None:
         return _skip_value(text, _skip_space(text, pos))
-    if isinstance(field.inner, ExactPayload) and key in members:
-        raise _Syntax
     _check_text(key)
     members[key], pos = _value(text, pos, field, budget)
     return pos
@@ -768,7 +566,7 @@ def _members(
     while True:
         key, pos = _key(text, pos)
         field = fields.get(key)
-        if pending is None or field is None or isinstance(field.inner, ExactPayload):
+        if pending is None or field is None:
             pos = _store(text, pos, key, field, members, budget)
         else:
             start = _skip_space(text, pos)
