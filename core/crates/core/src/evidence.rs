@@ -8,6 +8,7 @@
 use crate::hooks;
 use crate::platform::Platform;
 use crate::providers::{Permission, Provider, Session};
+use crate::run_rules;
 
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
@@ -133,30 +134,15 @@ impl RunRoute {
     }
 }
 
-// Each enabled row needs a passing receipt from the reviewed core and SDK.
-const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
-    (
-        RunRoute {
-            provider: Provider::Claude,
-            platform: Platform::Darwin,
-            permission: Permission::PromptOnly,
-            retention: Retention::Ephemeral,
-        },
-        "2026-12-15 macOS live receipt, Claude Code 2.1.347",
-    ),
-    (
-        RunRoute {
-            provider: Provider::Codex,
-            platform: Platform::Darwin,
-            permission: Permission::PromptOnly,
-            retention: Retention::Ephemeral,
-        },
-        "2026-12-15 macOS live receipt, codex-cli 0.177.4",
-    ),
-];
-
-// No task report route has a live receipt yet (R2c.2 qualifies each cell).
-const REPORT_ROUTES: &[(RunRoute, &str)] = &[];
+impl Retention {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::Persistent => "persistent",
+            Self::Resume => "resume",
+        }
+    }
+}
 
 /// A run opt-in a request may carry. Each feature's name, evidence rows and
 /// CLI option (`flag`, in providers) are mapped once, exhaustively.
@@ -173,13 +159,6 @@ impl RunOptIn {
         match self {
             Self::OutputSchema => OUTPUT_SCHEMA,
             Self::Reports => REPORTS,
-        }
-    }
-
-    const fn routes(self) -> &'static [(RunRoute, &'static str)] {
-        match self {
-            Self::OutputSchema => SCHEMA_ROUTES,
-            Self::Reports => REPORT_ROUTES,
         }
     }
 }
@@ -228,10 +207,15 @@ pub(crate) fn supports_route(
                         .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
                 });
     }
-    opt_in
-        .routes()
-        .iter()
-        .any(|&(candidate, receipt)| candidate == route && !receipt.is_empty())
+    // Each row has a passing receipt from the reviewed core and SDK
+    // (protocol/run-evidence.json); the SDKs read the same generated rows.
+    run_rules::EVIDENCE.contains(&(
+        opt_in.name(),
+        route.provider.name(),
+        route.platform.name(),
+        route.permission.name(),
+        route.retention.name(),
+    ))
 }
 
 #[cfg(test)]

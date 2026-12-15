@@ -3,6 +3,34 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/run.schema.json",
   "title": "run",
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
+  "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Static eligibility per route comes from protocol/run-evidence.json.",
+  "x-run-mode-rules": {
+    "labels": {
+      "provider": {"claude": "Claude", "codex": "Codex"},
+      "os": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"},
+      "permissions": {"prompt_only": "prompt_only", "workspace_read": "workspace_read"},
+      "retention": {"ephemeral": "fresh ephemeral", "persistent": "fresh persistent", "resume": "persistent resume"}
+    },
+    "features": [
+      {"name": "output_schema", "label": "structured output (output_schema)"},
+      {"name": "reports", "label": "task reports (reports)"}
+    ],
+    "rules": [
+      {"id": "combined", "when": {"min_features": 2}, "code": "unsupported_setting",
+       "reason": "{provider} cannot combine {features} in one run."},
+      {"id": "codex_reports_retention", "when": {"provider": ["codex"], "features": ["reports"], "retention": ["persistent", "resume"]}, "code": "unsupported_setting",
+       "reason": "Codex task reports (reports) require fresh ephemeral exec instructions."},
+      {"id": "workspace_read_os", "when": {"permissions": ["workspace_read"], "os": ["linux", "win32"]}, "code": "unsupported_setting",
+       "reason": "{provider} {features} cannot use permissions=\"workspace_read\" on {os}. Workspace reads require macOS."},
+      {"id": "unverified", "when": {"unverified": true}, "fallback": true, "code": "unsupported_setting",
+       "reason": "{provider} {features} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build."}
+    ],
+    "remedy": {
+      "fallback_permissions": "prompt_only",
+      "alternative": "For {feature}, use {settings}.",
+      "missing_build": "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}."
+    }
+  },
   "type": "object",
   "required": [
     "type",

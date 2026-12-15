@@ -78,3 +78,18 @@ SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
+# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
+RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
+RUN_FEATURES = (('output_schema', 'structured output (output_schema)'), ('reports', 'task reports (reports)'))
+RUN_RULES = (
+    {'id': 'combined', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 2, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} cannot combine {features} in one run.'},
+    {'id': 'codex_reports_retention', 'provider': ('codex',), 'os': (), 'permissions': (), 'retention': ('persistent', 'resume'), 'features': ('reports',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex task reports (reports) require fresh ephemeral exec instructions.'},
+    {'id': 'workspace_read_os', 'provider': (), 'os': ('linux', 'win32'), 'permissions': ('workspace_read',), 'retention': (), 'features': (), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} {features} cannot use permissions="workspace_read" on {os}. Workspace reads require macOS.'},
+    {'id': 'unverified', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 0, 'fallback': True, 'code': 'unsupported_setting', 'reason': '{provider} {features} is unverified for permissions="{permissions}" with {retention} on {os} in this build.'},
+)
+RUN_REMEDY = {'fallback_permissions': 'prompt_only', 'alternative': 'For {feature}, use {settings}.', 'missing_build': 'Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.'}
+# (feature, provider, os, permissions, retention) of each verified route.
+RUN_EVIDENCE = frozenset({
+    ('output_schema', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
+})

@@ -103,6 +103,16 @@ pub enum Permission {
     WorkspaceRead,
 }
 
+impl Permission {
+    /// The profile's request spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PromptOnly => "prompt_only",
+            Self::WorkspaceRead => "workspace_read",
+        }
+    }
+}
+
 /// Whether a run keeps its native session, and which one it continues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session<'a> {

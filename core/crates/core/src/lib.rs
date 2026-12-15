@@ -39,6 +39,7 @@ mod process;
 mod protocol;
 pub mod providers;
 mod reports;
+mod run_rules;
 #[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
