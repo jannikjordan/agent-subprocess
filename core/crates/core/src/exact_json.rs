@@ -1,9 +1,10 @@
 //! Strict JSON for opt-in payloads whose numbers must survive a round trip.
 
-use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
@@ -126,6 +127,18 @@ pub(crate) struct Number {
 }
 
 impl Number {
+    fn read(bytes: &[u8]) -> Result<Self, ReadError> {
+        if bytes.len() > MAX_NUMBER_BYTES {
+            return Err(ReadError::Number);
+        }
+        let token: &RawValue = serde_json::from_slice(bytes).map_err(|_| ReadError::Syntax)?;
+        let decimal = Decimal::read(token.get()).ok_or(ReadError::Number)?;
+        Ok(Self {
+            decimal,
+            token: token.to_owned(),
+        })
+    }
+
     pub(crate) fn as_i64(&self) -> Option<i64> {
         self.decimal.as_i64()
     }
@@ -219,18 +232,18 @@ impl Payload {
 
     /// Read a complete payload and enforce its byte, depth and value limits.
     pub(crate) fn read(input: &[u8], byte_limit: usize) -> Result<Self, ReadError> {
-        let input = std::str::from_utf8(input).map_err(|_| ReadError::Syntax)?;
-        let mut deserializer = serde_json::Deserializer::from_str(input);
-        let mut reader = Reader {
-            values_left: MAX_VALUES,
-            string_bytes_left: byte_limit,
-            error: None,
-        };
-        let value = reader
+        let state = ReadState::new(byte_limit);
+        let input = JsonInput::new(input, &state);
+        let mut deserializer = serde_json::Deserializer::from_reader(input);
+        let value = state
             .at(0)
             .deserialize(&mut deserializer)
-            .map_err(|_| reader.error.unwrap_or(ReadError::Syntax))?;
+            .map_err(|_| state.error.get().unwrap_or(ReadError::Syntax))?;
         deserializer.end().map_err(|_| ReadError::Syntax)?;
+        // A rejected number can reach serde as EOF. After the root, it is trailing input.
+        if state.error.get().is_some() {
+            return Err(ReadError::Syntax);
+        }
         let mut compact = Compact {
             bytes: Vec::new(),
             limit: byte_limit,
@@ -275,37 +288,127 @@ impl Write for Compact {
     }
 }
 
-struct Reader {
-    values_left: usize,
-    string_bytes_left: usize,
-    error: Option<ReadError>,
+/// Feed serde one token stream and retain the original number at each 0 placeholder.
+/// Serde still handles all container structure, literals and string decoding.
+struct JsonInput<'a> {
+    remaining: &'a [u8],
+    state: &'a ReadState,
+    string_limit: Option<usize>,
+    escaped: bool,
 }
 
-impl Reader {
-    fn at(&mut self, depth: usize) -> Item<'_> {
-        Item {
-            reader: self,
-            depth,
+impl<'a> JsonInput<'a> {
+    fn new(input: &'a [u8], state: &'a ReadState) -> Self {
+        Self {
+            remaining: input,
+            state,
+            string_limit: None,
+            escaped: false,
         }
     }
 
-    fn fail<E: serde::de::Error>(&mut self, reason: ReadError) -> E {
-        self.error = Some(reason);
+    fn number(&mut self, out: &mut u8) -> usize {
+        let width = self
+            .remaining
+            .iter()
+            .take(MAX_NUMBER_BYTES + 1)
+            .take_while(|byte| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'))
+            .count();
+        let number = match Number::read(&self.remaining[..width]) {
+            Ok(number) => number,
+            Err(error) => {
+                self.state.error.set(Some(error));
+                return 0;
+            }
+        };
+        self.state.number.set(Some(number));
+        self.remaining = &self.remaining[width..];
+        *out = b'0';
+        1
+    }
+}
+
+impl io::Read for JsonInput<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Serde can ask for more input while unwinding a rejected container.
+        if self.state.error.get().is_some() {
+            return Ok(0);
+        }
+        let (Some(out), Some((&byte, rest))) = (buffer.first_mut(), self.remaining.split_first())
+        else {
+            return Ok(0);
+        };
+        if let Some(left) = self.string_limit {
+            if left == 0 {
+                self.state.error.set(Some(ReadError::Limit));
+                return Ok(0);
+            }
+            self.string_limit = (self.escaped || byte != b'"').then_some(left - 1);
+            self.escaped = !self.escaped && byte == b'\\';
+        } else if byte == b'"' {
+            // Escapes use at most six input bytes per decoded byte.
+            self.string_limit = Some(
+                self.state
+                    .string_bytes_left
+                    .get()
+                    .saturating_mul(6)
+                    .saturating_add(1),
+            );
+        } else if matches!(byte, b'-' | b'0'..=b'9') {
+            return Ok(self.number(out));
+        }
+        self.remaining = rest;
+        *out = byte;
+        Ok(1)
+    }
+}
+
+struct ReadState {
+    values_left: Cell<usize>,
+    string_bytes_left: Cell<usize>,
+    number: Cell<Option<Number>>,
+    error: Cell<Option<ReadError>>,
+}
+
+impl ReadState {
+    fn new(byte_limit: usize) -> Self {
+        Self {
+            values_left: Cell::new(MAX_VALUES),
+            string_bytes_left: Cell::new(byte_limit),
+            number: Cell::new(None),
+            error: Cell::new(None),
+        }
+    }
+
+    fn at(&self, depth: usize) -> Item<'_> {
+        Item { state: self, depth }
+    }
+
+    fn fail<E: serde::de::Error>(&self, reason: ReadError) -> E {
+        self.error.set(Some(reason));
         E::custom("invalid strict JSON payload")
     }
 
-    fn charge_string<E: serde::de::Error>(&mut self, text: &str) -> Result<(), E> {
-        // Decoded bytes are a lower bound before the exact escaped size check.
-        self.string_bytes_left = self
-            .string_bytes_left
-            .checked_sub(text.len())
-            .ok_or_else(|| self.fail(ReadError::Limit))?;
+    fn charge<E: serde::de::Error>(&self, budget: &Cell<usize>, amount: usize) -> Result<(), E> {
+        budget.set(
+            budget
+                .get()
+                .checked_sub(amount)
+                .ok_or_else(|| self.fail(ReadError::Limit))?,
+        );
+        Ok(())
+    }
+
+    fn check_depth<E: serde::de::Error>(&self, depth: usize) -> Result<(), E> {
+        if depth == MAX_CONTAINERS {
+            return Err(self.fail(ReadError::Limit));
+        }
         Ok(())
     }
 }
 
 struct Item<'a> {
-    reader: &'a mut Reader,
+    state: &'a ReadState,
     depth: usize,
 }
 
@@ -313,53 +416,8 @@ impl<'de> DeserializeSeed<'de> for Item<'_> {
     type Value = ExactValue;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<ExactValue, D::Error> {
-        self.reader.values_left = self
-            .reader
-            .values_left
-            .checked_sub(1)
-            .ok_or_else(|| self.reader.fail(ReadError::Limit))?;
-        // RawValue lets serde check the grammar without interpreting a number as a float.
-        let raw = <&RawValue>::deserialize(deserializer)?;
-        let token = raw.get();
-        let kind = token.as_bytes()[0];
-        let scalar = match kind {
-            b'{' | b'[' => {
-                if self.depth == MAX_CONTAINERS {
-                    return Err(self.reader.fail(ReadError::Limit));
-                }
-                let mut nested = serde_json::Deserializer::from_str(token);
-                return if kind == b'{' {
-                    nested.deserialize_map(self).map_err(D::Error::custom)
-                } else {
-                    nested.deserialize_seq(self).map_err(D::Error::custom)
-                };
-            }
-            b'"' => {
-                // Each decoded UTF-8 byte can account for up to six input bytes.
-                let max_token = self
-                    .reader
-                    .string_bytes_left
-                    .saturating_mul(6)
-                    .saturating_add(2);
-                if token.len() > max_token {
-                    return Err(self.reader.fail(ReadError::Limit));
-                }
-                let text: String = serde_json::from_str(token).map_err(D::Error::custom)?;
-                self.reader.charge_string(&text)?;
-                Scalar::String(text)
-            }
-            b'n' => Scalar::Null,
-            b't' | b'f' => Scalar::Boolean(kind == b't'),
-            _ => {
-                let decimal =
-                    Decimal::read(token).ok_or_else(|| self.reader.fail(ReadError::Number))?;
-                Scalar::Number(Number {
-                    decimal,
-                    token: raw.to_owned(),
-                })
-            }
-        };
-        Ok(ExactValue::Scalar(scalar))
+        self.state.charge(&self.state.values_left, 1)?;
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -367,20 +425,45 @@ impl<'de> Visitor<'de> for Item<'_> {
     type Value = ExactValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON array or object")
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<ExactValue, E> {
+        Ok(ExactValue::Scalar(Scalar::Null))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<ExactValue, E> {
+        Ok(ExactValue::Scalar(Scalar::Boolean(value)))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<ExactValue, E> {
+        self.state
+            .charge(&self.state.string_bytes_left, text.len())?;
+        Ok(ExactValue::Scalar(Scalar::String(text.to_owned())))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<ExactValue, E> {
+        let number = self
+            .state
+            .number
+            .take()
+            .ok_or_else(|| self.state.fail(ReadError::Syntax))?;
+        Ok(ExactValue::Scalar(Scalar::Number(number)))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<ExactValue, A::Error> {
+        self.state.check_depth(self.depth)?;
         let mut object = Object {
             fields: HashMap::new(),
             order: Vec::new(),
         };
         while let Some(key) = members.next_key::<String>()? {
-            self.reader.charge_string(&key)?;
+            self.state
+                .charge(&self.state.string_bytes_left, key.len())?;
             match object.fields.entry(key) {
-                Entry::Occupied(_) => return Err(self.reader.fail(ReadError::DuplicateMember)),
+                Entry::Occupied(_) => return Err(self.state.fail(ReadError::DuplicateMember)),
                 Entry::Vacant(entry) => {
-                    let value = members.next_value_seed(self.reader.at(self.depth + 1))?;
+                    let value = members.next_value_seed(self.state.at(self.depth + 1))?;
                     object.order.push(entry.key().clone());
                     entry.insert(value);
                 }
@@ -390,8 +473,9 @@ impl<'de> Visitor<'de> for Item<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<ExactValue, A::Error> {
+        self.state.check_depth(self.depth)?;
         let mut values = Vec::new();
-        while let Some(value) = items.next_element_seed(self.reader.at(self.depth + 1))? {
+        while let Some(value) = items.next_element_seed(self.state.at(self.depth + 1))? {
             values.push(value);
         }
         Ok(ExactValue::Array(values))
@@ -425,6 +509,8 @@ mod tests {
             b"[1,]",
             br#"{"x":null,}"#,
             b"null false",
+            b"null 1e309",
+            b"[0 1]",
             b"[null\x0b]",
             b"NaN",
             b"Infinity",
@@ -446,13 +532,14 @@ mod tests {
 
         let payload = Payload::read(
             br#" { "b": [9007199254740993, 0.1234567890123456789012345678901234,
-             1e-308, -0.00e+999, -9223372036854775808, 1.0, 1e+0], "a": "\uD834\uDD1E" } "#,
+             1e-308, -0.00e+999, -9223372036854775808, 1.0, 1e+0],
+             "a": "\uD834\uDD1E", "s": "\"-0 1E2 \\ 9" } "#,
             MAX_OUTPUT_BYTES,
         )
         .unwrap();
         let body = concat!(
             r#"{"b":[9007199254740993,0.1234567890123456789012345678901234,1e-308,"#,
-            r#"0,-9223372036854775808,1.0,1e+0],"a":"𝄞"}"#
+            r#"0,-9223372036854775808,1.0,1e+0],"a":"𝄞","s":"\"-0 1E2 \\ 9"}"#
         );
         assert_eq!(payload.compact(), body);
         let mut bytes = Vec::new();
@@ -539,6 +626,39 @@ mod tests {
             r#"{"x":"𝄞"}"#
         );
         assert_eq!(Payload::read(escaped, 11).err(), Some(ReadError::Limit));
+    }
+
+    #[test]
+    fn depth_limit_rejects_the_33rd_opener_before_its_tail() {
+        let token = "9007199254740993.0E-0";
+        for (opening, closing) in [("[", "]"), (r#"{"x":"#, "}")] {
+            let prefix = opening.repeat(32);
+            let at_cap = format!("{prefix}{token}{}", closing.repeat(32));
+            let parsed = Payload::read_output(at_cap.as_bytes()).unwrap();
+            assert_eq!(parsed.compact(), at_cap);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), at_cap);
+
+            let malformed_tail = format!("{prefix}{opening}{}!", " ".repeat(8192));
+            assert_eq!(
+                Payload::read_output(malformed_tail.as_bytes()).err(),
+                Some(ReadError::Limit),
+                "the 33rd opener must take precedence over malformed contents"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_rejection_leaves_the_tail_unread_during_unwind() {
+        let tail = b"    !";
+        for (prefix, opener) in [(b"[".as_slice(), b"["), (br#"{"x":"#, b"{")] {
+            let bytes = [prefix.repeat(32).as_slice(), opener, tail].concat();
+            let state = ReadState::new(MAX_OUTPUT_BYTES);
+            let mut input = JsonInput::new(&bytes, &state);
+            let mut deserializer = serde_json::Deserializer::from_reader(&mut input);
+            assert!(state.at(0).deserialize(&mut deserializer).is_err());
+            assert_eq!(state.error.get(), Some(ReadError::Limit));
+            assert_eq!(input.remaining, tail);
+        }
     }
 
     #[test]
