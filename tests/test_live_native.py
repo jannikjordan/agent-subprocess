@@ -1158,6 +1158,20 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    def test_ipc_query_limits_string_filters_to_the_requested_evidence(self):
+        for authenticated, provider_trace in ((False, False), (True, False), (True, True)):
+            with self.subTest(authenticated=authenticated, provider_trace=provider_trace):
+                predicate = probe.ipc_predicate("fixture", 456, authenticated, provider_trace=provider_trace)
+                self.assertNotIn(" MATCHES", predicate)
+                self.assertIn('eventMessage == "fixture:start" OR eventMessage == "fixture:end"', predicate)
+                self.assertIn('eventMessage CONTAINS "(456) deny("', predicate)
+                self.assertIn('eventMessage CONTAINS[c] " dropped"', predicate)
+                self.assertIn('eventMessage CONTAINS[c] " lost"', predicate)
+                self.assertEqual('eventMessage BEGINSWITH "Sandbox: SecurityAgent("' in predicate, authenticated)
+                self.assertEqual("process IN {" in predicate, authenticated)
+                self.assertEqual("subsystem IN {" in predicate, authenticated)
+                self.assertEqual("processID == 456" in predicate, authenticated and not provider_trace)
+
     def test_bad_production_predicate_refuses_ipc_window(self):
         predicate = "INVALID PRODUCTION PREDICATE"
         window = Mock(start="start", marker="fixture", deadline=None)
