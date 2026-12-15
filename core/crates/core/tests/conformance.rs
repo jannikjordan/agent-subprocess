@@ -26,6 +26,8 @@ mod claude_session;
 #[path = "conformance/codex_session.rs"]
 mod codex_session;
 mod common;
+#[path = "conformance/run_producer_barrier.rs"]
+mod run_producer_barrier;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
@@ -35,6 +37,7 @@ use common::{
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
+use run_producer_barrier::RunProducerBarrier;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -329,36 +332,6 @@ impl Event {
             "sequence": sequence, "kind": self.kind, "text": self.text,
             "activity": self.activity, "report": self.report,
         })
-    }
-}
-
-/// Release a fake producer after the matching live event reaches the runner.
-/// The fake's next record must be behind its matching `wait_for_file` step.
-struct RunProducerBarrier<'a> {
-    event: &'a Value,
-    file: PathBuf,
-    received_at: Option<Instant>,
-}
-
-impl RunProducerBarrier<'_> {
-    fn observe(&mut self, frame: &Value, received: Instant) -> Outcome {
-        if self.received_at.is_none() && matches(frame, self.event) {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.file)
-                .map_err(|error| format!("release the fake run producer: {error}"))?;
-            self.received_at = Some(received);
-        }
-        Ok(())
-    }
-
-    fn check(&self, finished: Instant) -> Outcome {
-        ensure!(
-            self.received_at.is_some_and(|event| event <= finished),
-            "the fake run finished before the live release event"
-        );
-        Ok(())
     }
 }
 
@@ -722,7 +695,7 @@ impl Case<'_> {
     fn run_with_barrier(
         &self,
         start: impl FnOnce(&str, bool) -> Core,
-        mut barrier: Option<&mut RunProducerBarrier<'_>>,
+        mut barrier: Option<&mut RunProducerBarrier>,
     ) -> Result<Option<Vec<u8>>, String> {
         let workspace = self.root.path.join("workspace.with spaces");
         if self.setup()["workspace"].as_str().unwrap_or("present") == "present" {
@@ -833,7 +806,7 @@ impl Case<'_> {
                 Some("finished") => {
                     self.check_terminal(|| {
                         if let Some(barrier) = barrier.as_deref() {
-                            barrier.check(received)?;
+                            barrier.check(received, &frame["result"])?;
                         }
                         check_solicited(&frame, &opted)?;
                         if let Some(expected) = exact_output {
@@ -3199,16 +3172,16 @@ fn live_run_event_releases_the_fake_producer_before_completion() {
         }},
         "expect": {"result":{"status":"succeeded","text":"After completion"}},
     });
-    let run = |spec: &Value| {
+    let run = |spec: &Value, release| {
         let case = Case {
             case: spec,
             root: TempDir::new("run-producer-barrier"),
         };
-        let mut barrier = RunProducerBarrier {
-            event: &checkpoint,
-            file: case.case_path("complete").unwrap(),
-            received_at: None,
-        };
+        let mut barrier = RunProducerBarrier::new(
+            checkpoint.clone(),
+            case.case_path("complete").unwrap(),
+            release,
+        );
         let mut launch = case.launch(None);
         launch.native_env.push((
             hooks::WRITER_GATE.into(),
@@ -3222,15 +3195,21 @@ fn live_run_event_releases_the_fake_producer_before_completion() {
                 !hooks_ignored()
             );
         }
-        assert_eq!(barrier.file.exists(), barrier.received_at.is_some());
         result
     };
-    run(&spec).unwrap();
+    run(&spec, true).unwrap();
+
+    let mut held = spec.clone();
+    // Let the core end the held run before the fake's own wait expires.
+    held["request"]["deadline_seconds"] = json!(6);
+    held["expect"]["result"] = json!({"status":"timed_out","text":null,"error":{"code":"timeout"}});
+    run(&held, false).unwrap();
+
     // A terminal frame alone must never satisfy the live checkpoint.
     spec["fake"]["claude"]["run"]["steps"] = json!([{"emit":tail}]);
     assert_eq!(
-        run(&spec).unwrap_err(),
-        "the fake run finished before the live release event"
+        run(&spec, true).unwrap_err(),
+        "the fake run finished before the live checkpoint"
     );
 }
 

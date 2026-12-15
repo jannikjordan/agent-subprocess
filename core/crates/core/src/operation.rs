@@ -35,8 +35,24 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+#[cfg(test)]
+#[path = "../tests/conformance/run_producer_barrier.rs"]
+mod run_producer_barrier;
+
 const MAX_PROMPT_BYTES: usize = 1_048_576;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
+
+pub(crate) fn check_answer_bytes(
+    bytes: usize,
+    remaining: usize,
+) -> std::result::Result<(), Failure> {
+    if bytes > remaining {
+        return Err(Failure::protocol(
+            "The CLI exceeded the 4 MiB answer limit.",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -418,18 +434,21 @@ fn validate_output(
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let event = self.decoder.decode(record)?;
         #[cfg(test)]
-        let report_record = {
-            let record = self.decoder.take_report_record();
-            // The adapter measured the source before stripping markers. A
-            // snapshot assembled from earlier records adds no new source.
-            self.charge_answer(record.original_answer_bytes)?;
-            record
-        };
+        let event = self
+            .decoder
+            .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        #[cfg(not(test))]
+        let event = self.decoder.decode(record)?;
         self.publish(event, true)?;
         #[cfg(test)]
-        self.publish_report_updates(report_record.events);
+        {
+            let record = self.decoder.take_report_record();
+            // The adapter accepted the original native bytes before editing
+            // its report state. Reassembled snapshots add no source bytes.
+            self.answer_bytes += record.original_answer_bytes;
+            self.publish_report_updates(record.events);
+        }
         Ok(Reply::Nothing)
     }
 
@@ -501,12 +520,8 @@ impl RunState<'_> {
     }
 
     fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
+        check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
         self.answer_bytes += bytes;
-        if self.answer_bytes > MAX_ANSWER_BYTES {
-            return Err(Failure::protocol(
-                "The CLI exceeded the 4 MiB answer limit.",
-            ));
-        }
         Ok(())
     }
 }
@@ -869,7 +884,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     #[cfg(not(test))]
     let outcome = execution.await;
     #[cfg(test)]
-    if outcome.is_err() && state.answer_bytes <= MAX_ANSWER_BYTES {
+    if outcome.is_err() {
         let pending = state.decoder.interrupt_reports();
         state.publish_report_updates(pending);
     }
@@ -1343,11 +1358,11 @@ mod schema_tests {
         assert!(result.get("structured_output").is_none());
     }
 
-    fn emit(event: Value) -> Value {
+    pub(super) fn emit(event: Value) -> Value {
         json!({"emit": event})
     }
 
-    fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
+    pub(super) fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
         let mut event = json!({"type":"item.completed","item":{
             "type":"agent_message","id":id,"text":text
         }});
@@ -2140,7 +2155,8 @@ mod schema_tests {
 
 #[cfg(test)]
 mod report_tests {
-    use super::schema_tests::{run_wire_with, terminal, wire};
+    use super::run_producer_barrier::RunProducerBarrier;
+    use super::schema_tests::{codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
     use crate::protocol::Inbound;
     use crate::reports::Output;
@@ -2163,10 +2179,6 @@ mod report_tests {
         }
     }
 
-    fn emit(event: Value) -> Value {
-        json!({"emit": event})
-    }
-
     fn all_frames(bytes: &[u8]) -> impl Iterator<Item = Value> {
         bytes
             .split(|&byte| byte == b'\n')
@@ -2185,12 +2197,14 @@ mod report_tests {
         serde_json::from_slice(&bytes[start..]).unwrap()
     }
 
-    #[tokio::test]
-    async fn ordered_exact_reports_cross_stdout_before_fake_completion() {
-        const NUMBER: &str = "0.1234567890123456789012345678901234";
-        const PRECISE_MARKER: &str = r#"@@report {"name":"precision","fields":{"number":0.1234567890123456789012345678901234}}"#;
+    const PRECISE_NUMBER: &str = "0.1234567890123456789012345678901234";
+
+    async fn report_barrier_wire(release: bool) -> Vec<u8> {
+        const RELEASE_FILE: &str = "allow-completion";
         const PRECISE_SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}},{"name":"precision","fields":{"number":"number"}}]}"#;
-        let bytes = TEST_REPORT_REQUEST
+        let precise_marker =
+            format!(r#"@@report {{"name":"precision","fields":{{"number":{PRECISE_NUMBER}}}}}"#);
+        TEST_REPORT_REQUEST
             .scope(
                 test_request(Provider::Codex, PRECISE_SPEC),
                 run_wire_with(
@@ -2199,34 +2213,36 @@ mod report_tests {
                     vec![
                         emit(codex_item(
                             "first",
-                            "commentary",
-                            &format!("{MARKER}\n{PRECISE_MARKER}\nWorking"),
+                            Some("commentary"),
+                            &format!("{MARKER}\n{precise_marker}\nWorking"),
                         )),
-                        json!({"wait_for_file":"allow-completion","timeout_ms":15000}),
-                        emit(codex_item("second", "final_answer", "Answer")),
+                        json!({"wait_for_file":RELEASE_FILE,"timeout_ms":if release {15000} else {2000}}),
+                        emit(codex_item("second", Some("final_answer"), "Answer")),
                         emit(json!({"type":"turn.completed"})),
                     ],
                     Duration::from_secs(18),
                     |sink| sink,
-                    |_, root, output| async move {
+                    move |_, root, output| async move {
                         tokio::task::spawn_blocking(move || {
+                            let number: Value = serde_json::from_str(PRECISE_NUMBER).unwrap();
+                            let mut barrier = RunProducerBarrier::new(
+                                json!({"kind":"report","report":{
+                                    "name":"precision","fields":{"number":number}
+                                }}),
+                                root.join(RELEASE_FILE),
+                                release,
+                            );
                             let mut reader = BufReader::new(output);
                             let mut bytes = Vec::new();
-                            let mut reports = 0;
-                            while reports < 2 {
+                            loop {
                                 let frame = read_frame(&mut reader, &mut bytes);
-                                assert_ne!(frame["type"], "finished", "{frame}");
-                                if frame["kind"] == "report" {
-                                    assert!(frame["text"].is_null() && frame["activity"].is_null());
-                                    assert!(
-                                        frame.get("text").is_some()
-                                            && frame.get("activity").is_some()
-                                    );
-                                    reports += 1;
+                                let received = std::time::Instant::now();
+                                if frame["type"] == "finished" {
+                                    barrier.check(received, &frame["result"]).unwrap();
+                                    break;
                                 }
+                                barrier.observe(&frame, received).unwrap();
                             }
-                            assert!(!root.join("allow-completion").exists());
-                            std::fs::write(root.join("allow-completion"), []).unwrap();
                             reader.read_to_end(&mut bytes).unwrap();
                             bytes
                         })
@@ -2235,7 +2251,12 @@ mod report_tests {
                     },
                 ),
             )
-            .await;
+            .await
+    }
+
+    #[tokio::test]
+    async fn ordered_exact_reports_cross_stdout_before_fake_completion() {
+        let bytes = report_barrier_wire(true).await;
         let result = terminal(&bytes);
         assert_eq!(result["status"], "succeeded", "{result}");
         assert_eq!(result["text"], "Answer");
@@ -2255,9 +2276,13 @@ mod report_tests {
                 "answer_snapshot"
             ]
         );
+        for event in &events[1..3] {
+            assert_eq!(event.get("text"), Some(&Value::Null));
+            assert_eq!(event.get("activity"), Some(&Value::Null));
+        }
         assert_eq!(events[1]["report"], milestone("café"));
         assert_eq!(events[2]["report"]["name"], "precision");
-        assert!(String::from_utf8_lossy(&bytes).contains(&format!(r#""number":{NUMBER}"#)));
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!(r#""number":{PRECISE_NUMBER}"#)));
         assert_eq!(events[3]["text"], "Working");
         assert_eq!(events[4]["text"], "Answer");
         assert!(
@@ -2266,6 +2291,13 @@ mod report_tests {
                 .enumerate()
                 .all(|(index, event)| { [1, 2].contains(&index) == event.get("report").is_some() })
         );
+    }
+
+    #[tokio::test]
+    async fn held_report_producer_cannot_complete() {
+        let bytes = report_barrier_wire(false).await;
+        assert_eq!(terminal(&bytes)["status"], "failed");
+        assert!(all_frames(&bytes).all(|frame| frame["text"] != "Answer"));
     }
 
     #[tokio::test]
@@ -2343,22 +2375,26 @@ mod report_tests {
         }
     }
 
-    #[tokio::test]
-    async fn report_overflow_keeps_exactly_256_queued_frames_and_one_terminal() {
-        use crate::protocol::WRITER_QUEUE;
+    const EXPECTED_REPORT_QUEUE_CAPACITY: usize = 256;
 
-        let burst: String = (0..WRITER_QUEUE + 20)
+    async fn report_overflow_wire(later_snapshot: Option<&str>) -> Vec<u8> {
+        let burst: String = (0..EXPECTED_REPORT_QUEUE_CAPACITY + 20)
             .map(|index| format!("{}\n", MARKER.replace("café", &index.to_string())))
             .collect();
         let burst = burst + "Old snapshot";
-        let steps = vec![
-            emit(codex_item("burst", "commentary", &burst)),
-            emit(codex_item("last", "final_answer", "Latest snapshot")),
-            emit(json!({"type":"turn.completed"})),
-        ];
+        let first_phase = if later_snapshot.is_some() {
+            "commentary"
+        } else {
+            "final_answer"
+        };
+        let mut steps = vec![emit(codex_item("burst", Some(first_phase), &burst))];
+        if let Some(text) = later_snapshot {
+            steps.push(emit(codex_item("last", Some("final_answer"), text)));
+        }
+        steps.push(emit(json!({"type":"turn.completed"})));
         let (resume, paused) = thread_channel::channel();
         let (settled, wait_for_settlement) = thread_channel::channel();
-        let bytes = crate::run_test_hooks::BEFORE_FINISHED
+        crate::run_test_hooks::BEFORE_FINISHED
             .scope(
                 Box::new(move || settled.send(()).unwrap()),
                 TEST_REPORT_REQUEST.scope(
@@ -2392,20 +2428,36 @@ mod report_tests {
                     ),
                 ),
             )
-            .await;
-        let result = terminal(&bytes);
+            .await
+    }
+
+    fn assert_report_overflow(bytes: &[u8], snapshot: &str) {
+        let result = terminal(bytes);
         assert_eq!(result["status"], "succeeded", "{result}");
-        assert_eq!(result["text"], "Latest snapshot");
-        let frames: Vec<_> = all_frames(&bytes).collect();
-        assert_eq!(frames.len(), 2 + WRITER_QUEUE + 1);
-        for (index, frame) in frames[2..2 + WRITER_QUEUE - 1].iter().enumerate() {
+        assert_eq!(result["text"], snapshot);
+        let frames: Vec<_> = all_frames(bytes).collect();
+        let snapshot_index = 2 + EXPECTED_REPORT_QUEUE_CAPACITY - 1;
+        assert_eq!(frames.len(), snapshot_index + 2);
+        for (index, frame) in frames[2..snapshot_index].iter().enumerate() {
             assert_eq!(frame["kind"], "report");
             assert_eq!(frame["report"], milestone(&index.to_string()));
         }
-        let latest = &frames[WRITER_QUEUE + 1];
+        let latest = &frames[snapshot_index];
         assert_eq!(latest["kind"], "answer_snapshot");
         assert_eq!(latest["text"], result["text"]);
         assert_eq!(frames.last().unwrap()["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn report_overflow_keeps_exactly_256_queued_frames_and_one_terminal() {
+        let bytes = report_overflow_wire(Some("Latest snapshot")).await;
+        assert_report_overflow(&bytes, "Latest snapshot");
+    }
+
+    #[tokio::test]
+    async fn dropped_reports_truncate_with_only_one_parked_snapshot() {
+        let bytes = report_overflow_wire(None).await;
+        assert_report_overflow(&bytes, "Old snapshot");
     }
 
     #[tokio::test]
@@ -2416,7 +2468,7 @@ mod report_tests {
         let body = format!("{MARKER}\n{}", "x".repeat(chunk - MARKER.len() - 1));
         let remainder = MAX_ANSWER_BYTES - 5 * body.len() - answer.len() - tail.len();
         for extra in [0, 1] {
-            let mut repeat = emit(codex_item("repeat", "commentary", &body));
+            let mut repeat = emit(codex_item("repeat", Some("commentary"), &body));
             repeat["repeat"] = json!(5);
             let tail = format!("{tail}{}", "z".repeat(remainder + extra));
             let bytes = TEST_REPORT_REQUEST
@@ -2427,8 +2479,8 @@ mod report_tests {
                         None,
                         vec![
                             repeat,
-                            emit(codex_item("final", "final_answer", answer)),
-                            emit(codex_item("tail", "partial_answer", &tail)),
+                            emit(codex_item("final", Some("final_answer"), answer)),
+                            emit(codex_item("tail", Some("partial_answer"), &tail)),
                             emit(json!({"type":"turn.completed"})),
                         ],
                     ),
@@ -2461,6 +2513,58 @@ mod report_tests {
                 );
                 assert_eq!(snapshots, [chunk - MARKER.len() - 1, answer.len()]);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_claude_record_preserves_pending_text() {
+        let pending = "@@rep";
+        let prose_bytes = MAX_ANSWER_BYTES - pending.len() - 1;
+        let chunk = "x".repeat(prose_bytes / 5);
+        let mut repeat = emit(delta(0, &chunk));
+        repeat["repeat"] = json!(5);
+        let remainder = "x".repeat(prose_bytes % 5);
+        for rejected in [
+            result("Rejected result"),
+            delta(1, "Rejected mismatched delta"),
+            completed(Some("other"), &["Rejected replacement"]),
+        ] {
+            let bytes = TEST_REPORT_REQUEST
+                .scope(
+                    test_request(Provider::Claude, SPEC),
+                    wire(
+                        Provider::Claude,
+                        None,
+                        vec![
+                            emit(init()),
+                            emit(message_start(Some("primary"))),
+                            emit(block_start(0, "text")),
+                            repeat.clone(),
+                            emit(delta(0, &format!("{remainder}\n{pending}"))),
+                            emit(rejected),
+                        ],
+                    ),
+                )
+                .await;
+            let result = terminal(&bytes);
+            assert_eq!(result["error"]["code"], "protocol_error");
+            assert_eq!(
+                result["error"]["message"],
+                "The CLI exceeded the 4 MiB answer limit."
+            );
+            let mut deltas = Vec::new();
+            for frame in all_frames(&bytes) {
+                match frame["kind"].as_str() {
+                    Some("answer_delta") => deltas.push(frame["text"].as_str().unwrap().to_owned()),
+                    Some("report" | "answer_snapshot") => panic!("unexpected answer frame"),
+                    _ => {}
+                }
+            }
+            let text = deltas.concat();
+            assert_eq!(text.len(), MAX_ANSWER_BYTES);
+            assert_eq!(deltas.last().map(String::as_str), Some(pending));
+            assert!(text[..prose_bytes].bytes().all(|byte| byte == b'x'));
+            assert_eq!(&text[prose_bytes..], "\n@@rep");
         }
     }
 
@@ -3103,17 +3207,13 @@ mod report_tests {
         assert_eq!(error.code, "permission_denied");
     }
 
-    fn codex_item(id: &str, phase: &str, text: &str) -> Value {
-        json!({"type":"item.completed","item":{"type":"agent_message","id":id,"phase":phase,"text":text}})
-    }
-
     #[test]
     fn codex_reports_share_completed_item_authority_and_preserve_todos() {
         let plan =
             |kind| json!({"type":kind,"item":{"id":"plan","type":"todo_list","text":MARKER}});
-        let earlier = codex_item("earlier", "commentary", MARKER);
-        let final_item = codex_item("final", "final_answer", &format!("{MARKER}\nAnswer"));
-        let tail = codex_item("later", "partial_answer", "Partial prose");
+        let earlier = codex_item("earlier", Some("commentary"), MARKER);
+        let final_item = codex_item("final", Some("final_answer"), &format!("{MARKER}\nAnswer"));
+        let tail = codex_item("later", Some("partial_answer"), "Partial prose");
         for enabled in [false, true] {
             let mut decoder = if enabled {
                 decoder(Provider::Codex)
@@ -3167,7 +3267,7 @@ mod report_tests {
             &mut decoder,
             [
                 earlier,
-                codex_item("final", "final_answer", MARKER),
+                codex_item("final", Some("final_answer"), MARKER),
                 json!({"type":"turn.completed"}),
             ],
         );
