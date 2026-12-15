@@ -822,7 +822,13 @@ class ReportFrameTest(unittest.TestCase):
     def test_each_report_defect_is_a_core_error(self):
         missing = self.valid()
         del missing["passed"]
+        # A "report" member replaces the whole payload the helper builds.
         cases = {
+            "extra payload key": (None, {"report": {"name": "done", "fields": self.valid(), "z": 1}}),
+            "undeclared name": (None, {"report": {"name": "other", "fields": self.valid()}}),
+            "fields not an object": (None, {"report": {"name": "done", "fields": [1]}}),
+            "integer for boolean": (self.valid(passed=1), {}),
+            "integer for string": (self.valid(label=1), {}),
             "missing declared field": (missing, {}),
             "extra field": (self.valid(extra=1), {}),
             "string over 1024 bytes": (self.valid(label="é" * 512 + "x"), {}),
@@ -831,9 +837,10 @@ class ReportFrameTest(unittest.TestCase):
             "activity on a report": (self.valid(), {"activity": "thinking"}),
         }
         for name, (fields, members) in cases.items():
-            with self.subTest(name), self.assertRaises(WireError) as caught:
-                self.stream().accept(self.frame(fields, **members))
-            self.assertEqual(caught.exception.code, "core_error")
+            with self.subTest(name):
+                with self.assertRaises(WireError) as caught:
+                    self.stream().accept(self.frame(fields, **members))
+                self.assertEqual(caught.exception.code, "core_error")
 
     def test_report_frames_over_16_kib_are_refused(self):
         fields = {f"f{index}": "string" for index in range(16)}
