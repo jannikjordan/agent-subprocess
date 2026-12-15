@@ -198,8 +198,11 @@ replies. Set `approval_timeout_seconds` if an unanswered prompt should expire.
 | Codex `permissions` | Requested filesystem and network permissions | `grant` for the exact displayed set for this turn, or `deny` |
 
 In a persistent Claude chat, accepting a plan exit ends the turn and
-reopens the session in the selected mode. In an ephemeral chat, acceptance
-returns a rejected command result with `unsupported_operation`.
+reopens the session in the selected mode. In an ephemeral chat, offer only
+`deny` even if `decisions` includes `accept`. If `accept` is absent from
+`decisions`, the core rejects it first with `invalid_request` and reason
+`decision_not_offered`. An otherwise valid `accept` in an ephemeral chat
+returns `unsupported_operation`.
 
 The core declines unsupported native requests, such as Codex MCP
 elicitation, and emits a notice. A mode change reopens the provider

@@ -235,8 +235,11 @@ requests can offer `allow`, `deny` and `cancel`. For a question, send
 `answer` and the selected `answers` mapping, or `deny`. In a persistent
 Claude chat, accept a plan exit with `accept` and an offered `next_mode`.
 The core ends the plan turn as `plan_accepted` and reopens in the selected
-mode before the next turn. In an ephemeral chat, acceptance returns a
-rejected command result with `unsupported_operation`.
+mode before the next turn. In an ephemeral chat, offer only `deny` even if
+`decisions` includes `accept`. If `accept` is absent from `decisions`, the
+core rejects it first with `invalid_request` and reason
+`decision_not_offered`. An otherwise valid `accept` in an ephemeral chat
+returns `unsupported_operation`.
 `ApprovalResolved` marks the request as no longer pending. Automated review
 completions, when a provider emits them, are observations. Their
 `review_id` cannot be used with `reply`.
