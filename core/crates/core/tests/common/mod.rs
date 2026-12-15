@@ -74,7 +74,7 @@ pub fn core_binary() -> PathBuf {
 /// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.
 pub fn fake_cli() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
-    FAKE.get_or_init(|| canonical(&fake_cli::executable::fake_cli(&repository().join("core"))))
+    FAKE.get_or_init(|| canonical(fake_cli::executable::fake_cli(&repository().join("core"))))
 }
 
 /// Resolve links and drop the Windows verbatim prefix, as the core does.
@@ -486,9 +486,8 @@ impl Core {
     /// Exercise the reader and writer before a fixture feature is activated.
     pub fn start_fake(launch: Launch, scenario: &Path, capture_finished: bool) -> Self {
         static FAKE_CORE: OnceLock<PathBuf> = OnceLock::new();
-        let binary = FAKE_CORE.get_or_init(|| {
-            canonical(&fake_cli::executable::fake_core(&repository().join("core")))
-        });
+        let binary = FAKE_CORE
+            .get_or_init(|| canonical(fake_cli::executable::fake_core(&repository().join("core"))));
         let mut command = Command::new(binary);
         command.arg(scenario);
         Self::spawn_command(command, launch, None, capture_finished)

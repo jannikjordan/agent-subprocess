@@ -1330,7 +1330,12 @@ afterwards.
 With `deadline_after_started`, the runner starts a new deadline when it
 receives the fake core's `started` event after the request read. The
 optional `touch_on_deadline` file releases a scenario waiting for the
-SDK to observe the deadline.
+SDK to observe the deadline. A transport case with `core.scenario` can use
+`deadline_after_file` to time a wait before `hello`. The runner keeps the
+normal launch budget until the SDK has attached the core and the runner
+has observed the named file relative to the scenario. It then replaces the
+operation deadline. A case can specify only one of `deadline_after_started`
+and `deadline_after_file`.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,

@@ -887,7 +887,6 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
 mod tests {
     use super::{Invocation, Reply, run_child, start_test_spawner, stop_channel};
     use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::time::Instant;
 
@@ -1011,12 +1010,6 @@ mod tests {
         }
     }
 
-    /// The fake CLI binary, resolved as the core resolves executables.
-    fn fake_cli() -> PathBuf {
-        let built = fake_cli::executable::fake_cli(Path::new(env!("CARGO_MANIFEST_DIR")));
-        crate::platform::resolve(&built).expect("the fake CLI exists")
-    }
-
     /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
     async fn exit_code_of(status: i32) -> i32 {
         start_test_spawner();
@@ -1026,7 +1019,7 @@ mod tests {
         let scenario = directory.join("scenario.json");
         let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);
         std::fs::write(&scenario, steps).expect("the scenario");
-        let argv: Vec<OsString> = vec![fake_cli().into(), scenario.into()];
+        let argv: Vec<OsString> = vec![crate::evidence::schema_fake_cli().into(), scenario.into()];
         let invocation = Invocation {
             argv: &argv,
             cwd: &directory,
