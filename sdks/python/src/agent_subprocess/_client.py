@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from . import _protocol_tables
+from ._run_rules import preflight
 from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -23,8 +24,6 @@ from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
-# Opt-ins whose refusal before launch raises RunSettingError from `wait`.
-_SETTING_OPT_INS = frozenset({"output_schema", "reports"})
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -38,6 +37,7 @@ class Session:
         *,
         _core: CoreLocation | None = None,
     ):
+        preflight(request)
         # A client passes its captured selection, including the bundled default.
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
@@ -68,13 +68,10 @@ class Session:
                 return
 
     async def wait(self) -> RunResult:
-        """Return the terminal result, or raise on a refused schema or reports setting."""
+        """Return the terminal result shared by every waiter."""
         finished = await asyncio.shield(self._result)
         result = finished.result
         assert isinstance(result, RunResult)
-        refusable = finished.opt_ins & _SETTING_OPT_INS
-        if refusable and result.error and result.error.code == "unsupported_setting":
-            raise RunSettingError(result.error.code, result.error.message)
         return result
 
     async def cancel(self) -> RunResult:

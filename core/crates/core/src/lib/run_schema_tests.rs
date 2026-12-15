@@ -157,6 +157,7 @@ impl Fake {
             ]),
             persistent: false,
             resume_session_id: None,
+            selector_failure: None,
             output_schema: schema.map(|text| RawValue::from_string(text.to_owned()).unwrap()),
             reports: None,
         }

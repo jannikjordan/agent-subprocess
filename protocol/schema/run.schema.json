@@ -27,6 +27,11 @@
       {"id": "unverified", "when": {"unverified": true}, "fallback": true, "code": "unsupported_setting",
        "reason": "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build."}
     ],
+    "selector_domains": {
+      "permissions": "prompt_only or workspace_read",
+      "session": "ephemeral or persistent",
+      "resume_session_id": "a lowercase UUID"
+    },
     "remedy": {
       "fallback_permissions": "prompt_only",
       "retention": "ephemeral",

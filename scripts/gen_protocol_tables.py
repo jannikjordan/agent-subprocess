@@ -246,6 +246,14 @@ def run_mode() -> dict:
         or set().union(*map(placeholders, settings)) != {"permissions"}
     ):
         raise ValueError("run-mode remedy uses an unknown profile or message field")
+    expected_session = 'session="persistent"' if remedy["retention"] in {"persistent", "resume"} else 'session="ephemeral"'
+    if [clause for clause in settings if clause.startswith("session=")] != [expected_session] or (
+        (remedy["retention"] == "resume") != ("keep resume_session_id" in settings)
+    ):
+        raise ValueError("run-mode remedy settings contradict retention")
+    selectors = table["selector_domains"]
+    if set(selectors) != {"permissions", "session", "resume_session_id"} or not all(isinstance(value, str) and value for value in selectors.values()):
+        raise ValueError("run-mode selector domains are incomplete")
     routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
     keys = set()
     for route in routes:
@@ -277,6 +285,7 @@ def run_mode() -> dict:
     ]
     return {
         "labels": labels,
+        "selectors": selectors,
         "features": [{key: feature[key] for key in sorted(FEATURE_KEYS)} for feature in table["features"]],
         "rules": rules,
         "remedy": {**remedy, "settings": tuple(settings)},
@@ -321,6 +330,7 @@ def render_python(data: dict) -> str:
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
+    lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
@@ -378,6 +388,7 @@ def render_rust(data: dict) -> str:
             "    },",
         ])
     lines.append("];")
+    lines.append("pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["selectors"].items()) + "];")
     for name, value in run["remedy"].items():
         if isinstance(value, tuple):
             lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")

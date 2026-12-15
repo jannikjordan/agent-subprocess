@@ -5,5 +5,5 @@
   "requires": ["reports"],
   "request": {"provider": "claude", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean"}}]}},
   "fake": {"claude": {"account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}}}},
-  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "reports is unavailable for the selected run route."}, "text": null}, "observed": {"claude": {"invocations": []}}}
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on "}, "text": null}, "observed": {"claude": {"invocations": []}}}
 }

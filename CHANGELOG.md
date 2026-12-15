@@ -4,6 +4,14 @@
 
 ### Added
 
+- Add `ProviderInfo.feature_status()` and immutable `FeatureStatus` records
+  for static structured-output and task-report eligibility by run mode.
+  The projection uses the same rules as preflight without starting a process.
+- Refuse excluded schema or report selections with `RunSettingError` at operation entry,
+  before payload conversion, a handle or any core launch. Catch around
+  `client.run`, `client.start` context entry or direct `Session` construction.
+  Runtime refusals remain results returned by `wait()`.
+
 - Add `RunRequest.output_schema` and `RunResult.structured_output` for
   fresh ephemeral `prompt_only` runs on macOS, verified with Claude Code
   2.1.347 and codex-cli 0.177.4. Invalid final objects report

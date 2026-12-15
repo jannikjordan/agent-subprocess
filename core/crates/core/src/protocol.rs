@@ -48,6 +48,7 @@ pub struct RunFrame {
     pub prompt: String,
     pub selection: ModelSelection,
     pub permissions: String,
+    pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
     /// `session` is `persistent`; the default `ephemeral` is false.
@@ -83,6 +84,7 @@ pub enum Inbound {
     InvalidRun {
         run_id: String,
         provider: Provider,
+        scoped: bool,
     },
     /// A `list_providers` frame that broke its schema.
     InvalidInventory,
@@ -162,10 +164,46 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
     Ok(Some(argv))
 }
 
+/// Validate only the selection, before any opt-in payload is compiled.
+fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
+    let invalid = crate::run_rules::invalid_selector;
+    if deadline(frame).is_err() {
+        return Some(Failure::new(
+            "invalid_request",
+            "The deadline must be a finite number of seconds above zero.",
+        ));
+    }
+    if !matches!(
+        frame.get("permissions").and_then(Value::as_str),
+        Some("prompt_only" | "workspace_read")
+    ) {
+        return Some(invalid("permissions"));
+    }
+    if persistent(frame).is_err() {
+        return Some(invalid("session"));
+    }
+    if frame
+        .get("resume_session_id")
+        .is_some_and(|value| !value.as_str().is_some_and(crate::providers::is_session_id))
+    {
+        return Some(invalid("resume_session_id"));
+    }
+    if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
+        return Some(Failure::new(
+            "invalid_request",
+            "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh.",
+        ));
+    }
+    None
+}
+
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
+    let scoped = frame.contains_key("output_schema") || frame.contains_key("reports");
+    // Keep selector errors attributable until the operation applies stop precedence.
+    // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
         Ok::<_, ()>(RunFrame {
             run_id: run_id.clone(),
@@ -181,35 +219,63 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .ok_or(())?
                 .to_owned(),
             selection: ModelSelection::parse(frame)?,
-            permissions: frame
-                .get("permissions")
-                .and_then(Value::as_str)
-                .ok_or(())?
-                .to_owned(),
-            deadline_seconds: deadline(frame)?,
+            permissions: if scoped {
+                frame
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                frame
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .ok_or(())?
+                    .to_owned()
+            },
+            selector_failure: scoped
+                .then(|| run_selector_failure(frame))
+                .flatten()
+                .map(Box::new),
+            deadline_seconds: if scoped {
+                deadline(frame).unwrap_or(120.0)
+            } else {
+                deadline(frame)?
+            },
             executable: executable(frame.get("executable"))?,
-            persistent: persistent(frame)?,
-            resume_session_id: string_if_present(frame, "resume_session_id")?,
+            persistent: if scoped {
+                persistent(frame).unwrap_or(false)
+            } else {
+                persistent(frame)?
+            },
+            resume_session_id: if scoped {
+                frame
+                    .get("resume_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                string_if_present(frame, "resume_session_id")?
+            },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
         })
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
-        Err(()) => Inbound::InvalidRun { run_id, provider },
+        Err(()) => Inbound::InvalidRun {
+            run_id,
+            provider,
+            scoped,
+        },
     }
 }
 
-/// An exact opt-in object captured by its `Raw` projection. A repeated
-/// member projects to null and makes the frame invalid.
+/// Preserve even a non-object payload until static eligibility is checked.
+/// A repeated member projects to null and makes the frame invalid.
 fn raw_object(frame: &Map<String, Value>, key: &str) -> Result<Option<Box<RawValue>>, ()> {
     frame
         .get(key)
         .map(|value| {
             let raw = value.as_str().ok_or(())?;
-            if !raw.starts_with('{') {
-                return Err(());
-            }
             RawValue::from_string(raw.to_owned()).map_err(|_| ())
         })
         .transpose()

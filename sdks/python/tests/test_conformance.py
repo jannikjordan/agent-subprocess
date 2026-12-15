@@ -40,7 +40,7 @@ from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionError, SessionFailure,
 )
-from agent_subprocess import _client, _wire
+from agent_subprocess import _client, _wire, _run_rules
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
@@ -314,13 +314,16 @@ def report_scenario(provider: str, marker: str) -> dict:
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
-def refused_opt_in(request: RunRequest, code: str | None) -> str | None:
-    """The opt-in a refusal names when it raises RunSettingError, else None."""
-    if code != "unsupported_setting":
-        return None
-    if request.output_schema is not None:
-        return "output_schema"
-    return "reports" if request.reports is not None else None
+def fixture_preflight(request):
+    """Match the core's explicit fixture route without adding a production bypass."""
+    def eligible(feature, mode):
+        if f"{mode.provider}:{feature}" in os.environ.get(HOOK_PREFIX + "EVIDENCE_OFF", "").split(","):
+            return False
+        if os.environ.get(HOOK_PREFIX + "FIXTURE_CLI") and mode.permissions == "prompt_only" and mode.retention == "ephemeral":
+            return True
+        return _run_rules.verified(feature, mode)
+    _run_rules.preflight(request, eligible=eligible)
+
 
 
 def event_view(event) -> dict:
@@ -761,7 +764,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control, on_terminal, *, setting_error=None):
+    async def drive(self, client, request, control, on_terminal):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
@@ -791,16 +794,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             # Leaving the scope settles the run, so the result counts as received here.
             terminal()
             events.extend([event async for event in stream])
-        if setting_error:
-            with self.assertRaises(RunSettingError) as refusal:
-                await session.wait()
-            error = refusal.exception
-            result = events[-1].result
-            self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
-            self.assertIn(setting_error, error.message)
-            self.assertNotIn("started", [event.kind for event in events])
-        else:
-            result = await session.wait()
+        result = await session.wait()
         self.assert_stream(session, request, events, result)
         return events, result
 
@@ -827,15 +821,20 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
-        code = (expect["result"].get("error") or {}).get("code")
-        with self.confined_discovery(setup):
-            events, result = await self.drive(
-                client, request, case.get("control", {}), lambda: self.assert_released(locks),
-                setting_error=refused_opt_in(request, code),
-            )
+        refused = False
+        with self.confined_discovery(setup), patch.object(_client, "preflight", fixture_preflight):
+            try:
+                events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
+            except RunSettingError as error:
+                refused = True
+                events = []
+                from agent_subprocess import RunError
+                result = RunResult("preflight", request.provider, "failed", error=RunError(error.code, error.message))
+                self.assert_released(locks)
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
-        self.assert_events(expect.get("events", {}), events)
+        if not refused:
+            self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
             [[event_view(event) for event in events], result_view(result)],

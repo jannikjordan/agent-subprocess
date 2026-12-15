@@ -73,6 +73,7 @@ pub(super) const RULES: &[Rule] = &[
         reason: "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build.",
     },
 ];
+pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only or workspace_read"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID")];
 pub(super) const FALLBACK_PERMISSIONS: &str = "prompt_only";
 pub(super) const RETENTION: &str = "ephemeral";
 pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "session=\"ephemeral\"", "omit resume_session_id"];

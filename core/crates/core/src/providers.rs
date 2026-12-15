@@ -127,6 +127,7 @@ pub struct Launch {
     pub scope: Vec<String>,
     pub args: Vec<String>,
     pub nested: Option<Nested>,
+    pub(crate) run_feature: Option<RunOptIn>,
 }
 
 /// A subcommand after a launch's `args`. Each side of it is checked against
@@ -162,6 +163,7 @@ impl Launch {
             scope: scope.iter().map(|&word| word.to_owned()).collect(),
             args,
             nested: None,
+            run_feature: None,
         }
     }
 
@@ -205,11 +207,13 @@ impl Launch {
     /// Process listings can expose inline Claude schemas and both providers'
     /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
     pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
+        self.run_feature = Some(RunOptIn::OutputSchema);
         self.add_run_option(RunOptIn::OutputSchema.flag(provider), String::new())
     }
 
     /// Add the option a run opt-in needs, for a help check without a payload.
     pub(crate) fn add_opt_in_option(&mut self, provider: Provider, opt_in: RunOptIn) {
+        self.run_feature = Some(opt_in);
         self.add_run_option(opt_in.flag(provider), String::new());
     }
 
@@ -224,6 +228,7 @@ impl Launch {
 
     /// Add the instruction to the already restricted launch without changing its tools.
     pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::reports::ReportSpec) {
+        self.run_feature = Some(RunOptIn::Reports);
         let instruction = spec.instruction();
         let value = match provider {
             Provider::Claude => instruction,
@@ -563,7 +568,9 @@ pub(crate) fn select_run<'a>(
     settings: &Settings<'a>,
     schema: bool,
 ) -> Result<(Permission, Session<'a>), Failure> {
-    validate_model_effort(settings.model, settings.effort)?;
+    if !schema {
+        validate_model_effort(settings.model, settings.effort)?;
+    }
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
         "workspace_read" => Permission::WorkspaceRead,

@@ -9,6 +9,8 @@ path or login.
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import re
+import sys
 
 from . import _protocol_tables as _tables
 
@@ -111,3 +113,51 @@ def _render(template: str, mode: RunMode, features: tuple[str, ...]) -> str:
 def _label(key: str, value: str) -> str:
     # Callers pass only table values, so a missing label is a programming error.
     return _tables.RUN_LABELS[key][value]
+
+
+def invalid_selector(parameter: str) -> tuple[str, str]:
+    """A selector error that never repeats a supplied value."""
+    return "invalid_request", f"Invalid {parameter}. Expected {_tables.RUN_SELECTOR_DOMAINS[parameter]}."
+
+
+def selection(permissions: object, session: object, resume: object) -> tuple[str, str] | None:
+    """Validate selectors in protocol order without looking at the payload."""
+    if type(permissions) is not str or permissions not in _tables.RUN_LABELS["permissions"]:
+        return invalid_selector("permissions")
+    if type(session) is not str or session not in {"ephemeral", "persistent"}:
+        return invalid_selector("session")
+    if resume is not None and (type(resume) is not str or not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", resume
+    )):
+        return invalid_selector("resume_session_id")
+    if resume is not None and session != "persistent":
+        return "invalid_request", 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'
+    return None
+
+
+def host_os() -> str:
+    """The closed host label used by the packaged rules."""
+    return "linux" if sys.platform.startswith("linux") else sys.platform
+
+
+def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
+    """Refuse excluded S/T requests before allocating an operation or reading specs."""
+    from ._models import RunSettingError
+    from ._wire import WireError, _deadline, _provider, _working_directory
+
+    features = tuple(name for name in FEATURES if getattr(request, name) is not None)
+    if not features:
+        return
+    try:
+        _provider(request.provider)
+        _working_directory(request.cwd)
+        _deadline(request.deadline_seconds)
+    except WireError as error:
+        raise RunSettingError(error.code, error.message) from None
+    failed = selection(request.permissions, request.session, request.resume_session_id)
+    if failed is None:
+        mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
+                       "resume" if request.resume_session_id is not None else request.session, features)
+        failed = refusal(mode, eligible)
+    if failed:
+        raise RunSettingError(*failed)

@@ -40,9 +40,10 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from unittest.mock import patch
 
 from _scenarios import wait_for_path, with_run_id, write_scenario
-from agent_subprocess import Client, Session, _core
+from agent_subprocess import Client, Session, _core, _client, _run_rules
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
@@ -237,12 +238,14 @@ async def _case(spec: dict):
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request.provider}")
     client = Client(executables={request.provider: executable})
-    async with client.start(request) as session:
-        # The core starts once the loop runs the session's task, so the
-        # scenario can still take the run ID the SDK just chose.
-        scenario = with_run_id(spec["scenario"], session.run_id)
-        write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
-        events = await _consume(session, spec)
+    # Fake-core cases test the SDK wire contract independently of live evidence.
+    with patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
+        async with client.start(request) as session:
+            # The core starts once the loop runs the session's task, so the
+            # scenario can still take the run ID the SDK just chose.
+            scenario = with_run_id(spec["scenario"], session.run_id)
+            write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
+            events = await _consume(session, spec)
     result = await session.wait()
     if events[-1].result is not result:
         raise AssertionError("The terminal event and waiter received different results.")

@@ -5,13 +5,6 @@
 //! the SDKs refuse a request with the same code and words before any CLI
 //! starts. Evaluation reads only the selection and an evidence predicate: no
 //! probe, flag, path or login.
-// The run path adopts `refusal` together with the SDK preflight, so both
-// languages switch to these words in the same revision.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "activated with the SDK preflight")
-)]
-
 #[rustfmt::skip]
 mod table;
 
@@ -76,6 +69,20 @@ impl RunMode<'_> {
 
 /// Whether `feature` has evidence on the route of `mode`.
 pub(crate) type Eligible<'e> = &'e dyn Fn(&str, RunMode<'_>) -> bool;
+
+/// Public feature label from the error registry, for installation failures.
+pub(crate) fn feature_label(name: &str) -> &'static str {
+    wording(name).label
+}
+
+/// A safe selector-domain error, with no supplied value in the message.
+pub(crate) fn invalid_selector(parameter: &str) -> Failure {
+    let domain = label(table::SELECTOR_DOMAINS, parameter);
+    Failure::new(
+        "invalid_request",
+        format!("Invalid {parameter}. Expected {domain}."),
+    )
+}
 
 /// The refusal for a selection the rules exclude: every matching reason in
 /// table order, then one alternative per requested feature.
