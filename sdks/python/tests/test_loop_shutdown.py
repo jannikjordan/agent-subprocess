@@ -529,13 +529,14 @@ class OverlappedSpawnTest(unittest.TestCase):
         import msvcrt
         from asyncio import windows_utils
 
-        pipe, close_handle, open_handle, close_fd = (
-            windows_utils.pipe, _winapi.CloseHandle, msvcrt.open_osfhandle, os.close
+        pipe, pipe_handle, close_handle, open_handle, close_fd = (
+            windows_utils.pipe, windows_utils.PipeHandle, _winapi.CloseHandle, msvcrt.open_osfhandle, os.close
         )
         for failing in ("second pipe", "third pipe", "launch"):
             with self.subTest(failing=failing):
                 made: list[int] = []
                 closed: set[int] = set()
+                wrapped: dict[int, windows_utils.PipeHandle] = {}
                 descriptor_of: dict[int, int] = {}
                 closed_descriptors: set[int] = set()
 
@@ -547,20 +548,25 @@ class OverlappedSpawnTest(unittest.TestCase):
                     return pair
 
                 def closing(handle):
+                    close_handle(handle)
                     closed.add(handle)
-                    return close_handle(handle)
+
+                def wrapping(handle):
+                    wrapped[handle] = pipe_handle(handle)
+                    return wrapped[handle]
 
                 def adopting(handle, flags):
                     descriptor_of[handle] = open_handle(handle, flags)
                     return descriptor_of[handle]
 
                 def closing_descriptor(descriptor):
+                    close_fd(descriptor)
                     closed_descriptors.add(descriptor)
-                    return close_fd(descriptor)
 
                 argv = [str(self.missing())] if failing == "launch" else [sys.executable, "-c", "pass"]
                 with (
                     patch.object(windows_utils, "pipe", counted),
+                    patch.object(windows_utils, "PipeHandle", wrapping),
                     patch.object(_winapi, "CloseHandle", closing),
                     patch.object(msvcrt, "open_osfhandle", adopting),
                     patch.object(os, "close", closing_descriptor),
@@ -568,6 +574,8 @@ class OverlappedSpawnTest(unittest.TestCase):
                     with self.assertRaises(OSError):
                         _core._spawn_overlapped(argv)
                 self.assertTrue(made, "no pipe was made before the failure")
+                # PipeHandle.close uses the CloseHandle bound at import time.
+                closed.update(handle for handle, wrapper in wrapped.items() if wrapper.handle is None)
                 leaked = [
                     handle
                     for handle in made
