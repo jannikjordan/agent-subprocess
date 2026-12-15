@@ -40,6 +40,8 @@ mod process;
 mod protocol;
 pub mod providers;
 #[cfg(test)]
+mod reports;
+#[cfg(test)]
 mod schema_subset;
 mod session;
 mod time;
