@@ -6,6 +6,8 @@
 use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
+#[cfg(test)]
+use crate::reports::TaskReport;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
@@ -608,10 +610,73 @@ pub fn spawn_reader(
 enum Pending {
     Hello,
     Session(Value, SessionCapacity),
-    Event {
-        kind: EventKind,
-        value: Option<String>,
-    },
+    Event(RunEvent),
+}
+
+pub(crate) enum RunEvent {
+    Plain(EventKind, Option<String>),
+    #[cfg(test)]
+    Report(TaskReport),
+}
+
+struct RunEventFrame<'a> {
+    activity: Option<String>,
+    kind: &'static str,
+    provider: &'static str,
+    #[cfg(test)]
+    report: Option<TaskReport>,
+    run_id: &'a str,
+    sequence: u64,
+    text: Option<String>,
+}
+
+impl Serialize for RunEventFrame<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut frame = serializer.serialize_map(None)?;
+        frame.serialize_entry("activity", &self.activity)?;
+        frame.serialize_entry("kind", self.kind)?;
+        frame.serialize_entry("provider", self.provider)?;
+        #[cfg(test)]
+        if let Some(report) = &self.report {
+            frame.serialize_entry("report", report)?;
+        }
+        frame.serialize_entry("run_id", self.run_id)?;
+        frame.serialize_entry("sequence", &self.sequence)?;
+        frame.serialize_entry("text", &self.text)?;
+        frame.serialize_entry("type", "event")?;
+        frame.end()
+    }
+}
+
+impl RunEvent {
+    fn frame(self, run: &RunIdentity, sequence: u64) -> RunEventFrame<'_> {
+        let mut frame = RunEventFrame {
+            activity: None,
+            kind: "started",
+            provider: run.provider.name(),
+            #[cfg(test)]
+            report: None,
+            run_id: &run.run_id,
+            sequence,
+            text: None,
+        };
+        match self {
+            Self::Plain(kind, value) => {
+                frame.kind = kind.name();
+                match kind {
+                    EventKind::Activity => frame.activity = value,
+                    EventKind::AnswerDelta | EventKind::AnswerSnapshot => frame.text = value,
+                    EventKind::Started => {}
+                }
+            }
+            #[cfg(test)]
+            Self::Report(report) => {
+                frame.kind = "report";
+                frame.report = Some(report);
+            }
+        }
+        frame
+    }
 }
 
 pub(crate) struct RunResult {
@@ -799,7 +864,7 @@ pub struct RunIdentity {
 /// The bounded stdout writer.
 ///
 /// It holds at most [`WRITER_QUEUE`] live frames. When full it drops further
-/// `activity` and `answer_delta` frames, keeps the newest `answer_snapshot`
+/// `activity`, `report` and `answer_delta` frames, keeps the newest `answer_snapshot`
 /// and always has room for `finished`, which then carries `truncated: true`.
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.
@@ -885,19 +950,16 @@ impl Writer {
     }
 
     /// Queue a live event, dropping it under the overflow policy.
-    pub fn event(&self, kind: EventKind, value: Option<String>) {
+    pub(crate) fn event(&self, event: RunEvent) {
         self.with_queue(|queue| {
-            let frame = Pending::Event { kind, value };
-            match kind {
-                EventKind::Activity | EventKind::AnswerDelta if queue.full() => {
+            if !queue.full() || matches!(event, RunEvent::Plain(EventKind::Started, _)) {
+                queue.frames.push_back(Pending::Event(event));
+            } else if matches!(event, RunEvent::Plain(EventKind::AnswerSnapshot, _)) {
+                if queue.snapshot.replace(Pending::Event(event)).is_some() {
                     queue.truncated = true;
                 }
-                EventKind::AnswerSnapshot if queue.full() => {
-                    if queue.snapshot.replace(frame).is_some() {
-                        queue.truncated = true;
-                    }
-                }
-                _ => queue.frames.push_back(frame),
+            } else {
+                queue.truncated = true;
             }
         });
     }
@@ -1082,7 +1144,7 @@ fn write_frames(
                 frame["sequence"] = json!(sequence);
                 frame
             }
-            (Some(Pending::Event { kind, value }), _) => {
+            (Some(Pending::Event(event)), _) => {
                 let Some(run) = identity
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1091,20 +1153,17 @@ fn write_frames(
                     continue;
                 };
                 sequence += 1;
-                let (text, activity) = match kind {
-                    EventKind::Activity => (None, value),
-                    EventKind::AnswerDelta | EventKind::AnswerSnapshot => (value, None),
-                    EventKind::Started => (None, None),
-                };
-                json!({
-                    "type": "event",
-                    "run_id": run.run_id,
-                    "provider": run.provider.name(),
-                    "sequence": sequence,
-                    "kind": kind.name(),
-                    "text": text,
-                    "activity": activity,
-                })
+                // Serialize reports directly so exact decimal tokens never
+                // pass through the floating-point Value representation.
+                let frame = event.frame(&run, sequence);
+                if write_line(output, &frame).is_err() {
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                if !after_writer_start(frame.kind == "started", &mut frame_gate) {
+                    return;
+                }
+                continue;
             }
             (None, Some(finished)) => {
                 let _ = write_line(output, &finished);
@@ -1119,13 +1178,18 @@ fn write_frames(
         drop(reservation);
         drop(command_credit);
         #[cfg(debug_assertions)]
-        if value["kind"] == "turn_started"
-            && let Some(directory) = frame_gate.take()
-            && crate::hooks::writer_gate(&directory).is_err()
-        {
+        if !after_writer_start(value["kind"] == "turn_started", &mut frame_gate) {
             return;
         }
     }
+}
+
+#[cfg(debug_assertions)]
+fn after_writer_start(started: bool, gate: &mut Option<std::path::PathBuf>) -> bool {
+    !started
+        || gate
+            .take()
+            .is_none_or(|directory| crate::hooks::writer_gate(&directory).is_ok())
 }
 
 fn write_line(output: &mut impl Write, frame: &impl Serialize) -> io::Result<()> {
@@ -1209,7 +1273,8 @@ mod tests {
         while let Some(frame) = queue.next() {
             kinds.push(match frame {
                 Pending::Hello => "hello",
-                Pending::Event { kind, .. } => kind.name(),
+                Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
+                Pending::Event(RunEvent::Report(_)) => "report",
                 Pending::Session(..) => "session_event",
             });
         }
@@ -1433,11 +1498,18 @@ mod tests {
     fn overflow_drops_live_updates_and_keeps_the_newest_snapshot() {
         let writer = idle_writer();
         for _ in 0..WRITER_QUEUE {
-            writer.event(EventKind::Activity, Some("turn_started".to_owned()));
+            writer.event(RunEvent::Plain(
+                EventKind::Activity,
+                Some("turn_started".to_owned()),
+            ));
         }
-        writer.event(EventKind::AnswerDelta, Some("lost".to_owned()));
-        writer.event(EventKind::AnswerSnapshot, Some("old".to_owned()));
-        writer.event(EventKind::AnswerSnapshot, Some("new".to_owned()));
+        for (kind, text) in [
+            (EventKind::AnswerDelta, "lost"),
+            (EventKind::AnswerSnapshot, "old"),
+            (EventKind::AnswerSnapshot, "new"),
+        ] {
+            writer.event(RunEvent::Plain(kind, Some(text.to_owned())));
+        }
         {
             let (lock, _) = &*writer.shared;
             let queue = lock.lock().unwrap();
