@@ -49,6 +49,10 @@ pub struct RunFrame {
     /// `session` is `persistent`; the default `ephemeral` is false.
     pub persistent: bool,
     pub resume_session_id: Option<String>,
+    /// Internal until wire negotiation is activated. Keep the exact JSON for
+    /// the schema compiler, including duplicate names and numeric spelling.
+    #[cfg(test)]
+    pub(crate) output_schema: Option<Box<RawValue>>,
 }
 
 /// A validated `list_providers` frame.
@@ -181,6 +185,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             executable: executable(frame.get("executable"))?,
             persistent: persistent(frame)?,
             resume_session_id: string_if_present(frame, "resume_session_id")?,
+            #[cfg(test)]
+            output_schema: None,
         })
     })();
     match parsed {
@@ -828,6 +834,8 @@ impl Writer {
 
     /// Queue the run's `finished` frame. `truncated` is added on write.
     pub fn finish_run(&self, result: Value) {
+        #[cfg(test)]
+        let _ = crate::run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
         self.with_queue(|queue| {
             queue.finished = Some(json!({ "type": "finished", "result": result }))
         });

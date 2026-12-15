@@ -40,6 +40,12 @@ mod process;
 mod protocol;
 pub mod providers;
 #[cfg(test)]
+#[path = "lib/run_schema_tests.rs"]
+mod run_schema_tests;
+#[cfg(test)]
+#[path = "hooks/run_test.rs"]
+mod run_test_hooks;
+#[cfg(test)]
 mod schema_subset;
 mod session;
 mod time;
@@ -87,7 +93,9 @@ fn start_stdio(
     }))
 }
 
-async fn serve<F: FnOnce()>(
+// Tests inject typed frames and a writer here so they use the same dispatch,
+// stop handling and settlement as stdio.
+pub(crate) async fn serve<F: FnOnce()>(
     start_io: impl FnOnce(
         Arc<Mutex<Option<RunIdentity>>>,
         mpsc::Sender<Inbound>,
@@ -148,6 +156,7 @@ async fn dispatch(
             });
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
+            // The run still owns resources the provider may be reading.
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
         }

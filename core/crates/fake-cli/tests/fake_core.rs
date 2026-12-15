@@ -4,7 +4,7 @@
 mod common;
 
 use common::{errors, private_directory, registry, validator};
-use fake_cli::executable::link_directory;
+use fake_cli::executable::{close_stdout_reader, link_directory, spawn};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -123,14 +123,15 @@ impl Core {
     }
 
     fn run(directory: PathBuf, stdin: Stdio) -> Self {
-        let mut child = Command::new(FAKE)
-            .arg(directory.join("scenario.json"))
-            .current_dir(&directory)
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn(
+            Command::new(FAKE)
+                .arg(directory.join("scenario.json"))
+                .current_dir(&directory)
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let stdin = child.stdin.take();
         let raw_stdout = Mutex::new(child.stdout.take());
         let stderr = Pipe::collect(child.stderr.take().unwrap());
@@ -151,7 +152,7 @@ impl Core {
 
     /// Close the read end of stdout without ever draining it.
     fn drop_stdout(&mut self) {
-        drop(self.raw_stdout.lock().unwrap().take());
+        close_stdout_reader(self.raw_stdout.get_mut().unwrap().take().unwrap());
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -723,12 +724,13 @@ fn a_console_stdin_is_never_read() {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     const CHILD: &str = "FAKE_CORE_CONSOLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
-            .env(CHILD, "1")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .unwrap();
+        let mut child = spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NO_WINDOW),
+        )
+        .unwrap();
         // The child bounds each of its own waits by PATIENCE; this bounds
         // the child as a whole.
         let started = Instant::now();
@@ -811,12 +813,13 @@ fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
     )
     .unwrap();
     // An output-only scenario needs no stdin pipe, so the null device must do.
-    let mut child = Command::new(&binary)
-        .current_dir(&directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(&binary)
+            .current_dir(&directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     let mut stdout = String::new();
     child
         .stdout
