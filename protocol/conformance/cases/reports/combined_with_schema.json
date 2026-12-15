@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "output_schema and reports in one run are a static refusal, before either payload is read.",
+  "operation": "run",
+  "requires": ["reports", "output_schema"],
+  "request": {"provider": "claude", "prompt": {"text": "Report the synthetic milestone."}, "output_schema_json": "{\"type\":\"string\"}", "reports": {"reports": []}},
+  "fake": {"claude": {"account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}}}},
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "output_schema and reports cannot be combined"}, "text": null}, "observed": {"claude": {"invocations": []}}}
+}

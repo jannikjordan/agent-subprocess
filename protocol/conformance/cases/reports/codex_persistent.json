@@ -1,0 +1,10 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex reports outside a fresh ephemeral run are a static refusal, before evidence or spec validation.",
+  "operation": "run",
+  "requires": ["reports", "session"],
+  "setup": {"codex_config_in_parent": true},
+  "request": {"provider": "codex", "session": "persistent", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": []}},
+  "fake": {"codex": {"version": "codex-cli 0.177.4"}},
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "reports on Codex require a fresh ephemeral run."}, "text": null}, "observed": {"codex": {"invocations": []}}}
+}
