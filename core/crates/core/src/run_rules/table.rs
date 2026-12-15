@@ -1,0 +1,85 @@
+//! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.
+//! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.
+
+use super::{Feature, Rule, Route};
+
+pub(super) const PROVIDER_LABELS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
+pub(super) const OS_LABELS: &[(&str, &str)] = &[("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")];
+pub(super) const PERMISSIONS_LABELS: &[(&str, &str)] = &[("prompt_only", "prompt_only"), ("workspace_read", "workspace_read")];
+pub(super) const RETENTION_LABELS: &[(&str, &str)] = &[("ephemeral", "fresh ephemeral"), ("persistent", "fresh persistent"), ("resume", "persistent resume")];
+pub(super) const FEATURES: &[Feature] = &[
+    Feature {
+        name: "output_schema",
+        label: "structured output (output_schema)",
+        subject: "structured output (output_schema)",
+        keep: "keep output_schema",
+        omit: "omit output_schema",
+    },
+    Feature {
+        name: "reports",
+        label: "task reports (reports)",
+        subject: "task reporting (reports)",
+        keep: "keep reports",
+        omit: "omit reports",
+    },
+];
+pub(super) const RULES: &[Rule] = &[
+    // combined
+    Rule {
+        provider: &[],
+        os: &[],
+        permissions: &[],
+        retention: &[],
+        features: &[],
+        min_features: 2,
+        fallback: false,
+        code: "unsupported_setting",
+        reason: "{provider} cannot combine {features} in one run.",
+    },
+    // codex_reports_retention
+    Rule {
+        provider: &["codex"],
+        os: &[],
+        permissions: &[],
+        retention: &["persistent", "resume"],
+        features: &["reports"],
+        min_features: 0,
+        fallback: false,
+        code: "unsupported_setting",
+        reason: "Codex task reports (reports) require fresh ephemeral exec instructions.",
+    },
+    // workspace_read_os
+    Rule {
+        provider: &[],
+        os: &["linux", "win32"],
+        permissions: &["workspace_read"],
+        retention: &[],
+        features: &[],
+        min_features: 0,
+        fallback: false,
+        code: "unsupported_setting",
+        reason: "{provider} {features} cannot use permissions=\"workspace_read\" on {os}. Workspace reads require macOS.",
+    },
+    // unverified
+    Rule {
+        provider: &[],
+        os: &[],
+        permissions: &[],
+        retention: &[],
+        features: &[],
+        min_features: 0,
+        fallback: true,
+        code: "unsupported_setting",
+        reason: "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build.",
+    },
+];
+pub(super) const FALLBACK_PERMISSIONS: &str = "prompt_only";
+pub(super) const RETENTION: &str = "ephemeral";
+pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "session=\"ephemeral\"", "omit resume_session_id"];
+pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}.";
+pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.";
+pub(crate) const EVIDENCE: &[Route] = &[
+    ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+];

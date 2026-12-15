@@ -1,0 +1,233 @@
+"""The run-mode rule table and its evaluator, before any request path uses them."""
+
+import importlib.util
+import itertools
+import json
+import re
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+from _repository import REPOSITORY
+
+from agent_subprocess import _protocol_tables
+from agent_subprocess._run_rules import FEATURES, RunMode, refusal
+
+SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
+generator = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(generator)
+
+# Written by hand; the core's tests repeat the same literals.
+SCHEMA_FRESH = (
+    'For structured output (output_schema), use permissions="prompt_only", session="ephemeral", '
+    "omit resume_session_id, keep output_schema, omit reports."
+)
+REPORTS_FRESH = (
+    'For task reports (reports), use permissions="prompt_only", session="ephemeral", '
+    "omit resume_session_id, omit output_schema, keep reports."
+)
+DOMAINS = {
+    "provider": ("claude", "codex"),
+    "os": ("darwin", "linux", "win32"),
+    "permissions": ("prompt_only", "workspace_read"),
+    "retention": ("ephemeral", "persistent", "resume"),
+}
+
+
+def every_mode():
+    """Every selection of the table's domains, with each feature subset."""
+    subsets = [combo for size in range(len(FEATURES) + 1) for combo in itertools.combinations(FEATURES, size)]
+    for values in itertools.product(*DOMAINS.values(), subsets):
+        yield RunMode(*values)
+
+
+class EvaluatorTest(unittest.TestCase):
+    def test_verified_routes_and_plain_runs_pass(self):
+        for provider in DOMAINS["provider"]:
+            self.assertIsNone(refusal(RunMode(provider, "darwin", "prompt_only", "ephemeral", ("output_schema",))))
+            # Plain runs keep their established result paths.
+            self.assertIsNone(refusal(RunMode(provider, "linux", "workspace_read", "resume", ())))
+
+    def test_a_combination_names_every_feature_and_one_alternative_each(self):
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
+            f"{SCHEMA_FRESH} Requires a Claude build and worker advertising reports for prompt_only and "
+            f"fresh ephemeral. {REPORTS_FRESH}",
+        ))
+
+    def test_every_matching_exclusion_joins_in_table_order(self):
+        mode = RunMode("codex", "linux", "workspace_read", "persistent", ("reports",))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            "Codex task reports (reports) require fresh ephemeral exec instructions. Codex task reports "
+            '(reports) cannot use permissions="workspace_read" on Linux. Workspace reads require macOS. '
+            f"Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}",
+        ))
+        mode = RunMode("claude", "win32", "workspace_read", "ephemeral", ("output_schema",))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            'Claude structured output (output_schema) cannot use permissions="workspace_read" on Windows. '
+            "Workspace reads require macOS. Requires a Claude build and worker advertising output_schema "
+            f"for prompt_only and fresh ephemeral. {SCHEMA_FRESH}",
+        ))
+
+    def test_a_route_without_evidence_is_unverified_with_a_verified_alternative(self):
+        mode = RunMode("claude", "darwin", "workspace_read", "resume", ("output_schema",))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            'Claude structured output (output_schema) is unverified for permissions="workspace_read" '
+            f"with persistent resume on macOS in this build. {SCHEMA_FRESH}",
+        ))
+        # A plural feature label still reads as one subject with "is".
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports",))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            'Claude task reporting (reports) is unverified for permissions="prompt_only" with fresh ephemeral '
+            "on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and "
+            f"fresh ephemeral. {REPORTS_FRESH}",
+        ))
+
+    def test_the_alternative_keeps_an_eligible_requested_profile(self):
+        def read(feature, mode):
+            return feature == "output_schema" and mode.retention == "ephemeral"
+
+        mode = RunMode("codex", "darwin", "workspace_read", "persistent", ("output_schema",))
+        self.assertEqual(refusal(mode, read), (
+            "unsupported_setting",
+            'Codex structured output (output_schema) is unverified for permissions="workspace_read" with '
+            'fresh persistent on macOS in this build. For structured output (output_schema), use '
+            'permissions="workspace_read", session="ephemeral", omit resume_session_id, keep output_schema, '
+            "omit reports.",
+        ))
+        # An exclusion is static: evidence never lifts it.
+        mode = RunMode("codex", "darwin", "prompt_only", "resume", ("reports",))
+        self.assertEqual(refusal(mode, lambda *_: True), (
+            "unsupported_setting",
+            f"Codex task reports (reports) require fresh ephemeral exec instructions. {REPORTS_FRESH}",
+        ))
+
+    def test_every_alternative_is_eligible_or_names_the_missing_build(self):
+        """Replay each rendered alternative as a request: it passes unless it names a build,
+        and it names a build only when the fallback profile fails too."""
+        wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
+        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", session="ephemeral", '
+                             r"omit resume_session_id, (.+?)\.(?= |$)")
+        for eligible in (None, lambda *_: True):
+            for mode in every_mode():
+                with self.subTest(mode=mode, all_eligible=eligible is not None):
+                    found = refusal(mode) if eligible is None else refusal(mode, eligible)
+                    if found is None:
+                        continue
+                    alternatives = pattern.findall(found[1])
+                    self.assertEqual(len(alternatives), len(mode.requested()))
+                    for (build, permissions, clauses), feature in zip(alternatives, mode.requested()):
+                        kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
+                        self.assertEqual(kept, (feature,))
+                        omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
+                        self.assertEqual(omitted, tuple(name for name in FEATURES if name != feature))
+                        replay = RunMode(mode.provider, mode.os, permissions, "ephemeral", kept)
+                        again = refusal(replay) if eligible is None else refusal(replay, eligible)
+                        self.assertEqual(again is not None, bool(build))
+                        if build:
+                            fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
+                            again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
+                            self.assertIsNotNone(again)
+                    # No message carries a path, an ID or a raw selector the table does not label.
+                    self.assertNotIn("/", found[1].replace("(s)", ""))
+
+    def test_the_rules_match_the_packaged_tables(self):
+        self.assertEqual(FEATURES, ("output_schema", "reports"))
+        self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
+        self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
+            ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
+            ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+        })
+
+
+class GeneratorTest(unittest.TestCase):
+    """The generator refuses an inconsistent table before any language reads it."""
+
+    def generate(self, edit_schema=None, edit_routes=None):
+        schema = deepcopy(generator.load("run"))
+        routes = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
+        if edit_schema:
+            edit_schema(schema["x-run-mode-rules"])
+        if edit_routes:
+            edit_routes(routes["routes"])
+        original = generator.load
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "run-evidence.json"
+            evidence.write_text(json.dumps(routes), encoding="utf-8")
+            with patch.object(generator, "load", side_effect=lambda name: schema if name == "run" else original(name)), \
+                    patch.object(generator, "RUN_EVIDENCE", evidence):
+                return generator.run_mode()
+
+    def test_each_inconsistency_is_refused(self):
+        row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
+               "retention": "ephemeral", "receipt": "synthetic receipt"}
+        cases = {
+            "duplicate rule": lambda table: table["rules"].insert(1, deepcopy(table["rules"][0])),
+            "unknown provider": lambda table: table["rules"][1]["when"].update(provider=["gemini"]),
+            "unknown feature": lambda table: table["rules"][1]["when"].update(features=["answer_deltas"]),
+            "unknown condition": lambda table: table["rules"][1]["when"].update(approval_policy=["deny"]),
+            "unknown code": lambda table: table["rules"][0].update(code="not_a_code"),
+            "unknown field": lambda table: table["rules"][0].update(reason="{provider} needs {path}."),
+            "fallback not last": lambda table: table["rules"].append(deepcopy(table["rules"][0]) | {"id": "late"}),
+            "duplicate feature": lambda table: table["features"].append(table["features"][0]),
+            "remedy field": lambda table: table["remedy"].update(alternative="Use {settings}."),
+            "provider labels": lambda table: table["labels"]["provider"].pop("codex"),
+            "fallback with a condition": lambda table: table["rules"][-1]["when"].update(provider=["codex"]),
+            "unverified false": lambda table: table["rules"].insert(1, {
+                "id": "everything", "when": {"unverified": False}, "code": "unsupported_setting", "reason": "No."}),
+            "min_features above the features": lambda table: table["rules"][0]["when"].update(min_features=3),
+            "min_features not an int": lambda table: table["rules"][0]["when"].update(min_features=True),
+            "duplicate rule under a new id": lambda table: table["rules"].insert(1, deepcopy(table["rules"][1]) | {
+                "id": "again"}),
+            "subject for several features": lambda table: table["rules"][2].update(
+                reason="{provider} {subject} cannot use {os}."),
+            "feature without a subject": lambda table: table["features"][1].pop("subject"),
+            "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
+            "settings field": lambda table: table["remedy"]["settings"].append("{retention}"),
+            "remedy retention": lambda table: table["remedy"].update(retention="forever"),
+        }
+        for name, edit in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.generate(edit_schema=edit)
+        routes = {
+            "duplicate route": lambda rows: rows.append(dict(rows[0])),
+            "empty receipt": lambda rows: rows.append(row | {"receipt": " "}),
+            "unknown route feature": lambda rows: rows.append(row | {"feature": "answer_deltas"}),
+            "unknown os": lambda rows: rows.append(row | {"os": "freebsd"}),
+            "extra key": lambda rows: rows.append(row | {"note": "x"}),
+        }
+        for name, edit in routes.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.generate(edit_routes=edit)
+
+    def test_evidence_is_ordered_by_table_order_not_file_order(self):
+        row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
+               "retention": "ephemeral", "receipt": "synthetic receipt"}
+        forward = self.generate(edit_routes=lambda rows: rows.append(row))["evidence"]
+        backward = self.generate(edit_routes=lambda rows: (rows.append(row), rows.reverse()))["evidence"]
+        self.assertEqual(forward, backward)
+        self.assertEqual(forward[-2:], [
+            ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
+            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+        ])
+
+    def test_both_languages_carry_the_same_rules(self):
+        rust = generator.render_rust(generator.tables())
+        for rule in _protocol_tables.RUN_RULES:
+            self.assertIn(f"// {rule['id']}\n", rust)
+            self.assertIn(json.dumps(rule["reason"]), rust)
+        for route in _protocol_tables.RUN_EVIDENCE:
+            self.assertIn("(" + ", ".join(json.dumps(value) for value in route) + ")", rust)
+
+
+if __name__ == "__main__":
+    unittest.main()

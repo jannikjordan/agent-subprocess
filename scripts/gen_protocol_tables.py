@@ -3,11 +3,14 @@
 The droppable session event kinds and every closed wire enumeration live in
 the schemas, and the queue limits live in the runner contract. Each SDK
 carries a generated copy so packages need no protocol files at runtime.
+The run-mode rules and the run evidence also go to the core, so the core and
+every SDK refuse the same requests with the same words.
 """
 
 import argparse
 import functools
 import json
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -15,7 +18,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "protocol" / "schema"
 RUNNER = ROOT / "protocol" / "conformance" / "runner.json"
-TARGETS = {"python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py"}
+RUN_EVIDENCE = ROOT / "protocol" / "run-evidence.json"
+TARGETS = {
+    "python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py",
+    "rust": ROOT / "core/crates/core/src/run_rules/table.rs",
+}
 
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
@@ -147,7 +154,134 @@ def tables() -> dict:
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
     for name in ("session_queue_frames", "control_reserve_bytes"):
         result[name.upper()] = runner[name]
+    result["RUN_MODE"] = run_mode()
     return result
+
+
+# The selector dimensions of a run route, in evidence and rule order.
+ROUTE_KEYS = ("provider", "os", "permissions", "retention")
+RULE_CONDITIONS = {*ROUTE_KEYS, "features", "min_features", "unverified"}
+REASON_FIELDS = {"provider", "features", "subject", "os", "permissions", "retention"}
+FEATURE_KEYS = {"name", "label", "subject", "keep", "omit"}
+REMEDY_FIELDS = {
+    "alternative": {"feature", "settings"},
+    "missing_build": {"provider", "capability", "permissions", "retention"},
+}
+
+
+def placeholders(template: str) -> set[str]:
+    """The `{name}` fields a message template substitutes."""
+    return set(re.findall(r"\{(\w+)\}", template))
+
+
+def run_mode() -> dict:
+    """The run-mode rules and evidence, validated so every language can trust them.
+
+    Raises ValueError naming the first inconsistency: an unknown selector
+    value or feature, a feature without its wording, a duplicate rule or
+    route, an unknown error code or message field, a singular subject in a
+    rule that can name several features, a fallback that is not last or has
+    a condition, an `unverified` or `min_features` condition out of range,
+    or an empty receipt.
+    """
+    table = load("run")["x-run-mode-rules"]
+    labels = table["labels"]
+    domains = {key: list(labels[key]) for key in ROUTE_KEYS}
+    if set(domains["provider"]) != set(values(pointer(load("common"), "/$defs/provider"))):
+        raise ValueError("run-mode provider labels differ from the protocol providers")
+    features = [feature["name"] for feature in table["features"]]
+    if len(set(features)) != len(features):
+        raise ValueError("duplicate run feature")
+    for feature in table["features"]:
+        # Each clause names its feature, so a copied entry cannot pass for another.
+        if set(feature) != FEATURE_KEYS or not all(
+            isinstance(feature[key], str) and feature["name"] in feature[key] for key in FEATURE_KEYS
+        ):
+            raise ValueError(f"run feature {feature.get('name')}: missing or foreign wording")
+    codes = set(values(pointer(load("common"), "/$defs/error_code")))
+    ids = [rule["id"] for rule in table["rules"]]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate run-mode rule id")
+    seen = set()
+    for index, rule in enumerate(table["rules"]):
+        when = rule["when"]
+        if not when or set(when) - RULE_CONDITIONS:
+            raise ValueError(f"rule {rule['id']}: unknown or empty condition")
+        # The same exclusion under a new id would print its reason twice.
+        shape = json.dumps(
+            {key: sorted(value) if isinstance(value, list) else value for key, value in when.items()}, sort_keys=True,
+        ), rule["reason"]
+        if shape in seen:
+            raise ValueError(f"rule {rule['id']}: repeats an earlier rule")
+        seen.add(shape)
+        minimum = when.get("min_features", 0)
+        if type(minimum) is not int or not 0 <= minimum <= len(features):
+            raise ValueError(f"rule {rule['id']}: min_features outside 0..{len(features)}")
+        for key in ROUTE_KEYS:
+            if not set(when.get(key, [])) <= set(domains[key]):
+                raise ValueError(f"rule {rule['id']}: unknown {key}")
+        if not set(when.get("features", [])) <= set(features):
+            raise ValueError(f"rule {rule['id']}: unknown feature")
+        if rule["code"] not in codes or not placeholders(rule["reason"]) <= REASON_FIELDS:
+            raise ValueError(f"rule {rule['id']}: unknown code or message field")
+        fallback = rule.get("fallback", False)
+        # The evaluators read no other condition on a fallback, so none may be written.
+        if ("unverified" in when and when["unverified"] is not True) or fallback != ("unverified" in when) or (
+            fallback and (set(when) != {"unverified"} or any(not later.get("fallback") for later in table["rules"][index:]))
+        ):
+            raise ValueError(f"rule {rule['id']}: only trailing fallback rules check evidence, with no other condition")
+        # A fallback follows the combination rule, so it never names two features.
+        single = len(when.get("features", [])) == 1 or (
+            fallback and any(earlier["when"] == {"min_features": 2} for earlier in table["rules"][:index])
+        )
+        if "subject" in placeholders(rule["reason"]) and not single:
+            raise ValueError(f"rule {rule['id']}: a singular subject in a rule that can name several features")
+    remedy = table["remedy"]
+    settings = remedy["settings"]
+    if (
+        remedy["fallback_permissions"] not in domains["permissions"]
+        or remedy["retention"] not in domains["retention"]
+        or any(placeholders(remedy[name]) != fields for name, fields in REMEDY_FIELDS.items())
+        or not all(isinstance(clause, str) and placeholders(clause) <= {"permissions"} for clause in settings)
+        or set().union(*map(placeholders, settings)) != {"permissions"}
+    ):
+        raise ValueError("run-mode remedy uses an unknown profile or message field")
+    routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
+    keys = set()
+    for route in routes:
+        key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        if (
+            set(route) != {"feature", *ROUTE_KEYS, "receipt"}
+            or route["feature"] not in features
+            or any(route[name] not in domains[name] for name in ROUTE_KEYS)
+            or not route["receipt"].strip()
+            or key in keys
+        ):
+            raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
+        keys.add(key)
+    order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
+    order["feature"] = {name: index for index, name in enumerate(features)}
+    evidence = sorted(keys, key=lambda key: tuple(
+        order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
+    ))
+    rules = [
+        {
+            "id": rule["id"],
+            **{key: tuple(rule["when"].get(key, ())) for key in (*ROUTE_KEYS, "features")},
+            "min_features": rule["when"].get("min_features", 0),
+            "fallback": rule.get("fallback", False),
+            "code": rule["code"],
+            "reason": rule["reason"],
+        }
+        for rule in table["rules"]
+    ]
+    return {
+        "labels": labels,
+        "features": [{key: feature[key] for key in sorted(FEATURE_KEYS)} for feature in table["features"]],
+        "rules": rules,
+        "remedy": {**remedy, "settings": tuple(settings)},
+        "evidence": evidence,
+    }
 
 
 def wrap(line: str, width: int = 100) -> list[str]:
@@ -165,7 +299,7 @@ def render_python(data: dict) -> str:
         "",
     ]
     for name, items in data.items():
-        if name == "DROPPABLE":
+        if name in {"DROPPABLE", "RUN_MODE"}:
             continue
         if isinstance(items, int):
             lines.append(f"{name} = {items}")
@@ -184,10 +318,78 @@ def render_python(data: dict) -> str:
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
     rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
+    run = data["RUN_MODE"]
+    lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
+    lines.append(f"RUN_LABELS = {run['labels']!r}")
+    lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
+    lines.append("RUN_RULES = (")
+    lines.extend(f"    {rule!r}," for rule in run["rules"])
+    lines.append(")")
+    lines.append(f"RUN_REMEDY = {run['remedy']!r}")
+    lines.append("# (feature, provider, os, permissions, retention) of each verified route.")
+    lines.append("RUN_EVIDENCE = frozenset({")
+    lines.extend(f"    {key!r}," for key in run["evidence"])
+    lines.append("})")
     return "\n".join(lines) + "\n"
 
 
-RENDERERS = {"python": render_python}
+def rust_str(text: str) -> str:
+    """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
+    if not text.isascii():
+        raise ValueError(f"non-ASCII run-mode text: {text!r}")
+    return json.dumps(text)
+
+
+def rust_strs(items) -> str:
+    return "&[" + ", ".join(rust_str(item) for item in items) + "]"
+
+
+def render_rust(data: dict) -> str:
+    """The core's run-mode table module for `data`, deterministic and formatted."""
+    run = data["RUN_MODE"]
+    lines = [
+        "//! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.",
+        "//! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.",
+        "",
+        "use super::{Feature, Rule, Route};",
+        "",
+    ]
+    for key in ROUTE_KEYS:
+        pairs = ", ".join(f"({rust_str(name)}, {rust_str(label)})" for name, label in run["labels"][key].items())
+        lines.append(f"pub(super) const {key.upper()}_LABELS: &[(&str, &str)] = &[{pairs}];")
+    lines.append("pub(super) const FEATURES: &[Feature] = &[")
+    for feature in run["features"]:
+        lines.extend([
+            "    Feature {",
+            *(f"        {key}: {rust_str(feature[key])}," for key in ("name", "label", "subject", "keep", "omit")),
+            "    },",
+        ])
+    lines.append("];")
+    lines.append("pub(super) const RULES: &[Rule] = &[")
+    for rule in run["rules"]:
+        lines.extend([
+            f"    // {rule['id']}",
+            "    Rule {",
+            *(f"        {key}: {rust_strs(rule[key])}," for key in (*ROUTE_KEYS, "features")),
+            f"        min_features: {rule['min_features']},",
+            f"        fallback: {'true' if rule['fallback'] else 'false'},",
+            f"        code: {rust_str(rule['code'])},",
+            f"        reason: {rust_str(rule['reason'])},",
+            "    },",
+        ])
+    lines.append("];")
+    for name, value in run["remedy"].items():
+        if isinstance(value, tuple):
+            lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")
+        else:
+            lines.append(f"pub(super) const {name.upper()}: &str = {rust_str(value)};")
+    lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
+    lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])
+    lines.append("];")
+    return "\n".join(lines) + "\n"
+
+
+RENDERERS = {"python": render_python, "rust": render_rust}
 
 
 class ArgumentParser(argparse.ArgumentParser):

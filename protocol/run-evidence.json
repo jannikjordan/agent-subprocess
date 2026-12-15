@@ -1,0 +1,11 @@
+{
+  "$comment": "Static evidence for run features: one row per route with a passing live receipt from the reviewed core and SDK. scripts/gen_protocol_tables.py generates the core's and each SDK's copy; a route without a row is unverified. The core may still switch a row off at runtime.",
+  "routes": [
+    {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-15 macOS live receipt, Claude Code 2.1.347"},
+    {"feature": "output_schema", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-15 macOS live receipt, codex-cli 0.177.4"},
+    {"feature": "reports", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-15 macOS live receipt, codex-cli 0.177.4, gpt-6-luna low"}
+  ]
+}

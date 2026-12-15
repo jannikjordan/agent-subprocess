@@ -295,6 +295,16 @@ Session cases live in `protocol/conformance/cases/session/` (operation
 - The droppable set and every closed wire enumeration come from the
   schemas through `scripts/gen_protocol_tables.py`, which writes each
   SDK's table into its source; a drift test per SDK runs its `check`.
+- The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the
+  static run evidence (`protocol/run-evidence.json`) go through the same
+  generator into each SDK and into the core (`run_rules/table.rs`). The
+  generator refuses an unknown selector, feature, code or message field,
+  a feature without its label, subject and remedy clauses, a duplicate
+  rule or route (also one repeated under a new id), a fallback rule with
+  any condition besides `unverified`, `min_features` outside the feature
+  count, a singular `{subject}` in a rule that can name several features,
+  and an evidence row without a receipt. Every remedy clause comes from the
+  table, so no evaluator spells a setting.
 - The public queue of a session drops droppable kinds only; the overflow
   is sticky until the next `turn_finished`, then one `notice` with reason
   `stream_truncated` and that `turn_id` follows. With only non-droppable
