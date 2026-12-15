@@ -793,11 +793,12 @@ every known and newly arriving approval request. The core asks the
 provider to interrupt an active turn. It requests stdin closure after
 the interrupt acknowledgement or halfway through `close_grace_seconds`.
 An idle session requests it immediately. The adapter sends any pending
-refusals before closing stdin and confirms the cutoff. The provider can
-finish after stdin closes for the rest of the grace period. If it is still
-running at the deadline, the core uses the same process-tree cleanup as a
-run. If a provider disconnects during explicit close before confirming the
-stdin cutoff, the session reports `provider_error`.
+refusals before closing stdin and confirms the cutoff. On explicit or idle
+close, the provider has the rest of the grace period to exit after stdin
+closes. Other drain causes give the provider a short exit window after EOF.
+If the provider is still running at the deadline, the core uses the same
+process-tree cleanup as a run. If a provider disconnects during explicit
+close before confirming the stdin cutoff, the session reports `provider_error`.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),

@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 #[cfg(unix)]
 mod unix;
@@ -415,14 +415,16 @@ pub(crate) async fn with_session_child<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
-    is_closing: impl FnOnce(&T) -> bool,
+    close_deadline: impl FnOnce(&T) -> Option<Instant>,
 ) -> Result<T>
 where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_session_child_diagnostics(spec, stop, startup, exchange, is_closing, |error, _| error)
-        .await
+    with_session_child_diagnostics(spec, stop, startup, exchange, close_deadline, |error, _| {
+        error
+    })
+    .await
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
@@ -431,7 +433,7 @@ pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
-    is_closing: impl FnOnce(&T) -> bool,
+    close_deadline: impl FnOnce(&T) -> Option<Instant>,
     classify: impl FnOnce(Error, &str) -> Error,
 ) -> Result<T>
 where
@@ -452,18 +454,12 @@ where
         () = stop.wait() => Err(Failure::cancelled().into()),
         result = exchange(input, output) => result,
     };
-    if outcome.as_ref().is_ok_and(is_closing) {
-        // The session driver requests shutdown when its close grace runs
-        // out. Let the provider finish saving its session after stdin EOF.
-        tokio::select! {
-            biased;
-            () = stop.wait() => {},
-            _ = child.tree.wait_settled(crate::session::CLOSE_GRACE) => {},
-        }
-    } else {
-        // Give the old process a brief chance to exit on errors and mode changes.
-        child.tree.wait_settled(GRACE).await;
-    }
+    let tree = &mut child.tree;
+    wait_for_session_exit(
+        outcome.as_ref().ok().and_then(close_deadline),
+        move |limit| tree.wait_settled(limit),
+    )
+    .await;
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -474,6 +470,17 @@ where
         }
     };
     outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+async fn wait_for_session_exit<Fut: Future<Output = bool>>(
+    close_deadline: Option<Instant>,
+    wait_settled: impl FnOnce(Duration) -> Fut,
+) -> bool {
+    let now = Instant::now();
+    let deadline = close_deadline.unwrap_or(now + GRACE);
+    // Keep the driver's deadline even if the first settlement poll runs late.
+    let wait = wait_settled(deadline.saturating_duration_since(now));
+    timeout_at(deadline, wait).await.unwrap_or(false)
 }
 
 async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
@@ -822,6 +829,43 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn session_exit_uses_the_drivers_remaining_grace() {
+        use super::{GRACE, POLL, poll_until, wait_for_session_exit};
+        use std::{
+            cell::Cell,
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        for (graceful, settles) in [(false, false), (true, true), (true, false)] {
+            let close_deadline = Instant::now() + crate::session::CLOSE_GRACE;
+            tokio::time::advance(crate::session::CLOSE_GRACE / 2).await;
+            let settled = Cell::new(false);
+            let waiting = wait_for_session_exit(graceful.then_some(close_deadline), |limit| {
+                poll_until(limit, || settled.get())
+            });
+            tokio::pin!(waiting);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+            tokio::time::advance(GRACE + POLL).await;
+            if !graceful {
+                assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(false));
+                continue;
+            }
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            if settles {
+                settled.set(true);
+                tokio::time::advance(POLL * 2).await;
+                assert!(Instant::now() < close_deadline);
+            } else {
+                tokio::time::advance(close_deadline - Instant::now() + POLL).await;
+            }
+            assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(settles));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

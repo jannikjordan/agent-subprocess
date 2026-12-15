@@ -375,7 +375,10 @@ impl Claude {
                         &initialized,
                     )
                 },
-                |next| matches!(next, Next::Close),
+                |next| match next {
+                    Next::Close => events.graceful_close_deadline(),
+                    Next::Reopen { .. } => None,
+                },
                 |error, diagnostic| {
                     if initialized.load(Ordering::Relaxed)
                         || !matches!(error.code(), None | Some("provider_error"))

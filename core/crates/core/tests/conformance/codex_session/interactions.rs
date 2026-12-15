@@ -1259,8 +1259,6 @@ fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
                 json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
             json!({"expect_eof":true,"timeout_ms":2000}),
-            // Saving after EOF can take longer than the 250 ms process-stop grace.
-            json!({"sleep_ms":350}),
         ],
     );
     event(&core, "approval_request");
@@ -1282,25 +1280,52 @@ fn codex_close_reaps_a_provider_that_does_not_exit_after_eof() {
     if hooks_ignored() {
         return;
     }
+    use super::super::common::{lock_held, runner_seconds};
+
     let work = Workspace::new();
     let mut steps = open_trusted(&work, attested(&work, false));
     steps.extend([
+        turn_start(7, TEXT),
+        start_response(),
+        // Keep the turn running so the driver reaches its halfway cutoff.
+        expect(json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}})),
         json!({"expect_eof":true}),
         json!({"touch":"provider-saw-eof"}),
         // A natural exit would take longer than the harness waits for finished.
         json!({"wait_for_file":"unreleased","timeout_ms":20000}),
     ]);
     let mut scenario = script(steps);
-    scenario["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
+    scenario["session"]["before"] = json!([
+        {"hold_lock":"provider-live"},
+        {"spawn":{"steps":[
+            {"ignore_sigterm":true},
+            {"hold_lock":"descendant-live"},
+            {"touch":"descendant-started"},
+            {"wait_for_file":"unreleased","timeout_ms":20000}
+        ]}},
+        {"wait_for_file":"descendant-started"}
+    ]);
     let mut core = work.start(&scenario, json!({}));
     await_mode(&core, "ask");
-    let lock = work.root.path.join("provider-live");
-    assert!(super::super::common::lock_held(&lock));
+    send(&mut core, "send", TEXT);
+    result(&core, "send", None);
+    let locks = ["provider-live", "descendant-live"].map(|name| work.root.path.join(name));
+    assert!(locks.iter().all(|lock| lock_held(lock)));
+    let bound = Duration::from_secs_f64(
+        runner_seconds("close_grace_seconds") + runner_seconds("slack_seconds"),
+    );
+    let started = Instant::now();
     command(&mut core, json!({"type":"close","command_id":"close"}));
-    work.wait("provider-saw-eof");
     result(&core, "close", None);
-    finished(core, "closed", None, None);
-    assert!(!super::super::common::lock_held(&lock));
+    let terminal = read_until(&core, |frame| frame["type"] == "finished");
+    let elapsed = started.elapsed();
+    assert_eq!(terminal["session"]["status"], "closed", "{terminal}");
+    assert!(work.root.path.join("provider-saw-eof").exists());
+    assert!(locks.iter().all(|lock| !lock_held(lock)));
+    assert!(
+        elapsed <= bound,
+        "finished after {elapsed:?}, bound {bound:?}"
+    );
 }
 
 #[test]
