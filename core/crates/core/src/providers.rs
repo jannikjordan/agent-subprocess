@@ -1,7 +1,7 @@
 //! Provider adapters: Codex and Claude Code arguments, the child
 //! environment, native event decoding and error classification.
 
-use crate::evidence;
+use crate::evidence::{self, RunOptIn};
 use crate::failure::Failure;
 use crate::operation::check_answer_bytes;
 use crate::platform::{self, Platform};
@@ -195,17 +195,12 @@ impl Launch {
     /// Process listings can expose inline Claude schemas and both providers'
     /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
     pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
-        self.add_run_option(output_schema_flag(provider), String::new())
+        self.add_run_option(RunOptIn::OutputSchema.flag(provider), String::new())
     }
 
     /// Add the option a run opt-in needs, for a help check without a payload.
-    pub(crate) fn add_opt_in_option(&mut self, provider: Provider, feature: &str) {
-        let flag = if feature == evidence::OUTPUT_SCHEMA {
-            output_schema_flag(provider)
-        } else {
-            report_flag(provider)
-        };
-        self.add_run_option(flag, String::new());
+    pub(crate) fn add_opt_in_option(&mut self, provider: Provider, opt_in: RunOptIn) {
+        self.add_run_option(opt_in.flag(provider), String::new());
     }
 
     fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
@@ -224,21 +219,19 @@ impl Launch {
             Provider::Claude => instruction,
             Provider::Codex => format!("developer_instructions={}", json_string(&instruction)),
         };
-        self.add_run_option(report_flag(provider), value);
+        self.add_run_option(RunOptIn::Reports.flag(provider), value);
     }
 }
 
-pub(crate) fn report_flag(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "--append-system-prompt",
-        Provider::Codex => "--config",
-    }
-}
-
-pub(crate) fn output_schema_flag(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "--json-schema",
-        Provider::Codex => "--output-schema",
+impl RunOptIn {
+    /// The CLI option that carries this opt-in, named when help lacks it.
+    pub(crate) const fn flag(self, provider: Provider) -> &'static str {
+        match (self, provider) {
+            (Self::OutputSchema, Provider::Claude) => "--json-schema",
+            (Self::OutputSchema, Provider::Codex) => "--output-schema",
+            (Self::Reports, Provider::Claude) => "--append-system-prompt",
+            (Self::Reports, Provider::Codex) => "--config",
+        }
     }
 }
 

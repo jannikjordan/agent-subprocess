@@ -262,7 +262,10 @@ No route has a live receipt yet, so every `reports` request returns
 own with a local candidate build and the test-only timing observer
 (`sdks/python/tests/_report_timing.py`): a public report must arrive
 before the core receives the final answer's completion. Codex must also
-complete an intermediate message with a different item ID first.
+complete an intermediate message with a different item ID first. The
+candidate build carries the cell's row in the static evidence table. The
+debug fixture bypass (`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never
+counts as live evidence.
 
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec

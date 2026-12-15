@@ -573,7 +573,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             ]}
         run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
         literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
-        hooks = {HOOK_PREFIX + "SCHEMA_CLI": str(fake_cli())}
+        hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         result = {"status": "succeeded", "error": None, "structured_output_json": expected}
         observed = {}
         if expected is None:
@@ -621,7 +621,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                     }, disabled=problem == "disabled evidence")
 
     async def report_case(self, provider, run, reports, expect, *, disabled=False):
-        hooks = {HOOK_PREFIX + "SCHEMA_CLI": str(fake_cli())}
+        hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         if disabled:
             hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":reports"
         case = {
@@ -669,7 +669,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
         # Codex must recognize the real home boundary for fake workspaces under this checkout.
-        if HOOK_PREFIX + "SCHEMA_CLI" in environment and os.name != "nt":
+        if HOOK_PREFIX + "FIXTURE_CLI" in environment and os.name != "nt":
             environment["HOME"] = os.environ.get("HOME", "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.

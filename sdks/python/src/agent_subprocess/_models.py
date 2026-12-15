@@ -69,6 +69,9 @@ class ReportType:
     def __reduce__(self):
         return _reduce_fields(self)
 
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
 
 @dataclass(frozen=True, slots=True)
 class ReportSpec:
@@ -98,11 +101,19 @@ class TaskReport:
     def __reduce__(self):
         return _reduce_fields(self)
 
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
 
 def _freeze_fields(item: "ReportType | TaskReport") -> None:
     """Copy a fields mapping once into a read-only view."""
     if isinstance(item.fields, Mapping):
         object.__setattr__(item, "fields", MappingProxyType(dict(item.fields)))
+
+
+def _hash_fields(item: "ReportType | TaskReport") -> int:
+    # Field values are hashable scalars, so equal reports can be deduplicated.
+    return hash((type(item), item.name, frozenset(item.fields.items())))
 
 
 def _reduce_fields(item: "ReportType | TaskReport"):

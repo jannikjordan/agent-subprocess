@@ -85,7 +85,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             argv = list(install_fake(root, provider, {"account": {"result": FIXTURE_ACCOUNTS[provider]}, "run": run}))
             log = root / "observer.jsonl"
             executable = _report_timing.install(root, argv, log)
-            hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + "SCHEMA_CLI": executable[0],
+            hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + "FIXTURE_CLI": executable[0],
                      CONFINE_HOOK: str(root)}
             request = RunRequest(provider, workspace, Prompt.text("Report the synthetic milestone."),
                                  deadline_seconds=20, reports=SPEC)

@@ -158,6 +158,32 @@ const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
 // No task report route has a live receipt yet (R2c.2 qualifies each cell).
 const REPORT_ROUTES: &[(RunRoute, &str)] = &[];
 
+/// A run opt-in a request may carry. Each feature's name, evidence rows and
+/// CLI option (`flag`, in providers) are mapped once, exhaustively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunOptIn {
+    OutputSchema,
+    Reports,
+}
+
+impl RunOptIn {
+    pub(crate) const ALL: [Self; 2] = [Self::OutputSchema, Self::Reports];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::OutputSchema => OUTPUT_SCHEMA,
+            Self::Reports => REPORTS,
+        }
+    }
+
+    const fn routes(self) -> &'static [(RunRoute, &'static str)] {
+        match self {
+            Self::OutputSchema => SCHEMA_ROUTES,
+            Self::Reports => REPORT_ROUTES,
+        }
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// The routes a test enables for every run opt-in.
@@ -166,19 +192,20 @@ tokio::task_local! {
 
 /// Use the same evidence for inventory and inference of a run opt-in.
 pub(crate) fn supports_route(
-    feature: &str,
+    opt_in: RunOptIn,
     route: RunRoute,
     _executable: Option<&[String]>,
 ) -> bool {
-    if hooks::evidence_off(route.provider.name(), feature) {
+    if hooks::evidence_off(route.provider.name(), opt_in.name()) {
         return false;
     }
     // The test runner supplies an explicit fake and a scenario inside its confined root.
+    // Live qualification never uses this bypass: it needs the row in the table.
     #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
     if route.permission == Permission::PromptOnly
         && route.retention == Retention::Ephemeral
         && let Some([binary, scenario]) = _executable
-        && hooks::get("AGENT_SUBPROCESS_CORE_TEST_SCHEMA_CLI").as_deref() == Some(binary.as_ref())
+        && hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref() == Some(binary.as_ref())
         && let Some(root) = hooks::get(hooks::CONFINE)
         && std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root))
     {
@@ -201,12 +228,9 @@ pub(crate) fn supports_route(
                         .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
                 });
     }
-    let rows = if feature == OUTPUT_SCHEMA {
-        SCHEMA_ROUTES
-    } else {
-        REPORT_ROUTES
-    };
-    rows.iter()
+    opt_in
+        .routes()
+        .iter()
         .any(|&(candidate, receipt)| candidate == route && !receipt.is_empty())
 }
 
@@ -240,8 +264,11 @@ mod tests {
                         let verified = platform == Platform::Darwin
                             && permission == Permission::PromptOnly
                             && session == Session::Ephemeral;
-                        assert_eq!(supports_route(OUTPUT_SCHEMA, route, None), verified);
-                        assert!(!supports_route(REPORTS, route, None));
+                        assert_eq!(
+                            supports_route(RunOptIn::OutputSchema, route, None),
+                            verified
+                        );
+                        assert!(!supports_route(RunOptIn::Reports, route, None));
                     }
                 }
             }

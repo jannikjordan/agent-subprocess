@@ -6,7 +6,7 @@ use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 #[cfg(test)]
 use crate::evidence::Retention;
-use crate::evidence::{self, RunRoute};
+use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::schema_file::SchemaFile;
@@ -216,14 +216,16 @@ fn is_python_space(character: char) -> bool {
 }
 
 /// The one run opt-in a request carries. Combinations are static exclusions.
-fn opt_in_feature(request: &RunFrame) -> std::result::Result<Option<&'static str>, Failure> {
+fn opt_in_feature(
+    request: &RunFrame,
+) -> std::result::Result<Option<(RunOptIn, &RawValue)>, Failure> {
     match (&request.output_schema, &request.reports) {
         (Some(_), Some(_)) => Err(Failure::new(
             "unsupported_setting",
             "output_schema and reports cannot be combined in one run. Omit one of them.",
         )),
-        (Some(_), None) => Ok(Some(evidence::OUTPUT_SCHEMA)),
-        (None, Some(_)) => Ok(Some(evidence::REPORTS)),
+        (Some(raw), None) => Ok(Some((RunOptIn::OutputSchema, &**raw))),
+        (None, Some(raw)) => Ok(Some((RunOptIn::Reports, &**raw))),
         (None, None) => Ok(None),
     }
 }
@@ -231,40 +233,47 @@ fn opt_in_feature(request: &RunFrame) -> std::result::Result<Option<&'static str
 /// Refuse a run opt-in its route excludes, before its payload is read or any
 /// CLI launches. Each message names the feature, the reason and the remedy.
 fn check_opt_in_route(
-    feature: &'static str,
+    opt_in: RunOptIn,
     provider: Provider,
     platform: Platform,
     (permission, session): (Permission, Session<'_>),
     executable: Option<&[String]>,
 ) -> std::result::Result<(), Failure> {
-    if feature == evidence::REPORTS && provider == Provider::Codex && session != Session::Ephemeral
-    {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "reports on Codex require a fresh ephemeral run. Set session=\"ephemeral\" and omit resume_session_id.",
-        ));
-    }
-    let route = RunRoute::new(provider, platform, permission, session);
-    if evidence::supports_route(feature, route, executable) {
-        return Ok(());
-    }
+    let feature = opt_in.name();
     let fresh = RunRoute::new(
         provider,
         platform,
         Permission::PromptOnly,
         Session::Ephemeral,
     );
-    let remedy = if evidence::supports_route(feature, fresh, executable) {
-        "Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."
-            .to_owned()
+    // Name only a remedy that the evidence table actually enables.
+    let remedy = || {
+        if evidence::supports_route(opt_in, fresh, executable) {
+            "Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."
+                .to_owned()
+        } else {
+            format!(
+                "This provider has no verified fresh prompt_only route on this platform. Omit {feature}."
+            )
+        }
+    };
+    let reason = if opt_in == RunOptIn::Reports
+        && provider == Provider::Codex
+        && session != Session::Ephemeral
+    {
+        "reports on Codex require a fresh ephemeral run."
+    } else if evidence::supports_route(
+        opt_in,
+        RunRoute::new(provider, platform, permission, session),
+        executable,
+    ) {
+        return Ok(());
     } else {
-        format!(
-            "This provider has no verified fresh prompt_only route on this platform. Omit {feature}."
-        )
+        &format!("{feature} is unavailable for the selected run route.")
     };
     Err(Failure::new(
         "unsupported_setting",
-        format!("{feature} is unavailable for the selected run route. {remedy}"),
+        format!("{reason} {}", remedy()),
     ))
 }
 
@@ -275,30 +284,23 @@ enum OptIn {
 }
 
 impl OptIn {
-    fn compile(feature: &str, request: &RunFrame) -> std::result::Result<Self, Failure> {
-        if feature == evidence::REPORTS {
-            let raw = request.reports.as_ref().expect("reports opt-in");
-            return ReportSpec::read(raw.get().as_bytes()).map(Self::Reports);
-        }
-        let raw = request.output_schema.as_ref().expect("schema opt-in");
-        Schema::compile(raw.get().as_bytes())
-            .map(Self::Schema)
-            .map_err(|_| {
+    fn compile(opt_in: RunOptIn, raw: &RawValue) -> std::result::Result<Self, Failure> {
+        let bytes = raw.get().as_bytes();
+        match opt_in {
+            RunOptIn::Reports => ReportSpec::read(bytes).map(Self::Reports),
+            RunOptIn::OutputSchema => Schema::compile(bytes).map(Self::Schema).map_err(|_| {
                 Failure::new(
                     "invalid_request",
                     "The output schema is outside the supported subset.",
                 )
-            })
+            }),
+        }
     }
 
-    /// The feature and the CLI option it needs, named when help lacks it.
-    fn flag(&self, provider: Provider) -> (&'static str, &'static str) {
+    fn kind(&self) -> RunOptIn {
         match self {
-            Self::Schema(_) => (
-                evidence::OUTPUT_SCHEMA,
-                crate::providers::output_schema_flag(provider),
-            ),
-            Self::Reports(_) => (evidence::REPORTS, crate::providers::report_flag(provider)),
+            Self::Schema(_) => RunOptIn::OutputSchema,
+            Self::Reports(_) => RunOptIn::Reports,
         }
     }
 }
@@ -593,7 +595,7 @@ async fn execute(
         resume_session_id: request.resume_session_id.as_deref(),
     };
     let opt_in = match opt_in_feature(request)? {
-        Some(feature) => {
+        Some((feature, raw)) => {
             let selection = select_run(&settings, true)?;
             check_opt_in_route(
                 feature,
@@ -602,7 +604,7 @@ async fn execute(
                 selection,
                 request.executable.as_deref(),
             )?;
-            Some((selection, OptIn::compile(feature, request)?))
+            Some((selection, OptIn::compile(feature, raw)?))
         }
         None => None,
     };
@@ -628,9 +630,7 @@ async fn execute(
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
-    let opt_in_flag = opt_in
-        .as_ref()
-        .map(|(_, opt_in)| opt_in.flag(request.provider));
+    let opt_in_flag = opt_in.as_ref().map(|(_, opt_in)| opt_in.kind());
     let schema_operand = match opt_in {
         Some((_, OptIn::Schema(schema))) => {
             state.schema = Some(SchemaRun::new(schema));
@@ -658,7 +658,8 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
-            if let Some((feature, flag)) = opt_in_flag {
+            if let Some(opt_in) = opt_in_flag {
+                let (feature, flag) = (opt_in.name(), opt_in.flag(request.provider));
                 return Err(Failure::new(
                     "unsupported_setting",
                     format!("{feature} is unavailable on the selected CLI. {problem} Install a compatible CLI with {flag}."),
@@ -980,7 +981,7 @@ async fn probe_provider(
     };
     let run = base_run()?;
     let mut opt_in_runs = Vec::new();
-    for feature in [evidence::OUTPUT_SCHEMA, evidence::REPORTS] {
+    for opt_in in RunOptIn::ALL {
         let route = RunRoute::new(
             info.provider,
             platform,
@@ -989,11 +990,14 @@ async fn probe_provider(
         );
         // Inventory cannot prove that Codex accepts its report instruction key
         // without inference, so Codex never lists reports.
-        let probeable = feature != evidence::REPORTS || info.provider == Provider::Claude;
-        if probeable && evidence::supports_route(feature, route, executable) {
+        let probeable = match opt_in {
+            RunOptIn::OutputSchema => true,
+            RunOptIn::Reports => info.provider == Provider::Claude,
+        };
+        if probeable && evidence::supports_route(opt_in, route, executable) {
             let mut launch = base_run()?;
-            launch.add_opt_in_option(info.provider, feature);
-            opt_in_runs.push((feature, launch));
+            launch.add_opt_in_option(info.provider, opt_in);
+            opt_in_runs.push((opt_in.name(), launch));
         }
     }
     let account = account_launch(info.provider, check.path())?;
@@ -1227,22 +1231,19 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_opt_ins_belong_to_the_base_candidate() {
-        for feature in [evidence::OUTPUT_SCHEMA, evidence::REPORTS] {
-            inventory_opt_in_belongs_to_the_base_candidate(feature).await;
+        for opt_in in RunOptIn::ALL {
+            inventory_opt_in_belongs_to_the_base_candidate(opt_in).await;
         }
     }
 
-    async fn inventory_opt_in_belongs_to_the_base_candidate(feature: &'static str) {
+    async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
+        let feature = opt_in.name();
         crate::process::start_test_spawner();
         let provider = Provider::Claude;
         let platform = platform::current().unwrap();
         let a_version = "2.1.350 (Claude Code)";
         let b_version = "2.1.351 (Claude Code)";
-        let flag = if feature == evidence::OUTPUT_SCHEMA {
-            crate::providers::output_schema_flag(provider)
-        } else {
-            crate::providers::report_flag(provider)
-        };
+        let flag = opt_in.flag(provider);
         let route = RunRoute::new(
             provider,
             platform,
@@ -1302,7 +1303,7 @@ mod tests {
                             "text",
                             Session::Ephemeral,
                         );
-                        run.add_opt_in_option(provider, feature);
+                        run.add_opt_in_option(provider, opt_in);
                         let account = account_launch(provider, root.path()).unwrap();
                         let direct = find_installation(
                             provider,
@@ -3560,7 +3561,7 @@ mod report_tests {
         for session in [Session::Persistent, Session::Resume(ID)] {
             let selection = (Permission::PromptOnly, session);
             let error = check_opt_in_route(
-                evidence::REPORTS,
+                RunOptIn::Reports,
                 Provider::Codex,
                 platform,
                 selection,
@@ -3569,6 +3570,12 @@ mod report_tests {
             .unwrap_err();
             assert_eq!(error.code, "unsupported_setting");
             assert!(error.message.contains("fresh ephemeral run"));
+            // No Codex row exists, so the remedy cannot point at another route.
+            assert!(
+                error.message.ends_with("Omit reports."),
+                "{}",
+                error.message
+            );
         }
         for provider in [Provider::Claude, Provider::Codex] {
             // Combined with a schema, even an invalid spec is a static refusal.

@@ -114,6 +114,11 @@ class ReportTypesTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             pickle.loads(pickle.dumps(report)).fields["passed"] = False
 
+    def test_equal_reports_hash_equal(self):
+        claims = {TaskReport("done", {"count": 2}), TaskReport("done", {"count": 2}), TaskReport("done", {"count": 3})}
+        self.assertEqual(len(claims), 2)
+        self.assertEqual(hash(SPEC), hash(ReportSpec([ReportType("checks_finished", {"passed": "boolean"})])))
+
     def test_reprs_hide_report_requests_and_payloads(self):
         report = TaskReport("checks_finished", {"secret": "synthetic-private"})
         event = RunEvent("r1", "claude", 1, "report", report=report)

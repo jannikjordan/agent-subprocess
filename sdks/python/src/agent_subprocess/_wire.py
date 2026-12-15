@@ -84,6 +84,13 @@ _REPORT_CHECKS: dict[str, Callable[[object], bool]] = {
     "integer": lambda value: type(value) is int,
     "boolean": lambda value: type(value) is bool,
 }
+
+
+def _reject(_value: object) -> bool:
+    """A declared kind the SDK cannot check accepts nothing."""
+    return False
+
+
 # Values a core sends only for a request that carried the opt-in field named
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
 _OPT_IN_EVENT_KINDS = {"report": "reports"}
@@ -1398,7 +1405,7 @@ class InboundFrames:
         declared = self._reports.get(payload["name"]) if isinstance(payload["name"], str) else None
         fields = payload["fields"]
         if declared is None or fields.keys() != declared.keys() or not all(
-            _REPORT_CHECKS[declared[name]](value) for name, value in fields.items()
+            _REPORT_CHECKS.get(declared[name], _reject)(value) for name, value in fields.items()
         ):
             raise _bad_frame("The core sent a report the request did not declare.")
         return TaskReport(payload["name"], fields)
