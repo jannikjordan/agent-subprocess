@@ -52,7 +52,7 @@ The application is the authorization boundary for resumes:
   and the library never deletes them. Use `ephemeral` for anything that
   should not be kept.
 
-A core without the `session` feature (older than this release) fails a
+A core without the `session` feature (added in 0.5.0) fails a
 persistent request, or one with a `resume_session_id`, with `core_error`
 before it starts a provider. An explicit `session="ephemeral"` is the
 default and is not sent, so it works with such a core.
@@ -66,14 +66,16 @@ effort as you would for a run. Check `ProviderInfo.features` for
 Codex CLI installations. A disabled provider or an older core without
 interactive support returns `unsupported_setting` before CLI launch.
 
-Interactive sessions are persistent by default. Select
+Interactive sessions are persistent by default. In 0.5.1, select
 `SessionRequest(session="ephemeral", ...)` to keep the conversation out
 of native session history. An older core without this option refuses the
 request before launching a provider. The core supports ephemeral sessions
 with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
-versions. Ephemeral sessions cannot resume, set a title, or change approval
-modes. Codex also verifies any requested effort before accepting a turn in
-an ephemeral session.
+versions with `unsupported_setting`. An ephemeral request with
+`resume_session_id` or `title` fails with `invalid_request`. During the chat,
+`set_title()` and `set_approval_mode()` return a rejected command result
+with `unsupported_operation`. Codex verifies any requested effort before
+accepting a turn in an ephemeral session.
 
 ```python
 from agent_subprocess import (
@@ -230,9 +232,14 @@ Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while
 it is pending. Incomplete previews offer refusal decisions. Claude tool
 requests can offer `allow`, `deny` and `cancel`. For a question, send
-`answer` and the selected `answers` mapping, or `deny`. To accept a plan
-exit, pass `accept` with an offered `next_mode`. The core ends the plan turn
-as `plan_accepted` and reopens in the selected mode before the next turn.
+`answer` and the selected `answers` mapping, or `deny`. In a persistent
+Claude chat, accept a plan exit with `accept` and an offered `next_mode`.
+The core ends the plan turn as `plan_accepted` and reopens in the selected
+mode before the next turn. In an ephemeral chat, offer only `deny` even if
+`decisions` includes `accept`. If `accept` is absent from `decisions`, the
+core rejects it first with `invalid_request` and reason
+`decision_not_offered`. An otherwise valid `accept` in an ephemeral chat
+returns `unsupported_operation`.
 `ApprovalResolved` marks the request as no longer pending. Automated review
 completions, when a provider emits them, are observations. Their
 `review_id` cannot be used with `reply`.
@@ -258,8 +265,8 @@ running event consumer. Under backpressure, an `events_discarded` notice
 reports discarded updates before `SessionFinished`. Leaving the async
 context settles the session, including on task cancellation.
 
-Pass `title` at open or call `set_title` between turns. Mid-session
-renaming requires Claude's connected `/rename` command. Resumed Claude
+For a persistent chat, pass `title` at open or call `set_title` between turns.
+Mid-session renaming requires Claude's connected `/rename` command. Resumed Claude
 sessions report unknown titles until a title is set. Keep the provider's
 lowercase canonical UUID from `SessionState.native_session_id` or
 `SessionFinished.result.native_session_id` and pass it as `resume_session_id`

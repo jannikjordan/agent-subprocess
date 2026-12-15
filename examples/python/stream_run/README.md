@@ -10,13 +10,15 @@ runs without a provider account or inference.
 Create a virtual environment and install a
 [release wheel](../../../docs/versioning.md#install-a-release-wheel), which
 includes the core, with that environment's Python. Use the file name of the
-wheel you downloaded. On macOS or Linux:
+wheel you downloaded. On macOS (Apple Silicon):
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
 ```
+
+On Linux, use the same commands with the matching Linux wheel filename.
 
 In Windows PowerShell:
 

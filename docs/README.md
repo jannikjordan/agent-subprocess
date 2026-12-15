@@ -12,6 +12,7 @@ your Python and core setup before signing in to a provider.
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |
+| Choose permission modes, persistent chat or ephemeral chat | [Interactive session contract](session-contract.md#interactive-sessions) |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
 | Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |
@@ -26,7 +27,9 @@ your Python and core setup before signing in to a provider.
 3. Start with `Client.run()` and the default `prompt_only` profile. Add
    streaming or workspace access only when the host project needs it.
    The host chooses the workspace and owns job scheduling and rendering.
-4. Test with fixture processes and synthetic data first. Check the terminal
+4. For interactive chat, use `Client.open_session()`. Check the provider's
+   interactive features and get the user's workspace approval before opening.
+5. Test with fixture processes and synthetic data first. Check the terminal
    result before using the answer and keep account data out of logs and issues.
 
 [Project vision](../VISION.md) · [Maintenance instructions](../AGENTS.md)

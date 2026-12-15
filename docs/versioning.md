@@ -65,9 +65,9 @@ python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
 | Windows x64 | `win_amd64` |
 | Windows arm64 | `win_arm64` |
 
-CI and release smoke tests run on macOS 26 (Apple Silicon). The macOS core
-targets 11.0. Older macOS versions starting at 11.0 may work without test
-coverage.
+From 0.5.1, macOS release assets are Apple Silicon only. CI and release
+smoke tests run on macOS 26. The macOS core targets 11.0. Older macOS
+versions starting at 11.0 may work without test coverage.
 
 The Linux core is a static musl executable, so one wheel serves glibc and
 musl hosts. Each release also attaches the sdist, which has no core, and the
@@ -87,11 +87,12 @@ unsigned executables.
 
 To roll back, install `v0.3.0` as shown in [pin a version](#pin-a-version).
 
-The package version in `sdks/python/pyproject.toml` covers the Python API and
-the core, which release together. Provider CLI
-versions are not pinned. The library checks the options it needs against the
-installed CLI, and the [provider guide](providers.md#compatibility-checks)
-records what was tested.
+The package version in `sdks/python/pyproject.toml` covers the Python API
+and the core, which release together. The library checks options against
+installed CLI help. Ephemeral chat in 0.5.1 also requires Claude Code
+2.1.346 or Codex CLI 0.177.4. The
+[provider guide](providers.md#compatibility-checks) records compatibility
+checks.
 
 ## Report bugs and request changes
 
@@ -114,10 +115,15 @@ prompts out of issues.
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
-- Cut a short-lived release branch from tested `dev` and open a PR into
-  `main`. It runs the three platform checks and the full **Build artifacts**
-  matrix, which a pull request into `main` never skips. Branch rules require
-  only the platform checks, so confirm that every **Build artifacts** job
+- Cut a short-lived release branch from tested `dev`. Before opening the
+  release PR into `main`, check `README.md`, the status sections of
+  `VISION.md`, the docs in `docs/`, the example READMEs and
+  `sdks/python/README.md` against the new version's changelog entry. Update
+  anything stale. The release reviewer checks the same files against the
+  entry before approval.
+- Open the release PR into `main`. It runs the three platform checks and
+  the full **Build artifacts** matrix on every PR into `main`. Branch rules
+  require only the platform checks, so confirm that every **Build artifacts** job
   passed on the final head before asking for approval. After
   the owner approves and merges it, the **Publish release** workflow builds
   the release assets again from the merged commit, tags it `vX.Y.Z` and

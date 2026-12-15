@@ -1,9 +1,10 @@
 # Multi-language architecture plan
 
-Status: phases 1 to 4 of the [delivery order](#delivery-order) are built.
-Version 0.4.0 ships the Rust core and the Python SDK. Version 0.5.0 adds
-interactive sessions and explicit resume. The C# and Node.js SDKs are
-planned, C# first. The [vision](../VISION.md) states the goals.
+Version 0.5.1 ships the Rust core and the Python SDK with explicit resume,
+interactive chat, elevated permission modes and ephemeral chat. The
+[delivery order](#delivery-order) puts bug fixes, Linux and Windows live
+verification and the remaining Python work before the C# and Node.js SDKs.
+The [vision](../VISION.md) states the goals.
 
 ## Decision
 
@@ -66,8 +67,9 @@ Rules:
   them in `hello.features`, the SDK sends an opt-in field only when the core
   advertised its feature, and the core sends an opt-in value (an event
   kind, result field or error code) only for a request that opted in. The
-  SDK rejects an unsolicited one as `core_error`. `hello.features` and the
-  inventory entry's `features` are always on.
+  SDK rejects an unsolicited one as `core_error`. The core always sends
+  `hello.features`. Inventory `features` needs no request opt-in. The core
+  omits it when the provider lacks interactive support.
 - The SDK assigns the run ID, so events can be routed before the first
   core line arrives. The core echoes it in every event and in the result.
 - Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB
@@ -93,7 +95,7 @@ Rules:
 
 ### Interactive sessions
 
-Python exposes interactive sessions in 0.5.0. The future C# and Node.js
+Python has exposed interactive sessions since 0.5.0. The future C# and Node.js
 SDKs use the same core contract.
 
 The `session` operation is opt-in. The core advertises `interactive` in
@@ -104,7 +106,7 @@ off, gets `unsupported_setting` before any provider starts.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| SDK to core | `open_session` | provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, optional `trust_workspace`, `approval_mode`, model, effort, optional `resume_session_id`, title, `env_passthrough` and bounds |
+| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, and optional fields including `session`, `resume_session_id`, `title` and `acknowledge_unrestricted`. See [wire fields](protocol.md#interactive-sessions). |
 | SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
 | core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
 | core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
@@ -125,9 +127,13 @@ Rules:
   carries its `turn_id`, and `turn_finished` closes it exactly once.
 - **Approval modes.** `ask`, `accept_edits` and `plan` shipped in 0.5.0.
   Version 0.5.1 adds `auto_review` and `full_access` for both providers. The
-  core adds no isolation in either mode. A mode change is accepted between
-  turns and reopens the provider process on the same native session, so
-  narrowing a mode never keeps an older grant.
+  core adds no isolation in either mode. Codex `auto_review` keeps Codex's
+  `workspace-write` sandbox. Codex `full_access` disables the Codex sandbox.
+  A mode change in a persistent session reopens the provider between turns
+  on the same native session and expires process-scoped grants.
+- **Retention.** Interactive chat is persistent by default. Version 0.5.1
+  also supports ephemeral chat on Claude Code 2.1.346 and Codex CLI 0.177.4.
+  Ephemeral chats cannot resume, set a title or switch modes.
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.
   - Codex, before the first prompt: the thread response must show the
@@ -169,10 +175,10 @@ Rules:
   `turn_finished`) is written before `finished`. On an explicit `close` the
   core may discard queued events it cannot deliver within the grace period;
   it reports the count in an `events_discarded` notice before `finished`.
-- **Persistence and handoff.** Interactive sessions use the native CLI
-  history. A fresh Codex thread can report an ID before its first turn
-  creates a saved rollout. The app can offer Resume after a completed
-  turn and handles `session_not_found` if the stored thread is missing.
+- **Persistence and handoff.** Persistent chats use the native CLI history.
+  A fresh Codex thread can report an ID before its first turn creates a
+  saved rollout. The app can offer Resume after a completed turn and
+  handles `session_not_found` if the stored thread is missing.
   A library-side claim allows one library writer per
   native session (`session_busy` on contention), and each provider's own
   locking or live-session listing is used where it exists. The library never
@@ -194,8 +200,8 @@ Rules:
   app also sets `trust_workspace`. Codex then records trust in the user's
   `config.toml`, as the native CLI does, and the app should ask its user
   first.
-- **First-release limits.** No transcript restore on resume, plain-text user
-  input only, no message into a running turn, no automatic reviewers.
+- **Current limits.** No transcript restore on resume, plain-text user
+  input only, and one active turn at a time.
 
 ## Deadlines and cancellation
 
@@ -386,9 +392,9 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
 - Each SDK runs every conformance case through the real core with a small
   runner: `unittest` for Python. The planned runners are `node:test` and
   xUnit.
-- CI runs the core and the Python SDK on macOS, Windows and Linux with
-  Python 3.11. A later SDK adds its own runtime versions. Offline coverage
-  on an OS is reported separately from live provider evidence.
+- CI runs the core and the Python SDK on macOS 26 (Apple Silicon), Windows
+  and Linux with Python 3.11. A later SDK adds its own runtime versions.
+  Offline coverage on an OS is reported separately from live provider evidence.
 - Live checks stay opt-in on an authorized host and record the installed CLI
   versions. Claude Code text deltas and snapshots stay in parity coverage.
   Live Claude Code checks use Haiku only.
@@ -407,7 +413,7 @@ Each phase is one or more PRs into `dev` with independent review.
    [release targets](versioning.md#release-assets). The wheels bundle the
    core and undergo clean-install smoke tests. The first published release
    assets came with `0.4.0`.
-4. **Python cutover (done, ships in 0.4.0).** The Python SDK runs on the
+4. **Python cutover (shipped in 0.4.0).** The Python SDK runs on the
    core with the same public API. Release notes name the supported targets,
    the install command for the release wheels, and `v0.3.0` as the rollback
    pin. A Git, source or sdist install carries no core: it installs, and
@@ -418,23 +424,29 @@ Each phase is one or more PRs into `dev` with independent review.
    core as its parent.
 5. **Explicit resume (0.5.0).** Resume of a persistent native session by ID,
    built once in the core and exposed in Python first.
-6. **Interactive sessions (0.5.0).** The `session` operation and the
+6. **Interactive sessions (0.5.0 and 0.5.1).** The `session` operation and the
    `user_cli` profile in the core, public in Python first, released with
-   resume. Provider support is on only when its checks pass. C# and Node.js
-   inherit them.
-7. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
-   session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
-   `ListProvidersAsync`, an interactive session type and the same inherited
-   features. Added to the release pipeline and smoke tests. It comes before
-   Node.js because the first interactive consumer is a C# application.
-8. **Node SDK (planned, 0.7.0).** `client.run`, `client.start` with an async
-   iterator and `AbortSignal`, `client.listProviders` and an interactive
-   session. It inherits the same features from the core. Added to the
-   release pipeline and smoke tests.
-9. **Further assistant features (after 0.5.0).** Final JSON Schema output,
-   opt-in live task reports and live Codex text deltas for restricted runs,
-   built once in the core and exposed in Python first. They are paused until
-   0.5.0 ships.
+   resume. Version 0.5.1 adds elevated modes and ephemeral chat. Provider
+   support is on only when its checks pass. C# and Node.js inherit these
+   features from the core.
+7. **Bug fixes.** Fix known bugs in the released core and Python SDK.
+8. **Linux and Windows verification.** Run live provider checks on both
+   systems and record the results alongside the existing macOS evidence.
+9. **Finish the Python SDK.** Add final JSON Schema output, opt-in live
+   task reports and live Codex text deltas for restricted runs. Verify
+   native Claude Code terminal handoff in a live check.
+10. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
+    session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
+    `ListProvidersAsync`, an interactive session type and the same inherited
+    features. Added to the release pipeline and smoke tests. It comes before
+    Node.js because the first interactive consumer is a C# application.
+11. **Node.js SDK (planned, 0.7.0).** `client.run`, `client.start` with an async
+    iterator and `AbortSignal`, `client.listProviders` and an interactive
+    session. It inherits the same features from the core. Added to the
+    release pipeline and smoke tests.
+12. **Tool integrations.** Build and document bounded provider-supported
+    integrations. The consuming app selects and authorizes the tools and
+    can surface tool status or validated results through the session.
 
 ## Owner decisions
 

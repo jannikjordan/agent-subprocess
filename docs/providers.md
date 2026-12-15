@@ -1,9 +1,10 @@
 # Provider compatibility
 
-The adapters use the official binaries installed on the worker and accept any
-CLI version. The table is evidence only: it records the last live smoke tests,
-through the Python API and the core, on macOS 27.2 on 2026-12-08. Both CLIs
-used their existing signed-in accounts and synthetic inputs.
+The adapters use the official binaries installed on the worker. This table
+records live restricted-run checks through the Python API and the core on
+macOS 27.2 on 2026-12-08. Both CLIs used their existing signed-in accounts and
+synthetic inputs. See [interactive compatibility](#interactive-compatibility)
+for chat.
 
 | Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
@@ -14,8 +15,9 @@ used their existing signed-in accounts and synthetic inputs.
 
 Before the account check and the prompt, each operation probes the binary:
 
-- Only help decides, and a run does not read the version. The provider
-  inventory reads `--version` after its other checks, for at most 5 seconds.
+- Restricted runs check CLI help. Ephemeral chat also requires an exact
+  verified version. Provider inventory reads `--version` after its other
+  checks, for at most 5 seconds.
   `ProviderInfo.version` is null when that probe gets no answer in time or the
   banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
 - Every option the operation is about to pass must be declared in the `Options:`
@@ -99,9 +101,9 @@ check the OS-specific startup, pipes and process cleanup.
 - `exec --json` emits structured work events and completed messages for
   `prompt_only` and `workspace_read` runs. Interactive `user_cli` sessions
   start a private `codex app-server --listen stdio://` with telemetry disabled.
-  The core sends explicit workspace roots, `on-request` approval policy
-  and the `user` reviewer when opening or resuming the thread. It checks
-  effective permissions and locality before sending a turn.
+  The core sends explicit workspace roots and sets the approval policy and
+  reviewer for the requested mode. It checks effective permissions and
+  locality before sending a turn. Chat can stream answer deltas.
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
@@ -150,21 +152,27 @@ check the OS-specific startup, pipes and process cleanup.
 
 Compatible Claude Code and Codex installations advertise `interactive`.
 Version 0.5.0 supports `ask`, `accept_edits` and `plan`. Version 0.5.1 adds
-`auto_review` and `full_access` for both providers. Live checks ran on macOS,
-with fake CLI coverage on macOS, Linux and Windows.
+`auto_review` and `full_access` for both providers. Live checks ran on macOS.
+Linux and Windows have fake CLI coverage. Live checks on those platforms
+are planned.
 
 | Provider | CLI version | Live coverage |
 | --- | --- | --- |
 | Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
-| Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access` with Haiku. |
-| Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access` with `gpt-6-luna` at low effort. |
+| Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
+| Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
+
+Version 0.5.1 accepts ephemeral interactive sessions only on the two CLI
+versions in the elevated rows. Elevated modes themselves use the usual
+help and runtime checks. See the [retention contract](session-contract.md#interactive-sessions).
 
 Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
 Codex uses its `auto_review` reviewer with `workspace-write` and uses
-`danger-full-access` for `full_access`. The library adds no isolation in
-either elevated mode. Supply an independent host boundary if your app
-needs isolation. Both modes return `unsupported_setting` in 0.5.0.
+`danger-full-access` for `full_access`, which disables Codex's sandbox.
+The library adds no isolation in either elevated mode. Supply an independent
+host boundary if your app needs isolation.
+Both modes return `unsupported_setting` in 0.5.0.
 [Live evidence](verification.md#interactive-release-evidence)
 [Claude permission modes](https://code.claude.com/docs/en/permissions#permission-modes)
 [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
@@ -192,9 +200,14 @@ installation.
 
 | OS | Known layouts |
 | --- | --- |
-| macOS | Native user installs, Apple Silicon Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
+| macOS (Apple Silicon) | Native user installs, Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
+
+Version 0.5.1 publishes macOS cores and wheels for Apple Silicon only. On
+Intel macOS, the core no longer discovers native Codex binaries from the
+npm package. With a source-built core, use an absolute `executables`
+override to select the binary.
 
 The full Codex CLI provides `codex app-server` for account probes and
 interactive sessions.

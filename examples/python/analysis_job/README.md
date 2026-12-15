@@ -73,7 +73,7 @@ answer updates to stderr, so other programs can still read the final answer
 from stdout. The fixtures check that Python passes the contents of the
 prompt file to the provider subprocess.
 
-Run the smoke test to check both providers in both modes.
+Run the smoke test to check both provider fixtures in both modes.
 
 ```sh
 python -m unittest discover -s examples/python/analysis_job
@@ -95,9 +95,9 @@ loads the file with the application's own permissions before invoking the
 CLI under `prompt_only`. Use `--cwd` to set the process working directory.
 
 To have the CLI open the file itself, add `--provider-read`. This requests
-`workspace_read` and works only with a supported provider. Choose a prompt
-file under `--cwd`. A relative `--prompt-file` in this mode is resolved from
-that working directory.
+`workspace_read`, which is available on macOS with a compatible provider.
+Choose a prompt file under `--cwd`. A relative `--prompt-file` in this mode
+is resolved from that working directory.
 
 ```sh
 python examples/python/analysis_job/analyze.py stream --provider claude --live --provider-read --model haiku --effort low
