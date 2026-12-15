@@ -82,6 +82,14 @@ class EvaluatorTest(unittest.TestCase):
             'Claude structured output (output_schema) is unverified for permissions="workspace_read" '
             f"with persistent resume on macOS in this build. {SCHEMA_FRESH}",
         ))
+        # A plural feature label still reads as one subject with "is".
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports",))
+        self.assertEqual(refusal(mode), (
+            "unsupported_setting",
+            'Claude task reporting (reports) is unverified for permissions="prompt_only" with fresh ephemeral '
+            "on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and "
+            f"fresh ephemeral. {REPORTS_FRESH}",
+        ))
 
     def test_the_alternative_keeps_an_eligible_requested_profile(self):
         def read(feature, mode):
@@ -103,7 +111,9 @@ class EvaluatorTest(unittest.TestCase):
         ))
 
     def test_every_alternative_is_eligible_or_names_the_missing_build(self):
-        """Replay each rendered alternative as a request: it passes unless it names a build."""
+        """Replay each rendered alternative as a request: it passes unless it names a build,
+        and it names a build only when the fallback profile fails too."""
+        wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
         pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", session="ephemeral", '
                              r"omit resume_session_id, (.+?)\.(?= |$)")
         for eligible in (None, lambda *_: True):
@@ -115,11 +125,17 @@ class EvaluatorTest(unittest.TestCase):
                     alternatives = pattern.findall(found[1])
                     self.assertEqual(len(alternatives), len(mode.requested()))
                     for (build, permissions, clauses), feature in zip(alternatives, mode.requested()):
-                        kept = tuple(name for name in FEATURES if f"keep {name}" in clauses)
+                        kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
                         self.assertEqual(kept, (feature,))
+                        omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
+                        self.assertEqual(omitted, tuple(name for name in FEATURES if name != feature))
                         replay = RunMode(mode.provider, mode.os, permissions, "ephemeral", kept)
                         again = refusal(replay) if eligible is None else refusal(replay, eligible)
                         self.assertEqual(again is not None, bool(build))
+                        if build:
+                            fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
+                            again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
+                            self.assertIsNotNone(again)
                     # No message carries a path, an ID or a raw selector the table does not label.
                     self.assertNotIn("/", found[1].replace("(s)", ""))
 
@@ -164,6 +180,19 @@ class GeneratorTest(unittest.TestCase):
             "duplicate feature": lambda table: table["features"].append(table["features"][0]),
             "remedy field": lambda table: table["remedy"].update(alternative="Use {settings}."),
             "provider labels": lambda table: table["labels"]["provider"].pop("codex"),
+            "fallback with a condition": lambda table: table["rules"][-1]["when"].update(provider=["codex"]),
+            "unverified false": lambda table: table["rules"].insert(1, {
+                "id": "everything", "when": {"unverified": False}, "code": "unsupported_setting", "reason": "No."}),
+            "min_features above the features": lambda table: table["rules"][0]["when"].update(min_features=3),
+            "min_features not an int": lambda table: table["rules"][0]["when"].update(min_features=True),
+            "duplicate rule under a new id": lambda table: table["rules"].insert(1, deepcopy(table["rules"][1]) | {
+                "id": "again"}),
+            "subject for several features": lambda table: table["rules"][2].update(
+                reason="{provider} {subject} cannot use {os}."),
+            "feature without a subject": lambda table: table["features"][1].pop("subject"),
+            "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
+            "settings field": lambda table: table["remedy"]["settings"].append("{retention}"),
+            "remedy retention": lambda table: table["remedy"].update(retention="forever"),
         }
         for name, edit in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):

@@ -12,8 +12,8 @@ from dataclasses import dataclass, replace
 
 from . import _protocol_tables as _tables
 
-FEATURES = tuple(name for name, _ in _tables.RUN_FEATURES)
-_FEATURE_LABELS = dict(_tables.RUN_FEATURES)
+FEATURES = tuple(feature["name"] for feature in _tables.RUN_FEATURES)
+_FEATURES = {feature["name"]: feature for feature in _tables.RUN_FEATURES}
 _ROUTE_KEYS = ("provider", "os", "permissions", "retention")
 
 
@@ -82,19 +82,18 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
     """One fresh ephemeral selection for `feature` alone: the current profile if
     it qualifies, else the fallback profile. Without evidence for either, the
     text names the build it needs instead of a local switch."""
-    target = replace(mode, retention="ephemeral", features=(feature,))
+    remedy = _tables.RUN_REMEDY
+    target = replace(mode, retention=remedy["retention"], features=(feature,))
     if _reasons(target, eligible):
-        target = replace(target, permissions=_tables.RUN_REMEDY["fallback_permissions"])
+        target = replace(target, permissions=remedy["fallback_permissions"])
     settings = [
-        f'permissions="{target.permissions}"', 'session="ephemeral"', "omit resume_session_id",
-        *(f"{'keep' if name == feature else 'omit'} {name}" for name in FEATURES),
+        *(clause.format(permissions=target.permissions) for clause in remedy["settings"]),
+        *(_FEATURES[name]["keep" if name == feature else "omit"] for name in FEATURES),
     ]
-    text = _tables.RUN_REMEDY["alternative"].format(
-        feature=_FEATURE_LABELS[feature], settings=", ".join(settings),
-    )
+    text = remedy["alternative"].format(feature=_FEATURES[feature]["label"], settings=", ".join(settings))
     if not _reasons(target, eligible):
         return text
-    build = _tables.RUN_REMEDY["missing_build"].format(
+    build = remedy["missing_build"].format(
         provider=_label("provider", mode.provider), capability=feature,
         permissions=target.permissions, retention=_label("retention", target.retention),
     )
@@ -103,7 +102,8 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
 
 def _render(template: str, mode: RunMode, features: tuple[str, ...]) -> str:
     return template.format(
-        features=", ".join(_FEATURE_LABELS[name] for name in features),
+        features=", ".join(_FEATURES[name]["label"] for name in features),
+        subject=", ".join(_FEATURES[name]["subject"] for name in features),
         **{key: _label(key, getattr(mode, key)) for key in _ROUTE_KEYS},
     )
 

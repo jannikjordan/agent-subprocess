@@ -27,6 +27,17 @@ pub(crate) type Route = (
     &'static str,
 );
 
+/// One run feature and its wording: `label` names it in a list, `subject`
+/// is the singular subject of a reason that names it alone, and `keep` and
+/// `omit` are its remedy clauses.
+struct Feature {
+    name: &'static str,
+    label: &'static str,
+    subject: &'static str,
+    keep: &'static str,
+    omit: &'static str,
+}
+
 /// One ordered exclusion. An empty selector list matches every value; a
 /// fallback rule names the requested features without evidence and applies
 /// only when no earlier rule matched.
@@ -58,7 +69,7 @@ impl RunMode<'_> {
     fn requested(&self) -> impl Iterator<Item = &'static str> + '_ {
         table::FEATURES
             .iter()
-            .map(|&(name, _)| name)
+            .map(|feature| feature.name)
             .filter(|name| self.features.contains(name))
     }
 }
@@ -116,7 +127,7 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
     let only = [feature];
     let fresh = |permissions| RunMode {
         permissions,
-        retention: "ephemeral",
+        retention: table::RETENTION,
         features: &only,
         ..mode
     };
@@ -124,17 +135,20 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
     if !reasons(target, eligible).is_empty() {
         target = fresh(table::FALLBACK_PERMISSIONS);
     }
-    let mut settings = vec![
-        format!("permissions=\"{}\"", target.permissions),
-        "session=\"ephemeral\"".to_owned(),
-        "omit resume_session_id".to_owned(),
-    ];
-    settings.extend(table::FEATURES.iter().map(|&(name, _)| {
-        let action = if name == feature { "keep" } else { "omit" };
-        format!("{action} {name}")
+    let mut settings: Vec<String> = table::SETTINGS
+        .iter()
+        .map(|clause| clause.replace("{permissions}", target.permissions))
+        .collect();
+    settings.extend(table::FEATURES.iter().map(|entry| {
+        let clause = if entry.name == feature {
+            entry.keep
+        } else {
+            entry.omit
+        };
+        clause.to_owned()
     }));
     let text = table::ALTERNATIVE
-        .replace("{feature}", label(table::FEATURES, feature))
+        .replace("{feature}", wording(feature).label)
         .replace("{settings}", &settings.join(", "));
     if reasons(target, eligible).is_empty() {
         return text;
@@ -151,13 +165,14 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
 }
 
 fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
-    let features: Vec<&str> = features
-        .iter()
-        .map(|feature| label(table::FEATURES, feature))
-        .collect();
+    let join = |part: fn(&Feature) -> &'static str| -> String {
+        let parts: Vec<&str> = features.iter().map(|name| part(wording(name))).collect();
+        parts.join(", ")
+    };
     template
         .replace("{provider}", label(table::PROVIDER_LABELS, mode.provider))
-        .replace("{features}", &features.join(", "))
+        .replace("{features}", &join(|feature| feature.label))
+        .replace("{subject}", &join(|feature| feature.subject))
         .replace("{os}", label(table::OS_LABELS, mode.os))
         .replace(
             "{permissions}",
@@ -167,6 +182,14 @@ fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
             "{retention}",
             label(table::RETENTION_LABELS, mode.retention),
         )
+}
+
+/// The wording of a feature; callers pass only table features.
+fn wording(name: &str) -> &'static Feature {
+    table::FEATURES
+        .iter()
+        .find(|feature| feature.name == name)
+        .expect("run features come from the generated table")
 }
 
 /// The closed label of a selector value; callers pass only table values.
@@ -301,6 +324,108 @@ mod tests {
             check(resume, &packaged),
             Some(("unsupported_setting", expected))
         );
+        // A plural feature label still reads as one subject with "is".
+        let reports = mode("claude", "darwin", "prompt_only", "ephemeral", &["reports"]);
+        let expected = format!(
+            "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
+        );
+        assert_eq!(
+            check(reports, &packaged),
+            Some(("unsupported_setting", expected))
+        );
+    }
+
+    /// Every selection of the table's domains, with each feature subset.
+    fn every_mode(each: &mut dyn FnMut(RunMode<'_>)) {
+        let names = |labels: &[(&'static str, &str)]| -> Vec<&'static str> {
+            labels.iter().map(|&(name, _)| name).collect()
+        };
+        let features: Vec<&str> = table::FEATURES.iter().map(|feature| feature.name).collect();
+        let subsets: Vec<Vec<&str>> = (0..1usize << features.len())
+            .map(|bits| {
+                features
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, _)| bits & (1 << index) != 0)
+                    .map(|(_, &name)| name)
+                    .collect()
+            })
+            .collect();
+        for provider in names(table::PROVIDER_LABELS) {
+            for os in names(table::OS_LABELS) {
+                for permissions in names(table::PERMISSIONS_LABELS) {
+                    for retention in names(table::RETENTION_LABELS) {
+                        for subset in &subsets {
+                            each(mode(provider, os, permissions, retention, subset));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replay each rendered alternative as a request: it passes unless it
+    /// names a build, and it names a build only when the fallback profile
+    /// fails too.
+    #[test]
+    fn every_alternative_is_eligible_or_names_the_missing_build() {
+        let anything = |_: &str, _: RunMode<'_>| true;
+        let predicates: [Eligible<'_>; 2] = [&packaged, &anything];
+        for eligible in predicates {
+            let mut checked = 0;
+            every_mode(&mut |selection| {
+                let Some((_, message)) = check(selection, eligible) else {
+                    return;
+                };
+                let sentences: Vec<&str> = message.split(". ").collect();
+                let requested: Vec<&str> = selection.requested().collect();
+                let alternatives = sentences
+                    .iter()
+                    .filter(|sentence| sentence.starts_with("For "))
+                    .count();
+                assert_eq!(alternatives, requested.len(), "{message}");
+                for feature in requested {
+                    let entry = wording(feature);
+                    let opening = format!("For {}, use permissions=\"", entry.label);
+                    let index = sentences
+                        .iter()
+                        .position(|sentence| sentence.starts_with(&opening))
+                        .unwrap_or_else(|| panic!("no alternative for {feature}: {message}"));
+                    let rest = &sentences[index][opening.len()..];
+                    let permissions = &rest[..rest.find('"').expect("closing quote")];
+                    for other in table::FEATURES {
+                        let clause = if other.name == feature {
+                            other.keep
+                        } else {
+                            other.omit
+                        };
+                        assert!(rest.contains(clause), "{message}");
+                    }
+                    assert!(rest.contains("session=\"ephemeral\""), "{message}");
+                    let build = index > 0 && sentences[index - 1].starts_with("Requires a ");
+                    let only = [feature];
+                    let replay = mode(
+                        selection.provider,
+                        selection.os,
+                        permissions,
+                        "ephemeral",
+                        &only,
+                    );
+                    assert_eq!(check(replay, eligible).is_some(), build, "{message}");
+                    if build {
+                        let fallback = RunMode {
+                            permissions: table::FALLBACK_PERMISSIONS,
+                            ..replay
+                        };
+                        assert!(check(fallback, eligible).is_some(), "{message}");
+                    }
+                }
+                // No message carries a path, an ID or a raw selector the table does not label.
+                assert!(!message.contains('/'), "{message}");
+                checked += 1;
+            });
+            assert!(checked > 0);
+        }
     }
 
     #[test]
@@ -341,7 +466,7 @@ mod tests {
         use crate::evidence::{Retention, RunOptIn};
         use crate::platform::Platform;
         use crate::providers::{Permission, Provider};
-        let features: Vec<&str> = table::FEATURES.iter().map(|&(name, _)| name).collect();
+        let features: Vec<&str> = table::FEATURES.iter().map(|feature| feature.name).collect();
         assert_eq!(features, RunOptIn::ALL.map(RunOptIn::name));
         let names = |labels: &[(&'static str, &str)]| -> Vec<&'static str> {
             labels.iter().map(|&(name, _)| name).collect()
