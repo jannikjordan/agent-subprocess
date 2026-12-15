@@ -1424,7 +1424,13 @@ class PublicFixtureTest(_PublicCase):
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
     async def test_an_exit_status_the_os_refuses_still_closes_the_connections(self):
-        worker = await self.start_public(self.request(), self.SCENARIO, {}, fault="absorb_cancel")
+        class HeldLaunch(PublicWorker):
+            def _send(self, kind, value=None):
+                # The reader reports the adopted core while the worker still awaits its answer.
+                if kind != "held":
+                    super()._send(kind, value)
+
+        worker = await self.start_public(self.request(), self.SCENARIO, {}, worker_type=HeldLaunch, hold_bound=None)
         await worker.receive("core", bound=WORKER_START_BOUND)
         with self.assertRaises(TimeoutError):
             await worker.receive("case", "failed", bound=0.0)
@@ -2428,6 +2434,18 @@ class CaseCoverageTest(unittest.TestCase):
                 self.assertTrue(names)
                 self.assertEqual({name for name in vars(runner) if name.startswith("test_")}, names)
 
+    def test_a_case_in_either_filtered_scope_requires_the_other_scope_to_pass(self):
+        loader = unittest.TestLoader()
+        loader.testNamePatterns = ["*selected*"]
+        for selected, omitted in (("public", "transport"), ("transport", "public")):
+            cases = {scope: [("test_selected", scope, {})] for scope in RUNNERS}
+            outcomes = {scope: _case_outcomes.Outcomes(scope) for scope in RUNNERS}
+            with self.subTest(selected=selected), patch.multiple(__name__, CASES=cases, OUTCOMES=outcomes):
+                load_tests(loader, unittest.TestSuite(), None)
+                asyncio.run(outcomes[selected].record(selected, asyncio.sleep(0)))
+                with self.assertRaisesRegex(AssertionError, rf"{omitted} cases: did not pass: \['{omitted}'\]"):
+                    tearDownModule()
+
     def test_unsupported_members_values_and_variants_are_reported(self):
         _, _, case = next(entry for entry in CASES["public"] if "cancel" in entry[2].get("control", {}))
         case = json.loads(json.dumps(case))
@@ -2457,9 +2475,11 @@ def load_tests(loader, tests, pattern):
 
 
 def tearDownModule():
-    """Every case of each scope passed; in required mode even a scope that ran none."""
+    """Account for every scope once any scope requires accounting."""
+    module_accounted = any(outcomes.accounted for outcomes in OUTCOMES.values())
     for scope in RUNNERS:
-        OUTCOMES[scope].check({path: exclusion(case) for _, path, case in CASES[scope]})
+        derived = {path: exclusion(case) for _, path, case in CASES[scope]}
+        OUTCOMES[scope].check(derived, module_accounted=module_accounted)
 
 
 def exclusion(case: dict) -> str | None:

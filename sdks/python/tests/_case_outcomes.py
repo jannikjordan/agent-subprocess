@@ -107,19 +107,19 @@ class Outcomes:
             raise
         self.passed.add(path)
 
-    def check(self, derived: dict[str, str | None]) -> None:
+    def check(self, derived: dict[str, str | None], *, module_accounted: bool = False) -> None:
         """Fail unless exactly the cases without an exclusion reason passed.
 
         `derived` maps every case path of the tree to its exclusion reason,
         None when the case must pass. Skips recorded at run time must equal
         the derived ones; a fixture skip only excuses a case outside required
-        mode, where it is recorded by case ID. A run that neither loaded the
-        whole runner module nor started a case, such as a focused run of a
-        self-test class, is not a conformance run and is not accounted.
+        mode, where it is recorded by case ID. Accounting applies to an
+        unfiltered run or one that started a case. `module_accounted` extends
+        that check to this scope when another scope started a case.
         """
         if not derived:
             raise AssertionError(f"{self.label}: no cases")
-        if not self.accounted:
+        if not (self.accounted or module_accounted):
             print(f"{self.label}: no case selected, not accounted", file=sys.stderr)
             return
         fixture = self.skipped[FIXTURE_SKIPPED]

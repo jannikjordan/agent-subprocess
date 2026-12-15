@@ -87,11 +87,7 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
     if protocol::spawn_reader(sender, close_tx, stop_handle.clone()).is_err() {
         return STARTUP_EXIT;
     }
-    let first = frames.recv().await.unwrap_or(Inbound::Eof);
-    // The SDK sends the budget left at its write, so the core counts it from
-    // the receipt of the complete request frame and only pipe transit stays
-    // uncounted (docs/protocol.md "Deadlines").
-    let start = Instant::now();
+    let (first, start) = receive_request(&mut frames).await;
     let first = match first {
         Inbound::OpenSession(id, request) => {
             session::run(id, request, writer, frames, close, &stop, start).await;
@@ -133,4 +129,55 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
         _ => return INVALID_FRAME_EXIT,
     }
     0
+}
+
+/// Receive the first frame and sample its budget's start on the same loop turn.
+async fn receive_request(frames: &mut mpsc::Receiver<Inbound>) -> (Inbound, Instant) {
+    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    // The SDK debits the time it spent before writing the request.
+    (first, Instant::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::{advance, sleep};
+
+    #[tokio::test(start_paused = true)]
+    async fn work_crossing_the_hello_based_deadline_fits_the_budget_from_receipt() {
+        let (sender, mut frames) = mpsc::channel(1);
+        let (_stop_handle, stop) = stop_channel();
+        let before_write = Duration::from_secs(1);
+        let budget = Duration::from_secs(2);
+        let frame = json!({
+            "type": "run", "run_id": "r1", "provider": "codex", "cwd": "/w",
+            "prompt": "Hi", "permissions": "prompt_only", "deadline_seconds": budget.as_secs_f64(),
+        });
+        let frame = protocol::parse_frame(frame.to_string().as_bytes(), true);
+        let hello = Instant::now();
+        let work = async {
+            let (Inbound::Run(request), received) = receive_request(&mut frames).await else {
+                panic!("expected a run frame");
+            };
+            let deadline = operation::deadline_after(request.deadline_seconds, received);
+            process::before_stop(sleep(Duration::from_millis(1500)), &stop, deadline).await
+        };
+        let send = async {
+            // Hold the frame until the SDK has spent its pre-write time.
+            advance(before_write).await;
+            assert!(sender.send(frame).await.is_ok());
+        };
+
+        // Poll the real receive path while the request is still withheld.
+        let (result, ()) = tokio::join!(biased; work, send);
+        assert!(
+            result.is_ok(),
+            "work timed out before the request's budget expired"
+        );
+        let finished = Instant::now();
+        assert!(finished > hello + budget);
+        assert!(finished < hello + before_write + budget);
+    }
 }
