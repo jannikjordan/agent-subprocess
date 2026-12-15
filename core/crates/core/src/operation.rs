@@ -42,10 +42,19 @@ tokio::task_local! {
     pub(crate) static TEST_DISCOVERY_CANDIDATES: Vec<std::path::PathBuf>;
     static BEFORE_OUTPUT_VALIDATION: std::cell::RefCell<Option<ValidationHook>>;
     static OBSERVE_SCHEMA_EXIT: Arc<tokio::sync::Notify>;
+    static OBSERVE_VALIDATION: Arc<ValidationObservation>;
 }
 
 #[cfg(test)]
 type ValidationHook = Box<dyn FnOnce(&Stop, Instant) + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct ValidationObservation {
+    calls: std::sync::atomic::AtomicUsize,
+    drain_cut_off: std::sync::atomic::AtomicBool,
+    finished: tokio::sync::Notify,
+}
 
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
@@ -238,13 +247,24 @@ impl SchemaRun {
                 .try_with(|gate| gate.borrow_mut().take())
                 .ok()
                 .flatten();
+            let observation = OBSERVE_VALIDATION.try_with(Arc::clone).ok();
             // Stdin dispatch and CLI exit observation share this runtime.
             self.validation = Some(tokio::task::spawn_blocking(move || {
-                let result = validate_output(&payload, &schema, &stop, deadline, gate);
+                let result = validate_output(
+                    &payload,
+                    &schema,
+                    &stop,
+                    deadline,
+                    gate,
+                    observation.as_deref(),
+                );
                 if stop.is_set() {
                     return Err(Failure::cancelled());
                 }
                 check_deadline(deadline)?;
+                if let Some(observation) = observation {
+                    observation.finished.notify_one();
+                }
                 result
             }));
         }
@@ -279,6 +299,12 @@ impl SchemaRun {
         deadline: Instant,
     ) -> std::result::Result<Box<RawValue>, Failure> {
         let _ = OBSERVE_SCHEMA_EXIT.try_with(|observed| observed.notify_one());
+        let _ = OBSERVE_VALIDATION.try_with(|observed| {
+            observed.drain_cut_off.store(
+                matches!(exit.output, crate::process::Output::CutOff),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        });
         let incomplete = exit.incomplete();
         if self.terminal_at.is_some_and(|at| at >= deadline)
             || (self.terminal_at.is_none()
@@ -305,32 +331,18 @@ impl SchemaRun {
                 "Claude rejected the requested output schema.",
             ));
         }
-        if exit.code != 0 || self.malformed.is_some() || validation.is_err() {
-            let recognized = decoder
-                .error
-                .as_ref()
-                .filter(|failure| !matches!(failure.code, "provider_error" | "output_invalid"))
-                .cloned()
-                .or_else(|| decoder.hint.clone())
-                .or_else(|| decoder.recognize(&exit.stderr));
-            if let Some(failure) = recognized {
-                return Err(failure);
-            }
-        }
-        if let Some(failure) = self.malformed.take() {
-            return Err(failure);
-        }
-        if self.terminal_at.is_none() {
-            return Err(incomplete.unwrap_or_else(|| {
-                Failure::protocol("The CLI exited without a usable terminal answer.")
-            }));
-        }
-        if let Some(failure) = &decoder.error {
-            return Err(failure.clone());
-        }
-        if exit.code != 0 {
-            return Err(unsuccessful_exit());
-        }
+        let terminal_problem = self.malformed.take().or_else(|| {
+            self.terminal_at
+                .is_none()
+                .then(|| incomplete.unwrap_or_else(missing_terminal))
+        });
+        settle_provider(
+            decoder,
+            &exit,
+            terminal_problem,
+            validation.as_ref().map(|_| ()).map_err(Clone::clone),
+            FailureOrder::Schema,
+        )?;
         validation
     }
 }
@@ -342,7 +354,13 @@ fn validate_output(
     stop: &Stop,
     deadline: Instant,
     gate: Option<ValidationHook>,
+    observation: Option<&ValidationObservation>,
 ) -> std::result::Result<Box<RawValue>, Failure> {
+    if let Some(observation) = observation {
+        observation
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let payload =
         Payload::read_output(payload.as_bytes()).map_err(|_| crate::providers::output_invalid())?;
     if let Some(gate) = gate {
@@ -603,29 +621,65 @@ async fn execute(
     {
         return Err(failure.into());
     }
-    let (code, stderr) = (exit.code, exit.stderr);
-    if let Some(error) = &decoder.error {
-        let error = if error.code == "provider_error" {
-            decoder.recognize(&stderr).unwrap_or_else(|| error.clone())
-        } else {
-            error.clone()
-        };
-        return Err(error.into());
-    }
     let answered = decoder
         .text
         .as_deref()
         .is_some_and(|text| !text.chars().all(is_python_space));
-    if code != 0 || !decoder.terminal || !answered {
-        if let Some(error) = decoder.hint.clone().or_else(|| decoder.recognize(&stderr)) {
-            return Err(error.into());
-        }
-        if code != 0 && decoder.terminal {
-            return Err(unsuccessful_exit().into());
-        }
-        return Err(Failure::protocol("The CLI exited without a usable terminal answer.").into());
-    }
+    let answer = if decoder.terminal && answered {
+        Ok(())
+    } else {
+        Err(missing_terminal())
+    };
+    settle_provider(decoder, &exit, None, answer, FailureOrder::Plain)?;
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureOrder {
+    Plain,
+    #[cfg(test)]
+    Schema,
+}
+
+fn settle_provider(
+    decoder: &Decoder,
+    exit: &crate::process::Exit,
+    terminal_problem: Option<Failure>,
+    answer: std::result::Result<(), Failure>,
+    order: FailureOrder,
+) -> std::result::Result<(), Failure> {
+    let native = decoder.error.as_ref();
+    if native.is_none() && exit.code == 0 && terminal_problem.is_none() && answer.is_ok() {
+        return Ok(());
+    }
+    let plain = order == FailureOrder::Plain;
+    if let Some(failure) = native
+        && failure.code != "provider_error"
+        && (plain || failure.code != "output_invalid")
+    {
+        return Err(failure.clone());
+    }
+    // A plain native failure already folded its own hints into the decoder's
+    // decision. A schema defect can still compete with a separate native hint.
+    let hint = if !plain || native.is_none() {
+        decoder.hint.clone()
+    } else {
+        None
+    };
+    if let Some(failure) = hint.or_else(|| decoder.recognize_run_stderr(&exit.stderr)) {
+        return Err(failure);
+    }
+    if let Some(failure) = terminal_problem.or_else(|| native.cloned()) {
+        return Err(failure);
+    }
+    if exit.code != 0 && decoder.terminal {
+        return Err(unsuccessful_exit());
+    }
+    answer
+}
+
+fn missing_terminal() -> Failure {
+    Failure::protocol("The CLI exited without a usable terminal answer.")
 }
 
 fn unsuccessful_exit() -> Failure {
@@ -1020,7 +1074,6 @@ mod tests {
 mod schema_tests {
     use super::*;
     use crate::protocol::{Inbound, ModelSelection, parse_frame, read_line};
-    use crate::run_test_hooks::{SETTLEMENT, SettlementGate};
     use std::cell::RefCell;
     use std::future::{Future, ready};
     use std::io::{self, BufReader, Read, Write};
@@ -1045,7 +1098,7 @@ mod schema_tests {
         schema: Option<&str>,
         steps: Vec<Value>,
         budget: Duration,
-        control: impl FnOnce(mpsc::Sender<Inbound>) -> F,
+        control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf) -> F,
     ) -> Vec<u8> {
         let platform = platform::current().unwrap();
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
@@ -1124,7 +1177,7 @@ mod schema_tests {
         let control = async {
             // Hold stdin open after the controller returns so EOF cannot decide the run.
             let input = input.await.unwrap();
-            control(input.clone()).await;
+            control(input.clone(), root.path().to_path_buf()).await;
             input
         };
         // The slow probe and filesystem bounds on Windows run under CI too.
@@ -1180,7 +1233,7 @@ mod schema_tests {
     }
 
     async fn wire(provider: Provider, schema: Option<&str>, steps: Vec<Value>) -> Vec<u8> {
-        run_wire(provider, schema, steps, Duration::from_secs(18), |_| {
+        run_wire(provider, schema, steps, Duration::from_secs(18), |_, _| {
             ready(())
         })
         .await
@@ -1263,6 +1316,86 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn codex_schema_remembers_phase_before_item_completion() {
+        for (stage, id) in [("item.started", "unfinished"), ("item.updated", "answer")] {
+            let mut commentary = codex_item(id, Some("commentary"), PRECISE);
+            commentary["type"] = json!(stage);
+            let steps = vec![
+                emit(commentary),
+                emit(codex_item("answer", None, PRECISE)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                "output_invalid",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_schema_stops_a_forbidden_tool_with_a_conflicting_id() {
+        let steps = vec![
+            emit(codex_item("reused", None, PRECISE)),
+            emit(json!({"type":"item.started","item":{"type":"command_execution","id":"reused"}})),
+            json!({"wait_for_file":"never-released","timeout_ms":19000}),
+        ];
+        let bytes = run_wire(
+            Provider::Codex,
+            Some(SCHEMA),
+            steps,
+            Duration::from_secs(6),
+            |_, _| ready(()),
+        )
+        .await;
+        assert_error(&terminal(&bytes), "permission_denied");
+    }
+
+    #[tokio::test]
+    async fn codex_schema_requires_a_native_failure_message() {
+        for (error, code) in [
+            (None, "protocol_error"),
+            (Some(Value::Null), "protocol_error"),
+            (Some(json!({"message":null})), "protocol_error"),
+            (Some(json!({"message":9})), "protocol_error"),
+            (
+                Some(json!({"message":"Synthetic failure"})),
+                "provider_error",
+            ),
+            (Some(json!({"message":"please log in"})), "auth_required"),
+        ] {
+            let mut event = json!({"type":"turn.failed"});
+            if let Some(error) = error {
+                event["error"] = error;
+            }
+            let steps = vec![emit(event), json!({"exit":1})];
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                code,
+            );
+        }
+        let steps = vec![emit(json!({"type":"turn.failed"})), json!({"exit":1})];
+        assert_error(
+            &terminal(&wire(Provider::Codex, None, steps).await),
+            "provider_error",
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_and_schema_settlement_prefer_specific_diagnostics() {
+        let steps = vec![
+            emit(json!({"type":"turn.failed","error":{"message":"Synthetic failure"}})),
+            json!({"stderr":"Please log in"}),
+            json!({"exit":1}),
+        ];
+        for schema in [None, Some(SCHEMA)] {
+            assert_error(
+                &terminal(&wire(Provider::Codex, schema, steps.clone()).await),
+                "auth_required",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn codex_schema_rejects_conflicting_identity_and_terminals() {
         let item = codex_item("a", Some("final_answer"), PRECISE);
         let done = json!({"type":"turn.completed","thread_id":"thread","turn_id":"turn"});
@@ -1328,18 +1461,31 @@ mod schema_tests {
 
     #[tokio::test]
     async fn claude_schema_requires_terminal_object_after_tool_retry() {
-        let tool = |n: Value| {
-            emit(json!({"type":"assistant","message":{"content":[{
-                "type":"tool_use","name":"StructuredOutput","input":{"n":n}
-            }]}}))
+        let tool = |id: &str, n: Value, failed: bool| {
+            [
+                emit(json!({"type":"assistant","message":{"content":[{
+                    "type":"tool_use","id":id,"name":"StructuredOutput","input":{"n":n}
+                }]}})),
+                emit(json!({"type":"user","message":{"content":[{
+                    "type":"tool_result","tool_use_id":id,"is_error":failed,"content":"synthetic tool response"
+                }]}})),
+            ]
         };
-        let mut steps = vec![claude_init(), tool(json!("wrong")), tool(json!(5))];
+        let mut steps = vec![claude_init()];
+        steps.extend(tool("first", json!("wrong"), true));
+        steps.extend(tool("retry", json!(5), false));
         steps.push(claude_output(
             "",
             &format!(r#","structured_output":{PRECISE}"#),
         ));
         let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
         assert_eq!(terminal(&bytes)["text"], "");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches(r#""activity":"tool_completed""#)
+                .count(),
+            2
+        );
         assert!(
             String::from_utf8_lossy(&bytes).contains(&format!(r#""structured_output":{PRECISE}"#))
         );
@@ -1358,11 +1504,9 @@ mod schema_tests {
                 "protocol_error",
             ),
         ] {
-            let steps = vec![
-                claude_init(),
-                tool(json!(5)),
-                claude_output("ordinary text", raw),
-            ];
+            let mut steps = vec![claude_init()];
+            steps.extend(tool("intermediate", json!(5), false));
+            steps.push(claude_output("ordinary text", raw));
             assert_error(
                 &terminal(&wire(Provider::Claude, Some(SCHEMA), steps).await),
                 code,
@@ -1371,8 +1515,70 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn claude_schema_preserves_terminal_only_api_failures() {
+        for (status, code) in [
+            (401, "auth_required"),
+            (429, "quota_exceeded"),
+            (502, "provider_error"),
+        ] {
+            let steps = vec![emit(json!({
+                "type":"result","subtype":"success","is_error":true,
+                "api_error_status":status,"result":"Synthetic upstream failure","structured_output":{"n":5}
+            }))];
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(!String::from_utf8_lossy(&bytes).contains("Synthetic upstream failure"));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_distinguishes_retry_errors_from_validator_text() {
+        let diagnostic = "synthetic validator diagnostic: invalid value for property status 429";
+        for (subtype, errors, code) in [
+            (RETRIES, None, "protocol_error"),
+            (RETRIES, Some(Value::Null), "protocol_error"),
+            (RETRIES, Some(json!(["message", 1])), "protocol_error"),
+            (RETRIES, Some(json!([diagnostic])), "output_invalid"),
+            (
+                RETRIES,
+                Some(json!([diagnostic, "API Error: 401 unauthorized"])),
+                "auth_required",
+            ),
+            (
+                RETRIES,
+                Some(json!([diagnostic, "status 429"])),
+                "quota_exceeded",
+            ),
+            (
+                "error_max_structured_output_retry",
+                Some(json!(["synthetic failure"])),
+                "provider_error",
+            ),
+        ] {
+            let mut event = json!({"type":"result","subtype":subtype,"is_error":true});
+            if let Some(errors) = errors {
+                event["errors"] = errors;
+            }
+            let mut steps = vec![emit(event)];
+            if code == "output_invalid" {
+                steps.push(json!({"stderr":diagnostic}));
+            }
+            steps.push(json!({"exit":1}));
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            let wire = String::from_utf8_lossy(&bytes);
+            assert!(!wire.contains(diagnostic));
+            assert!(!wire.contains("API Error: 401 unauthorized"));
+        }
+    }
+
+    #[tokio::test]
     async fn schema_failure_precedence_uses_only_native_diagnostics() {
-        let retry = || emit(json!({"type":"result","subtype":RETRIES,"is_error":true}));
+        let retry = || {
+            emit(
+                json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":["synthetic validation failure"]}),
+            )
+        };
         let invalid = || claude_output("prose", r#","structured_output":{"n":false}"#);
         let malformed = || emit(json!({"type":"result","subtype":RETRIES,"is_error":false}));
         let startup = || json!({"stderr": STARTUP_REJECTION});
@@ -1492,7 +1698,7 @@ mod schema_tests {
                     Some(SCHEMA),
                     valid_claude(),
                     Duration::from_secs(18),
-                    |sender| async move {
+                    |sender, _| async move {
                         let (stop, _) = entered.await.unwrap();
                         let (pipe, mut sdk) = io::pipe().unwrap();
                         let reader = tokio::task::spawn_blocking(move || {
@@ -1534,7 +1740,7 @@ mod schema_tests {
                         Some(SCHEMA),
                         valid_claude(),
                         budget,
-                        |_| async {
+                        |_, _| async {
                             let (_, deadline) = entered.await.unwrap();
                             // This signal follows a successfully observed CLI exit.
                             observed_exit.notified().await;
@@ -1548,39 +1754,124 @@ mod schema_tests {
         assert_error(&terminal(&bytes), "timeout");
         tokio::time::resume();
 
-        let ValidationGate {
-            hook,
-            entered,
-            release,
-        } = validation_gate();
-        let (settled, wait) = oneshot::channel();
-        let (resume, hold) = oneshot::channel();
-        let settlement = RefCell::new(Some(SettlementGate {
-            entered: settled,
-            resume: hold,
-        }));
-        let bytes = SETTLEMENT
+        let observed = Arc::new(ValidationObservation::default());
+        let (entered, deadline) = oneshot::channel();
+        let hook: ValidationHook = Box::new(move |_, deadline| entered.send(deadline).unwrap());
+        let mut steps = valid_claude();
+        steps.push(json!({"wait_for_file":"never-released","timeout_ms":19000}));
+        let bytes = OBSERVE_VALIDATION
             .scope(
-                settlement,
+                Arc::clone(&observed),
                 BEFORE_OUTPUT_VALIDATION.scope(
-                    hook,
+                    RefCell::new(Some(hook)),
                     run_wire(
                         Provider::Claude,
                         Some(SCHEMA),
-                        valid_claude(),
+                        steps,
                         budget,
-                        |_| async {
-                            let (_, deadline) = entered.await.unwrap();
-                            release.send(()).unwrap();
-                            wait.await.unwrap();
+                        |_, _| async {
+                            let deadline = deadline.await.unwrap();
+                            observed.finished.notified().await;
                             late(deadline).await;
-                            resume.send(()).unwrap();
+                            tokio::time::resume();
                         },
                     ),
                 ),
             )
             .await;
-        assert_eq!(terminal(&bytes)["status"], "succeeded");
+        assert_error(&terminal(&bytes), "timeout");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn timely_validation_survives_late_provider_drain_once() {
+        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+            // The debug hook reads the environment. Isolate it from other tests.
+            let gate = platform::TemporaryDirectory::new_unicode().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "operation::schema_tests::timely_validation_survives_late_provider_drain_once",
+                ])
+                .env(
+                    crate::hooks::EXIT_GATE,
+                    format!("run:{}", gate.path().display()),
+                )
+                // Reuse the resolved fake so the child does not relink it
+                // while the other tests are starting it.
+                .env("AGENT_SUBPROCESS_FAKE_CLI", evidence::schema_fake_cli())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let observed = Arc::new(ValidationObservation::default());
+                let (entered, deadline) = oneshot::channel();
+                let hook: ValidationHook =
+                    Box::new(move |_, deadline| entered.send(deadline).unwrap());
+                let mut steps = valid_claude();
+                // The descendant holds stdout open after the main fake exits.
+                steps.insert(0, json!({"spawn":{"steps":[{"sleep_ms":15000}]}}));
+                steps.push(json!({"wait_for_file":"allow-exit","timeout_ms":15000}));
+                let bytes = OBSERVE_VALIDATION
+                    .scope(
+                        Arc::clone(&observed),
+                        BEFORE_OUTPUT_VALIDATION.scope(
+                            RefCell::new(Some(hook)),
+                            run_wire(
+                                Provider::Claude,
+                                Some(SCHEMA),
+                                steps,
+                                Duration::from_secs(5),
+                                |_, fixture| async {
+                                    let deadline = deadline.await.unwrap().into_std();
+                                    observed.finished.notified().await;
+                                    tokio::task::spawn_blocking(move || {
+                                        std::fs::write(fixture.join("allow-exit"), b"").unwrap();
+                                        let marker = gate.join("exited");
+                                        while !marker.exists()
+                                            && std::time::Instant::now() < deadline
+                                        {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        let exited_before_deadline =
+                                            marker.exists() && std::time::Instant::now() < deadline;
+                                        std::thread::sleep(
+                                            (deadline + Duration::from_millis(20))
+                                                .saturating_duration_since(
+                                                    std::time::Instant::now(),
+                                                ),
+                                        );
+                                        std::fs::write(gate.join("resume"), b"").unwrap();
+                                        assert!(
+                                            exited_before_deadline,
+                                            "provider exit was not observed within budget"
+                                        );
+                                    })
+                                    .await
+                                    .unwrap();
+                                },
+                            ),
+                        ),
+                    )
+                    .await;
+                assert_eq!(terminal(&bytes)["status"], "succeeded");
+                assert_eq!(observed.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+                assert!(
+                    observed
+                        .drain_cut_off
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                );
+            });
     }
 
     #[tokio::test]

@@ -1529,4 +1529,17 @@ mod tests {
         let mut empty = io::Cursor::new(Vec::new());
         assert_eq!(read_line(&mut empty), Ok(None));
     }
+
+    #[test]
+    fn outbound_frame_cap_counts_the_newline_before_writing() {
+        let mut sink = Vec::new();
+        let mut text = "x".repeat(MAX_CORE_FRAME - 3);
+        write_line(&mut sink, &text).unwrap();
+        assert_eq!(sink.len(), MAX_CORE_FRAME);
+        assert_eq!(sink.last(), Some(&b'\n'));
+        sink.clear();
+        text.push('x');
+        assert!(write_line(&mut sink, &text).is_err());
+        assert!(sink.is_empty());
+    }
 }
