@@ -41,8 +41,9 @@ runs without provider credentials or inference.
 | Permissions | Run in a disposable workspace with synthetic inherited hooks and MCP configuration. Verify denial of writes, reads outside the approved workspace, and agent-initiated network access. Use only fixture files and local test endpoints. Check that restricted profiles suppress inherited capabilities and refuse unsupported hosts or CLIs. |
 | Structured data | When schemas ship, cover valid and invalid final output and malformed or unauthorized progress reports. Keep provider diagnostics out of answer and report payloads. |
 
-Run opt-in smoke checks on macOS, Windows and Linux with the supported CLIs
-and an authorized account. Use synthetic data and select `--model haiku`
+Run opt-in smoke checks with the supported CLIs and an authorized account.
+The recorded live checks ran on macOS. Live verification on Linux and
+Windows is planned. Use synthetic data and select `--model haiku`
 explicitly for every live Claude Code test. Run the same small analysis
 task with each provider, including a non-Git workspace, and verify the final
 answer and the advertised events. Repeat permission and cancellation checks
@@ -50,10 +51,10 @@ on each supported combination. Record versions and results in the
 compatibility guide. A fake process tests the wrapper. Actual CLI smoke
 results establish runtime compatibility.
 
-The Windows workflow runs the installed package and fixture suites without
-provider credentials. It can run on a `dev` revision through manual dispatch,
-or on the exact pull request head when the `run-windows-tests` label is
-applied. The job uses a private GitHub-hosted runner allocation.
+The standalone Windows workflow runs the installed package and fixture
+suites without provider credentials. It can run on a `dev` revision through
+manual dispatch, or on the exact pull request head when the
+`run-windows-tests` label is applied. It uses the `windows-2025` runner.
 
 Pull requests targeting `dev` or `main` automatically run the core tests,
 the installed-package suite with the conformance cases, the example suite
@@ -107,8 +108,8 @@ release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 
 Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
 them out of release inventory and refused them with `unsupported_setting`.
-On 2026-12-14, all four rows passed on macOS. Each completed a file-writing
-turn with one session launch and zero manual approvals. The run used
+On 2026-12-14, all four rows passed on macOS. Each launched one ephemeral
+session and completed one file-writing turn with zero manual approvals. The run used
 revision `45db5c8`. [`scripts/live-elevated-direct`](../scripts/live-elevated-direct)
 
 | Row | Provider CLI | Model | Mode | Result |
@@ -120,8 +121,8 @@ revision `45db5c8`. [`scripts/live-elevated-direct`](../scripts/live-elevated-di
 
 All four rows recorded `isolation=none`. The runner and the library add no
 isolation. Codex `auto_review` still uses Codex's own `workspace-write`
-sandbox. The app supplies any independent isolation it needs. The live
-checks covered a single turn per mode. Fake CLI tests also cover resume,
+sandbox. Codex `full_access` disables Codex's sandbox. The app supplies
+any independent isolation it needs. Fake CLI tests also cover resume,
 mode switches and approval handling. Release conformance checks inventory
 and session admission. Debug conformance switches off evidence rows to
 verify `unsupported_setting` before launch or mode switch.
@@ -133,13 +134,19 @@ roots with a same-connection metadata read before the first turn,
 which completed. Fake CLI tests cover the fallback when the resume
 response omits `environments`. [Provider versions](providers.md#interactive-compatibility)
 
+Codex terminal UI handoff passed in both directions on CLI 0.175.0. The
+0.177.0 check verified handoff via `codex exec resume`. The terminal UI
+rerun was inconclusive. Native Claude Code terminal handoff still needs a
+live check. [0.5.0 release scope](../CHANGELOG.md#050)
+
 ## Live checks
 
 Live checks confirm behavior that fake CLI cases already cover. They run on
-macOS, never in CI, on the maintainer's normal signed-in Claude Code and
-Codex with their real user configuration, so the user's hooks, MCP servers
-and plugins start. Claude Code runs only with `--model haiku` selected
-explicitly, Codex only with `gpt-6-luna` and low effort. Workspaces hold
+macOS, outside CI, with the maintainer's signed-in Claude Code and Codex
+installs. Interactive checks can load the user's hooks, MCP servers and
+plugins. The runners below pass additional controls. Live Claude Code
+checks select `--model haiku` explicitly. Live Codex checks use `gpt-6-luna`
+with low effort. Workspaces hold
 synthetic files only. The harness and the checks never write, move or
 delete anything in `~/.claude`, `~/.claude.json` or `~/.codex`; the CLIs
 write their own session stores. Evidence records versions, outcomes and
@@ -153,7 +160,8 @@ public Python SDK on an authorized maintainer Mac, using the default
 signed-in accounts. `isolation=none` means the runner adds no isolation,
 including Seatbelt. `X-A` still uses Codex's native `workspace-write`
 sandbox. A pass establishes that the requested mode can perform a file
-write and complete a turn. It provides no containment evidence.
+write and complete a turn in an ephemeral session. It provides no
+containment evidence.
 
 ```sh
 cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core

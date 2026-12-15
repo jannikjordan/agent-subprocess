@@ -25,14 +25,22 @@ Rust does the work, and Python is the one SDK that ships today.
 - Pass instructions from a string or a UTF-8 file. Consume live events, or use
   one final result with a stable error code on failure.
 - Open an interactive Claude Code or Codex chat with multiple turns,
-  streamed answers, tool and diff events, and approval requests. Resume
-  by native session ID. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
+  streamed answers, tool and diff events, and approval requests.
+  Choose `ask`, `accept_edits`, `plan`, `auto_review` or `full_access`.
+- Resume a saved chat by native session ID, or open an ephemeral chat
+  with `SessionRequest(session="ephemeral", ...)` to keep it out of native
+  session history. Version 0.5.1 supports ephemeral chat on Claude Code
+  2.1.346 and Codex CLI 0.177.4. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
+
+The library adds no isolation in `auto_review` or `full_access`.
+Codex `auto_review` uses Codex's own `workspace-write` sandbox.
+Codex `full_access` disables Codex's sandbox.
 
 ✅ Python 3.11+ on macOS (Apple Silicon), Linux and Windows with no Python dependencies.
 CI and release smoke tests use macOS 26. Older macOS versions from 11.0
 may work without test coverage.
-Check the [provider guide](docs/providers.md) for compatibility checks and
-platform-specific permissions.
+Live provider checks ran on macOS. Check the [provider guide](docs/providers.md)
+for tested CLI versions and platform-specific permissions.
 
 ## How a run works
 
@@ -51,9 +59,10 @@ flowchart LR
 
 ⚠️ The subscription-backed integration is for personal, non-commercial
 automation. Sign in to the installed CLI with your own account and use its
-documented non-interactive mode. Keep customer data out of these runs. The
-providers' account terms prohibit sharing your subscription or credentials,
-including routing other people's requests through your account.
+documented interfaces for one-shot runs or interactive chat. Keep customer
+data out of both. The providers' account terms prohibit sharing your
+subscription or credentials, including routing other people's requests
+through your account.
 [Codex CLI docs](https://learn.chatgpt.com/docs/non-interactive-mode) ·
 [Claude Code CLI docs](https://code.claude.com/docs/en/headless) ·
 [OpenAI terms](https://openai.com/policies/eu-terms-of-use/) ·
@@ -152,14 +161,14 @@ and resume against a fake Codex App Server.
 
 ## Roadmap
 
-1. Version 0.4.0 ships the Rust core and the Python SDK.
-2. Version 0.5.0 adds explicit resume and interactive sessions with
-   approvals in Python. Version 0.5.1 adds the `auto_review` and
-   `full_access` permission modes. JSON Schema output,
-   opt-in live task reports and live Codex text deltas for restricted runs follow
-   after 0.5.0.
-3. The C# SDK is planned after that, then Node.js.
-4. Tool integrations follow.
+1. Fix known bugs.
+2. Verify the providers live on Linux and Windows.
+3. Finish the Python SDK with final JSON Schema output, opt-in live task
+   reports and live Codex text deltas for restricted runs. Verify handoff
+   between the app and the native Claude Code terminal in a live check.
+4. Add the C# SDK.
+5. Add the Node.js SDK.
+6. Document tool integrations.
 
 The [architecture plan](docs/architecture.md#delivery-order) has the details.
 

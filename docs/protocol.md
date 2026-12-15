@@ -15,14 +15,16 @@ An SDK starts one core process per operation, by absolute path, with no
 arguments. A release core started with any argument writes one line to
 stderr and exits with status 2 before `hello`; it reads no stdin and starts
 no provider. A debug build does the same for every command line except its
-discovery probe (see Conformance suite). An operation is one run or one
-provider inventory. The SDK and the core exchange JSON lines over the
-core's stdin and stdout:
+discovery probe (see Conformance suite). An operation is one run, one
+provider inventory or one interactive session. The SDK and the core
+exchange JSON lines over the core's stdin and stdout.
 
 1. The core writes `hello`.
-2. The SDK checks `hello`, then writes one operation message: `run` or
-   `list_providers`.
-3. For a run, the core writes zero or more `event` frames.
+2. The SDK checks `hello`, then sends `run`, `list_providers` or
+   `open_session`.
+3. For a run, the core writes zero or more `event` frames. For an
+   [interactive session](#interactive-sessions), the SDK sends commands
+   and the core writes `session_event` frames.
 4. The core writes one `finished` frame after provider cleanup and exits.
 5. At any time after the operation message, the SDK can write `cancel` or
    close the core's stdin to request cancellation.
@@ -102,7 +104,11 @@ rows guard against SDK defects and protect the provider processes.
   Claude Code and Codex installations. Version 0.5.0 omits both and returns
   `unsupported_setting` before launch or mode switch. The core adds no
   isolation in either elevated mode. Codex `auto_review` uses Codex's own
-  `workspace-write` sandbox. [Verification](verification.md#interactive-release-evidence)
+  `workspace-write` sandbox. Codex `full_access` disables Codex's sandbox.
+  [Verification](verification.md#interactive-release-evidence)
+- Version 0.5.1 adds `interactive_ephemeral` to `hello.features`. See
+  [opening](#opening) for retention checks. The release does not implement
+  `reports` or `output_schema`.
 
 ## Handshake
 
@@ -170,7 +176,7 @@ protocol error.
 `session` (opt-in feature `session`) is `ephemeral`, the default, or
 `persistent`. An ephemeral run keeps no native session (Claude
 `--no-session-persistence`, Codex `--ephemeral`). A persistent run drops
-only that flag, so the CLI stores the session and the result's
+that flag so the CLI stores the session. The result's
 `native_session_id` names it, also when the run failed or was cancelled
 after the ID was observed. Claude persistent runs also send
 `--system-prompt-snapshot off`, so each launch's own restrictions apply.
@@ -194,7 +200,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.4.0","features":["session"]}
+{"type":"hello","protocol":1,"core_version":"0.5.1","features":["session","interactive","interactive_permission_modes","interactive_ephemeral"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -434,7 +440,7 @@ unchanged.
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.5.0","features":["session","interactive"]}
+{"type":"hello","protocol":1,"core_version":"0.5.1","features":["session","interactive","interactive_permission_modes","interactive_ephemeral"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -475,9 +481,11 @@ returns `session_busy`.
 is ready; expiry finishes `timed_out` with `timeout`.
 
 The SDK sends `session: "ephemeral"` only when hello advertises
-`interactive_ephemeral`. Omission keeps the persistent default. An
-ephemeral session rejects resume, title changes, and approval mode
-changes that reopen the native session. The core requires a verified CLI
+`interactive_ephemeral`. Otherwise the SDK returns `unsupported_setting`
+without writing the request. Omission keeps the persistent default.
+Combining an ephemeral open with `resume_session_id` or `title` returns
+`invalid_request`. An open ephemeral session rejects `set_title` and
+`set_mode` with `unsupported_operation`. The core requires a verified CLI
 version for ephemeral sessions (Claude Code 2.1.346 or Codex CLI 0.177.4).
 Claude launch also requires `--no-session-persistence` in the CLI help.
 Codex receives `thread/start.ephemeral: true` and must report an ephemeral

@@ -67,6 +67,11 @@ and pass their paths in the instructions. A standalone script can call the
 coroutine with `asyncio.run(...)` at its entry point. Inside an async worker
 or web server, await it on the existing event loop.
 
+Set `session="persistent"` in `RunRequest` to let the provider save the
+conversation. To continue it, pass the saved `native_session_id` as
+`resume_session_id` on a new persistent request. Follow the
+[resume authorization rules](session-contract.md#sessions).
+
 ## Stream an assistant response
 
 Connect a personal assistant to the app's existing stream. Build the
@@ -88,6 +93,8 @@ async def assistant_events(
 ```
 
 Append `answer_delta` and replace the current answer on `answer_snapshot`.
+Restricted Codex runs emit completed snapshots. Interactive Codex chat
+also emits deltas.
 On `finished`, use the terminal result as the authoritative final answer and
 status. Feed `activity` into the progress UI. Some providers or
 runs produce no progress between start and completion. On disconnect, close
@@ -197,8 +204,15 @@ process, expiring outstanding approval IDs and process-scoped grants.
 
 ### Resume and hand off
 
-Save the native UUID from `SessionState.native_session_id` alongside the
-provider, workspace, store and the app's authorization for that chat.
+Interactive chats are persistent by default. To keep a chat out of native
+session history on Claude Code 2.1.346 or Codex CLI 0.177.4, pass
+`session="ephemeral"` in `SessionRequest`. Choose the approval mode at
+open. Ephemeral chat cannot resume, set a title or change approval modes.
+The app manages its own transcript in either case.
+
+For a persistent chat, save the native UUID from
+`SessionState.native_session_id` alongside the provider, workspace, store
+and the app's authorization for that chat.
 Use the same account, workspace and store on resume. Pass the saved UUID
 in `SessionRequest.resume_session_id`, or accept an authorized ID the
 user supplies from the native CLI. A fresh Codex thread can report an ID
@@ -219,6 +233,8 @@ before retrying. Codex also enforces its native writer lock. Claude's
 check is advisory, so close the app session before opening it in the
 terminal and close the terminal session before reopening it in the app.
 Use the native resume command with the ID to hand off a persistent session.
+Codex terminal handoff passed a live check on CLI 0.175.0. Claude Code
+terminal handoff still needs a live check.
 [Titles and handoff contract](session-contract.md#closing-titles-and-resume)
 
 ## Run from an existing job queue

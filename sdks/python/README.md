@@ -4,6 +4,10 @@ Run the installed Codex and Claude Code CLIs from Python with one
 asynchronous client. The package is the `agent_subprocess` import of the
 `agent-subprocess` distribution.
 
+Run one prompt, stream its output or open a multi-turn chat with tool
+activity and approvals. Interactive chat can use native session history
+or run as an ephemeral session.
+
 Every operation runs on `agent-subprocess-core`, a program written in Rust.
 Install the platform wheel from a
 [GitHub release](https://github.com/jannikjordan/agent-subprocess/releases),
@@ -16,5 +20,6 @@ has a quick start, and the
 [session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
 describes the API behavior.
 
-Python 3.11 or newer, no Python dependencies. The
+Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
+(Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.

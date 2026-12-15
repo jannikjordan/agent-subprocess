@@ -105,7 +105,8 @@ variable names the app lists. The core checks the effective mode and ends
 the session on a mismatch. Version 0.5.0 shipped `ask`, `accept_edits` and
 `plan`. Version 0.5.1 adds `auto_review` and `full_access` for both providers.
 The app supplies any independent isolation it needs. Codex `auto_review`
-still uses Codex's own `workspace-write` sandbox.
+uses Codex's own `workspace-write` sandbox. Codex `full_access` disables
+Codex's sandbox. Version 0.5.1 also adds ephemeral interactive sessions.
 [Session contract](docs/session-contract.md#workspace-and-modes)
 
 Later, applications can expose approved web fetch and VM operations through
@@ -122,16 +123,17 @@ belong to the consuming orchestrator.
    process cleanup with fake CLIs. Check that restricted runs deny writes
    and cannot activate inherited hooks or MCP servers. Verify on macOS,
    Windows and Linux. Use Haiku for every live Claude Code test.
-2. **One core, Python on it (ships in 0.4.0).** Specify the core protocol
+2. **One core, Python on it (shipped in 0.4.0).** Specify the core protocol
    and a shared conformance suite. Port the runtime to a Rust core that
    passes it, with offline fake-CLI tests on all three operating systems and
    live provider checks recorded separately. Move the Python package onto
    the core without changing its public API.
-3. **Assistant and workflow features.** Version 0.5.0 adds explicit resume
-   and interactive sessions to the core and Python SDK. Provider support for
-   interactive sessions is on only when its
-   checks pass. Final JSON Schema output, opt-in live task reports and live
-   Codex text deltas for restricted runs follow after 0.5.0.
+3. **Assistant and workflow features.** Version 0.5.0 added explicit resume
+   and interactive sessions to the core and Python SDK. Version 0.5.1 added
+   the elevated modes and ephemeral chat. Fix known bugs and verify the
+   providers live on Linux and Windows. Then finish the Python SDK with final
+   JSON Schema output, opt-in live task reports, live Codex text deltas for
+   restricted runs and a live check of native Claude Code terminal handoff.
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first
