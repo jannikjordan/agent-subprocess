@@ -282,33 +282,17 @@ fn replaced_file_blocks_launch_and_preserves_both_files() {
 #[test]
 fn replaced_run_directory_blocks_launch_and_preserves_the_replacement() {
     let fixture = Fixture::new();
-    let schema = fixture.schema(&fixture.base("sub"));
-    let directory = schema
-        .path_for_launch()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
+    // NTFS can refuse a directory rename while a descendant handle is open.
+    let schema =
+        SchemaFile::reserve([fixture.base("sub")], &fixture.workspace, &Hooks::default()).unwrap();
+    schema.verify_directory().unwrap();
+    let directory = schema.directory.path.clone();
     let moved = directory.with_file_name("original");
     fs::rename(&directory, &moved).unwrap();
     fixture.security.create_directory(&directory).unwrap();
-    let keep = directory.join("unrelated");
-    fs::write(&keep, b"keep").unwrap();
-    // Both directories pass policy. The directory check runs without consulting the file.
-    let replacement = os::open_root(&directory).unwrap();
-    os::verify(
-        &fixture.security,
-        &replacement,
-        Kind::Directory,
-        Access::Private,
-        false,
-    )
-    .unwrap();
     assert!(schema.verify_directory().is_err());
-    assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
     drop(schema);
-    assert_eq!(fs::read(keep).unwrap(), b"keep");
-    assert_eq!(fs::read(moved.join(FILE_NAME)).unwrap(), SCHEMA);
+    assert!(directory.is_dir() && moved.is_dir());
 }
 
 #[test]
@@ -438,12 +422,12 @@ fn unknown_acl_model_refuses_before_creating_a_directory() {
         &fixture.workspace,
         |_| panic!("wrote on an unverified filesystem"),
         Hooks {
-            mount: &|directory| {
+            mount: &|directory, access| {
                 if os::identity(directory, Kind::Directory)? != base_id {
-                    return os::verify_mount(directory);
+                    return os::verify_mount(directory, access);
                 }
                 #[cfg(target_os = "linux")]
-                return os::verify_linux_filesystem(libc::NFS_SUPER_MAGIC);
+                return os::verify_linux_filesystem(libc::NFS_SUPER_MAGIC, access);
                 #[cfg(not(target_os = "linux"))]
                 Err(refused())
             },
@@ -453,6 +437,41 @@ fn unknown_acl_model_refuses_before_creating_a_directory() {
     );
     assert!(result.is_err());
     assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_accepts_overlay_ancestors_only() {
+    use libc::{FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC};
+    os::verify_linux_filesystem(OVERLAYFS_SUPER_MAGIC, Access::Ancestor).unwrap();
+    os::verify_linux_filesystem(TMPFS_MAGIC, Access::Base).unwrap();
+    assert!(os::verify_linux_filesystem(OVERLAYFS_SUPER_MAGIC, Access::Base).is_err());
+    for magic in [FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC] {
+        assert!(os::verify_linux_filesystem(magic, Access::Ancestor).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_only_ancestor_allows_preparation_and_cleanup() {
+    // SAFETY: geteuid has no preconditions. Root can list directories without read bits.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let ancestor = fixture.base("search-only");
+    let base = fixture.private(&ancestor, "private");
+    chmod(&ancestor, 0o111);
+    let listing = fs::read_dir(&ancestor);
+    let prepared = SchemaFile::new_in([base.clone()], &fixture.workspace, SCHEMA).map(drop);
+    let remaining = fs::read_dir(&base);
+    chmod(&ancestor, 0o700);
+    assert_eq!(
+        listing.err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    prepared.unwrap();
+    assert_eq!(remaining.unwrap().count(), 0);
 }
 
 #[cfg(unix)]

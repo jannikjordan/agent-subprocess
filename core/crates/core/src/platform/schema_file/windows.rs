@@ -125,7 +125,7 @@ pub(super) fn open_workspace(path: &Path) -> io::Result<File> {
     open_root(&std::fs::canonicalize(path)?)
 }
 
-pub(super) fn verify_mount(file: &File) -> io::Result<()> {
+pub(super) fn verify_mount(file: &File, _access: Access) -> io::Result<()> {
     let mut name = [0u16; 16];
     // SAFETY: the live file handle and filesystem-name output buffer are valid.
     let status = unsafe {

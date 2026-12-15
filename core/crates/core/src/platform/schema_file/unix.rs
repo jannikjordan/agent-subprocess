@@ -9,6 +9,11 @@ use std::path::Path;
 
 pub(super) type Id = (u64, u64);
 
+#[cfg(target_os = "linux")]
+const SEARCH_DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_PATH;
+#[cfg(target_os = "macos")]
+const SEARCH_DIRECTORY: i32 = libc::O_SEARCH;
+
 pub(super) fn location(path: &Path) -> io::Result<Location> {
     // Resolve the standard Darwin /var alias before walking from the root.
     let actual = super::super::resolve(path)?;
@@ -22,7 +27,7 @@ pub(super) fn location(path: &Path) -> io::Result<Location> {
 pub(super) fn open_root(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .custom_flags(SEARCH_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -30,14 +35,14 @@ pub(super) fn open_workspace(path: &Path) -> io::Result<File> {
     open_root(&super::super::resolve(path)?)
 }
 
-pub(super) fn verify_mount(file: &File) -> io::Result<()> {
+pub(super) fn verify_mount(file: &File, _access: Access) -> io::Result<()> {
     // SAFETY: the live descriptor and initialized out buffer are valid.
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut info) } != 0 {
         return Err(io::Error::last_os_error());
     }
     #[cfg(target_os = "linux")]
-    return verify_linux_filesystem(info.f_type);
+    return verify_linux_filesystem(info.f_type, _access);
     #[cfg(target_os = "macos")]
     let supported = info.f_flags & libc::MNT_LOCAL as u32 != 0
         && info.f_flags & libc::MNT_IGNORE_OWNERSHIP as u32 == 0
@@ -48,18 +53,19 @@ pub(super) fn verify_mount(file: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn verify_linux_filesystem(magic: libc::c_long) -> io::Result<()> {
+pub(super) fn verify_linux_filesystem(magic: libc::c_long, access: Access) -> io::Result<()> {
     let supported = [
         libc::EXT4_SUPER_MAGIC,
         libc::BTRFS_SUPER_MAGIC,
         libc::XFS_SUPER_MAGIC,
         libc::TMPFS_MAGIC,
     ];
-    if supported.contains(&magic) {
-        Ok(())
-    } else {
-        Err(refused())
-    }
+    // OverlayFS enforces DAC on overlay inodes. Keep storage on a verified
+    // native filesystem so schema identity does not depend on overlay copy-up.
+    (supported.contains(&magic)
+        || access == Access::Ancestor && magic == libc::OVERLAYFS_SUPER_MAGIC)
+        .then_some(())
+        .ok_or_else(refused)
 }
 
 pub(super) fn identity(file: &File, kind: Kind) -> io::Result<Id> {
@@ -103,11 +109,11 @@ pub(super) fn verify(
 
 pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<File> {
     let flags = match kind {
-        Kind::Directory => libc::O_DIRECTORY,
-        Kind::File => 0,
+        Kind::Directory => SEARCH_DIRECTORY,
+        Kind::File => libc::O_RDONLY,
     };
     let name = CString::new(name.as_bytes())?;
-    open_at(parent, &name, libc::O_RDONLY | flags)
+    open_at(parent, &name, flags)
 }
 
 pub(super) fn create(

@@ -11,7 +11,7 @@ mod os;
 #[path = "schema_file/windows.rs"]
 mod os;
 
-use super::{DirectoryBinding, unique_name};
+use super::{DirectoryBinding, create_unique_directory};
 use crate::claims::Namespace;
 use crate::failure::Failure;
 use std::ffi::OsStr;
@@ -80,7 +80,7 @@ impl Base {
     fn walk(
         namespace: &Namespace,
         location: &Location,
-        check_mount: impl Fn(&File) -> io::Result<()>,
+        check_mount: impl Fn(&File, Access) -> io::Result<()>,
     ) -> io::Result<Vec<Node>> {
         let mut nodes = Vec::new();
         let mut relative = PathBuf::new();
@@ -91,12 +91,12 @@ impl Base {
             let profile_container = location.profile_drive
                 && (relative.as_os_str().is_empty()
                     || relative.as_os_str().eq_ignore_ascii_case("Users"));
-            check_mount(&handle)?;
             let access = if at_base {
                 Access::Base
             } else {
                 Access::Ancestor
             };
+            check_mount(&handle, access)?;
             os::verify(
                 namespace,
                 &handle,
@@ -128,7 +128,7 @@ impl Base {
 }
 
 struct Hooks<'a> {
-    mount: &'a dyn Fn(&File) -> io::Result<()>,
+    mount: &'a dyn Fn(&File, Access) -> io::Result<()>,
     before_directory: &'a dyn Fn(&Path),
     sync: fn(&File) -> io::Result<()>,
 }
@@ -185,19 +185,8 @@ impl SchemaFile {
         write: impl FnOnce(&mut File) -> io::Result<()>,
         hooks: Hooks<'_>,
     ) -> io::Result<Self> {
-        let namespace = Namespace::new()?;
-        let workspace = Node::bind(os::open_workspace(workspace)?, Kind::Directory)?;
-        let (base, directory) = Self::create_directory(bases, &namespace, &workspace, &hooks)?;
-        let path = directory.path.join(FILE_NAME);
-        let mut owner = Self {
-            namespace,
-            base,
-            directory,
-            path,
-            file: None,
-        };
+        let mut owner = Self::reserve(bases, workspace, &hooks)?;
         owner.verify_directory()?;
-
         let parent = &owner.directory.identity.handle;
         let name = OsStr::new(FILE_NAME);
         let mut writer = os::create(&owner.namespace, parent, name, Kind::File)?;
@@ -221,38 +210,48 @@ impl SchemaFile {
         Ok(owner)
     }
 
-    fn create_directory(
+    fn reserve(
         bases: impl IntoIterator<Item = PathBuf>,
-        namespace: &Namespace,
-        workspace: &Node,
+        workspace: &Path,
         hooks: &Hooks<'_>,
-    ) -> io::Result<(Base, DirectoryBinding<Node>)> {
+    ) -> io::Result<Self> {
+        let namespace = Namespace::new()?;
+        let workspace = Node::bind(os::open_workspace(workspace)?, Kind::Directory)?;
         for candidate in bases {
             let Ok(location) = os::location(&candidate) else {
                 continue;
             };
-            let Ok(nodes) = Base::walk(namespace, &location, hooks.mount) else {
+            let Ok(nodes) = Base::walk(&namespace, &location, hooks.mount) else {
                 continue;
             };
-            if nodes.contains(workspace) {
+            if nodes.contains(&workspace) {
                 continue;
             }
             let base_path = location.root.join(&location.relative);
             let base = Base { location, nodes };
-            for attempt in 0..100 {
-                let name = unique_name("provider-cli-schema", attempt);
-                let path = base_path.join(&name);
-                base.verify(namespace)?;
-                (hooks.before_directory)(&path);
-                match os::create(namespace, base.handle(), OsStr::new(&name), Kind::Directory) {
-                    Ok(handle) => {
-                        let identity = Node::bind(handle, Kind::Directory)
-                            .inspect_err(|_| cleanup_diagnostic())?;
-                        return Ok((base, DirectoryBinding { path, identity }));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(_) => break,
+            let directory = create_unique_directory("provider-cli-schema", |name| {
+                // Verification and binding failures stop selection. Only a
+                // creation failure can trigger a retry or the next candidate.
+                if let Err(error) = base.verify(&namespace) {
+                    return Ok(Err(error));
                 }
+                let path = base_path.join(name);
+                (hooks.before_directory)(&path);
+                let handle =
+                    os::create(&namespace, base.handle(), OsStr::new(name), Kind::Directory)?;
+                Ok(Node::bind(handle, Kind::Directory)
+                    .inspect_err(|_| cleanup_diagnostic())
+                    .map(|identity| DirectoryBinding { path, identity }))
+            });
+            if let Ok(directory) = directory {
+                let directory = directory?;
+                return Ok(Self {
+                    namespace,
+                    base,
+                    path: directory.path.join(FILE_NAME),
+                    directory,
+                    file: None,
+                });
             }
         }
         Err(refused())
@@ -268,7 +267,7 @@ impl SchemaFile {
         self.base.verify(&self.namespace)?;
         let name = self.directory.path.file_name().ok_or_else(refused)?;
         let child = os::open_child(self.base.handle(), name, Kind::Directory)?;
-        os::verify_mount(&child)?;
+        os::verify_mount(&child, Access::Private)?;
         os::verify(
             &self.namespace,
             &child,

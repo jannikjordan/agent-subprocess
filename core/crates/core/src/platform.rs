@@ -505,6 +505,19 @@ impl<I: PartialEq> DirectoryBinding<I> {
 /// identity checks.
 pub struct TemporaryDirectory(DirectoryBinding<Identity>);
 
+fn create_unique_directory<T>(
+    prefix: &str,
+    mut attempt: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    for index in 0..100 {
+        match attempt(&unique_name(prefix, index)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+    }
+    Err(io::Error::other("no unique probe directory"))
+}
+
 impl TemporaryDirectory {
     /// Create one in the first usable temporary base.
     pub fn new() -> io::Result<Self> {
@@ -534,15 +547,12 @@ impl TemporaryDirectory {
         unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
-        for attempt in 0u32..100 {
-            let path = base.join(unique_name("provider-cli-check", attempt));
-            match create_private_directory(&path) {
-                Ok(()) => return Self::bind(path, unicode, resolve),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other("no unique probe directory"))
+        let path = create_unique_directory("provider-cli-check", |name| {
+            let path = base.join(name);
+            create_private_directory(&path)?;
+            Ok(path)
+        })?;
+        Self::bind(path, unicode, resolve)
     }
 
     /// Own the new directory by identity before anything else can fail,
