@@ -1229,6 +1229,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                 f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
             });
             send(&mut core, "after", "After interrupt");
+            result(&core, "after", None);
             read_until(&core, |f| {
                 f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
             });

@@ -3,8 +3,10 @@
 import asyncio
 import json
 import shutil
+import sys
 import time
 from pathlib import Path
+from typing import TextIO
 
 from _binaries import fake_cli, real_core
 
@@ -38,14 +40,44 @@ def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> N
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
 
 
+def _open_windows_observation_fd(path: str, flags: int) -> int:
+    import _winapi
+    import msvcrt
+
+    share_read, share_write, share_delete = 1, 2, 4
+    handle = _winapi.CreateFile(
+        path,
+        _winapi.GENERIC_READ,
+        share_read | share_write | share_delete,
+        _winapi.NULL,
+        _winapi.OPEN_EXISTING,
+        0,
+        _winapi.NULL,
+    )
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+
+
+def open_observations(path: Path) -> TextIO:
+    """Open one snapshot of the observations log."""
+    # Delete sharing lets the fake publish a new snapshot while we read this one.
+    opener = _open_windows_observation_fd if sys.platform == "win32" else None
+    return open(path, encoding="utf-8", opener=opener)
+
+
 def read_observations(path: Path) -> list[dict]:
     """What a fake recorded at `path`, empty when it never ran.
 
     A failed assertion of the fake fails the test, whoever reads the file.
     """
-    if not path.exists():
+    try:
+        with open_observations(path) as snapshot:
+            entries = [json.loads(line) for line in snapshot]
+    except FileNotFoundError:
         return []
-    entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
     for entry in entries:
         if "assertion_failed" in entry:
             raise AssertionError(f"fake {path.name} {entry['kind']}: {entry['assertion_failed']}")

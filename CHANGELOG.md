@@ -9,6 +9,8 @@
 - Keep the Python asyncio loop responsive while the SDK prepares a request,
   checks the core executable and starts the core process. The process owner
   cleans up a late launch even after startup exceeds the watchdog.
+- Fix intermittent rejection of interactive follow-up messages sent
+  immediately after `turn_finished`.
 
 ## 0.5.1
 

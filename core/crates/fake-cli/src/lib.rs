@@ -7,5 +7,6 @@ pub mod lineage;
 pub mod scenario;
 pub mod schemas;
 pub mod session;
+mod staging;
 pub mod stdio;
 pub mod steps;
