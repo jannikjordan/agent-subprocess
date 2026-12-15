@@ -260,19 +260,24 @@ fn run_mode_refusal(
 enum OptIn {
     Schema(Schema),
     Reports(ReportSpec),
+    AnswerDeltas,
 }
 
 impl OptIn {
-    fn compile(opt_in: RunOptIn, raw: &RawValue) -> std::result::Result<Self, Failure> {
-        let bytes = raw.get().as_bytes();
-        match opt_in {
-            RunOptIn::Reports => ReportSpec::read(bytes).map(Self::Reports),
-            RunOptIn::OutputSchema => Schema::compile(bytes).map(Self::Schema).map_err(|_| {
-                Failure::new(
-                    "invalid_request",
-                    "The output schema is outside the supported subset.",
-                )
-            }),
+    fn compile(request: &RunFrame) -> std::result::Result<Self, Failure> {
+        if let Some(raw) = &request.output_schema {
+            Schema::compile(raw.get().as_bytes())
+                .map(Self::Schema)
+                .map_err(|_| {
+                    Failure::new(
+                        "invalid_request",
+                        "The output schema is outside the supported subset.",
+                    )
+                })
+        } else if let Some(raw) = &request.reports {
+            ReportSpec::read(raw.get().as_bytes()).map(Self::Reports)
+        } else {
+            Ok(Self::AnswerDeltas)
         }
     }
 }
@@ -572,6 +577,7 @@ async fn execute(
     let features: Vec<&str> = [
         (request.output_schema.is_some(), "output_schema"),
         (request.reports.is_some(), "reports"),
+        (request.answer_deltas, "answer_deltas"),
     ]
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
@@ -589,12 +595,7 @@ async fn execute(
         ) {
             return Err(failure.into());
         }
-        let (feature, raw) = if let Some(raw) = &request.output_schema {
-            (RunOptIn::OutputSchema, raw)
-        } else {
-            (RunOptIn::Reports, request.reports.as_ref().unwrap())
-        };
-        let compiled = OptIn::compile(feature, raw)?;
+        let compiled = OptIn::compile(request)?;
         crate::providers::validate_model_effort(settings.model, settings.effort)?;
         Some((selection, compiled))
     };
@@ -629,6 +630,10 @@ async fn execute(
         Some((_, OptIn::Reports(spec))) => {
             run.add_reports(request.provider, &spec);
             state.decoder.enable_reports(spec);
+            None
+        }
+        Some((_, OptIn::AnswerDeltas)) => {
+            run.add_opt_in_option(request.provider, RunOptIn::AnswerDeltas);
             None
         }
         None => None,
@@ -860,7 +865,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema_file: None,
         structured_output: None,
     };
-    let guarded = request.output_schema.is_some() || request.reports.is_some();
+    let guarded =
+        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
     let execution = execute(&request, &mut state, stop, deadline);
     let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
@@ -973,7 +979,7 @@ async fn probe_provider(
         // without inference, so Codex never lists reports.
         let probeable = match opt_in {
             RunOptIn::OutputSchema => true,
-            RunOptIn::Reports => info.provider == Provider::Claude,
+            RunOptIn::Reports | RunOptIn::AnswerDeltas => info.provider == Provider::Claude,
         };
         if probeable && evidence::supports_route(opt_in, route, executable) {
             let mut launch = base_run()?;
@@ -1231,11 +1237,22 @@ mod tests {
             Permission::PromptOnly,
             Session::Ephemeral,
         );
-        for (a_options, b_options, a_base, a_schema, b_schema) in [
-            (vec!["--resume", flag], vec![], true, false, true),
-            (vec!["--resume"], vec![flag], true, true, false),
-            (vec!["--resume", "--safe-mode"], vec![], false, false, true),
-        ] {
+        // D uses the baseline streaming switch, so its absence excludes the
+        // whole candidate rather than only an optional payload feature.
+        let cases = if opt_in == RunOptIn::AnswerDeltas {
+            [
+                (vec!["--resume"], vec![], true, true, true),
+                (vec!["--resume", flag], vec![], false, false, true),
+                (vec!["--resume", "--safe-mode"], vec![], false, false, true),
+            ]
+        } else {
+            [
+                (vec!["--resume", flag], vec![], true, false, true),
+                (vec!["--resume"], vec![flag], true, true, false),
+                (vec!["--resume", "--safe-mode"], vec![], false, false, true),
+            ]
+        };
+        for (a_options, b_options, a_base, a_schema, b_schema) in cases {
             let root = platform::TemporaryDirectory::new_unicode().unwrap();
             let a = inventory_candidate(root.path(), "a", a_version, &a_options);
             let b = inventory_candidate(root.path(), "b", b_version, &b_options);
@@ -1482,6 +1499,7 @@ mod schema_tests {
             selector_failure: None,
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
+            answer_deltas: false,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
@@ -3547,7 +3565,7 @@ mod report_tests {
             assert_eq!(error.code, "unsupported_setting");
             assert!(error.message.contains("fresh ephemeral exec instructions"));
             assert!(
-                error.message.ends_with("omit output_schema, keep reports."),
+                error.message.ends_with("omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."),
                 "{}",
                 error.message
             );

@@ -83,7 +83,7 @@ def one_of(*values) -> frozenset:
 # What each runner exercises, member by member, over the whole case: a
 # member, value or variant missing here fails the case instead of passing
 # unchecked. Lists apply their spec to each item.
-ERROR = keys("code", "message_contains")
+ERROR = keys("code", "message", "message_contains")
 RESULT = keys("status", "text", "text_repeat", "structured_output_json", error=ERROR)
 EVENT = keys("kind", "text", "activity", "report")
 CANCEL = keys("at", "after_file")
@@ -96,7 +96,7 @@ SUPPORTED = {
         operation=one_of("run", "list_providers"),
         request=keys(
             "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
-            "reports", prompt=keys("text", repeat=keys("text", "count")),
+            "reports", "answer_deltas", prompt=keys("text", repeat=keys("text", "count")),
         ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
@@ -123,7 +123,7 @@ SUPPORTED = {
         *CASE,
         operation=one_of("run"),
         request=keys(
-            "provider", "deadline_seconds", "session", "resume_session_id", "output_schema_json", "reports",
+            "provider", "deadline_seconds", "session", "resume_session_id", "output_schema_json", "reports", "answer_deltas",
             prompt=keys("text"),
         ),
         core=keys("scenario"),
@@ -1189,6 +1189,28 @@ class PublicFixtureTest(_PublicRunCase):
             {"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}
         ]}
         case["expect"]["truncation"] = {"live_events": 128}
+        await self.check(case)
+
+    async def test_explicit_d_preserves_result_after_queue_overflow(self):
+        case = {
+            "operation": "run", "requires": ["answer_deltas"],
+            "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": True},
+            "core": {"scenario": {"stdin": "on_demand", "steps": [
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["answer_deltas"]}},
+                {"read_stdin": {"lines": 1}},
+                *[{"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude",
+                            "sequence": sequence, "kind": "answer_delta", "text": "."}}
+                  for sequence in range(1, 301)],
+                {"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude",
+                          "sequence": 301, "kind": "answer_snapshot", "text": "Done."}},
+                {"emit": {"type": "finished", "truncated": True, "result": {
+                    "run_id": "{run_id}", "provider": "claude", "status": "succeeded", "text": "Done.", "error": None}}},
+            ]}},
+            "control": {"consume": "after_result"},
+            "expect": {"result": {"status": "succeeded", "text": "Done.", "error": None},
+                       "events": {"tail": [{"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}]},
+                       "truncation": {"live_events": 128}},
+        }
         await self.check(case)
 
     SCENARIO = {

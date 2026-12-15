@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "An eligible explicit D request writes nothing to an older core.",
+  "scope": "transport", "operation": "run", "requires": ["answer_deltas"],
+  "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": true},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": ["session", "reports"]}},
+    {"wait_for_file": "release", "timeout_ms": 20000}
+  ]}},
+  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null},
+    "core": {"stdin": "untouched", "reaped_by_sdk": true}, "sdk_first_write": "none", "provider_launched": false}
+}

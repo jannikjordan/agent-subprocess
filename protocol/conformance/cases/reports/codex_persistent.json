@@ -7,5 +7,5 @@
   "setup": {"codex_config_in_parent": true},
   "request": {"provider": "codex", "session": "persistent", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": []}},
   "fake": {"codex": {"version": "codex-cli 0.177.4"}},
-  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "Codex task reports (reports) require fresh ephemeral exec instructions. Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. For task reports (reports), use permissions=\"prompt_only\", session=\"ephemeral\", omit resume_session_id, omit output_schema, keep reports."}, "text": null}, "observed": {"codex": {"invocations": []}}}
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "Codex task reports (reports) require fresh ephemeral exec instructions. Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. For task reports (reports), use permissions=\"prompt_only\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."}, "text": null}, "observed": {"codex": {"invocations": []}}}
 }

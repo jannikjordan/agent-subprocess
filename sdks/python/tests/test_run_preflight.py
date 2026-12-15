@@ -191,8 +191,8 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(_run_rules, "host_os", return_value="darwin"), patch.object(_client, "CoreTransport") as transport:
             info = ProviderInfo("codex")
             checks = info.feature_status()
-            self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports"))
-            self.assertTrue(all(check.available and check.code is None for check in checks))
+            self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports", "answer_deltas"))
+            self.assertTrue(all(check.available and check.code is None for check in checks[:2]))
             self.assertIn("developer_instructions", checks[1].deferred_checks)
             blocked = info.feature_status(session="persistent")
             self.assertFalse(blocked[1].available)

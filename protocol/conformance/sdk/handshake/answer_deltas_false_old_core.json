@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "False D is absent on the wire and works with a core that lists no features.",
+  "scope": "transport", "operation": "run",
+  "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": false},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}},
+    {"read_stdin": {"lines": 1}}, {"check_frame": true},
+    {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "claude", "status": "succeeded", "text": "Done.", "error": null}}}
+  ]}},
+  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "expect": {"result": {"status": "succeeded", "text": "Done.", "error": null},
+    "sdk_first_write": "after_hello", "sdk_frame": {"type": "run", "fields": {"provider": "claude"}}, "provider_launched": false}
+}

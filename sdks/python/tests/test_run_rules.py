@@ -22,12 +22,12 @@ SPEC.loader.exec_module(generator)
 
 # Written by hand; the core's tests repeat the same literals.
 SCHEMA_FRESH = (
-    'For structured output (output_schema), use permissions="prompt_only", session="ephemeral", '
-    "omit resume_session_id, keep output_schema, omit reports."
+    'For structured output (output_schema), use permissions="prompt_only", workspace_trusted=False, session="ephemeral", '
+    "omit resume_session_id, keep output_schema, omit reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."
 )
 REPORTS_FRESH = (
-    'For task reports (reports), use permissions="prompt_only", session="ephemeral", '
-    "omit resume_session_id, omit output_schema, keep reports."
+    'For task reports (reports), use permissions="prompt_only", workspace_trusted=False, session="ephemeral", '
+    "omit resume_session_id, omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."
 )
 DOMAINS = {
     "provider": ("claude", "codex"),
@@ -101,8 +101,8 @@ class EvaluatorTest(unittest.TestCase):
             "unsupported_setting",
             'Codex structured output (output_schema) is unverified for permissions="workspace_read" with '
             'fresh persistent on macOS in this build. For structured output (output_schema), use '
-            'permissions="workspace_read", session="ephemeral", omit resume_session_id, keep output_schema, '
-            "omit reports.",
+            'permissions="workspace_read", workspace_trusted=False, session="ephemeral", omit resume_session_id, keep output_schema, '
+            "omit reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds.",
         ))
         # An exclusion is static: evidence never lifts it.
         mode = RunMode("codex", "darwin", "prompt_only", "resume", ("reports",))
@@ -115,7 +115,7 @@ class EvaluatorTest(unittest.TestCase):
         """Replay each rendered alternative as a request: it passes unless it names a build,
         and it names a build only when the fallback profile fails too."""
         wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
-        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", session="ephemeral", '
+        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=False, session="ephemeral", '
                              r"omit resume_session_id, (.+?)\.(?= |$)")
         for eligible in (None, lambda *_: True, lambda *_: False,
                          lambda feature, mode: mode.provider == "codex" and verified(feature, mode)):
@@ -125,8 +125,11 @@ class EvaluatorTest(unittest.TestCase):
                     if found is None:
                         continue
                     alternatives = pattern.findall(found[1])
-                    self.assertEqual(len(alternatives), len(mode.requested()))
-                    for (build, permissions, clauses), feature in zip(alternatives, mode.requested()):
+                    current = tuple(feature for feature in mode.requested() if mode.provider not in wording[feature]["future"])
+                    self.assertEqual(len(alternatives), len(current))
+                    for feature in set(mode.requested()) - set(current):
+                        self.assertIn(wording[feature]["future"][mode.provider], found[1])
+                    for (build, permissions, clauses), feature in zip(alternatives, current):
                         kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
                         self.assertEqual(kept, (feature,))
                         omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
@@ -135,7 +138,7 @@ class EvaluatorTest(unittest.TestCase):
                         again = refusal(replay) if eligible is None else refusal(replay, eligible)
                         self.assertEqual(again is not None, bool(build))
                         sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
-                                  "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
+                                  "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else True if feature == "answer_deltas" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
                         request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
                                              permissions=replay.permissions, **{feature: sample})
                         if build:
@@ -151,7 +154,7 @@ class EvaluatorTest(unittest.TestCase):
                     self.assertNotIn("/", found[1].replace("(s)", ""))
 
     def test_the_rules_match_the_packaged_tables(self):
-        self.assertEqual(FEATURES, ("output_schema", "reports"))
+        self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
@@ -184,22 +187,27 @@ class GeneratorTest(unittest.TestCase):
         cases = {
             "duplicate rule": lambda table: table["rules"].insert(1, deepcopy(table["rules"][0])),
             "unknown provider": lambda table: table["rules"][1]["when"].update(provider=["gemini"]),
-            "unknown feature": lambda table: table["rules"][1]["when"].update(features=["answer_deltas"]),
+            "unknown feature": lambda table: table["rules"][1]["when"].update(features=["unknown_test_feature"]),
             "unknown condition": lambda table: table["rules"][1]["when"].update(approval_policy=["deny"]),
             "unknown code": lambda table: table["rules"][0].update(code="not_a_code"),
             "unknown field": lambda table: table["rules"][0].update(reason="{provider} needs {path}."),
             "fallback not last": lambda table: table["rules"].append(deepcopy(table["rules"][0]) | {"id": "late"}),
+            "foreign future provider": lambda table: table["features"][2].update(future={"gemini": "Requires a future answer_deltas build."}),
+            "future without build": lambda table: table["features"][2].update(future={"codex": "Use answer_deltas."}),
+            "future with a placeholder": lambda table: table["features"][2].update(future={"codex": "Requires a {raw} answer_deltas build."}),
+            "future without feature": lambda table: table["features"][2].update(future={"codex": "Requires a future build."}),
+            "future with a non-string": lambda table: table["features"][2].update(future={"codex": None}),
             "duplicate feature": lambda table: table["features"].append(table["features"][0]),
             "remedy field": lambda table: table["remedy"].update(alternative="Use {settings}."),
             "provider labels": lambda table: table["labels"]["provider"].pop("codex"),
             "fallback with a condition": lambda table: table["rules"][-1]["when"].update(provider=["codex"]),
             "unverified false": lambda table: table["rules"].insert(1, {
                 "id": "everything", "when": {"unverified": False}, "code": "unsupported_setting", "reason": "No."}),
-            "min_features above the features": lambda table: table["rules"][0]["when"].update(min_features=3),
+            "min_features above the features": lambda table: table["rules"][0]["when"].update(min_features=4),
             "min_features not an int": lambda table: table["rules"][0]["when"].update(min_features=True),
             "duplicate rule under a new id": lambda table: table["rules"].insert(1, deepcopy(table["rules"][1]) | {
                 "id": "again"}),
-            "subject for several features": lambda table: table["rules"][2].update(
+            "subject for several features": lambda table: table["rules"][3].update(
                 reason="{provider} {subject} cannot use {os}."),
             "feature without a subject": lambda table: table["features"][1].pop("subject"),
             "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
@@ -219,7 +227,7 @@ class GeneratorTest(unittest.TestCase):
         routes = {
             "duplicate route": lambda rows: rows.append(dict(rows[0])),
             "empty receipt": lambda rows: rows.append(row | {"receipt": " "}),
-            "unknown route feature": lambda rows: rows.append(row | {"feature": "answer_deltas"}),
+            "unknown route feature": lambda rows: rows.append(row | {"feature": "unknown_test_feature"}),
             "unknown os": lambda rows: rows.append(row | {"os": "freebsd"}),
             "extra key": lambda rows: rows.append(row | {"note": "x"}),
         }

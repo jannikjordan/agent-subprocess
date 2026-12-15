@@ -4,6 +4,12 @@
 
 ### Added
 
+- Add `RunRequest.answer_deltas=False` and the `answer_deltas` wire feature.
+  Explicit live deltas currently raise `RunSettingError` for both providers:
+  Claude D has no live qualification yet; clean Codex exec supplies snapshots.
+  `ProviderInfo.feature_status()` includes D and combinations with schemas or reports.
+  Default Claude streaming keeps its native text deltas.
+
 - Add `ProviderInfo.feature_status()` and immutable `FeatureStatus` records
   for static structured-output and task-report eligibility by run mode.
   The projection uses the same rules as preflight without starting a process.

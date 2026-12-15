@@ -2,9 +2,9 @@
 
 A proxy sits between the core and a provider CLI and samples the host's
 monotonic clock right before it forwards the first completion record of
-each primary answer message. The test samples the same clock when public
-iteration yields a report. A report qualifies only if it was delivered
-before the proxy forwarded the final message's completion, so before the
+each primary answer message, and each associated native delta. The test
+samples the same clock when public iteration yields a report or delta. A
+report qualifies only if it was delivered before the proxy forwarded the final message's completion, so before the
 core could receive it. Receipt times cannot show when a provider emitted a
 buffered completion, and a tie proves nothing.
 
@@ -55,7 +55,8 @@ class Messages:
         elif kind == "stream_event" and record.get("parent_tool_use_id") is None:
             event = record.get("event") or {}
             if event.get("type") == "message_start":
-                self._current = self._ordinal("claude:" + str((event.get("message") or {}).get("id")))
+                identity = (event.get("message") or {}).get("id")
+                self._current = self._ordinal("claude:" + identity) if isinstance(identity, str) and identity else None
             elif event.get("type") == "message_stop":
                 ordinal = self._current
         elif kind == "assistant" and record.get("parent_tool_use_id") is None:
@@ -64,6 +65,17 @@ class Messages:
             return None
         self._completed.add(ordinal)
         return ordinal
+
+
+    def delta(self, record: dict) -> int | None:
+        """The primary message ordinal of a native text delta, when associated."""
+        event = record.get("event") or {}
+        if (record.get("type") == "stream_event" and record.get("parent_tool_use_id") is None
+                and event.get("type") == "content_block_delta"
+                and (event.get("delta") or {}).get("type") == "text_delta"
+                and self._current not in self._completed):
+            return self._current
+        return None
 
 
 def proxy(config_path: str, args: list[str]) -> int:
@@ -79,9 +91,11 @@ def proxy(config_path: str, args: list[str]) -> int:
             except ValueError:
                 record = None
             ordinal = messages.completion(record) if isinstance(record, dict) else None
-            if ordinal is not None:
-                log.write(json.dumps({"message": ordinal, "t": time.monotonic_ns()}) + "\n")
-                log.flush()
+            native_delta = messages.delta(record) if isinstance(record, dict) else None
+            for kind, message in (("completion", ordinal), ("delta", native_delta)):
+                if message is not None:
+                    log.write(json.dumps({"kind": kind, "message": message, "t": time.monotonic_ns()}) + "\n")
+                    log.flush()
             out.write(line)
             out.flush()
     return child.wait()
@@ -89,10 +103,19 @@ def proxy(config_path: str, args: list[str]) -> int:
 
 def read_log(log: Path) -> list[tuple[int, int]]:
     """The (message ordinal, forward time) pairs, in forwarding order."""
+    return _read_log(log, "completion")
+
+
+def read_deltas(log: Path) -> list[tuple[int, int]]:
+    """The associated (message ordinal, native delta forward time) pairs."""
+    return _read_log(log, "delta")
+
+
+def _read_log(log: Path, kind: str) -> list[tuple[int, int]]:
     if not log.exists():
         return []
     entries = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
-    return [(entry["message"], entry["t"]) for entry in entries]
+    return [(entry["message"], entry["t"]) for entry in entries if entry.get("kind", "completion") == kind]
 
 
 def verdict(provider: str, completions: list[tuple[int, int]], reports: list[int]) -> str:
@@ -110,6 +133,21 @@ def verdict(provider: str, completions: list[tuple[int, int]], reports: list[int
     if first == final_at:
         return INCONCLUSIVE
     return PASS if first < final_at else FAIL
+
+
+def delta_verdict(completions: list[tuple[int, int]], deltas: list[tuple[int, int]]) -> str:
+    """Qualify public native text against the final answer message's completion.
+
+    The caller separately checks authoritative text parity and terminal success.
+    Message ordinals are local observer data and never enter the public protocol.
+    """
+    if not completions:
+        return FAIL
+    final, completed_at = completions[-1]
+    comparisons = [at - completed_at for message, at in deltas if message == final]
+    if any(difference < 0 for difference in comparisons):
+        return PASS
+    return INCONCLUSIVE if 0 in comparisons else FAIL
 
 
 if __name__ == "__main__":

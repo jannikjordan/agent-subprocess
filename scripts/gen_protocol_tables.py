@@ -195,10 +195,16 @@ def run_mode() -> dict:
         raise ValueError("duplicate run feature")
     for feature in table["features"]:
         # Each clause names its feature, so a copied entry cannot pass for another.
-        if set(feature) != FEATURE_KEYS or not all(
+        if set(feature) - {"future"} != FEATURE_KEYS or not all(
             isinstance(feature[key], str) and feature["name"] in feature[key] for key in FEATURE_KEYS
         ):
             raise ValueError(f"run feature {feature.get('name')}: missing or foreign wording")
+        future = feature.get("future", {})
+        if not isinstance(future, dict) or not set(future) <= set(domains["provider"]) or any(
+            not isinstance(text, str) or not text.startswith("Requires a ")
+            or feature["name"] not in text or placeholders(text) for text in future.values()
+        ):
+            raise ValueError("run feature has an invalid future alternative")
     codes = set(values(pointer(load("common"), "/$defs/error_code")))
     ids = [rule["id"] for rule in table["rules"]]
     if len(set(ids)) != len(ids):
@@ -260,7 +266,7 @@ def run_mode() -> dict:
         raise ValueError("run-mode validation messages are incomplete or use unknown fields")
     validation = {name: validation[name] for name in VALIDATION_FIELDS}
     selectors = table["selector_domains"]
-    if set(selectors) != {"permissions", "session", "resume_session_id"} or not all(isinstance(value, str) and value for value in selectors.values()):
+    if set(selectors) != {"permissions", "session", "resume_session_id", "answer_deltas"} or not all(isinstance(value, str) and value for value in selectors.values()):
         raise ValueError("run-mode selector domains are incomplete")
     routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
     keys = set()
@@ -295,7 +301,7 @@ def run_mode() -> dict:
         "labels": labels,
         "selectors": selectors,
         "validation_messages": validation,
-        "features": [{key: feature[key] for key in sorted(FEATURE_KEYS)} for feature in table["features"]],
+        "features": [{**{key: feature[key] for key in sorted(FEATURE_KEYS)}, "future": {provider: feature["future"][provider] for provider in domains["provider"] if provider in feature.get("future", {})}} for feature in table["features"]],
         "rules": rules,
         "remedy": {**remedy, "settings": tuple(settings)},
         "evidence": evidence,
@@ -382,6 +388,7 @@ def render_rust(data: dict) -> str:
         lines.extend([
             "    Feature {",
             *(f"        {key}: {rust_str(feature[key])}," for key in ("name", "label", "subject", "keep", "omit")),
+            "        future: &[" + ", ".join(f"({rust_str(provider)}, {rust_str(text)})" for provider, text in feature["future"].items()) + "],",
             "    },",
         ])
     lines.append("];")

@@ -214,7 +214,10 @@ impl Launch {
     /// Add the option a run opt-in needs, for a help check without a payload.
     pub(crate) fn add_opt_in_option(&mut self, provider: Provider, opt_in: RunOptIn) {
         self.run_feature = Some(opt_in);
-        self.add_run_option(opt_in.flag(provider), String::new());
+        // Claude's partial-message switch is already present on every clean launch.
+        if opt_in != RunOptIn::AnswerDeltas {
+            self.add_run_option(opt_in.flag(provider), String::new());
+        }
     }
 
     fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
@@ -240,12 +243,16 @@ impl Launch {
 
 impl RunOptIn {
     /// The CLI option that carries this opt-in, named when help lacks it.
-    pub(crate) const fn flag(self, provider: Provider) -> &'static str {
+    pub(crate) fn flag(self, provider: Provider) -> &'static str {
         match (self, provider) {
             (Self::OutputSchema, Provider::Claude) => "--json-schema",
             (Self::OutputSchema, Provider::Codex) => "--output-schema",
             (Self::Reports, Provider::Claude) => "--append-system-prompt",
             (Self::Reports, Provider::Codex) => "--config",
+            (Self::AnswerDeltas, Provider::Claude) => "--include-partial-messages",
+            (Self::AnswerDeltas, Provider::Codex) => {
+                unreachable!("clean Codex D is excluded before launch selection")
+            }
         }
     }
 }

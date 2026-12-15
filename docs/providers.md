@@ -255,6 +255,26 @@ It removes the schema file after process settlement and before the
 terminal result. A forced core exit or refused cleanup can leave private
 residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
 
+## Answer deltas
+
+Explicit `answer_deltas=True` has no passing live evidence rows yet, including
+Claude. `ProviderInfo.feature_status()` reports it unavailable. Claude's
+default native streaming remains enabled. Clean Codex exec supplies complete
+snapshots. Every clean Codex D request is refused before CLI discovery,
+including help and account probes. No clean run uses App Server inference.
+
+A future Claude cell qualifies separately for `prompt_only` on macOS, Linux
+and Windows, or `workspace_read` on macOS, each with a fresh ephemeral run,
+a fresh persistent run and a persistent resume. Use an unpublished candidate
+with only the tested evidence row enabled and the calibrated observer in
+`sdks/python/tests/_report_timing.py`. Require public native text before
+forwarding completion of that same answer message, matching authoritative
+text, timely success and a separate cancel after a delta. A tie, commentary
+alone or snapshots alone leaves the cell off. Receipts record observed
+ordering only. A fixture barrier proves the observer independently and does
+not qualify a live provider.
+[Public contract](session-contract.md#answer-deltas)
+
 ## Task reports
 
 On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
@@ -462,7 +482,7 @@ The Corduno reference app has separate runtime evidence for older versions.
 
 ### Static run feature checks
 
-Use `ProviderInfo.feature_status()` for S/T eligibility by permission profile,
+Use `ProviderInfo.feature_status()` for S/T/D eligibility by permission profile,
 session mode and resume selection. It shares the preflight rules and performs
 no CLI probes. A positive result still defers installation, help, account,
 workspace and runtime checks to launch. Codex reports also defer the

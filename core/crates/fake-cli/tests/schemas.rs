@@ -1442,6 +1442,8 @@ fn opt_in_request_fields_need_their_feature_in_requires() {
     let valid = [
         case(json!({}), json!([])),
         case(json!({ "output_schema": {} }), json!(["output_schema"])),
+        case(json!({ "answer_deltas": true }), json!(["answer_deltas"])),
+        case(json!({ "answer_deltas": false }), json!([])),
         case(
             json!({ "session": "persistent", "resume_session_id": "x" }),
             json!(["session"]),
@@ -1454,6 +1456,8 @@ fn opt_in_request_fields_need_their_feature_in_requires() {
     }
     let invalid = [
         case(json!({ "output_schema": {} }), json!([])),
+        case(json!({ "answer_deltas": true }), json!([])),
+        case(json!({ "answer_deltas": "true" }), json!(["answer_deltas"])),
         case(
             json!({ "resume_session_id": "x" }),
             json!(["output_schema"]),

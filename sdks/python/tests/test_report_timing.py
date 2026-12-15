@@ -37,13 +37,28 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(_report_timing.verdict("claude", completions, []), _report_timing.FAIL)
         self.assertEqual(_report_timing.verdict("codex", [(1, 200)], [150]), _report_timing.FAIL)
 
+    def test_delta_verdict_requires_the_same_message_and_strict_order(self):
+        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 100)]), _report_timing.PASS)
+        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 200)]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 300)]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([(2, 200)], [(1, 100)]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([], [(1, 100)]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([(1, 200), (2, 300)], [(1, 100)]), _report_timing.FAIL)
+
     def test_messages_count_each_first_completion_once(self):
         messages = _report_timing.Messages()
         start = {"type": "stream_event", "parent_tool_use_id": None,
                  "event": {"type": "message_start", "message": {"id": "m"}}}
         stop = {"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "message_stop"}}
         assistant = {"type": "assistant", "parent_tool_use_id": None, "message": {"id": "m"}}
-        self.assertEqual([messages.completion(record) for record in (start, assistant, stop)], [None, 1, None])
+        self.assertIsNone(messages.completion(start))
+        delta = {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Synthetic."}}}
+        self.assertEqual(messages.delta(delta), 1)
+        self.assertIsNone(messages.delta(delta | {"parent_tool_use_id": "nested"}))
+        self.assertEqual([messages.completion(record) for record in (assistant, stop)], [1, None])
+        self.assertIsNone(messages.delta(delta))
+        unknown = _report_timing.Messages()
+        self.assertIsNone(unknown.delta(delta))
         item = {"type": "item.completed", "item": {"type": "agent_message", "id": "a"}}
         self.assertEqual([messages.completion(item), messages.completion(item)], [2, None])
 
