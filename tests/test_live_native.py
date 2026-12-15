@@ -24,30 +24,52 @@ import live_probe as probe
 harness = base.live_run
 
 
-def require_unified_log(test, *, authenticated=True):
-    """Check that the host can read the probe's window within its query budget."""
+LOG_CANARY = "agent-subprocess-ipc-canary"
+# Match the authenticated query's cost with a fixed PID and independent filters.
+LOG_CANARY_PREDICATE = (
+    f'(eventMessage == "{LOG_CANARY}:start" OR eventMessage == "{LOG_CANARY}:end")'
+    ' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "(2147483647) deny("'
+    ' AND eventMessage CONTAINS "mach-lookup ")'
+    ' OR (eventMessage MATCHES[c] ".*(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost).*")'
+    ' OR (process IN {"SecurityAgent", "authd", "authorizationhost", "coreauthd", "security", "securityd", "securityd_system"}'
+    ' OR subsystem IN {"com.apple.LocalAuthentication", "com.apple.authorization", "com.apple.securityd"})'
+    r' OR (eventMessage MATCHES "Sandbox: (?:SecurityAgent|authd|authorizationhost|coreauthd|security|securityd|securityd_system)\\(\\d+\\) deny\\(\\d+\\) mach-lookup .*")'
+    ' OR (processID == 2147483647)'
+)
+
+
+def require_unified_log(test):
+    """Check host latency independently of the IPC query and its decoder."""
     if sys.platform != "darwin":
         test.skipTest("macOS unified log is unavailable on this platform")
-    try:
-        window = native.begin_ipc()
-    except (OSError, subprocess.SubprocessError):
-        test.skipTest("macOS logger could not write the test marker")
+    marker = f"{LOG_CANARY}:start"
+    start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    subprocess.run(
+        ["/usr/bin/logger", "-t", "agent-subprocess-live", marker],
+        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True, timeout=2,
+    )
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
-    predicate = probe.ipc_predicate(window.marker, os.getpid(), authenticated)
+    command = [
+        "/usr/bin/log", "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+        "--style", "ndjson", "--predicate", LOG_CANARY_PREDICATE,
+    ]
     deadline = time.monotonic() + probe.IPC_QUERY_SECONDS
     try:
-        for _ in range(3):
-            events = probe.log_events(
-                window.start, end, "--predicate", predicate, deadline=deadline, query_timeout=None,
+        while (remaining := deadline - time.monotonic()) > 0:
+            result = subprocess.run(
+                command, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=remaining,
             )
-            if any(event.get("eventMessage") == f"{window.marker}:start" for event in events):
-                return
+            if result.returncode == 0:
+                events = map(json.loads, result.stdout.splitlines())
+                seen = any(isinstance(event, dict) and event.get("eventMessage") == marker for event in events)
+                if seen and time.monotonic() < deadline:
+                    return
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-    except probe.LogQueryTimeout as error:
-        test.skipTest(str(error))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        test.skipTest("macOS unified log query is unavailable")
-    test.skipTest("macOS unified log did not deliver the test marker within its window")
+    except subprocess.TimeoutExpired:
+        pass
+    test.skipTest("The macOS unified log canary exceeded its query budget.")
 
 
 class SyntheticPlan(native.NativePlan):
@@ -822,7 +844,7 @@ assert sys.stdin.read() == ""
                          ["help", "ipc_probe", "tls_probe"])
 
     def test_native_ipc_window_observes_both_witnesses(self):
-        require_unified_log(self, authenticated=False)
+        require_unified_log(self)
         window = native.begin_ipc()
         services, issue = native.observe_ipc(window, os.getpid())
         self.assertEqual((services, issue), (frozenset(), False))
@@ -1206,33 +1228,70 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
-    def test_unified_log_preflight_uses_the_probe_query_budget(self):
-        marker = []
+    def test_bad_production_predicate_fails_on_a_responsive_log_host(self):
+        broken = "INVALID PRODUCTION PREDICATE"
+        markers = []
 
         def command(argv, **_kwargs):
             if argv[0] == "/usr/bin/logger":
-                marker.append(argv[-1])
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"eventMessage": marker[-1]}).encode())
+                markers.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0)
+            if argv[:2] == ["/usr/bin/log", "show"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"eventMessage": markers[-1]}).encode() + b"\n",
+                )
+            try:
+                probe.ipc("start", "end", "fixture", os.getpid(), False)
+            except ValueError:
+                return subprocess.CompletedProcess(argv, 125, b"")
+            self.fail("the production log query should have failed")
 
-        def fast_query(*_args, **_kwargs):
-            return [{"eventMessage": marker[-1]}]
+        def reject(_start, _end, _option, predicate, **_kwargs):
+            self.assertEqual(predicate, broken)
+            raise ValueError("the log command rejected the production predicate")
+
+        case = NativeInventoryTest("test_native_ipc_window_observes_both_witnesses")
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(subprocess, "run", side_effect=command),
+            patch.object(probe, "ipc_predicate", return_value=broken),
+            patch.object(probe, "log_events", side_effect=reject) as query,
+        ):
+            try:
+                with self.assertRaisesRegex(native.Unestablished, "diagnostics were incomplete"):
+                    case.test_native_ipc_window_observes_both_witnesses()
+            except unittest.SkipTest as error:
+                self.fail(f"a responsive unified-log host was skipped ({error})")
+            query.assert_called_once()
+
+    def test_unified_log_preflight_uses_the_probe_query_budget(self):
+        def command(argv, *, timeout, **_kwargs):
+            if argv[0] == "/usr/bin/logger":
+                self.assertEqual(argv[-1], f"{LOG_CANARY}:start")
+                return subprocess.CompletedProcess(argv, 0)
+            if slow:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"eventMessage": f"{LOG_CANARY}:start"}).encode() + b"\n",
+            )
 
         for slow in (False, True):
             with (
                 self.subTest(slow=slow),
                 patch.object(sys, "platform", "darwin"),
                 patch.object(time, "monotonic", return_value=100),
-                patch.object(subprocess, "run", side_effect=command),
-                patch.object(probe, "log_events", side_effect=probe.LogQueryTimeout() if slow else fast_query) as query,
+                patch.object(subprocess, "run", side_effect=command) as run,
             ):
-                outcome = (self.assertRaisesRegex(unittest.SkipTest, "unified log query exceeded its deadline")
+                outcome = (self.assertRaisesRegex(unittest.SkipTest, "canary exceeded its query budget")
                            if slow else nullcontext())
                 with outcome:
                     require_unified_log(self)
-                query.assert_called_once()
-                self.assertEqual(query.call_args.kwargs, {"deadline": 100 + probe.IPC_QUERY_SECONDS, "query_timeout": None})
-                self.assertEqual(query.call_args.args[2], "--predicate")
-                self.assertIn(f"processID == {os.getpid()}", query.call_args.args[3])
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.kwargs["timeout"], probe.IPC_QUERY_SECONDS)
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[:2], ["/usr/bin/log", "show"])
+                self.assertEqual(argv[6:], ["--info", "--debug", "--loss", "--style", "ndjson",
+                                            "--predicate", LOG_CANARY_PREDICATE])
 
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
