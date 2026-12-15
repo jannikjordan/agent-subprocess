@@ -5,8 +5,9 @@ path only once the case's check passed, so a skip raised mid-test, a failure
 or a test that never ran all leave it out. At the end of a run each runner
 derives one exclusion reason per case and `Outcomes.check` requires the
 passed set to equal the rest exactly (docs/sdk-conformance.md S5), in
-every mode, whenever the run loaded the whole runner or started a case. Only outside required mode (CI and the release smoke) may a
-missing fixture excuse a case, and the case is then named as fixture-skipped.
+every mode, whenever the run loaded the unfiltered runner or started a case.
+Only outside required mode (CI and the release smoke) may a missing fixture
+excuse a case, and the case is then named as fixture-skipped.
 """
 
 import json
@@ -78,10 +79,17 @@ class Outcomes:
         self.label = label
         self.passed: set[str] = set()
         self.started: set[str] = set()
-        # Set by the runner's load_tests, which unittest calls only when it
-        # loads the whole module, never for a test or class named on its own.
         self.whole_module = False
         self.skipped: defaultdict[str, set[str]] = defaultdict(set)
+
+    def loaded(self, loader: unittest.TestLoader) -> None:
+        """Record an unfiltered module load, which must account for every case."""
+        self.whole_module = not loader.testNamePatterns
+
+    @property
+    def accounted(self) -> bool:
+        """Whether the whole module or any started case requires exact accounting."""
+        return self.whole_module or bool(self.started)
 
     def skip(self, reason: str, path: str, message: str):
         """Record that the running case is skipped for `reason` and skip it."""
@@ -111,7 +119,7 @@ class Outcomes:
         """
         if not derived:
             raise AssertionError(f"{self.label}: no cases")
-        if not self.whole_module and not self.started:
+        if not self.accounted:
             print(f"{self.label}: no case selected, not accounted", file=sys.stderr)
             return
         fixture = self.skipped[FIXTURE_SKIPPED]
@@ -147,7 +155,7 @@ class Outcomes:
         A feature skip keeps its reason, so `package.py smoke --pre-feature`
         can check it; every other case is `unpassed`.
         """
-        if target := os.environ.get(UNPASSED_VARIABLE):
+        if self.accounted and (target := os.environ.get(UNPASSED_VARIABLE)):
             lines = (
                 f"{path}\t{'feature_skipped' if reason == FEATURE_SKIPPED else 'unpassed'}\n"
                 for path, reason in sorted(derived.items())

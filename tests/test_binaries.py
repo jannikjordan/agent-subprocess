@@ -150,7 +150,7 @@ class OutcomesTest(unittest.TestCase):
 
     def outcomes(self, passed=(), **skipped: set[str]) -> _case_outcomes.Outcomes:
         outcomes = _case_outcomes.Outcomes("test")
-        outcomes.whole_module = True
+        outcomes.loaded(unittest.TestLoader())
         outcomes.passed.update(passed)
         for reason, paths in skipped.items():
             outcomes.skipped[reason].update(paths)
@@ -178,6 +178,9 @@ class OutcomesTest(unittest.TestCase):
     def test_only_a_whole_module_run_or_a_started_case_is_accounted(self):
         for required in (True, False):
             outcomes = _case_outcomes.Outcomes("test")
+            loader = unittest.TestLoader()
+            loader.testNamePatterns = ["*filtered*"]
+            outcomes.loaded(loader)
             with self.subTest(required=required):
                 self.assertIn("no case selected, not accounted", self.check(outcomes, {"a": None, "b": None}, required))
                 asyncio.run(outcomes.record("a", asyncio.sleep(0)))
@@ -194,6 +197,23 @@ class OutcomesTest(unittest.TestCase):
                 )  # fmt: skip
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("no case selected, not accounted", run.stderr)
+
+    def test_discovery_filtered_to_self_tests_does_not_account_for_cases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = Path(temporary) / "unpassed"
+            environment = {
+                **os.environ,
+                "PYTHONPATH": str(SDK_TESTS.parent / "src"),
+                _case_outcomes.UNPASSED_VARIABLE: str(manifest),
+            }
+            run = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-k", "CaseFilesTest", "-k", "FixtureSkipTest"],
+                cwd=SDK_TESTS, env=environment, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Ran 2 tests", run.stderr)
+            self.assertEqual(run.stderr.count("no case selected, not accounted"), 3, run.stderr)
+            self.assertFalse(manifest.exists(), "a self-test run wrote a conformance manifest")
 
     def test_run_time_skips_must_equal_the_rule(self):
         derived = {"a": None, "f": FEATURE_SKIPPED, "s": SCOPE_PENDING}

@@ -1,22 +1,23 @@
 """One deadline across the SDK and the real core: each side counts its own time once."""
 
 import asyncio
+import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake
-from agent_subprocess import Client, Prompt, RunRequest, _core
+from _repository import RUNNER
+from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, wait_for_path
+from _transport_clock import TransportClock
+from agent_subprocess import Client, Prompt, RunRequest
 
-DEADLINE = 4.0
-# How long the SDK waits before it reads the chunk holding `hello`.
+BOUND = RUNNER["reap_bound_seconds"]
 DELAY = 0.5
-# The CLI answers this long before the caller's deadline: after the deadline
-# would end if the delay were counted twice, well before the real one.
-EARLY = 0.3
+# Even if the runner uses the whole real-time bound, the fake can answer
+# within the budget the SDK hands the real core.
+DEADLINE = BOUND + DELAY
 
 
 class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
@@ -31,30 +32,43 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name).resolve()
 
     async def test_a_delay_before_hello_is_read_does_not_shorten_the_run(self):
-        steps = (READ_PROMPT, {"wait_for_file": "go", "timeout_ms": 20000}, *ANSWER)
+        steps = (READ_PROMPT, {"touch": "ready"}, {"wait_for_file": "go", "timeout_ms": 20000}, *ANSWER)
         client = Client(executables={"codex": install_fake(self.root, "codex", codex_scenario(*steps))})
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=DEADLINE)
-        chunk = _core.CoreTransport._chunk
-        delayed = []
+        budgets = []
+        async with asyncio.timeout(BOUND), client.start(request) as session:
+            transport = session._transport
+            clock = TransportClock(transport)
+            chunk, write = transport._chunk, transport._write
+            delayed = False
 
-        async def slow_first_chunk(transport):
-            if not delayed:
-                delayed.append(True)
-                await asyncio.sleep(DELAY)
-            return await chunk(transport)
+            async def delay_hello():
+                nonlocal delayed
+                data = await chunk()
+                if not delayed:
+                    delayed = True
+                    clock.now += DELAY
+                return data
 
-        async def answer_late(started):
-            await asyncio.sleep(max(0.0, started + DEADLINE - EARLY - time.monotonic()))
-            (self.root / "go").touch()
+            def observe_write(frame):
+                budgets.append(json.loads(frame)["deadline_seconds"])
+                write(frame)
 
-        started = time.monotonic()
-        go = asyncio.create_task(answer_late(started))
-        self.addAsyncCleanup(asyncio.wait_for, go, DEADLINE)
-        with patch.object(_core.CoreTransport, "_chunk", slow_first_chunk):
-            result = await client.run(request)
-        elapsed = time.monotonic() - started
-        self.assertEqual(delayed, [True], "the SDK never delayed its hello read")
-        self.assertGreater(elapsed, DEADLINE - DELAY, "the run ended before a doubly counted delay would")
+            with (
+                patch.object(transport, "_loop", clock),
+                patch.object(transport, "_chunk", delay_hello),
+                patch.object(transport, "_write", observe_write),
+            ):
+                try:
+                    self.assertTrue(await wait_for_path(self.root / "ready", BOUND), "the fake did not read its prompt")
+                    self.assertFalse(session._result.done(), "the run settled before the fake was released")
+                    # Permit the answer after a double charge would have expired the SDK deadline.
+                    clock.now = transport._started + DEADLINE - DELAY / 2
+                finally:
+                    (self.root / "go").touch()
+                result = await session.wait()
+        self.assertEqual(budgets, [DEADLINE - DELAY], "the SDK must debit its startup once on the wire")
+        self.assertGreater(clock.now - transport._started, DEADLINE - DELAY)
         self.assertEqual((result.status, result.text), ("succeeded", "Ready."), result.error)
 
 
