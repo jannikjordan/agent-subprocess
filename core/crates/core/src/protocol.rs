@@ -753,6 +753,11 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_finished_for_test(&self) -> Option<Value> {
+        self.shared.0.lock().unwrap().finished.take()
+    }
+
     /// Start the writer thread. The returned handle finishes when
     /// `finished` was written or stdout failed.
     pub fn start(

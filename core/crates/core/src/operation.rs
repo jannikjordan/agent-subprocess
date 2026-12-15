@@ -20,6 +20,11 @@ use tokio::time::Instant;
 const MAX_PROMPT_BYTES: usize = 1_048_576;
 const MAX_ANSWER_BYTES: usize = 4_194_304;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_RUN_DELAY: Duration;
+}
+
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
@@ -199,6 +204,13 @@ async fn execute(
     // A late frame times out before anything else is checked, so it never
     // reports a settings or path error.
     check_deadline(deadline)?;
+    #[cfg(test)]
+    if let Ok(delay) = TEST_RUN_DELAY.try_with(|delay| *delay) {
+        // Exercise the real run deadline without depending on a child process clock.
+        return crate::process::before_stop(tokio::time::sleep(delay), stop, deadline)
+            .await
+            .map_err(Into::into);
+    }
     let platform = check_platform()?;
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
@@ -357,8 +369,7 @@ impl RunOutcome {
 }
 
 /// Run one provider session and return its outcome.
-pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant) -> RunOutcome {
-    let deadline = deadline_after(request.deadline_seconds, start);
+pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Instant) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
     } else {
