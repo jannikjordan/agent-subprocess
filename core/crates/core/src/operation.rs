@@ -17,7 +17,7 @@ use crate::process::{
 use crate::protocol::{InventoryFrame, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
-    claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
+    claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
 };
 #[cfg(test)]
 use crate::reports::ReportSpec;
@@ -501,22 +501,6 @@ async fn execute(
             .map_err(Into::into);
     }
     let platform = check_platform()?;
-    let cwd = platform::resolve(Path::new(&request.cwd))
-        .ok()
-        .filter(|path| path.is_dir())
-        .ok_or_else(|| Failure::new("invalid_request", "Choose an existing working directory."))?;
-    let prompt = &request.prompt;
-    if prompt.len() > MAX_PROMPT_BYTES {
-        return Err(Failure::new("invalid_request", "The prompt exceeds the 1 MiB limit.").into());
-    }
-    if prompt.chars().all(is_python_space) || prompt.contains('\0') {
-        return Err(Failure::new(
-            "invalid_request",
-            "Supply a nonempty prompt without NUL characters.",
-        )
-        .into());
-    }
-    check_executable(request.executable.as_deref())?;
     let settings = Settings {
         provider: request.provider,
         model: request.selection.model.as_deref(),
@@ -525,19 +509,9 @@ async fn execute(
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),
     };
-    let (permission, session, mut run) = run_launch(&settings, &cwd).map_err(|failure| {
-        if request.output_schema.is_some() && failure.code == "unsupported_setting" {
-            return Failure::new(
-                failure.code,
-                format!(
-                    "output_schema is unavailable for the selected run settings. {} Use permissions=\"prompt_only\" and session=\"ephemeral\" on a verified route, or omit output_schema.",
-                    failure.message,
-                ),
-            );
-        }
-        failure
-    })?;
-    let schema_operand = if let Some(raw) = &request.output_schema {
+    let schema = if let Some(raw) = &request.output_schema {
+        let selection = select_run(&settings, true)?;
+        let (permission, session) = selection;
         let route = RunRoute::new(request.provider, platform, permission, session);
         if !evidence::supports_output_schema(route, request.executable.as_deref()) {
             let fresh = RunRoute::new(
@@ -563,12 +537,37 @@ async fn execute(
                 "The output schema is outside the supported subset.",
             )
         })?;
-        state.schema = Some(SchemaRun::new(schema));
-        state.decoder.enable_output_schema();
-        Some(run.add_output_schema(request.provider))
+        Some((selection, schema))
     } else {
         None
     };
+    let cwd = platform::resolve(Path::new(&request.cwd))
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| Failure::new("invalid_request", "Choose an existing working directory."))?;
+    let prompt = &request.prompt;
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(Failure::new("invalid_request", "The prompt exceeds the 1 MiB limit.").into());
+    }
+    if prompt.chars().all(is_python_space) || prompt.contains('\0') {
+        return Err(Failure::new(
+            "invalid_request",
+            "Supply a nonempty prompt without NUL characters.",
+        )
+        .into());
+    }
+    check_executable(request.executable.as_deref())?;
+    let selection = match &schema {
+        Some((selection, _)) => *selection,
+        None => select_run(&settings, false)?,
+    };
+    let (_, session) = selection;
+    let mut run = run_launch(&settings, &cwd, selection)?;
+    let schema_operand = schema.map(|(_, schema)| {
+        state.schema = Some(SchemaRun::new(schema));
+        state.decoder.enable_output_schema();
+        run.add_output_schema(request.provider)
+    });
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;

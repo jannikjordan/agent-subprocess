@@ -169,6 +169,7 @@ def _build(cargo: str) -> Path:
     build = subprocess.run(
         [
             cargo, "build", "--locked", "--quiet", "--package", "agent-subprocess-core",
+            "--features", "agent-subprocess-core/schema-fixtures",
             "--package", "fake-cli", "--message-format", "json",
         ],
         cwd=REPOSITORY / "core",

@@ -599,8 +599,8 @@ class ExactSnapshotTest(unittest.TestCase):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
         operation = _core.RunOperation("r1", run)
-        frame = operation.frame(100)
-        self.assertEqual(operation.opt_ins, frozenset({"output_schema"}))
+        frame, opt_ins = operation.prepare(100)
+        self.assertEqual(opt_ins, frozenset({"output_schema"}))
         self.assertEqual(source.iterations, 1)
         self.assertIn(b'"private_schema":{"precision":0.1234567890123456789}', frame)
         self.assertNotIn("private_schema", repr(run))
@@ -811,7 +811,7 @@ class FeatureTest(unittest.TestCase):
         )
         for fields, expected in cases:
             with self.subTest(**fields):
-                self.assertEqual(_core.RunOperation("r1", request(**fields)).opt_ins, expected)
+                self.assertEqual(_core.RunOperation("r1", request(**fields)).prepare(100)[1], expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):

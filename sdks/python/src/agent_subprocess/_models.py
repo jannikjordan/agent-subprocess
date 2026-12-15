@@ -18,8 +18,8 @@ EventKind = Literal[
 ]
 
 
-def _restore_run_fields(instance: object, state: list[object]) -> None:
-    """Supply the trailing field default when unpickling a pre-schema run."""
+def _restore_slots(instance: object, state: list[object]) -> None:
+    """Use current defaults for trailing slots missing from an older pickle."""
     for index, definition in enumerate(fields(instance)):
         value = state[index] if index < len(state) else definition.default
         object.__setattr__(instance, definition.name, value)
@@ -87,7 +87,7 @@ class RunRequest(_ModelSelection, _RunInput):
     resume_session_id: str | None = field(default=None, repr=False)
     output_schema: Mapping[str, object] | None = field(default=None, repr=False)
 
-    __setstate__ = _restore_run_fields
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -108,12 +108,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
 
-    def __setstate__(self, state: list[object]) -> None:
-        """Restore the persistent retention used by requests pickled in 0.5.0."""
-        for request_field, value in zip(fields(self), state):
-            object.__setattr__(self, request_field.name, value)
-        if not hasattr(self, "session"):
-            object.__setattr__(self, "session", "persistent")
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +126,9 @@ class RunSettingError(ValueError):
         """Store the code and safe explanation supplied by the core."""
         super().__init__(message)
         self._code = code
+
+    def __reduce__(self):
+        return type(self), (self.code, self.message)
 
     @property
     def code(self) -> str:
@@ -183,7 +181,7 @@ class RunResult:
     usage: dict[str, int] | None = None
     structured_output: dict[str, object] | None = field(default=None, repr=False)
 
-    __setstate__ = _restore_run_fields
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)

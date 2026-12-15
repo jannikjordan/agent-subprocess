@@ -484,6 +484,64 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                             await self.check(case)
                 assert_exact_request(self, read_observations(root / "core.jsonl"))
 
+    @unittest.skipIf(EXPECT_CORE, "needs the confined debug fixture build")
+    async def test_structured_vectors_through_real_core(self):
+        def node(value):
+            if isinstance(value, dict):
+                return {"type": "object", "properties": {k: node(v) for k, v in value.items()},
+                        "required": list(value), "additionalProperties": False}
+            if isinstance(value, list):
+                return {"type": "array", "items": node(value[0]) | {"enum": list(dict.fromkeys(value))}}
+            return {"type": "integer" if int(value) == value else "number", "enum": [value]}
+
+        vectors = exact_vectors()
+        proof = [(v["input"], v[key], v["equal"] if key == "input" else None)
+                 for v in vectors["accept"] for key in ("input", "unequal")]
+        proof += [('{"n":1}', v["input"], None) for v in vectors["reject"]]
+        for provider in PROVIDERS:
+            for source, raw, expected in proof:
+                with self.subTest(provider=provider, raw=raw):
+                    schema = node(exact_object(source, _wire.MAX_SCHEMA_BYTES))
+                    await self.structured_case(provider, schema, raw, expected)
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', '{"n":1}')
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', None, disabled=True)
+
+    async def structured_case(self, provider, schema, raw, expected, *, disabled=False):
+        if provider == "codex":
+            account = {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True}
+            run = {"record_file_arg": "--output-schema", "steps": [
+                {"emit": {"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": raw}}},
+                {"emit": {"type": "turn.completed"}},
+            ]}
+        else:
+            account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
+            run = {"steps": [
+                {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
+                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":' + raw + '}'},
+            ]}
+        run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
+        literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
+        hooks = {HOOK_PREFIX + "SCHEMA_CLI": str(fake_cli())}
+        result = {"status": "succeeded", "error": None, "structured_output_json": expected}
+        observed = {}
+        if expected is None:
+            code = "unsupported_setting" if disabled else "output_invalid"
+            result.update(status="failed", error={"code": code})
+        if disabled:
+            hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":output_schema"
+            observed["invocations"] = []
+        elif provider == "codex":
+            observed["recorded_file"] = {"json_text": literal, "absent_after": True}
+        case = {
+            "operation": "run", "requires": ["output_schema"], "setup": {"host_env": hooks},
+            "request": {"provider": provider, "prompt": {"text": "Return the synthetic value."},
+                        "output_schema_json": literal},
+            "fake": {provider: {"account": {"result": account}, "run": run}},
+            "expect": {"result": result, "observed": {provider: observed}},
+        }
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+            await self.check(case)
+
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
         self.fake = fake_cli()
@@ -519,6 +577,9 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         the same cases and asserts that report is absent.
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
+        # Codex must recognize the real home boundary for fake workspaces under this checkout.
+        if HOOK_PREFIX + "SCHEMA_CLI" in environment and os.name != "nt":
+            environment["HOME"] = os.environ.get("HOME", "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.
             started = resolve_core().resolve()

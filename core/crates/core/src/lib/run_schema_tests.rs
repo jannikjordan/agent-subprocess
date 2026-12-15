@@ -4,6 +4,7 @@ use crate::process::{self, Spec};
 use crate::protocol::{Inbound, ModelSelection, RunFrame, Writer};
 use crate::providers::{
     Permission, Provider, Session, Settings, claude_launch, codex_run_launch, run_launch,
+    select_run,
 };
 use crate::run_test_hooks::{BEFORE_FINISHED, BEFORE_SPAWN, SETTLEMENT, SettlementGate};
 use serde_json::value::RawValue;
@@ -222,34 +223,40 @@ fn arg_value<'a, T: AsRef<OsStr>>(argv: &'a [T], flag: &str) -> Option<&'a OsStr
 
 #[tokio::test]
 async fn schema_wire_request_reaches_the_provider_and_settles() {
-    let provider = Provider::Claude;
-    let fake = Fake::new(
-        provider,
-        true,
-        vec![init(&["StructuredOutput"], json!([]))],
-        terminal(provider),
-    );
-    let request = fake.request(None, Permission::PromptOnly);
-    let frame = json!({
-        "type": "run", "run_id": request.run_id, "provider": provider.name(),
-        "cwd": request.cwd, "prompt": request.prompt, "permissions": request.permissions,
-        "deadline_seconds": request.deadline_seconds, "executable": request.executable,
-    })
-    .to_string();
-    let line = format!(
-        r#"{}, "output_schema":{SCHEMA}}}"#,
-        &frame[..frame.len() - 1]
-    );
-    let Inbound::Run(parsed) = super::protocol::parse_frame(line.as_bytes(), true) else {
-        panic!("the core did not accept the wire form of the run");
-    };
-    let result = drive(parsed, only_route(provider), |_, _| ready(())).await;
-    assert_eq!(result["status"], "succeeded", "{result}");
-    assert_eq!(result["structured_output"]["n"], 9223372036854775807_i64);
-    assert_eq!(
-        arg_value(&fake.inference_argv(), schema_flag(provider)),
-        Some(OsStr::new(SCHEMA)),
-    );
+    for provider in Provider::ALL {
+        let fake = Fake::new(
+            provider,
+            true,
+            (provider == Provider::Claude)
+                .then(|| init(&["StructuredOutput"], json!([])))
+                .into_iter()
+                .collect(),
+            terminal(provider),
+        );
+        let request = fake.request(None, Permission::PromptOnly);
+        let frame = json!({
+            "type": "run", "run_id": request.run_id, "provider": provider.name(),
+            "cwd": request.cwd, "prompt": request.prompt, "permissions": request.permissions,
+            "deadline_seconds": request.deadline_seconds, "executable": request.executable,
+        })
+        .to_string();
+        let line = format!(
+            r#"{}, "output_schema":{SCHEMA}}}"#,
+            &frame[..frame.len() - 1]
+        );
+        let Inbound::Run(parsed) = super::protocol::parse_frame(line.as_bytes(), true) else {
+            panic!("the core did not accept the wire form of the run");
+        };
+        let result = drive(parsed, only_route(provider), |_, _| ready(())).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["structured_output"]["n"], 9223372036854775807_i64);
+        if provider == Provider::Claude {
+            assert_eq!(
+                arg_value(&fake.inference_argv(), schema_flag(provider)),
+                Some(OsStr::new(SCHEMA))
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -450,12 +457,14 @@ fn persistent_schema_arguments_keep_resume_restrictions_and_scope() {
                     persistent: true,
                     resume_session_id: matches!(expected, Session::Resume(_)).then_some(RESUME_ID),
                 };
-                let (_, session, mut launch) = run_launch(&settings, workspace.path()).unwrap();
+                let selection = select_run(&settings, false).unwrap();
+                let (_, session) = selection;
+                let mut launch = run_launch(&settings, workspace.path(), selection).unwrap();
                 assert_eq!(session, expected);
                 if matches!(expected, Session::Resume(_)) {
                     settings.persistent = false;
                     assert_eq!(
-                        run_launch(&settings, workspace.path()).err().unwrap().code,
+                        select_run(&settings, false).err().unwrap().code,
                         "invalid_request"
                     );
                 }

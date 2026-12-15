@@ -10,14 +10,11 @@
     "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"enum\":[9007199254740993]}},\"required\":[\"n\"],\"additionalProperties\":false}"
   },
   "core": {
-    "scenario": {
-      "stdin": "on_demand",
-      "steps": [
+    "scenario": {"stdin": "on_demand", "steps": [
         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["output_schema"]}},
         {"read_stdin": {"lines": 1}},
         {"emit_raw": "{\"type\":\"finished\",\"result\":{\"run_id\":\"{run_id}\",\"provider\":\"claude\",\"status\":\"succeeded\",\"text\":\"\",\"error\":null,\"structured_output\":{\"n\":9007199254740993.0}}}"}
-      ]
-    }
+    ]}
   },
   "expect": {
     "result": {"status": "succeeded", "text": "", "error": null, "structured_output_json": "{\"n\":9007199254740993}"},

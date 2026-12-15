@@ -774,6 +774,12 @@
       }
     },
     "error_match": {
+      "allOf": [
+        {"$ref": "#/$defs/run_error_match"},
+        {"properties": {"code": {"$ref": "common.schema.json#/$defs/error_code"}}}
+      ]
+    },
+    "run_error_match": {
       "oneOf": [
         {
           "type": "null"
@@ -786,7 +792,7 @@
           ],
           "properties": {
             "code": {
-              "$ref": "common.schema.json#/$defs/error_code"
+              "$ref": "common.schema.json#/$defs/run_error_code"
             },
             "message_contains": {
               "type": "string"
@@ -948,7 +954,7 @@
               "$ref": "common.schema.json#/$defs/run_status"
             },
             "error": {
-              "$ref": "#/$defs/error_match"
+              "$ref": "#/$defs/run_error_match"
             },
             "text": {
               "$ref": "#/$defs/optional_string"

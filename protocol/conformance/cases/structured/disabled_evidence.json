@@ -1,20 +1,24 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Disabling schema evidence refuses the request before any provider process.",
+  "description": "A disabled schema route is refused before schema validation, workspace configuration checks or any CLI launch.",
   "operation": "run",
   "requires": ["output_schema"],
   "setup": {
-    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "claude:output_schema"}
+    "codex_config_in_parent": true,
+    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:output_schema"}
   },
   "request": {
-    "provider": "claude",
+    "provider": "codex",
     "prompt": {"text": "Return the synthetic count."},
-    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"
+    "output_schema_json": "{\"type\":\"string\"}"
   },
-  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "fake": {"codex": {"version": "codex-cli 0.177.4"}},
   "expect": {
     "events": {"kinds": ["finished"]},
-    "result": {"status": "failed", "error": {"code": "unsupported_setting"}, "structured_output_json": null},
-    "observed": {"claude": {"invocations": []}}
+    "result": {"status": "failed", "error": {
+      "code": "unsupported_setting",
+      "message_contains": "output_schema is unavailable for the selected run route. This provider has no verified fresh prompt_only route on this platform. Omit output_schema."
+    }, "structured_output_json": null},
+    "observed": {"codex": {"invocations": []}}
   }
 }

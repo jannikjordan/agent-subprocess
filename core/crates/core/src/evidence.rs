@@ -145,6 +145,17 @@ pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[Stri
     if hooks::evidence_off(route.provider.name(), OUTPUT_SCHEMA) {
         return false;
     }
+    // The test runner supplies an explicit fake and a scenario inside its confined root.
+    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
+    if route.permission == Permission::PromptOnly
+        && route.retention == Retention::Ephemeral
+        && let Some([binary, scenario]) = _executable
+        && hooks::get("AGENT_SUBPROCESS_CORE_TEST_SCHEMA_CLI").as_deref() == Some(binary.as_ref())
+        && let Some(root) = hooks::get(hooks::CONFINE)
+        && std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root))
+    {
+        return true;
+    }
     #[cfg(test)]
     if let Ok(allowed) = TEST_SCHEMA_ROUTES.try_with(|rows| rows.contains(&route)) {
         return allowed

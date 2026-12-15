@@ -542,29 +542,44 @@ pub(crate) fn validate_model_effort(
     Ok(())
 }
 
-/// Validate the settings and build the provider arguments for a run.
-pub fn run_launch<'a>(
+/// Validate run selectors without inspecting the workspace or starting a CLI.
+pub(crate) fn select_run<'a>(
     settings: &Settings<'a>,
-    cwd: &Path,
-) -> Result<(Permission, Session<'a>, Launch), Failure> {
+    schema: bool,
+) -> Result<(Permission, Session<'a>), Failure> {
     validate_model_effort(settings.model, settings.effort)?;
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
         "workspace_read" => Permission::WorkspaceRead,
         _ => {
             return Err(Failure::new(
-                "unsupported_setting",
+                if schema {
+                    "invalid_request"
+                } else {
+                    "unsupported_setting"
+                },
                 "Unknown permission profile.",
             ));
         }
     };
-    if permissions == Permission::WorkspaceRead && platform::current() != Some(Platform::Darwin) {
+    if !schema
+        && permissions == Permission::WorkspaceRead
+        && platform::current() != Some(Platform::Darwin)
+    {
         return Err(Failure::new(
             "unsupported_setting",
             "Workspace-only reads are supported on macOS.",
         ));
     }
-    let session = run_session(settings)?;
+    Ok((permissions, run_session(settings)?))
+}
+
+/// Apply workspace policy and build the provider command from validated selectors.
+pub(crate) fn run_launch(
+    settings: &Settings<'_>,
+    cwd: &Path,
+    (permissions, session): (Permission, Session<'_>),
+) -> Result<Launch, Failure> {
     let model = settings.model.filter(|model| !model.is_empty());
     let effort = settings.effort.filter(|effort| !effort.is_empty());
     match settings.provider {
@@ -575,18 +590,15 @@ pub fn run_launch<'a>(
                     "Choose a workspace without project Codex configuration.",
                 ));
             }
-            let cwd = config_path(cwd)?;
-            Ok((
+            Ok(codex_run_launch(
                 permissions,
+                model,
+                effort,
+                config_path(cwd)?,
                 session,
-                codex_run_launch(permissions, model, effort, cwd, session),
             ))
         }
-        Provider::Claude => Ok((
-            permissions,
-            session,
-            claude_launch(permissions, model, effort, "text", session),
-        )),
+        Provider::Claude => Ok(claude_launch(permissions, model, effort, "text", session)),
     }
 }
 

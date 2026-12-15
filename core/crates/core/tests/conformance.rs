@@ -3558,6 +3558,51 @@ fn exact_recorded_file_expectation_checks_the_native_bytes() {
 }
 
 #[test]
+fn output_invalid_is_only_admitted_in_run_expectations() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    for (schema, file, pointer, valid) in [
+        (
+            "conformance-case",
+            "cases/structured/disabled_evidence",
+            "/expect/result/error",
+            true,
+        ),
+        (
+            "sdk-case",
+            "sdk/handshake/output_schema_not_advertised",
+            "/expect/result/error",
+            true,
+        ),
+        (
+            "conformance-case",
+            "cases/inventory/incompatible_and_missing",
+            "/expect/providers/0/error",
+            false,
+        ),
+        (
+            "sdk-case",
+            "sdk/frames/inventory_valid_distinct_entries",
+            "/expect/providers/0/error",
+            false,
+        ),
+        (
+            "sdk-case",
+            "sdk/handshake/session_needs_interactive",
+            "/expect/result/error",
+            false,
+        ),
+    ] {
+        let path = repository().join(format!("protocol/conformance/{file}.json"));
+        let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let validator =
+            fake_cli::schemas::validator(&registry, &format!("{schema}.schema.json")).unwrap();
+        assert!(validator.is_valid(&case), "{file} before mutation");
+        *case.pointer_mut(pointer).unwrap() = json!({"code": "output_invalid"});
+        assert_eq!(validator.is_valid(&case), valid, "{file}");
+    }
+}
+
+#[test]
 fn exact_run_preserves_both_wire_boundaries() {
     let fraction = r#"{"n":0.1234567890123456789012345678901234}"#;
     let members = format!(r#""output_schema":{fraction},"output_\u0073chema":{{}}"#);

@@ -31,7 +31,7 @@ from _scenarios import (
     observations,
     with_run_id,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, RunResult, SessionRequest, _client, _core
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, RunResult, RunSettingError, SessionRequest, _client, _core
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -63,6 +63,13 @@ class SessionRequestPickleTest(unittest.TestCase):
 
 
 class RunPickleTest(unittest.TestCase):
+    def test_run_setting_error_preserves_its_constructor_arguments(self):
+        error = RunSettingError("unsupported_setting", "Omit output_schema.")
+        restored = pickle.loads(pickle.dumps(error))
+        self.assertIs(type(restored), RunSettingError)
+        self.assertEqual((restored.code, restored.message, str(restored)),
+                         (error.code, error.message, str(error)))
+
     def test_pre_schema_state_gets_a_none_default(self):
         for original, name in (
             (RunRequest("claude", ".", Prompt.text("Synthetic.")), "output_schema"),
@@ -143,6 +150,9 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
 
 
 class RunValidationTest(_FakeCodexTest):
+    async def test_malformed_schema_run_selector_is_invalid_request(self):
+        await self.assert_rejected(self.request(permissions=123, output_schema={}))
+
     async def test_invalid_deadlines_fail_before_any_launch(self):
         for deadline in (math.nan, math.inf, -math.inf, True, 0, -1, "1", None):
             with self.subTest(deadline=deadline):

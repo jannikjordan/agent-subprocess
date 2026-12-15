@@ -220,9 +220,11 @@ A cancelled run whose core writer queue overflowed:
 
 The SDK may send `output_schema` after a hello that lists that feature.
 Without the bit, the SDK reports `core_error` before its first write.
-An unverified provider, platform, permission profile and session mode
-combination returns `unsupported_setting` before discovery. A compatible
-CLI must also declare the schema option in its help.
+The core checks the deadline and selectors first. An invalid selector
+returns `invalid_request`. A valid but unverified route returns
+`unsupported_setting` before schema validation, workspace policy or CLI
+discovery. On an eligible route, the core validates the schema before
+checking the workspace. A compatible CLI must declare the schema option.
 
 The schema root is a closed object. Each object has 1-100 properties,
 lists each property exactly once in `required`, and sets

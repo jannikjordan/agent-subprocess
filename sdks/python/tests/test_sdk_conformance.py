@@ -521,9 +521,9 @@ class OptInRunOperation(_core.RunOperation):
 
     fields: frozenset[str] = frozenset()
 
-    @property
-    def opt_ins(self) -> frozenset[str]:
-        return self.fields
+    def prepare(self, seconds, host_cwd=None):
+        frame, _ = _core.RunOperation.prepare(self, seconds, host_cwd)
+        return frame, self.fields
 
 
 class _TransportCase(_CoreCase):
@@ -2358,8 +2358,8 @@ class CoreTransportTest(_CoreCase):
         prepare = _core.RequestFrame.__init__
         transport = None
 
-        def slow_preparation(frame, data):
-            prepare(frame, data)
+        def slow_preparation(frame, data, opt_ins=frozenset()):
+            prepare(frame, data, opt_ins)
             time.sleep(max(0.0, transport._started + 1.1 - transport._loop.time()))
 
         with patch.object(_core.RequestFrame, "__init__", slow_preparation):

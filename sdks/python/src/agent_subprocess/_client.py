@@ -40,14 +40,13 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._schema_requested = request.output_schema is not None
         self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
         self._sequence = 0
         self._consumer = False
         self._overflow = False
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
-        self._result: asyncio.Future[RunResult] = asyncio.get_running_loop().create_future()
+        self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
         self._transport = CoreTransport(
             core,
             RunOperation(self.run_id, request, executable),
@@ -68,15 +67,19 @@ class Session:
 
     async def wait(self) -> RunResult:
         """Return the terminal result, or raise on a refused schema setting."""
-        result = await asyncio.shield(self._result)
-        if self._schema_requested and result.error and result.error.code == "unsupported_setting":
+        finished = await asyncio.shield(self._result)
+        result = finished.result
+        assert isinstance(result, RunResult)
+        if "output_schema" in finished.opt_ins and result.error and result.error.code == "unsupported_setting":
             raise RunSettingError(result.error.code, result.error.message)
         return result
 
     async def cancel(self) -> RunResult:
         """Request cancellation of an active run and wait for cleanup."""
         self._transport.cancel()
-        return await asyncio.shield(self._result)
+        result = (await asyncio.shield(self._result)).result
+        assert isinstance(result, RunResult)
+        return result
 
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.
@@ -108,7 +111,7 @@ class Session:
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
-        self._result.set_result(result)
+        self._result.set_result(finished)
 
 
 class Client:

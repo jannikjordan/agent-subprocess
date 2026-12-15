@@ -184,6 +184,8 @@ pub(crate) enum Scalar {
     String(String),
 }
 
+// Delegate without enum tags or derive macros. The standalone core builds
+// without the serde derive feature that its development validator enables.
 impl Serialize for Scalar {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {

@@ -198,20 +198,22 @@ def _outbound_line(data: bytes) -> bytes:
 
 
 def encode_run(run_id: str, request: RunRequest, executable: object = None) -> bytes:
-    """Encode the `run` frame, with its trailing newline.
+    """Encode one complete run frame."""
+    return prepare_run(run_id, request, executable)[0]
 
-    `executable` is a path or a path with launcher arguments. Prompt
-    semantics, the workspace and provider settings are the core's to judge.
-    """
+
+def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[bytes, frozenset[str]]:
+    """Encode a run and record the opt-ins carried by those exact bytes."""
+    schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
         raise _bad_request("Supply a Prompt with text for the provider.")
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise _bad_request("The run ID must be 1 to 128 safe characters.")
-    # The wire carries only codex, claude and text profiles; any other value
-    # is a setting the SDK does not support, as before the core existed.
     if not isinstance(request.permissions, str):
-        raise WireError("unsupported_setting", "Unknown permission profile.")
+        code = "invalid_request" if schema is not None else "unsupported_setting"
+        raise WireError(code, "Unknown permission profile.")
+    opt_ins = run_opt_ins(request)
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
@@ -221,16 +223,16 @@ def encode_run(run_id: str, request: RunRequest, executable: object = None) -> b
         **_model_fields(request),
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
-        **run_opt_ins(request),
+        **opt_ins,
     }
     if executable is not None:
         frame["executable"] = _argv(executable)
     line = _encode(frame)
-    schema = request.output_schema
-    if schema is None:
-        return line
-    snapshot = _snapshot_exact_object(schema, MAX_SCHEMA_BYTES)
-    return _outbound_line(line[:-2] + b',"output_schema":' + snapshot.compact() + b"}")
+    if schema is not None:
+        snapshot = _snapshot_exact_object(schema, MAX_SCHEMA_BYTES)
+        line = _outbound_line(line[:-2] + b',"output_schema":' + snapshot.compact() + b"}")
+        opt_ins["output_schema"] = None
+    return line, frozenset(opt_ins)
 
 
 def encode_list_providers(
@@ -1185,6 +1187,7 @@ class Finished:
 
     result: RunResult | tuple[ProviderInfo, ...] | SessionResult
     truncated: bool = False
+    opt_ins: frozenset[str] = frozenset()
 
 
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
@@ -1351,7 +1354,7 @@ class InboundFrames:
             if expects_output != ("structured_output" in result):
                 raise _bad_frame("The core sent a result with an invalid structured output presence.")
             finished = Finished(
-                _run_result(frame["result"], *self._run), frame.get("truncated") is True
+                _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
             )
         else:
             finished = Finished(_inventory(frame["providers"]))
