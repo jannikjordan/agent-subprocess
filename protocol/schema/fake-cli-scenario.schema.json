@@ -346,7 +346,7 @@
       }
     },
     "step_stdout": {
-      "description": "Write raw text to stdout, repeated as one write.",
+      "description": "Write raw text to stdout, repeated as one write. Use this step for native records with exact numeric spellings or deliberately duplicated members.",
       "type": "object",
       "additionalProperties": false,
       "required": [

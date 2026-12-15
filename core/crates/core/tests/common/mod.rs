@@ -160,6 +160,48 @@ pub enum Line {
     Eof,
 }
 
+struct ReceivedLine {
+    parsed: Line,
+    size: usize,
+    finished_bytes: Option<Vec<u8>>,
+}
+
+impl ReceivedLine {
+    fn new(parsed: Line, size: usize) -> Self {
+        Self {
+            parsed,
+            size,
+            finished_bytes: None,
+        }
+    }
+
+    fn parse(bytes: Vec<u8>, capture_finished: bool) -> Self {
+        let parsed = parse_line(&bytes);
+        let size = bytes.len();
+        let capture = capture_finished
+            && matches!(&parsed, Line::Frame(value) if value["type"] == "finished");
+        Self {
+            parsed,
+            size,
+            finished_bytes: capture.then_some(bytes),
+        }
+    }
+}
+
+#[test]
+fn terminal_capture_preserves_raw_payload_tokens() {
+    let bytes = br#"{"type":"finished","result":{"run_id":"exact","provider":"claude","status":"succeeded","text":"","error":null,"structured_output":{"n":0.1234567890123456789012345678901234,"\u006e":1}}}"#;
+    let captured = ReceivedLine::parse(bytes.to_vec(), true);
+    assert!(matches!(captured.parsed, Line::Frame(_)));
+    assert_eq!(captured.size, bytes.len());
+    assert_eq!(captured.finished_bytes.as_deref(), Some(bytes.as_slice()));
+    assert!(
+        ReceivedLine::parse(bytes.to_vec(), false)
+            .finished_bytes
+            .is_none()
+    );
+}
+
 /// Lets a test stall the core's stdout reader.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<OnceLock<Option<usize>>>);
@@ -191,7 +233,7 @@ impl Gate {
 pub struct Core {
     pub child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<(Line, usize)>,
+    lines: Receiver<ReceivedLine>,
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Asks the stdout reader to close its read handle.
     abandon: Arc<AtomicBool>,
@@ -286,17 +328,18 @@ fn parse_line(line: &[u8]) -> Line {
 /// counted as they are read, before any buffering or parsing.
 fn read_lines(
     mut stdout: ChildStdout,
-    sender: &std::sync::mpsc::Sender<(Line, usize)>,
+    sender: &std::sync::mpsc::Sender<ReceivedLine>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
     cap: Option<Cap>,
+    capture_finished: bool,
 ) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 65_536];
     let mut delivered = false;
     let mut lines = 0usize;
     let mut received = 0usize;
-    let send = |line, size| sender.send((line, size));
+    let send = |line, size| sender.send(ReceivedLine::new(line, size));
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
@@ -336,7 +379,10 @@ fn read_lines(
                 return;
             }
             lines += 1;
-            if send(parse_line(&line), line.len()).is_err() {
+            if sender
+                .send(ReceivedLine::parse(line, capture_finished))
+                .is_err()
+            {
                 return;
             }
         }
@@ -429,16 +475,21 @@ pub fn write_within<W: Write + Send + 'static>(
 
 impl Core {
     pub fn start(launch: Launch) -> Self {
-        Self::spawn(launch, None)
+        Self::spawn(launch, None, false)
+    }
+
+    /// Keep terminal wire bytes for assertions that need exact JSON.
+    pub fn start_capturing_finished(launch: Launch) -> Self {
+        Self::spawn(launch, None, true)
     }
 
     /// Start a core whose stdout reader stops past `cap` and reports the
     /// excess as an invalid line.
     pub fn start_capped(launch: Launch, cap: Cap) -> Self {
-        Self::spawn(launch, Some(cap))
+        Self::spawn(launch, Some(cap), false)
     }
 
-    fn spawn(launch: Launch, cap: Option<Cap>) -> Self {
+    fn spawn(launch: Launch, cap: Option<Cap>, capture_finished: bool) -> Self {
         // The core counts a request's budget from its hello, so the slow,
         // once-per-process setup (building the fake CLI, compiling the
         // schemas) must not fall between the hello and the request.
@@ -476,8 +527,9 @@ impl Core {
         let gate = launch.gate;
         let abandon = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abandon);
-        let reader =
-            std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag, cap));
+        let reader = std::thread::spawn(move || {
+            read_lines(stdout, &sender, gate.as_ref(), &flag, cap, capture_finished)
+        });
         Self {
             child,
             stdin,
@@ -495,10 +547,23 @@ impl Core {
 
     /// Include the original wire size, including the newline.
     pub fn next_line_with_size(&self, limit: Duration) -> Option<(Line, usize)> {
+        self.receive(limit).map(|line| (line.parsed, line.size))
+    }
+
+    /// Include the untouched line when this reader captured a terminal frame.
+    pub fn next_line_with_finished_bytes(
+        &self,
+        limit: Duration,
+    ) -> Option<(Line, Option<Vec<u8>>)> {
+        self.receive(limit)
+            .map(|line| (line.parsed, line.finished_bytes))
+    }
+
+    fn receive(&self, limit: Duration) -> Option<ReceivedLine> {
         match self.lines.recv_timeout(limit) {
             Ok(line) => Some(line),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some((Line::Eof, 0)),
+            Err(RecvTimeoutError::Disconnected) => Some(ReceivedLine::new(Line::Eof, 0)),
         }
     }
 
