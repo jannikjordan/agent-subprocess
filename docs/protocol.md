@@ -1030,8 +1030,10 @@ control messages up to 1 MiB, one generated string or raw write up to
 records per step. It checks a size before allocating. A step over a limit
 is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
 `hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
-scenario's directory, also after resolving symbolic links and junctions;
-anything else fails the step.
+scenario's directory, including after resolving symbolic links and junctions.
+The fake reserves `.fake-observations` for its lock and staging file.
+If a writer is killed mid-record, the next writer reclaims the staging file
+under the lock before appending.
 
 ### Fake core
 

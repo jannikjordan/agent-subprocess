@@ -11,6 +11,7 @@ const SIDECAR_SUFFIX: &str = ".scenario.json";
 /// A scenario bigger than this is a mistake, not a fixture.
 const MAX_SCENARIO_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_OBSERVATIONS: &str = "observations.jsonl";
+const OBSERVATION_STATE: &str = ".fake-observations";
 
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -61,6 +62,10 @@ fn load(path: &Path) -> Result<Value, String> {
 /// symbolic links and junctions: an existing target, or the directory that
 /// will hold a new one, must resolve to a place under the directory.
 pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
+    resolve_paths(base, name).map(|(path, _)| path)
+}
+
+fn resolve_paths(base: &Path, name: &str) -> Result<(PathBuf, PathBuf), String> {
     let relative = Path::new(name);
     let plain = !relative.as_os_str().is_empty()
         && relative
@@ -71,18 +76,35 @@ pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
     if !plain {
         return Err(outside());
     }
+    let reserved = || format!("path {name:?} is reserved for observations");
+    if observation_state_path(relative) {
+        return Err(reserved());
+    }
     let path = base.join(relative);
     let root = fs::canonicalize(base).map_err(|error| format!("scenario directory: {error}"))?;
     // A dangling link exists but cannot be resolved, so it is refused too.
-    let anchor = if path.symlink_metadata().is_ok() {
-        fs::canonicalize(&path)
-    } else {
-        fs::canonicalize(path.parent().unwrap_or(base))
-    };
-    match anchor {
-        Ok(anchor) if anchor.starts_with(&root) => Ok(path),
-        _ => Err(outside()),
+    let resolved = match path.symlink_metadata() {
+        Ok(_) => fs::canonicalize(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::canonicalize(path.parent().unwrap_or(base))
+                .map(|parent| parent.join(path.file_name().unwrap_or_default()))
+        }
+        Err(error) => Err(error),
     }
+    .map_err(|_| outside())?;
+    if !resolved.starts_with(root) {
+        return Err(outside());
+    }
+    if observation_state_path(&resolved) {
+        return Err(reserved());
+    }
+    Ok((path, resolved))
+}
+
+fn observation_state_path(path: &Path) -> bool {
+    path.components().any(|part| {
+        matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(OBSERVATION_STATE))
+    })
 }
 
 /// A scenario with where it lives and where its observations go.
@@ -104,9 +126,8 @@ pub fn open<'a>(args: &'a [String], usage: &str) -> Result<Opened<'a>, String> {
         .get("observe")
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_OBSERVATIONS);
-    let observations = resolve(&base, name)?;
     // Keep writing to an existing in-scenario link's target after replacement.
-    let observations = fs::canonicalize(&observations).unwrap_or(observations);
+    let (_, observations) = resolve_paths(&base, name)?;
     Ok(Opened {
         scenario,
         base,
@@ -147,28 +168,29 @@ fn append_record(
     path: &Path,
     write_record: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    // Lock a stable sibling because replacing the log would leave its
-    // existing lock on the old file. The next writer must copy the new log.
-    let mut lock_name = path.file_name().unwrap_or_default().to_owned();
-    lock_name.push(".lock");
-    let lock_path = path.with_file_name(lock_name);
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+    let parent = fs::canonicalize(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let state = parent.join(OBSERVATION_STATE);
+    match fs::create_dir(&state) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    if !state.symlink_metadata()?.is_dir() || fs::canonicalize(&state)? != state {
+        return Err(io::Error::other(
+            "the reserved observation directory must be a regular directory",
+        ));
     }
-    let lock = options.open(lock_path)?;
-    lock.lock()?;
 
-    let (staging, mut file) = Staging::create(path)?;
+    // The lock serializes all logs in this directory, including across replacements.
+    let _lock = observation_lock(&state.join("lock"))?;
+    let pending = state.join("pending");
+    // With no other writer holding the lock, any pending file is from an aborted write.
+    match fs::remove_file(&pending) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let (staging, mut file) = Staging::create_at(pending)?;
     match File::open(path) {
         Ok(mut current) => {
             io::copy(&mut current, &mut file)?;
@@ -183,15 +205,86 @@ fn append_record(
     fs::rename(staging.path(), path)
 }
 
+fn observation_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = match options.open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match options.clone().create_new(true).open(path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            // Some shared filesystems attach a different lock to the creating handle.
+            options.open(path)?
+        }
+        opened => opened?,
+    };
+    if !lock.metadata()?.is_file() || observation_lock_links(&lock)? != 1 {
+        return Err(io::Error::other(
+            "the reserved observation lock must be a regular file with one link",
+        ));
+    }
+    lock.lock()?;
+    Ok(lock)
+}
+
+#[cfg(unix)]
+fn observation_lock_links(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn observation_lock_links(file: &File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file handle is open and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+#[cfg(test)]
+#[path = "../tests/common/private_directory.rs"]
+mod test_directory;
+
 #[cfg(test)]
 mod tests {
+    use super::test_directory::private_directory;
     use super::*;
-    use std::{sync::Barrier, thread};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::{Barrier, mpsc};
+    use std::{thread, time::Duration};
+
+    #[test]
+    fn observation_tests_get_fresh_private_directories() {
+        let first = private_directory();
+        let second = private_directory();
+        assert_ne!(first, second);
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+    }
 
     #[test]
     fn interrupted_append_leaves_only_complete_observations_visible() {
-        let directory = std::env::temp_dir().join(format!("fake-observations-{}", process::id()));
-        fs::create_dir(&directory).unwrap();
+        let directory = private_directory();
         let path = directory.join("observations.jsonl");
         let before = b"{\"first\":true}\n";
         append_record(&path, |file| file.write_all(before)).unwrap();
@@ -215,9 +308,7 @@ mod tests {
 
     #[test]
     fn concurrent_observers_preserve_each_others_records() {
-        let directory =
-            std::env::temp_dir().join(format!("fake-concurrent-observations-{}", process::id()));
-        fs::create_dir(&directory).unwrap();
+        let directory = private_directory();
         let path = directory.join("observations.jsonl");
         let observer = Observer::new(path.clone(), "test");
         let start = Barrier::new(4);
@@ -244,6 +335,91 @@ mod tests {
             .collect();
         entries.sort_unstable();
         assert_eq!(entries, (0..64).collect::<Vec<_>>());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn observers_reject_hard_links_to_the_lock() {
+        let directory = private_directory();
+        let path = directory.join("observations.jsonl");
+        let observer = Observer::new(path.clone(), "test");
+        observer.record(json!("committed")).unwrap();
+        let committed = fs::read(&path).unwrap();
+        fs::hard_link(
+            directory.join(OBSERVATION_STATE).join("lock"),
+            directory.join("lock-alias"),
+        )
+        .unwrap();
+        let error = observer.record(json!("rejected")).unwrap_err();
+        assert!(error.contains("regular file with one link"), "{error}");
+        assert_eq!(fs::read(path).unwrap(), committed);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn next_append_reclaims_staging_left_by_a_killed_writer() {
+        const CHILD_PATH: &str = "FAKE_OBSERVATION_CRASH_TEST_PATH";
+        const READY: &str = "partial observation staged";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            append_record(Path::new(&path), |file| {
+                file.write_all(b"{\"second\":")?;
+                println!("{READY}");
+                io::stdout().flush()?;
+                // The parent kills this process while its lock and stage are open.
+                io::stdin().read_exact(&mut [0])
+            })
+            .unwrap();
+            return;
+        }
+
+        let directory = private_directory();
+        let path = directory.join("observations.jsonl");
+        let pending = directory.join(OBSERVATION_STATE).join("pending");
+        let before = b"{\"first\":true}\n";
+        append_record(&path, |file| file.write_all(before)).unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scenario::tests::next_append_reclaims_staging_left_by_a_killed_writer",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (ready, waiting) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            if BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains(READY))
+            {
+                let _ = ready.send(());
+            }
+        });
+        let staged = waiting.recv_timeout(Duration::from_secs(10));
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        staged.expect("the child staged a partial record");
+        killed.unwrap();
+        assert!(!status.success());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::read(&pending).unwrap(),
+            [before.as_slice(), b"{\"second\":"].concat()
+        );
+
+        let after = b"{\"third\":true}\n";
+        append_record(&path, |file| file.write_all(after)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [before.as_slice(), after].concat()
+        );
+        assert!(!pending.exists(), "the abandoned stage is still present");
         fs::remove_dir_all(directory).unwrap();
     }
 }
