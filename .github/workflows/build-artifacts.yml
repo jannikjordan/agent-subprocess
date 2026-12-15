@@ -82,6 +82,13 @@ jobs:
           --release-dir "core/target/$TARGET/release"
           --cargo-messages "$RUNNER_TEMP/messages.json"
           --out "$RUNNER_TEMP/core-$TARGET"
+      - name: Check that the Linux gate refuses an unreadable provider fixture
+        if: runner.os == 'Linux'
+        env:
+          AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR: core/target/${{ matrix.target }}/release
+          PYTHONPATH: tests
+        run: >-
+          python -m unittest -v test_package.PackageTest.test_linux_stage_rejects_an_unreadable_provider_sidecar
       # The release core skips exactly the cases that need the debug core's
       # hooks; the smoke job must skip the same recorded set.
       - name: Run the conformance cases against the release core

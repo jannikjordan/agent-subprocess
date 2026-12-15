@@ -194,7 +194,8 @@ packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
    roots on macOS and Linux. Linux staging requires PRoot and checks that a
    fake at `/usr/local/bin/codex` is visible in a control filesystem and
    absent in the filesystem used to run the core. Staging checks the fake
-   CLI for static linking before running it in that filesystem.
+   CLI for static linking and verifies that a normal `--version` invocation
+   records itself in that filesystem before launching the core.
 
    The Linux runners verify the SHA-256 of the
    [PRoot v5.5.0 source archive](https://codeload.github.com/proot-me/proot/tar.gz/25dc6a3134891f98a79f57ce1c2c1b23ff15cad1)

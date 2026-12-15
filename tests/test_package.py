@@ -547,8 +547,8 @@ class PackageTest(unittest.TestCase):
         if sys.platform != "linux":
             return nullcontext()
 
-        def native(command, fake):
-            return command, package.gate_environment(fake.parent, fake.parent.parent / "empty", os.environ)
+        def native(command, fake, empty):
+            return command, package.gate_environment(fake.parent, empty, os.environ)
 
         # The real Linux staging gate uses static release binaries, while
         # these tests check process handling with the host's debug fixtures.
@@ -675,30 +675,88 @@ class PackageTest(unittest.TestCase):
             package.check_argument_gate(fake, fake)
         run.assert_not_called()
 
-    def test_linux_argument_gate_rejects_a_visible_canary(self):
+    def test_linux_argument_gate_rejects_unexpected_canary_visibility(self):
         fake = _binaries.fake_cli()
         run = subprocess.run
 
-        def probe(command, **options):
-            # Resolve the fixture's paths as PRoot would. Model a leak by
-            # exposing the control's fixed-root provider in the gate view.
-            root = Path(command[2])
-            if root.name == "rootfs":
-                shutil.copytree(root.parent / "outside" / "usr", root / "usr")
-            index = command.index("--package-paths-absent")
-            paths = [root / path.lstrip("/") for path in command[index + 1 :]]
-            options["env"] = os.environ
-            return run([fake, command[index], *paths], **options)
+        for description in ("visible outside the gate", "absent inside the gate"):
+            with self.subTest(description=description):
+                def probe(command, **options):
+                    # Model PRoot path translation and run the actual fixture probe.
+                    root = Path(command[2])
+                    index = command.index("--package-paths-absent")
+                    paths = [root / path.lstrip("/") for path in command[index + 1 :]]
+                    outside = command[index - 1] == package.LINUX_CANARY
+                    if outside and description == "visible outside the gate":
+                        paths[0].unlink()
+                    elif not outside and description == "absent inside the gate":
+                        paths[0].parent.mkdir(parents=True)
+                        shutil.copy2(fake, paths[0])
+                    options["env"] = os.environ
+                    return run([fake, command[index], *paths], **options)
 
+                with (
+                    patch.object(package.sys, "platform", "linux"),
+                    patch.object(package.shutil, "which", return_value="/usr/bin/proot"),
+                    patch.object(package.subprocess, "run", side_effect=probe),
+                    patch.object(package, "run_refused", return_value=(package.ARGUMENT_GATE_EXIT, 0, False)) as refused,
+                    self.assertRaisesRegex(ValueError, f"canary must be {description}"),
+                ):
+                    package.check_argument_gate(fake, fake)
+                refused.assert_not_called()
+
+    def test_linux_argument_gate_uses_the_fixture_paths_in_the_guest(self):
+        empty = self.root / "rootfs" / "renamed-workdir"
+        empty.mkdir(parents=True)
+        fake = empty.with_name("renamed-bin") / "codex"
+        fake.parent.mkdir()
+        fake.write_bytes(b"fixture")
         with (
-            patch.object(package.sys, "platform", "linux"),
             patch.object(package.shutil, "which", return_value="/usr/bin/proot"),
-            patch.object(package.subprocess, "run", side_effect=probe),
-            patch.object(package, "run_refused", return_value=(package.ARGUMENT_GATE_EXIT, 0, False)) as refused,
-            self.assertRaisesRegex(ValueError, "absent inside the gate.*is visible"),
+            patch.object(package, "check_gate_canary") as canary,
+            patch.object(package, "check_gate_provider") as provider,
         ):
-            package.check_argument_gate(fake, fake)
+            command, env = package.linux_gate_command([str(fake), "--test-discover", "codex"], fake, empty)
+        self.assertEqual(env["PATH"], "/renamed-bin")
+        for name in (*package.DISCOVERY_ROOTS, *package.CONFIG_HOMES):
+            self.assertEqual(env[name], "/renamed-workdir", name)
+        self.assertEqual(command[command.index("-w") + 1], "/renamed-workdir")
+        wrapper = command[:-3]
+        self.assertEqual(canary.call_args.args[0][: len(wrapper) + 1], [*wrapper, "/renamed-bin/codex"])
+        provider.assert_called_once_with(
+            [*wrapper, "/renamed-bin/codex", "--version"], env, fake.with_name(package.GATE_OBSERVATIONS)
+        )
+
+    def test_linux_argument_gate_provider_preflight_consumes_the_invocation_record(self):
+        fake = self.root / ("codex.exe" if os.name == "nt" else "codex")
+        shutil.copy2(_binaries.fake_cli(), fake)
+        observations = fake.with_name(package.GATE_OBSERVATIONS)
+        scenario = {"version": "codex-cli 0.0.0", "observe": observations.name}
+        self.write(fake.name + ".scenario.json", json.dumps(scenario).encode())
+        package.check_gate_provider([str(fake), "--version"], dict(os.environ), observations)
+        self.assertFalse(observations.exists())
+        with self.assertRaisesRegex(ValueError, "no valid invocation record"):
+            package.check_gate_provider([sys.executable, "-c", "pass"], dict(os.environ), observations)
+
+    def test_linux_stage_rejects_an_unreadable_provider_sidecar(self):
+        release = os.environ.get("AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR")
+        if not release:
+            self.skipTest("needs the Linux release binaries and PRoot from the Build artifacts job")
+        prepare = package.linux_gate_command
+
+        def hide_sidecar(command, fake, empty):
+            fake.with_name(fake.name + ".scenario.json").chmod(0)
+            return prepare(command, fake, empty)
+
+        out = self.root / "staged"
+        with (
+            patch.object(package, "linux_gate_command", side_effect=hide_sidecar),
+            patch.object(package, "run_refused") as refused,
+            self.assertRaisesRegex(ValueError, "provider preflight exited with 2.*cannot read scenario"),
+        ):
+            package.stage(os.environ["TARGET"], Path(release), self.root / "messages.json", out)
         refused.assert_not_called()
+        self.assertFalse(out.exists())
 
     @_binaries.needs_debug_core
     def test_argument_gate_hides_the_fixed_discovery_roots(self):
@@ -721,10 +779,11 @@ class PackageTest(unittest.TestCase):
         # The stand-in records into the file where the provider fake would.
         gate = self.root / "gate"
         gate.mkdir()
-        observed = "rootfs/fixture-bin/invocations.jsonl" if sys.platform == "linux" else "bin/invocations.jsonl"
+        fixtures = "rootfs/fixture-bin" if sys.platform == "linux" else "bin"
+        observed = f"{fixtures}/{package.GATE_OBSERVATIONS}"
         core = self.stand_in_core({"exit": 2}, directory=gate, observe=observed)
-        directory = patch.object(package.tempfile, "TemporaryDirectory", return_value=nullcontext(str(gate)))
-        with directory, self.assertRaisesRegex(ValueError, "started a provider"):
+        temporary = patch.object(package.tempfile, "TemporaryDirectory", return_value=nullcontext(str(gate)))
+        with temporary, self.assertRaisesRegex(ValueError, "started a provider"):
             self.check_argument_gate(core, _binaries.fake_cli())
 
     @_binaries.needs_debug_core

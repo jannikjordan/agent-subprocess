@@ -23,7 +23,7 @@ import venv
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +41,7 @@ HOOK_MARKERS = (b"AGENT_SUBPROCESS_CORE_TEST_", b"test-hook:", b"--test-discover
 # A release core must refuse any command line this fast.
 ARGUMENT_GATE_SECONDS = 5
 ARGUMENT_GATE_EXIT = 2
+GATE_OBSERVATIONS = "invocations.jsonl"
 # The environment roots core discovery reads besides PATH.
 DISCOVERY_ROOTS = (
     "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMFILES", "PROGRAMW6432",
@@ -253,13 +254,13 @@ def check_argument_gate(core: Path, fake: Path) -> None:
         directory.mkdir()
         codex = directory / ("codex.exe" if os.name == "nt" else "codex")
         shutil.copy2(fake, codex)
-        scenario = {"version": "codex-cli 0.0.0", "observe": "invocations.jsonl"}
+        scenario = {"version": "codex-cli 0.0.0", "observe": GATE_OBSERVATIONS}
         codex.with_name(codex.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
         empty = root / "empty"
         empty.mkdir()
         command = [str(core), "--test-discover", "codex"]
         if linux:
-            command, env = linux_gate_command(command, codex)
+            command, env = linux_gate_command(command, codex, empty)
         else:
             command, env = hidden(command), gate_environment(directory, empty, os.environ)
         status, written, held = run_refused(command, env, empty)
@@ -272,7 +273,7 @@ def check_argument_gate(core: Path, fake: Path) -> None:
             raise ValueError(f"{core} left stdout open after a command line.")
         if written:
             raise ValueError(f"{core} wrote {written} bytes to stdout after a command line.")
-        if (directory / "invocations.jsonl").exists():
+        if (directory / GATE_OBSERVATIONS).exists():
             raise ValueError(f"{core} started a provider after a command line.")
 
 
@@ -285,7 +286,7 @@ def hidden(command: list[str]) -> list[str]:
     return ["/usr/bin/sandbox-exec", "-p", profile, *command]
 
 
-def gate_environment(directory: Path, empty: Path, inherited: Mapping[str, str]) -> dict[str, str]:
+def gate_environment(directory: PurePath, empty: PurePath, inherited: Mapping[str, str]) -> dict[str, str]:
     """Point discovery and configuration at the gate fixtures, including on case-insensitive hosts."""
     redirected = (*DISCOVERY_ROOTS, *CONFIG_HOMES)
     roots = {name.upper() for name in (*redirected, "PATH")}
@@ -294,20 +295,24 @@ def gate_environment(directory: Path, empty: Path, inherited: Mapping[str, str])
     return env
 
 
-def linux_gate_command(command: list[str], fake: Path) -> tuple[list[str], dict[str, str]]:
+def linux_gate_command(command: list[str], fake: Path, empty: Path) -> tuple[list[str], dict[str, str]]:
     """Prepare and verify the Linux filesystem view for the trusted staging check."""
     proot = shutil.which("proot")
     if proot is None:
         raise ValueError("The Linux argument gate requires PRoot on PATH.")
     proot = os.path.abspath(proot)
 
-    root = fake.parent.parent
+    root = empty.parent
     scratch = root.parent
-    shutil.copy2(command[0], root / "package-core")
+    core = root / "package-core"
+    shutil.copy2(command[0], core)
+    guest = PurePosixPath("/")
+    guest_fake = guest / fake.relative_to(root).as_posix()
+    guest_empty = guest / empty.relative_to(root).as_posix()
     # The fake uses /proc/self/exe for its scenario and /dev/null for stdio.
     # PRoot's -R/-S aliases would bind extra host paths into this view.
-    gate = [proot, "-r", str(root), "-w", "/empty", "-b", "/proc", "-b", "/dev/null"]
-    env = gate_environment(Path("/fixture-bin"), Path("/empty"), {})
+    gate = [proot, "-r", str(root), "-w", str(guest_empty), "-b", "/proc", "-b", "/dev/null"]
+    env = gate_environment(guest_fake.parent, guest_empty, {})
     env["PROOT_TMP_DIR"] = str(scratch)
 
     # Give the positive control its own view with a fake at a fixed absolute
@@ -323,22 +328,45 @@ def linux_gate_command(command: list[str], fake: Path) -> tuple[list[str], dict[
     # All Linux fixed binary directories and their derived npm directories
     # descend from these roots, including /lib/node_modules via /bin.
     check_gate_canary(
-        [*gate, "/fixture-bin/codex", "--package-paths-absent", LINUX_CANARY, "/usr", "/bin", "/home", "/lib"],
+        [*gate, str(guest_fake), "--package-paths-absent", LINUX_CANARY, "/usr", "/bin", "/home", "/lib"],
         env, expected=0, description="absent inside the gate",
     )
-    return [*gate, "/package-core", *command[1:]], env
+    check_gate_provider([*gate, str(guest_fake), "--version"], env, fake.with_name(GATE_OBSERVATIONS))
+    return [*gate, str(guest / core.name), *command[1:]], env
 
 
 def check_gate_canary(command: list[str], env: dict[str, str], *, expected: int, description: str) -> None:
     """Require the filesystem probe to return the expected visibility result."""
-    try:
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=ARGUMENT_GATE_SECONDS)
-    except subprocess.TimeoutExpired as error:
-        raise ValueError(f"Linux argument gate canary timed out while checking that it is {description}.") from error
+    result = run_gate_probe(command, env, f"canary ({description})")
     if result.returncode != expected:
         raise ValueError(
             f"Linux argument gate canary must be {description}, got exit {result.returncode}. {result.stderr.strip()}"
         )
+
+
+def check_gate_provider(command: list[str], env: dict[str, str], observations: Path) -> None:
+    """Prove that a normal provider invocation can load its scenario and record itself."""
+    result = run_gate_probe(command, env, "provider preflight")
+    if result.returncode != 0:
+        raise ValueError(
+            f"Linux argument gate provider preflight exited with {result.returncode}. {result.stderr.strip()}"
+        )
+    try:
+        record = json.loads(observations.read_text("utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("Linux argument gate provider preflight produced no valid invocation record.") from error
+    if not isinstance(record, dict) or record.get("kind") != "version" or record.get("argv") != ["--version"]:
+        raise ValueError("Linux argument gate provider preflight produced an unexpected invocation record.")
+    # Leave only invocations made by the core for the argument gate to detect.
+    observations.unlink()
+
+
+def run_gate_probe(command: list[str], env: dict[str, str], description: str) -> subprocess.CompletedProcess[str]:
+    """Run a bounded Linux probe before launching the core under PRoot."""
+    try:
+        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=ARGUMENT_GATE_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"Linux argument gate {description} timed out.") from error
 
 
 def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int | None, int, bool]:
