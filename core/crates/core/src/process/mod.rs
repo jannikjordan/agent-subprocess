@@ -157,6 +157,34 @@ pub struct Spec {
     pub label: &'static str,
 }
 
+#[cfg(test)]
+impl Spec {
+    /// Check the native limits against the exact argv and environment to be launched.
+    pub(crate) fn check_argument_size(&self) -> Result<()> {
+        sys::check_argument_size(self)
+    }
+}
+
+#[cfg(test)]
+fn argument_size_failure() -> Failure {
+    Failure::new(
+        "invalid_request",
+        "The provider launch arguments and environment exceed a host limit.",
+    )
+}
+
+/// Keep an argument-size refusal from looking like a retryable discovery error.
+#[cfg(test)]
+pub(crate) fn map_argument_size_error(error: Error) -> Error {
+    #[cfg(unix)]
+    if matches!(&error, Error::Os(os) if os.raw_os_error() == Some(libc::E2BIG)) {
+        return argument_size_failure().into();
+    }
+    // Windows also uses ERROR_FILENAME_EXCED_RANGE for paths. Only the
+    // encoded command line check can attribute its length to the arguments.
+    error
+}
+
 #[cfg(unix)]
 pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
 #[cfg(windows)]
@@ -781,6 +809,41 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[cfg(unix)]
+    #[test]
+    fn feature_launch_e2big_is_an_invalid_request_without_discovery_retry() {
+        // Discovery retries OS errors. The same refusal from a probe or
+        // inference must remain a terminal request failure.
+        let error = std::io::Error::from_raw_os_error(libc::E2BIG);
+        let mapped = super::map_argument_size_error(error.into());
+        assert_eq!(mapped.code(), Some("invalid_request"));
+        assert_eq!(mapped.into_failure(), super::argument_size_failure());
+    }
+
+    #[test]
+    fn feature_launch_preserves_unrelated_os_errors() {
+        #[cfg(unix)]
+        let codes = [libc::ENAMETOOLONG, libc::ENOENT, libc::EACCES];
+        #[cfg(windows)]
+        let codes = {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_FILENAME_EXCED_RANGE, ERROR_PATH_NOT_FOUND,
+            };
+            [
+                ERROR_FILENAME_EXCED_RANGE as i32,
+                ERROR_PATH_NOT_FOUND as i32,
+                ERROR_ACCESS_DENIED as i32,
+            ]
+        };
+        for code in codes {
+            let original = std::io::Error::from_raw_os_error(code);
+            let expected = crate::failure::os_failure(&original);
+            let mapped = super::map_argument_size_error(original.into());
+            assert!(matches!(&mapped, super::Error::Os(os) if os.raw_os_error() == Some(code)));
+            assert_eq!(mapped.into_failure(), expected);
+        }
+    }
 
     /// The fake CLI binary, resolved as the core resolves executables.
     fn fake_cli() -> PathBuf {
