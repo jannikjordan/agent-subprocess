@@ -5,6 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
+#[cfg(test)]
+pub(crate) mod schema_file;
+
 /// A platform the discovery rules know, named as in the reference package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -434,7 +437,7 @@ fn extended_length(path: &Path) -> Vec<u16> {
     }
 }
 
-/// A directory's file-system identity, without following a final link.
+/// A file-system identity for a directory path or an already open file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity(pub(crate) u64, pub(crate) u64);
 
@@ -449,20 +452,43 @@ impl Identity {
         Ok(Self(metadata.dev(), metadata.ino()))
     }
 
+    #[cfg(all(unix, test))]
+    pub(crate) fn of_file(file: &std::fs::File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self(metadata.dev(), metadata.ino()))
+    }
+
     #[cfg(windows)]
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         let file = std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        Self::of_handle(&file, true)
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn of_file(file: &std::fs::File) -> io::Result<Self> {
+        Self::of_handle(file, false)
+    }
+
+    #[cfg(windows)]
+    fn of_handle(file: &std::fs::File, directory: bool) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            GetFileInformationByHandle,
+        };
         // SAFETY: zero is a valid value for the plain struct the call fills.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: the handle is open and the out pointer is valid.
@@ -470,10 +496,11 @@ impl Identity {
             return Err(io::Error::last_os_error());
         }
         let attributes = info.dwFileAttributes;
-        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
             || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (!directory && info.nNumberOfLinks != 1)
         {
-            return Err(io::Error::other("not a directory"));
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
         Ok(Self(u64::from(info.dwVolumeSerialNumber), index))
@@ -488,6 +515,8 @@ impl Identity {
 pub struct TemporaryDirectory {
     path: PathBuf,
     identity: Identity,
+    #[cfg(test)]
+    recursive_cleanup: bool,
 }
 
 impl TemporaryDirectory {
@@ -519,15 +548,8 @@ impl TemporaryDirectory {
         unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
-        for attempt in 0u32..100 {
-            let path = base.join(unique_name("provider-cli-check", attempt));
-            match create_private_directory(&path) {
-                Ok(()) => return Self::bind(path, unicode, resolve),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other("no unique probe directory"))
+        let path = exclusive_directory(base, "provider-cli-check", create_private_directory)?;
+        Self::bind(path, unicode, resolve)
     }
 
     /// Own the new directory by identity before anything else can fail,
@@ -548,6 +570,8 @@ impl TemporaryDirectory {
         let mut directory = Self {
             path: created,
             identity,
+            #[cfg(test)]
+            recursive_cleanup: true,
         };
         let resolved = resolve(&directory.path)?;
         if Identity::of(&resolved)? != directory.identity {
@@ -568,10 +592,30 @@ impl TemporaryDirectory {
 
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if !self.recursive_cleanup {
+            return;
+        }
         if Identity::of(&self.path).is_ok_and(|identity| identity == self.identity) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn exclusive_directory(
+    base: &Path,
+    prefix: &str,
+    create: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    for attempt in 0u32..100 {
+        let path = base.join(unique_name(prefix, attempt));
+        match create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("no unique temporary directory"))
 }
 
 /// Remove the `\\?\` prefix Windows adds to canonical paths when the plain

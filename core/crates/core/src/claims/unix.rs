@@ -1,10 +1,11 @@
+use super::DirectoryAccess;
 use crate::platform;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) struct Namespace(u32);
+pub(crate) struct Namespace(u32);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
@@ -17,24 +18,35 @@ impl Namespace {
         home.is_absolute().then(|| ("/".into(), home.join(state)))
     }
 
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: getuid takes no arguments and returns the current real UID.
         Ok(Self(unsafe { libc::getuid() }))
     }
 
-    pub(super) fn create_directory(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn create_directory(&self, path: &Path) -> io::Result<()> {
         platform::create_private_directory(path)
     }
 
-    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
+    pub(crate) fn verify_directory(&self, path: &Path, access: DirectoryAccess) -> io::Result<()> {
         let info = fs::symlink_metadata(path)?;
         // On Linux the group mode bits include the POSIX ACL mask, which bounds
         // write access for named users and groups as well as the owning group.
         let mode = info.mode() & 0o777;
-        let allowed = if private {
-            info.uid() == self.0 && mode == 0o700
-        } else {
-            (info.uid() == self.0 || info.uid() == 0) && mode & 0o022 == 0
+        let private = |mask| info.uid() == self.0 && info.mode() & mask == 0o700;
+        let ancestor = || (info.uid() == self.0 || info.uid() == 0) && mode & 0o022 == 0;
+        // The sticky bit gives the directory owner and a child's owner control of
+        // that entry. Both owners are checked before we traverse the child.
+        #[cfg(test)]
+        let sticky = || info.uid() == 0 && info.mode() & 0o1000 != 0;
+        let allowed = match access {
+            DirectoryAccess::Ancestor => ancestor(),
+            DirectoryAccess::Private => private(0o777),
+            #[cfg(test)]
+            DirectoryAccess::Schema => private(0o7777),
+            #[cfg(test)]
+            DirectoryAccess::TemporaryAncestor => ancestor() || sticky(),
+            #[cfg(test)]
+            DirectoryAccess::TemporaryBase => private(0o7777) || sticky(),
         };
         if !info.is_dir() || !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -45,25 +57,60 @@ impl Namespace {
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
+        let file = no_follow()
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
+        self.verify_file(&file, true)?;
+        Ok(file)
+    }
+
+    fn verify_file(&self, file: &File, empty: bool) -> io::Result<()> {
         let info = file.metadata()?;
+        let mode = if empty { 0o777 } else { 0o7777 };
         if !info.is_file()
             || info.uid() != self.0
-            || info.mode() & 0o777 != 0o600
-            || info.len() != 0
+            || info.mode() & mode != 0o600
+            || (empty && info.len() != 0)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         #[cfg(target_os = "macos")]
-        darwin_acl::check_file(&file)?;
-        Ok(file)
+        darwin_acl::check_file(file)?;
+        Ok(())
+    }
+}
+
+fn no_follow() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options
+}
+
+#[cfg(test)]
+impl Namespace {
+    pub(crate) fn temporary_root(path: &Path) -> io::Result<&Path> {
+        if path.is_absolute() {
+            Ok(Path::new("/"))
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    pub(crate) fn create_schema_file(&self, path: &Path) -> io::Result<File> {
+        no_follow().write(true).create_new(true).open(path)
+    }
+
+    pub(crate) fn reopen_schema_file(&self, path: &Path) -> io::Result<File> {
+        no_follow().open(path)
+    }
+
+    pub(crate) fn verify_schema_file(&self, file: &File) -> io::Result<()> {
+        self.verify_file(file, false)
     }
 }
 

@@ -7,9 +7,9 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-use unix::Namespace;
+pub(crate) use unix::Namespace;
 #[cfg(windows)]
-use windows::Namespace;
+pub(crate) use windows::Namespace;
 
 use crate::failure::Failure;
 use crate::platform::{self, Identity};
@@ -292,35 +292,77 @@ fn open_claim(key: &str) -> io::Result<File> {
     open_claim_in(anchor, &base, key)
 }
 
-fn open_claim_in(mut anchor: PathBuf, base: &std::path::Path, key: &str) -> io::Result<File> {
+#[derive(Clone, Copy)]
+pub(crate) enum DirectoryAccess {
+    Ancestor,
+    Private,
+    #[cfg(test)]
+    TemporaryAncestor,
+    #[cfg(test)]
+    TemporaryBase,
+    #[cfg(test)]
+    Schema,
+}
+
+impl DirectoryAccess {
+    #[cfg(windows)]
+    fn private(self) -> bool {
+        match self {
+            Self::Private => true,
+            #[cfg(test)]
+            Self::Schema => true,
+            _ => false,
+        }
+    }
+}
+
+/// Visit each directory from the trusted anchor down without skipping a parent.
+pub(crate) fn walk_directories(
+    mut anchor: PathBuf,
+    base: &Path,
+    mut check: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let relative = base
         .strip_prefix(&anchor)
         .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    let security = Namespace::new()?;
-    security.verify_directory(&anchor, false)?;
-    for part in relative.components().chain(
-        CLAIM_DIRECTORY_COMPONENTS
-            .into_iter()
-            .map(|name| Component::Normal(name.as_ref())),
-    ) {
+    check(&anchor)?;
+    for part in relative.components() {
         let Component::Normal(name) = part else {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         anchor.push(name);
-        let private = !base.starts_with(&anchor);
-        match security.verify_directory(&anchor, private) {
-            Ok(()) => continue,
+        check(&anchor)?;
+    }
+    Ok(())
+}
+
+fn open_claim_in(anchor: PathBuf, base: &Path, key: &str) -> io::Result<File> {
+    let security = Namespace::new()?;
+    let claims = CLAIM_DIRECTORY_COMPONENTS
+        .into_iter()
+        .fold(base.to_path_buf(), |path, part| path.join(part));
+    walk_directories(anchor.clone(), &claims, |path| {
+        if path == anchor {
+            return security.verify_directory(path, DirectoryAccess::Ancestor);
+        }
+        let access = if base.starts_with(path) {
+            DirectoryAccess::Ancestor
+        } else {
+            DirectoryAccess::Private
+        };
+        match security.verify_directory(path, access) {
+            Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        match security.create_directory(&anchor) {
+        match security.create_directory(path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        security.verify_directory(&anchor, private)?;
-    }
-    security.open_file(&anchor.join(key))
+        security.verify_directory(path, access)
+    })?;
+    security.open_file(&claims.join(key))
 }
 
 fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
