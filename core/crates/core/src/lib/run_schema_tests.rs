@@ -675,7 +675,10 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
     ] {
         let steps = match completion {
             Completion::Failure => {
-                vec![json!({"emit": {"type": "turn.failed"}}), json!({"exit": 1})]
+                vec![
+                    json!({"emit": {"type": "turn.failed", "error": {"message": "Synthetic failure"}}}),
+                    json!({"exit": 1}),
+                ]
             }
             Completion::Cancel | Completion::Timeout | Completion::SdkEof => vec![
                 json!({"touch": "prompt-read"}),
