@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -350,8 +351,17 @@ auto_update = true
         self.assertEqual(list(root.iterdir()), [])
         self.assertTrue((target / "sentinel").is_file())
 
+    def measured_row_seconds(self):
+        """Time one passing row: everything a timing-out row does before its child starts."""
+        started = time.monotonic()
+        self.assertEqual(self.exercise("C-F")[0], 0)
+        return time.monotonic() - started
+
     def test_timeout_cancels_the_provider_group(self):
-        code, line = self.exercise("C-F", "timeout", keep=True, seconds=4)
+        # The fake child starts a Python process inside the row budget. A fixed budget fails on a slow
+        # machine before the child exists, so scale it by how long a whole passing row took here.
+        budget = max(4, 3 * self.measured_row_seconds())
+        code, line = self.exercise("C-F", "timeout", keep=True, seconds=budget)
         self.assertEqual(code, 1)
         self.assertIn("fail (row timeout)", line)
         workspace, = self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*")
