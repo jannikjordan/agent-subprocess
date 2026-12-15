@@ -469,10 +469,10 @@ class CoreProcessTest(unittest.TestCase):
         allow_exit = threading.Event()
         await_exit = _core._CoreProcess._await_exit
 
-        def held_exit(owner):
+        def held_exit(owner, **options):
             if not allow_exit.wait(READY_BOUND):
                 raise AssertionError("the loop did not close")
-            await_exit(owner)
+            await_exit(owner, **options)
 
         async def main():
             spawned = asyncio.Event()

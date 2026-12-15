@@ -322,6 +322,8 @@ verified live.
   (an invalid deadline, prompt text or run ID, an unknown provider, a
   permission profile that is not text) settles that way before the core
   starts, so no process is launched for it.
+  A request rejection recorded by the owner before the watchdog expires
+  takes priority over expiry.
 - Startup guarantees bounded caller waiting, finite SDK-controlled startup
   waits and retries, and eventual owner termination once external
   operations return and the OS permits cleanup. Alongside the working

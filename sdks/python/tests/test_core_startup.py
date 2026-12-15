@@ -225,11 +225,11 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                 connect = connect_write if attaching == 0 else connect_read
                 return await connect(factory, pipe)
 
-            def held_reap(owner):
+            def held_reap(owner, **options):
                 loop.call_soon_threadsafe(reaping.set)
                 if not release_reap.wait(BOUND):
                     raise AssertionError("the test did not release reap")
-                original_reap(owner)
+                original_reap(owner, **options)
 
             with (
                 self.subTest(fd=fd),
@@ -302,6 +302,39 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(transport.closed(), BOUND)
             child.assert_reaped(self, code=3)
             kill.assert_called_once()
+            self.assertEqual(child.fault.attempts, [None, None])
+
+    async def test_refused_startup_kill_retries_stdin_released_after_registration_fails(self):
+        loop = asyncio.get_running_loop()
+        await_exit = _core._CoreProcess._await_exit
+        waiting_for_exit = threading.Event()
+        reserved_open = []
+
+        def watch_exit(owner, **options):
+            waiting_for_exit.set()
+            await_exit(owner, **options)
+
+        def fail_registration(*args, **kwargs):
+            transport._facts.deadline = loop.time() - _core.WATCHDOG_SECONDS - 1
+            transport._evaluate()
+            if not waiting_for_exit.wait(BOUND):
+                raise AssertionError("the owner did not reach the exit wait")
+            reserved_open.append(not _core._pipe_closed(child.pipes[0]))
+            raise OSError("injected stdin registration failure")
+
+        with (
+            patch.object(loop, "_make_write_pipe_transport", fail_registration),
+            patch.object(_core._CoreProcess, "_await_exit", watch_exit),
+            patch.object(_core._CoreProcess, "kill", side_effect=PermissionError) as kill,
+            Child(loop, "before").gated("import sys; sys.stdin.read(); sys.exit(3)") as child,
+        ):
+            transport = await self.begin(child)
+            child.release.set()
+            self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+            await asyncio.wait_for(transport.closed(), BOUND)
+            self.assertEqual(reserved_open, [True])
+            kill.assert_called_once()
+            child.assert_reaped(self, code=3)
             self.assertEqual(child.fault.attempts, [None, None])
 
 
@@ -749,11 +782,11 @@ class StoppedLoopTest(unittest.TestCase):
         await_exit = _core._CoreProcess._await_exit
         entered, release = threading.Event(), threading.Event()
 
-        def held_exit(owner):
+        def held_exit(owner, **options):
             entered.set()
             if not release.wait(BOUND):
                 raise AssertionError("the test did not release reap")
-            await_exit(owner)
+            await_exit(owner, **options)
 
         with patch.object(_core._CoreProcess, "_await_exit", held_exit):
             with self.held_loop() as (loop, child, transport, _, completion):

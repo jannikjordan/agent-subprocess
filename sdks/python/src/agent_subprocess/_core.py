@@ -938,15 +938,14 @@ class _CoreProcess:
         self.stop()
         attached = self._state is _StartupState.ATTACHED
         if self._popen is not None:
+            retry_stdin = False
             if not attached:
                 self._close_owned_pipes()
                 try:
                     self.kill()
                 except OSError:
-                    # A second try at an open stdin may deliver the EOF that
-                    # ends a child the OS would not let us kill.
-                    self._close_owned_pipes(retry_stdin=True)
-            self._await_exit()
+                    retry_stdin = True
+            self._await_exit(retry_stdin=retry_stdin)
             with self._lock:
                 self._returncode = self._popen.wait()
                 self._popen = None
@@ -1017,7 +1016,7 @@ class _CoreProcess:
         if transport is not None:
             _LIVE.discard(transport._task)
 
-    def _await_exit(self) -> None:
+    def _await_exit(self, *, retry_stdin: bool = False) -> None:
         """Return once the core exited, unreaped on POSIX unless polled under the lock."""
         assert self._popen is not None
         delay = self.POLL[0]
@@ -1027,6 +1026,10 @@ class _CoreProcess:
                 self._send_kills()
                 if self._popen.returncode is not None:
                     return
+                if retry_stdin:
+                    # A failed registration can return stdin to the owner
+                    # after a refused kill. EOF can still end the child.
+                    self._close_owned_pipes(retry_stdin=True)
                 if os.name == "nt":
                     try:
                         self._popen.wait(self.CHECK)
