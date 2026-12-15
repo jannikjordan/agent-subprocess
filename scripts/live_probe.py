@@ -386,19 +386,19 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
         )
     # Use string filters while log show scans the store. The reducer checks
     # exact loss and denial patterns on the much smaller result set.
+    helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
+    subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
     predicate = (
         f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
         f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS " mach-lookup " AND ({denials}))'
         ' OR ((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
         ' AND (eventMessage CONTAINS[c] "log " OR eventMessage CONTAINS[c] "trace "))'
+        # A structured loss record can have only helper or subsystem attribution.
+        f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
     )
-    if authenticated:
-        helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
-        subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
-        predicate += f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
-        if not provider_trace:
-            # The PID channel must be covered within the same two witnesses.
-            predicate += f" OR (processID == {pid})"
+    if authenticated and not provider_trace:
+        # The PID channel must be covered within the same two witnesses.
+        predicate += f" OR (processID == {pid})"
     return predicate
 
 

@@ -4,7 +4,7 @@
 mod common;
 
 use common::{errors, private_directory, registry, validator};
-use fake_cli::executable::link_directory;
+use fake_cli::executable::{close_stdout_reader, link_directory, spawn};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -18,17 +18,6 @@ use std::time::{Duration, Instant};
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-core");
 const PATIENCE: Duration = Duration::from_secs(20);
 const MIB: usize = 1024 * 1024;
-
-// On macOS, std sets close-on-exec after creating the pipe. A concurrent
-// spawn in that window can inherit an end that a test expects to close.
-#[cfg(target_os = "macos")]
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
-fn spawn(command: &mut Command) -> Child {
-    #[cfg(target_os = "macos")]
-    let _launch = SPAWN_LOCK.lock().unwrap();
-    command.spawn().unwrap()
-}
 
 fn hello() -> Value {
     json!({ "type": "hello", "protocol": 1, "core_version": "0.4.0" })
@@ -141,7 +130,8 @@ impl Core {
                 .stdin(stdin)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
-        );
+        )
+        .unwrap();
         let stdin = child.stdin.take();
         let raw_stdout = Mutex::new(child.stdout.take());
         let stderr = Pipe::collect(child.stderr.take().unwrap());
@@ -162,10 +152,7 @@ impl Core {
 
     /// Close the read end of stdout without ever draining it.
     fn drop_stdout(&mut self) {
-        // A fork can briefly hold even a close-on-exec end until it execs.
-        #[cfg(target_os = "macos")]
-        let _launch = SPAWN_LOCK.lock().unwrap();
-        drop(self.raw_stdout.lock().unwrap().take().unwrap());
+        close_stdout_reader(self.raw_stdout.get_mut().unwrap().take().unwrap());
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -742,7 +729,8 @@ fn a_console_stdin_is_never_read() {
                 .args(["--exact", "a_console_stdin_is_never_read", "--nocapture"])
                 .env(CHILD, "1")
                 .creation_flags(CREATE_NO_WINDOW),
-        );
+        )
+        .unwrap();
         // The child bounds each of its own waits by PATIENCE; this bounds
         // the child as a whole.
         let started = Instant::now();
@@ -830,7 +818,8 @@ fn the_sidecar_scenario_serves_a_launcher_that_passes_no_arguments() {
             .current_dir(&directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped()),
-    );
+    )
+    .unwrap();
     let mut stdout = String::new();
     child
         .stdout
