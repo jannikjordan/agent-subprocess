@@ -8,11 +8,12 @@ triggers, size limits, API differences and prompt files.
 
 ## Feature vocabulary
 
-- `requires` names wire features the core can list in `hello.features`.
-  The 0.5.1 release lists `session`, `interactive`,
-  `interactive_permission_modes` and `interactive_ephemeral`. Cases can
-  also name planned features (`output_schema` and `reports`) or the
-  test-only interactive features below.
+- The [case schema](../protocol/schema/conformance-case.schema.json)
+  allows `session`, `interactive`, `interactive_ephemeral`, the planned
+  `output_schema` and `reports`, and the test-only interactive features
+  below in `requires`. The 0.5.1 core advertises
+  `interactive_permission_modes` in `hello.features`. The case schema
+  excludes it from `requires`.
 - Provider inventory flags never appear in `requires`.
   `interactive_auto_review` and `interactive_full_access` indicate verified
   modes for a specific provider. The SDK uses the wire feature

@@ -83,9 +83,9 @@ rows guard against SDK defects and protect the provider processes.
   the `report` event kind and the `report` member on any event (`reports`),
   `structured_output` and the `output_invalid` code (`output_schema`), and
   the `session_not_found` and `session_busy` codes (`resume_session_id`).
-  An SDK treats an unsolicited opt-in value as a
-  frame error. Two additions are
-  always on: `hello.features` and the inventory entry's `features`.
+  An SDK treats an unsolicited opt-in value as a frame error. The core
+  always sends `hello.features`. Inventory `features` needs no request
+  opt-in. The core omits it when the provider lacks interactive support.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
 - The interactive session is opt-in as a whole (feature `interactive`):
@@ -468,13 +468,13 @@ unchanged.
 ### Opening
 
 The core validates `open_session` before it starts any provider and
-answers a refused setting with a failed `finished`: `workspace_trusted`
-not true, a `resume_session_id` that is no lowercase canonical UUID, a
-missing working directory or a reserved name in `env_passthrough` are
-`invalid_request`. The core reserves its telemetry variables and
-`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`. It excludes the latter
-from the child environment. Unknown or unavailable approval modes, a
-provider without interactive support, and an untrusted workspace return
+answers a refused setting with a failed `finished`. Missing or false
+`workspace_trusted` returns `invalid_request`. A `resume_session_id` that
+isn't a lowercase canonical UUID, a missing working directory or a reserved
+name in `env_passthrough` also returns `invalid_request`. The core reserves
+its telemetry variables and `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
+It excludes the latter from the child environment. Unknown or unavailable
+approval modes and a provider without interactive support return
 `unsupported_setting`. Another library writer on the same native session
 returns `session_busy`.
 `startup_timeout_seconds` (default 120) bounds the start until the session
@@ -718,17 +718,17 @@ three deny it. A provider request no decision covers is
 declined by the core and reported as a `notice` with reason
 `unsupported_request` and its `method`.
 
-Plan exit. Accepting a `plan_exit` never lets the provider leave plan mode
-inside the turn. The reply must carry a `next_mode` from the request's
-`next_modes`; `plan` or any other value is rejected (`invalid_request`,
-reason `decision_not_offered`). On `accept` the core answers the provider
-with a denial and an interrupt (the message says the plan was approved
-and work continues in a new turn), denies every other request of that
-turn (`approval_resolved` reason `turn_ended`), ends the turn
-`plan_accepted` with `next_mode`, and only then reopens the provider in
-that mode on the same native session. The reopened provider starts
-`awaiting_attestation` where it reports late; the app's next `send` starts
-the work.
+Plan exit. An `accept` reply to a Claude `plan_exit` must carry a
+`next_mode` from the request's `next_modes`. Any other value returns
+`invalid_request` with reason `decision_not_offered`. An ephemeral session
+rejects a valid `accept` with `unsupported_operation`. In a persistent
+session, the core sends the provider a denial with an interrupt. The
+reply says the plan was approved and work continues in a new turn. The
+core denies the turn's remaining requests (`approval_resolved` with
+reason `turn_ended`) and ends it as `plan_accepted` with `next_mode`. It
+then reopens the same native session in the selected mode. The reopened
+provider starts `awaiting_attestation` where it reports late. The app's
+next `send` starts the work.
 
 ### Backpressure, draining and order
 

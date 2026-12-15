@@ -168,7 +168,7 @@ and resume against a fake Codex App Server.
    between the app and the native Claude Code terminal in a live check.
 4. Add the C# SDK.
 5. Add the Node.js SDK.
-6. Document tool integrations.
+6. Build tool integrations.
 
 The [architecture plan](docs/architecture.md#delivery-order) has the details.
 

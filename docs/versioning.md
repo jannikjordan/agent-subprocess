@@ -117,9 +117,10 @@ prompts out of issues.
   require a consuming project to adapt.
 - Cut a short-lived release branch from tested `dev`. Before opening the
   release PR into `main`, check `README.md`, the status sections of
-  `VISION.md`, the docs in `docs/` and the example READMEs against the new
-  version's changelog entry. Update anything stale. The release reviewer
-  checks the same files against the entry before approval.
+  `VISION.md`, the docs in `docs/`, the example READMEs and
+  `sdks/python/README.md` against the new version's changelog entry. Update
+  anything stale. The release reviewer checks the same files against the
+  entry before approval.
 - Open the release PR into `main`. It runs the three platform checks and
   the full **Build artifacts** matrix on every PR into `main`. Branch rules
   require only the platform checks, so confirm that every **Build artifacts** job

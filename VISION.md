@@ -130,10 +130,10 @@ belong to the consuming orchestrator.
    the core without changing its public API.
 3. **Assistant and workflow features.** Version 0.5.0 added explicit resume
    and interactive sessions to the core and Python SDK. Version 0.5.1 added
-   the elevated modes and ephemeral chat. Fix known bugs and verify the
-   providers live on Linux and Windows. Then finish the Python SDK with final
-   JSON Schema output, opt-in live task reports, live Codex text deltas for
-   restricted runs and a live check of native Claude Code terminal handoff.
+   the elevated modes and ephemeral chat. Provider support for interactive
+   sessions is on only when its checks pass. Final JSON Schema output,
+   opt-in live task reports and live Codex text deltas for restricted runs
+   are still planned.
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

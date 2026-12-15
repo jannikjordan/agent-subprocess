@@ -67,8 +67,9 @@ Rules:
   them in `hello.features`, the SDK sends an opt-in field only when the core
   advertised its feature, and the core sends an opt-in value (an event
   kind, result field or error code) only for a request that opted in. The
-  SDK rejects an unsolicited one as `core_error`. `hello.features` and the
-  inventory entry's `features` are always on.
+  SDK rejects an unsolicited one as `core_error`. The core always sends
+  `hello.features`. Inventory `features` needs no request opt-in. The core
+  omits it when the provider lacks interactive support.
 - The SDK assigns the run ID, so events can be routed before the first
   core line arrives. The core echoes it in every event and in the result.
 - Frame caps: the SDK sends at most 8 MiB per line, which covers a 1 MiB
@@ -126,9 +127,10 @@ Rules:
   carries its `turn_id`, and `turn_finished` closes it exactly once.
 - **Approval modes.** `ask`, `accept_edits` and `plan` shipped in 0.5.0.
   Version 0.5.1 adds `auto_review` and `full_access` for both providers. The
-  core adds no isolation in either mode. Codex `full_access` disables the
-  Codex sandbox. A mode change in a persistent session reopens the provider
-  between turns on the same native session and expires process-scoped grants.
+  core adds no isolation in either mode. Codex `auto_review` keeps Codex's
+  `workspace-write` sandbox. Codex `full_access` disables the Codex sandbox.
+  A mode change in a persistent session reopens the provider between turns
+  on the same native session and expires process-scoped grants.
 - **Retention.** Interactive chat is persistent by default. Version 0.5.1
   also supports ephemeral chat on Claude Code 2.1.346 and Codex CLI 0.177.4.
   Ephemeral chats cannot resume, set a title or switch modes.
@@ -173,10 +175,10 @@ Rules:
   `turn_finished`) is written before `finished`. On an explicit `close` the
   core may discard queued events it cannot deliver within the grace period;
   it reports the count in an `events_discarded` notice before `finished`.
-- **Persistence and handoff.** Interactive sessions use the native CLI
-  history. A fresh Codex thread can report an ID before its first turn
-  creates a saved rollout. The app can offer Resume after a completed
-  turn and handles `session_not_found` if the stored thread is missing.
+- **Persistence and handoff.** Persistent chats use the native CLI history.
+  A fresh Codex thread can report an ID before its first turn creates a
+  saved rollout. The app can offer Resume after a completed turn and
+  handles `session_not_found` if the stored thread is missing.
   A library-side claim allows one library writer per
   native session (`session_busy` on contention), and each provider's own
   locking or live-session listing is used where it exists. The library never
@@ -198,8 +200,8 @@ Rules:
   app also sets `trust_workspace`. Codex then records trust in the user's
   `config.toml`, as the native CLI does, and the app should ask its user
   first.
-- **First-release limits.** No transcript restore on resume, plain-text user
-  input only, no message into a running turn, no automatic reviewers.
+- **Current limits.** No transcript restore on resume, plain-text user
+  input only, and one active turn at a time.
 
 ## Deadlines and cancellation
 
@@ -442,6 +444,9 @@ Each phase is one or more PRs into `dev` with independent review.
     iterator and `AbortSignal`, `client.listProviders` and an interactive
     session. It inherits the same features from the core. Added to the
     release pipeline and smoke tests.
+12. **Tool integrations.** Build and document bounded provider-supported
+    integrations. The consuming app selects and authorizes the tools and
+    can surface tool status or validated results through the session.
 
 ## Owner decisions
 

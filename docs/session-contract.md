@@ -74,10 +74,8 @@ with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
 versions with `unsupported_setting`. An ephemeral request with
 `resume_session_id` or `title` fails with `invalid_request`. During the chat,
 `set_title()` and `set_approval_mode()` return a rejected command result
-with `unsupported_operation`.
-This also prevents accepting a Claude plan exit that would change the
-mode. Codex verifies any requested effort before accepting a turn in an
-ephemeral session.
+with `unsupported_operation`. Codex verifies any requested effort before
+accepting a turn in an ephemeral session.
 
 ```python
 from agent_subprocess import (
@@ -234,9 +232,11 @@ Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while
 it is pending. Incomplete previews offer refusal decisions. Claude tool
 requests can offer `allow`, `deny` and `cancel`. For a question, send
-`answer` and the selected `answers` mapping, or `deny`. To accept a plan
-exit, pass `accept` with an offered `next_mode`. The core ends the plan turn
-as `plan_accepted` and reopens in the selected mode before the next turn.
+`answer` and the selected `answers` mapping, or `deny`. In a persistent
+Claude chat, accept a plan exit with `accept` and an offered `next_mode`.
+The core ends the plan turn as `plan_accepted` and reopens in the selected
+mode before the next turn. In an ephemeral chat, acceptance returns a
+rejected command result with `unsupported_operation`.
 `ApprovalResolved` marks the request as no longer pending. Automated review
 completions, when a provider emits them, are observations. Their
 `review_id` cannot be used with `reply`.
