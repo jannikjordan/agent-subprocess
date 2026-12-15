@@ -32,6 +32,7 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
+from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
@@ -64,7 +65,6 @@ DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.
-HOOK_PREFIX = "AGENT_SUBPROCESS_CORE_TEST_"
 SYSTEM_BIN_DIRS_HOOK = HOOK_PREFIX + "SYSTEM_BIN_DIRS"
 APPLICATIONS_HOOK = HOOK_PREFIX + "APPLICATIONS"
 CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
@@ -314,18 +314,6 @@ def report_scenario(provider: str, marker: str) -> dict:
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
-def fixture_preflight(request):
-    """Match the core's explicit fixture route without adding a production bypass."""
-    def eligible(feature, mode):
-        if f"{mode.provider}:{feature}" in os.environ.get(HOOK_PREFIX + "EVIDENCE_OFF", "").split(","):
-            return False
-        if os.environ.get(HOOK_PREFIX + "FIXTURE_CLI") and mode.permissions == "prompt_only" and mode.retention == "ephemeral":
-            return True
-        return _run_rules.verified(feature, mode)
-    _run_rules.preflight(request, eligible=eligible)
-
-
-
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
     report = getattr(event, "report", None)
@@ -538,6 +526,23 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
                             await self.check(case)
                 assert_exact_request(self, read_observations(root / "core.jsonl"))
+
+    async def test_exact_run_fixture_is_portable(self):
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                await self.test_exact_run_preserves_wire_and_result()
+
+    @needs_debug_core
+    async def test_debug_fixture_evidence_is_portable(self):
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}},
+                  "required": ["n"], "additionalProperties": False}
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                with self.assertRaises(RunSettingError):
+                    fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
+                for provider in PROVIDERS:
+                    await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
+                await self.test_reports_through_real_core()
 
     @needs_debug_core
     async def test_structured_vectors_through_real_core(self):
@@ -822,7 +827,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         refused = False
-        with self.confined_discovery(setup), patch.object(_client, "preflight", fixture_preflight):
+        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
             try:
                 events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
             except RunSettingError as error:
