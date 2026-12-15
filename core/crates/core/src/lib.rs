@@ -42,8 +42,7 @@ mod time;
 mod user_cli;
 
 use process::{Stop, StopHandle, StopReason, stop_channel};
-use protocol::{Inbound, RunFrame, RunIdentity, Writer};
-use serde_json::Value;
+use protocol::{Inbound, RunIdentity, Writer};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
@@ -65,14 +64,7 @@ pub fn main_entry() -> ! {
         Ok(runtime) => runtime,
         Err(_) => std::process::exit(STARTUP_EXIT),
     };
-    let code = runtime.block_on(serve(
-        start_stdio,
-        async |request, writer, stop, deadline| {
-            let outcome = operation::run(request, writer, stop, deadline).await;
-            process::settle_orphans().await;
-            outcome.finish(stop)
-        },
-    ));
+    let code = runtime.block_on(serve(start_stdio));
     std::process::exit(code)
 }
 
@@ -98,7 +90,6 @@ async fn serve<F: FnOnce()>(
         watch::Sender<Option<String>>,
         StopHandle,
     ) -> io::Result<(Writer, F)>,
-    run: impl AsyncFnOnce(RunFrame, &Writer, &Stop, Instant) -> Value,
 ) -> i32 {
     let identity = Arc::new(Mutex::new(None));
     // The stdin reader reserves one slot for an ordered overflow marker.
@@ -110,7 +101,7 @@ async fn serve<F: FnOnce()>(
     else {
         return STARTUP_EXIT;
     };
-    let code = dispatch(&writer, &identity, frames, close, stop_handle, stop, run).await;
+    let code = dispatch(&writer, &identity, frames, close, stop_handle, stop).await;
     if code == 0 {
         finish_output();
     }
@@ -124,7 +115,6 @@ async fn dispatch(
     close: watch::Receiver<Option<String>>,
     stop_handle: StopHandle,
     stop: Stop,
-    run: impl AsyncFnOnce(RunFrame, &Writer, &Stop, Instant) -> Value,
 ) -> i32 {
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
     // The SDK debits the time it spent before writing the request.
@@ -153,7 +143,9 @@ async fn dispatch(
                 provider: request.provider,
             });
             let deadline = operation::deadline_after(request.deadline_seconds, start);
-            writer.finish_run(run(request, writer, &stop, deadline).await);
+            let outcome = operation::run(request, writer, &stop, deadline).await;
+            process::settle_orphans().await;
+            writer.finish_run(outcome.finish(&stop));
         }
         Inbound::Inventory(request) => {
             let entries = operation::inventory(request, &stop, start).await;
@@ -177,7 +169,7 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokio::sync::oneshot;
-    use tokio::time::{advance, sleep};
+    use tokio::time::advance;
 
     #[tokio::test(start_paused = true)]
     async fn work_crossing_the_hello_based_deadline_fits_the_budget_from_receipt() {
@@ -190,20 +182,14 @@ mod tests {
         });
         let frame = protocol::parse_frame(frame.to_string().as_bytes(), true);
         let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
+            let writer = Writer::new();
+            let output = writer.clone();
             assert!(hello_tx.send((Instant::now(), sender)).is_ok());
-            Ok((Writer::new(), || {}))
-        };
-        let mut finished = None;
-        let run = async |request: RunFrame, _: &Writer, stop: &Stop, deadline| {
-            assert_eq!(request.run_id, "r1");
-            let result =
-                process::before_stop(sleep(Duration::from_millis(1500)), stop, deadline).await;
-            assert!(
-                result.is_ok(),
-                "dispatched work timed out before the request's budget expired"
-            );
-            finished = Some(Instant::now());
-            json!({"status": "succeeded"})
+            Ok((writer, move || {
+                let finished = output.take_finished_for_test().expect("run did not finish");
+                assert_eq!(finished["result"]["run_id"], "r1");
+                assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+            }))
         };
         let send = async {
             // The SDK can send only after the core started its writer.
@@ -213,9 +199,10 @@ mod tests {
             hello
         };
 
-        let (code, hello) = tokio::join!(biased; serve(start_io, run), send);
+        let run = operation::TEST_RUN_DELAY.scope(Duration::from_millis(1500), serve(start_io));
+        let (code, hello) = tokio::join!(biased; run, send);
         assert_eq!(code, 0);
-        let finished = finished.expect("the request was dispatched");
+        let finished = Instant::now();
         assert!(finished > hello + budget);
         assert!(finished < hello + before_write + budget);
     }

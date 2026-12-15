@@ -108,14 +108,21 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(Path(run["cwd"]).samefile(directory))
 
     async def assert_succeeds(self, client, request):
-        session = None
+        start = _client.CoreTransport
+        transport = None
+
+        def capture(*args, **kwargs):
+            nonlocal transport
+            transport = start(*args, **kwargs)
+            return transport
+
         try:
-            async with client.start(request) as session:
-                result = await session.wait()
+            with patch.object(_client, "CoreTransport", capture):
+                result = await client.run(request)
         finally:
-            if session is not None:
+            if transport is not None:
                 # The core inherits the host cwd. Windows keeps it open until the core exits.
-                await asyncio.wait_for(session._transport.closed(), RELEASE_BOUND)
+                await asyncio.wait_for(transport.closed(), RELEASE_BOUND)
         self.assertEqual((result.status, result.error), ("succeeded", None))
         return result
 
