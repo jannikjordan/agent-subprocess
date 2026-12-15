@@ -74,6 +74,7 @@ pub(super) const RULES: &[Rule] = &[
     },
 ];
 pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only or workspace_read"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID")];
+pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[("deadline", "The deadline must be a finite number of seconds above zero."), ("selector", "Invalid {parameter}. Expected {domain}."), ("retention_pair", "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh.")];
 pub(super) const FALLBACK_PERMISSIONS: &str = "prompt_only";
 pub(super) const RETENTION: &str = "ephemeral";
 pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "session=\"ephemeral\"", "omit resume_session_id"];

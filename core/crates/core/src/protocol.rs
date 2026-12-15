@@ -168,10 +168,7 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
 fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     let invalid = crate::run_rules::invalid_selector;
     if deadline(frame).is_err() {
-        return Some(Failure::new(
-            "invalid_request",
-            "The deadline must be a finite number of seconds above zero.",
-        ));
+        return Some(crate::run_rules::validation_failure("deadline"));
     }
     if !matches!(
         frame.get("permissions").and_then(Value::as_str),
@@ -189,10 +186,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         return Some(invalid("resume_session_id"));
     }
     if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
-        return Some(Failure::new(
-            "invalid_request",
-            "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh.",
-        ));
+        return Some(crate::run_rules::validation_failure("retention_pair"));
     }
     None
 }
@@ -551,11 +545,12 @@ const RUN: &[Field] = &[
     plain("prompt"),
     plain("model"),
     plain("effort"),
-    plain("permissions"),
-    plain("deadline_seconds"),
+    // A numeric decode failure must not discard the feature presence or identity.
+    payload("permissions"),
+    payload("deadline_seconds"),
     plain("executable"),
-    plain("session"),
-    plain("resume_session_id"),
+    payload("session"),
+    payload("resume_session_id"),
     raw_payload("output_schema"),
     raw_payload("reports"),
 ];
@@ -1644,6 +1639,40 @@ mod tests {
             parse_frame(broken.as_bytes(), true),
             Inbound::Invalid
         ));
+    }
+
+    #[test]
+    fn overflowing_run_selectors_remain_attributable() {
+        for (parameter, message) in [
+            (
+                "deadline_seconds",
+                "The deadline must be a finite number of seconds above zero.",
+            ),
+            (
+                "permissions",
+                "Invalid permissions. Expected prompt_only or workspace_read.",
+            ),
+            (
+                "session",
+                "Invalid session. Expected ephemeral or persistent.",
+            ),
+            (
+                "resume_session_id",
+                "Invalid resume_session_id. Expected a lowercase UUID.",
+            ),
+        ] {
+            let mut frame = json!({"type":"run", "run_id":"r1", "provider":"claude", "cwd":"/w",
+                "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":1,
+                "output_schema":{}, "reports":{}});
+            frame[parameter] = json!("overflow-selector");
+            let raw = frame.to_string().replace("\"overflow-selector\"", "1e1000");
+            let Inbound::Run(request) = parse_frame(raw.as_bytes(), true) else {
+                panic!("a selector decode failure lost attribution: {parameter}");
+            };
+            let failure = request.selector_failure.unwrap();
+            assert_eq!(failure.code, "invalid_request");
+            assert_eq!(failure.message, message);
+        }
     }
 
     #[test]

@@ -81,6 +81,7 @@ DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("appro
 # Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
 RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
 RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only or workspace_read', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID'}
+RUN_VALIDATION_MESSAGES = {'deadline': 'The deadline must be a finite number of seconds above zero.', 'selector': 'Invalid {parameter}. Expected {domain}.', 'retention_pair': 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'}
 RUN_FEATURES = ({'keep': 'keep output_schema', 'label': 'structured output (output_schema)', 'name': 'output_schema', 'omit': 'omit output_schema', 'subject': 'structured output (output_schema)'}, {'keep': 'keep reports', 'label': 'task reports (reports)', 'name': 'reports', 'omit': 'omit reports', 'subject': 'task reporting (reports)'})
 RUN_RULES = (
     {'id': 'combined', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 2, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} cannot combine {features} in one run.'},

@@ -75,13 +75,20 @@ pub(crate) fn feature_label(name: &str) -> &'static str {
     wording(name).label
 }
 
+/// A selection failure whose safe wording comes from the schema table.
+pub(crate) fn validation_failure(name: &str) -> Failure {
+    Failure::new("invalid_request", label(table::VALIDATION_MESSAGES, name))
+}
+
 /// A safe selector-domain error, with no supplied value in the message.
 pub(crate) fn invalid_selector(parameter: &str) -> Failure {
     let domain = label(table::SELECTOR_DOMAINS, parameter);
-    Failure::new(
-        "invalid_request",
-        format!("Invalid {parameter}. Expected {domain}."),
-    )
+    let mut failure = validation_failure("selector");
+    failure.message = failure
+        .message
+        .replace("{parameter}", parameter)
+        .replace("{domain}", domain);
+    failure
 }
 
 /// The refusal for a selection the rules exclude: every matching reason in
@@ -247,6 +254,22 @@ mod tests {
     // Each expected text is written by hand; the SDK tests repeat the same literals.
     const SCHEMA_FRESH: &str = "For structured output (output_schema), use permissions=\"prompt_only\", session=\"ephemeral\", omit resume_session_id, keep output_schema, omit reports.";
     const REPORTS_FRESH: &str = "For task reports (reports), use permissions=\"prompt_only\", session=\"ephemeral\", omit resume_session_id, omit output_schema, keep reports.";
+
+    #[test]
+    fn validation_messages_keep_the_public_literals() {
+        assert_eq!(
+            validation_failure("deadline").message,
+            "The deadline must be a finite number of seconds above zero."
+        );
+        assert_eq!(
+            invalid_selector("permissions").message,
+            "Invalid permissions. Expected prompt_only or workspace_read."
+        );
+        assert_eq!(
+            validation_failure("retention_pair").message,
+            "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh."
+        );
+    }
 
     #[test]
     fn verified_routes_and_plain_runs_pass() {

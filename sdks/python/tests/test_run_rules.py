@@ -207,6 +207,9 @@ class GeneratorTest(unittest.TestCase):
             "conflicting session clauses": lambda table: table["remedy"]["settings"].append('session="persistent"'),
             "contradictory retention clause": lambda table: table["remedy"].update(retention="persistent"),
             "resume contradiction": lambda table: table["remedy"].update(retention="resume"),
+            "missing validation message": lambda table: table["validation_messages"].pop("deadline"),
+            "unknown validation field": lambda table: table["validation_messages"].update(selector="Invalid {parameter}: {raw}."),
+            "empty validation message": lambda table: table["validation_messages"].update(deadline=" "),
             "missing selector domain": lambda table: table["selector_domains"].pop("session"),
             "remedy retention": lambda table: table["remedy"].update(retention="forever"),
         }
@@ -235,11 +238,38 @@ class GeneratorTest(unittest.TestCase):
             ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
         ])
 
+    def test_validation_templates_are_generated_and_consumed(self):
+        from agent_subprocess import _wire
+        from agent_subprocess._run_rules import invalid_selector, selection
+        messages = {
+            "deadline": "A positive finite deadline is required.",
+            "selector": "{parameter} has domain {domain}.",
+            "retention_pair": "A persistent session is required for resume.",
+        }
+        data = generator.tables()
+        data["RUN_MODE"] = self.generate(edit_schema=lambda table: table.update(validation_messages=messages))
+        namespace = {}
+        exec(generator.render_python(data), namespace)
+        self.assertEqual(namespace["RUN_VALIDATION_MESSAGES"], messages)
+        rust = generator.render_rust(data)
+        for message in messages.values():
+            self.assertIn(json.dumps(message), rust)
+        with patch.object(_protocol_tables, "RUN_VALIDATION_MESSAGES", messages, create=True):
+            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only or workspace_read."))
+            self.assertEqual(selection("prompt_only", "ephemeral", "00000000-0000-0000-0000-000000000000"),
+                             ("invalid_request", "A persistent session is required for resume."))
+            with self.assertRaises(_wire.WireError) as caught:
+                _wire._deadline(False)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ("invalid_request", "A positive finite deadline is required."))
+
     def test_both_languages_carry_the_same_rules(self):
         rust = generator.render_rust(generator.tables())
         for rule in _protocol_tables.RUN_RULES:
             self.assertIn(f"// {rule['id']}\n", rust)
             self.assertIn(json.dumps(rule["reason"]), rust)
+        for message in _protocol_tables.RUN_VALIDATION_MESSAGES.values():
+            self.assertIn(json.dumps(message), rust)
         for route in _protocol_tables.RUN_EVIDENCE:
             self.assertIn("(" + ", ".join(json.dumps(value) for value in route) + ")", rust)
 

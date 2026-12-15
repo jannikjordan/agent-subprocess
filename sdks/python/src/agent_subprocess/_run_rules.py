@@ -117,7 +117,9 @@ def _label(key: str, value: str) -> str:
 
 def invalid_selector(parameter: str) -> tuple[str, str]:
     """A selector error that never repeats a supplied value."""
-    return "invalid_request", f"Invalid {parameter}. Expected {_tables.RUN_SELECTOR_DOMAINS[parameter]}."
+    return "invalid_request", _tables.RUN_VALIDATION_MESSAGES["selector"].format(
+        parameter=parameter, domain=_tables.RUN_SELECTOR_DOMAINS[parameter],
+    )
 
 
 def selection(permissions: object, session: object, resume: object) -> tuple[str, str] | None:
@@ -131,7 +133,7 @@ def selection(permissions: object, session: object, resume: object) -> tuple[str
     )):
         return invalid_selector("resume_session_id")
     if resume is not None and session != "persistent":
-        return "invalid_request", 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'
+        return "invalid_request", _tables.RUN_VALIDATION_MESSAGES["retention_pair"]
     return None
 
 

@@ -3,12 +3,14 @@
 import asyncio
 import dataclasses
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from collections.abc import Mapping
 from unittest.mock import patch
 
 from _binaries import real_core
+from _scenarios import install_fake, observations
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
 from agent_subprocess import _client, _run_rules
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH
@@ -233,6 +235,27 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
         reports = "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH
         error = await self.wire({"output_schema": None, "reports": {"malformed": True}})
         self.assertEqual(error, {"code": "unsupported_setting", "message": prefix + schema + " " + reports})
+
+    async def test_overflowing_numeric_selectors_keep_their_attributed_error(self):
+        expected = {
+            "deadline_seconds": "The deadline must be a finite number of seconds above zero.",
+            "permissions": "Invalid permissions. Expected prompt_only or workspace_read.",
+            "session": "Invalid session. Expected ephemeral or persistent.",
+            "resume_session_id": "Invalid resume_session_id. Expected a lowercase UUID.",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = install_fake(root, "claude", {"run": {"steps": []}})
+            for features in ({"output_schema": {}}, {"reports": {}}, {"output_schema": {}, "reports": {}}):
+                for parameter, message in expected.items():
+                    with self.subTest(features=features, parameter=parameter):
+                        frame = dict(type="run", run_id="preflight", provider="claude", cwd=str(root),
+                                     prompt="Synthetic.", permissions="prompt_only", deadline_seconds=20,
+                                     executable=executable, **features)
+                        frame[parameter] = "overflow-selector"
+                        raw = json.dumps(frame).replace('"overflow-selector"', "1e1000")
+                        self.assertEqual(await self.wire({}, raw=raw), {"code": "invalid_request", "message": message})
+                        self.assertEqual(observations(root, "claude"), [], "a provider was launched")
 
     async def test_wire_selector_errors_and_malformed_envelope_precede_exclusion(self):
         fields = {"output_schema": {}, "reports": {}}
