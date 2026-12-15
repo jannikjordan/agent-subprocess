@@ -11,13 +11,14 @@
 //! descriptor, and once the writer has exited nobody does.
 
 use serde_json::Value;
-#[cfg(windows)]
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use crate::staging::Staging;
@@ -125,18 +126,127 @@ fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Resul
     opened.and(released)
 }
 
-/// The fake CLI for a test suite: the file `AGENT_SUBPROCESS_FAKE_CLI`
-/// names, else the executable cargo reports after building it with the
-/// locked dependencies in the workspace that holds `directory`.
-pub fn fake_cli(directory: &Path) -> PathBuf {
+struct Fixture {
+    path: PathBuf,
+    _lease: Option<File>,
+}
+
+/// Use the supplied fake CLI or build one private copy for this test process.
+pub fn fake_cli(workspace: &Path) -> &'static Path {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    &FIXTURE.get_or_init(|| prepare_fixture(workspace)).path
+}
+
+fn prepare_fixture(workspace: &Path) -> Fixture {
     if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-        return PathBuf::from(path);
+        return Fixture {
+            path: PathBuf::from(path),
+            _lease: None,
+        };
     }
+    let target = std::path::absolute(workspace)
+        .expect("an absolute Cargo workspace")
+        .join("target/rust-fixtures");
+    prepare_built_fixture(
+        &target,
+        || build_fake_cli(workspace, &target),
+        |path| fs::remove_dir_all(path),
+    )
+}
+
+fn prepare_built_fixture(
+    target: &Path,
+    build: impl FnOnce() -> PathBuf,
+    remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Fixture {
+    let copies = target.join("copies");
+    fs::create_dir_all(&copies).expect("create the fake CLI build directory");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target.join("fixture.lock"))
+        .expect("open the fake CLI build lock");
+    // Cargo republishes its named executable even on fresh builds. Keep other
+    // builders out of this target until we have copied the executable.
+    lock.lock().expect("lock the fake CLI build");
+    prune_copies(&copies, remove);
+    let built = build();
+    let directory = new_copy_directory(&copies).expect("reserve a fake CLI copy directory");
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(directory.join("lease"))
+        .expect("create the fake CLI lease");
+    lease.lock().expect("lease the private fake CLI copy");
+
+    // An orphaned copy shell can only open the stage in its own directory.
+    // `copy` waits for the writer to close before a test can run this image.
+    let stage = directory.join("copying");
+    copy(&built, &stage).expect("copy the built fake CLI");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let path = directory.join(format!("fake-cli{suffix}"));
+    fs::rename(stage, &path).expect("publish the retained fake CLI");
+    Fixture {
+        path,
+        _lease: Some(lease),
+    }
+}
+
+fn new_copy_directory(copies: &Path) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for serial in 0..100 {
+        let directory = copies.join(format!("{pid}-{stamp}-{serial}"));
+        match builder.create(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("no unique fake CLI copy directory"))
+}
+
+fn prune_copies(copies: &Path, mut remove: impl FnMut(&Path) -> io::Result<()>) {
+    let Ok(entries) = fs::read_dir(copies) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lease"))
+        {
+            Ok(lease) if lease.try_lock().is_ok() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        // A child can outlive the lease and still hold the executable open.
+        // Leave failed removals for the next build so cleanup cannot block setup.
+        let _ = remove(&path);
+    }
+}
+
+fn build_fake_cli(workspace: &Path, target: &Path) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--locked", "--quiet", "--package", "fake-cli"])
+        .arg("--target-dir")
+        .arg(target)
         .args(["--message-format", "json"])
-        .current_dir(directory)
+        .current_dir(workspace)
         .stderr(Stdio::inherit())
         .output()
         .expect("run cargo build for fake-cli");
@@ -150,6 +260,51 @@ pub fn fake_cli(directory: &Path) -> PathBuf {
             built.then(|| message["executable"].as_str().map(PathBuf::from))?
         })
         .expect("cargo reports the fake-cli executable")
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_prune_does_not_block_publishing_a_new_fixture() {
+        let target = new_copy_directory(&std::env::temp_dir()).unwrap();
+        let old = target.join("copies/abandoned");
+        fs::create_dir_all(&old).unwrap();
+        fs::File::create(old.join("lease")).unwrap();
+        fs::write(
+            old.join(format!("fake-cli{}", std::env::consts::EXE_SUFFIX)),
+            b"old",
+        )
+        .unwrap();
+        let source = std::env::current_exe().unwrap();
+        let mut attempted = false;
+        let current = prepare_built_fixture(
+            &target,
+            || source.clone(),
+            |path| {
+                assert_eq!(path, old);
+                attempted = true;
+                Err(io::Error::from_raw_os_error(32)) // Windows ERROR_SHARING_VIOLATION.
+            },
+        );
+        assert!(attempted && old.is_dir());
+
+        let test =
+            "executable::fixture_tests::a_failed_prune_does_not_block_publishing_a_new_fixture";
+        let launched = Command::new(&current.path)
+            .args(["--list", "--exact", test])
+            .output()
+            .unwrap();
+        assert!(launched.status.success());
+        assert!(String::from_utf8_lossy(&launched.stdout).contains(test));
+
+        let next = prepare_built_fixture(&target, || source, |path| fs::remove_dir_all(path));
+        assert!(!old.exists());
+        assert!(current.path.is_file());
+        drop((current, next));
+        fs::remove_dir_all(target).unwrap();
+    }
 }
 
 /// The regression for issue #30, made deterministic: a child is forked while

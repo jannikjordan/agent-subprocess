@@ -108,6 +108,7 @@ SUPPORTED = {
             "touch_after_result", "watchdog_seconds", "touch_on_sdk_abort",
             cancel=CANCEL, touch_on_sdk_write=keys("first"), hold_frame_until_exit=keys("held"),
             deadline_after_started=keys("seconds", "touch_on_deadline"),
+            deadline_after_file=keys("file", "seconds"),
         ),
         expect=keys(
             "sdk_first_write", "provider_launched", "transport_events",
@@ -546,11 +547,21 @@ class TransportConformanceTest(_CoreCase):
         # before the barriers open.
         controller = asyncio.create_task(self.cancel_when(transport, trace, control.get("cancel")))
         self.addAsyncCleanup(self.join, controller)
-        if deadline := control.get("deadline_after_started"):
+        deadline = control.get("deadline_after_started")
+        if deadline:
             acknowledged = await wait_until(
                 lambda: any(kind_of(event) == "started" for event in delivered), REAP_BOUND,
             )
             self.assertTrue(acknowledged, "the core never acknowledged the request")
+        elif deadline := control.get("deadline_after_file"):
+            # Give launch and pipe attachment the normal budget. This short
+            # deadline exercises a running core that is still withholding hello.
+            ready = self.root / deadline["file"]
+            self.assertTrue(
+                await wait_until(lambda: trace.first("spawn") is not None and ready.exists(), REAP_BOUND),
+                f"the SDK never attached a core that created {ready.name}",
+            )
+        if deadline:
             budget = deadline["seconds"]
             deadline_at = self.arm_deadline(transport, budget) + budget
         reaped = expect.get("core", {}).get("reaped_by_sdk")

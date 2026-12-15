@@ -69,6 +69,15 @@
       }
     },
     {
+      "if": {
+        "required": ["control"],
+        "properties": {"control": {"required": ["deadline_after_file"]}}
+      },
+      "then": {
+        "properties": {"scope": {"const": "transport"}, "core": {"required": ["scenario"]}}
+      }
+    },
+    {
       "if": {"properties": {"operation": {"const": "run"}, "scope": {"const": "public"}}},
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
@@ -142,6 +151,7 @@
       "description": "What the runner does besides starting the operation.",
       "type": "object",
       "additionalProperties": false,
+      "not": {"required": ["deadline_after_started", "deadline_after_file"]},
       "properties": {
         "cancel": {
           "description": "The caller cancels at the start, or once the core created this file (relative to the scenario directory).",
@@ -183,6 +193,16 @@
               "type": "string",
               "minLength": 1
             }
+          }
+        },
+        "deadline_after_file": {
+          "description": "The transport runner keeps the launch budget until the SDK attaches the core and the runner observes the named file relative to the scenario, then replaces the operation deadline. Mutually exclusive with deadline_after_started.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file", "seconds"],
+          "properties": {
+            "file": {"type": "string", "minLength": 1},
+            "seconds": {"type": "number", "exclusiveMinimum": 0}
           }
         },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
