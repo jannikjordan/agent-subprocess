@@ -1,17 +1,19 @@
 """Run direct elevated checks with credential-free provider processes."""
 
+import errno
 import importlib.machinery
 import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/live-elevated-direct"
@@ -119,6 +121,22 @@ print('codex-cli 0.177.4')
             direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", evidence,
                                      direct.time.monotonic() + 5)
         self.assertEqual(evidence.version, "unavailable")
+
+    def test_version_probe_cleanup_checks_the_group_after_a_darwin_refusal(self):
+        source = f"import sys; sys.stdout.write(' ' * {direct.MAX_VERSION_BYTES + 1})"
+        for gone, error in ((True, direct.Gate), (False, PermissionError)):
+            refused = PermissionError(errno.EPERM, "signal refused")
+            check = ProcessLookupError(errno.ESRCH, "group gone") if gone else None
+            with (
+                self.subTest(gone=gone),
+                patch.object(direct.sys, "platform", "darwin"),
+                patch.object(direct.os, "killpg", side_effect=[refused, check]) as kill,
+                self.assertRaises(error),
+            ):
+                direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", direct.Evidence(),
+                                         direct.time.monotonic() + 5)
+            pid = kill.call_args_list[0].args[0]
+            self.assertEqual(kill.call_args_list, [call(pid, signal.SIGKILL), call(pid, 0)])
 
     def test_answer_delta_after_the_nonce_prevents_a_pass(self):
         code, line = self.exercise("X-A", "late-answer-delta")

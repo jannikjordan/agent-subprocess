@@ -15,13 +15,35 @@ use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 
 #[cfg(unix)]
 use crate::staging::Staging;
 
 #[cfg(windows)]
 mod junction;
+
+// On macOS, std sets close-on-exec after creating the pipe. A concurrent
+// spawn in that window can inherit an end that a test expects to close.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Launch a fixture without racing another fixture's pipe setup.
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let _launch = SPAWN_LOCK.lock().unwrap();
+    command.spawn()
+}
+
+/// Close the fixture's stdout reader once concurrent launches have finished.
+pub fn close_stdout_reader(stdout: ChildStdout) {
+    // A fork can briefly hold even a close-on-exec end until it execs.
+    #[cfg(target_os = "macos")]
+    let _launch = SPAWN_LOCK.lock().unwrap();
+    drop(stdout);
+}
 
 /// Make a directory alias using a POSIX symlink or an unprivileged Windows junction.
 pub fn link_directory(link: &Path, target: &Path) {
@@ -75,13 +97,14 @@ pub fn copy(source: &Path, path: &Path) -> io::Result<()> {
 fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Result<()> {
     use std::io::{BufRead, BufReader, Write};
     const SCRIPT: &str = r#"exec 3>"$1" && echo && read -r go && cat "$2" >&3 && chmod 700 "$1""#;
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", SCRIPT, "sh"])
-        .arg(path)
-        .arg(source)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut writer = spawn(
+        Command::new("/bin/sh")
+            .args(["-c", SCRIPT, "sh"])
+            .arg(path)
+            .arg(source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )?;
     let mut line = String::new();
     let opened = BufReader::new(writer.stdout.take().expect("the writer's stdout is piped"))
         .read_line(&mut line);

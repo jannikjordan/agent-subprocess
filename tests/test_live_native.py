@@ -1158,6 +1158,57 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "The predicate uses macOS Foundation")
+    def test_ipc_query_preserves_the_evidence_needed_by_the_reducer(self):
+        # Foundation evaluates the production query against synthetic records
+        # without requiring access to the unified log store.
+        filter_log = """
+ObjC.import('Foundation');
+function run(args) {
+    const predicate = $.NSPredicate.predicateWithFormat(args[0]);
+    return JSON.stringify(JSON.parse(args[1]).map(
+        records => ObjC.deepUnwrap($(records).filteredArrayUsingPredicate(predicate))
+    ));
+}
+"""
+        start, end = ({"eventMessage": f"fixture:{edge}"} for edge in ("start", "end"))
+        evidence = [
+            {"processID": 456, "eventMessage": "auth status"},
+            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"eventMessage": "Sandbox: SecurityAgent(123) deny(1) mach-lookup com.apple.trustd"},
+            {"process": "SecurityAgent", "processImagePath": "/fixture/SecurityAgent", "eventMessage": "access prompt"},
+        ]
+        complete = [start, *evidence, end]
+        windows = {
+            "complete": complete,
+            "missing start": complete[1:],
+            "missing end": complete[:-1],
+            "process loss": [*complete, {"eventType": "lossEvent", "process": "securityd"}],
+            "subsystem loss": [*complete, {"eventType": "droppedEvent", "subsystem": "com.apple.authorization"}],
+            "textual loss": [start, {"eventMessage": "Unified LOG events were LOST"}, *evidence, end],
+        }
+        for authenticated, provider_trace in ((False, False), (True, False), (True, True)):
+            predicate = probe.ipc_predicate("fixture", 456, authenticated, provider_trace=provider_trace)
+            services = ["com.apple.securityd", "com.apple.trustd"] if authenticated else ["com.apple.securityd"]
+            snapshots = json.loads(subprocess.check_output(
+                ["/usr/bin/osascript", "-l", "JavaScript", "-e", filter_log,
+                 predicate, json.dumps(list(windows.values()))], timeout=5,
+            ))
+            for name, records in zip(windows, snapshots, strict=True):
+                with self.subTest(authenticated=authenticated, provider_trace=provider_trace, window=name):
+                    def verdict():
+                        return probe.ipc_from_events(records, "fixture", 456, authenticated,
+                                                     provider_trace=provider_trace)
+
+                    if name.startswith("missing"):
+                        with self.assertRaises(probe.IpcEvidencePending):
+                            verdict()
+                    elif name.endswith("loss"):
+                        with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
+                            verdict()
+                    else:
+                        self.assertEqual(verdict(), (services, authenticated))
+
     def test_bad_production_predicate_refuses_ipc_window(self):
         predicate = "INVALID PRODUCTION PREDICATE"
         window = Mock(start="start", marker="fixture", deadline=None)

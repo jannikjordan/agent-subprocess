@@ -379,17 +379,23 @@ def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
 
 def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
     """Select the witnesses, relevant IPC and auth evidence, and log loss."""
+    denials = f'eventMessage CONTAINS "({pid}) deny("'
+    if authenticated:
+        denials += " OR " + " OR ".join(
+            f'eventMessage BEGINSWITH "Sandbox: {name}("' for name in sorted(AUTH_HELPERS)
+        )
+    # Use string filters while log show scans the store. The reducer checks
+    # exact loss and denial patterns on the much smaller result set.
     helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
     subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
     predicate = (
         f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
-        f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS "({pid}) deny("'
-        ' AND eventMessage CONTAINS "mach-lookup ")'
-        f' OR (eventMessage MATCHES[c] ".*{LOG_LOSS}.*")'
-        f' OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})'
+        f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS " mach-lookup " AND ({denials}))'
+        ' OR ((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
+        ' AND (eventMessage CONTAINS[c] "log " OR eventMessage CONTAINS[c] "trace "))'
+        # A structured loss record can have only helper or subsystem attribution.
+        f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
     )
-    if authenticated:
-        predicate += " OR (eventMessage MATCHES " + json.dumps(HELPER_DENIAL + ".*") + ")"
     if authenticated and not provider_trace:
         # The PID channel must be covered within the same two witnesses.
         predicate += f" OR (processID == {pid})"
