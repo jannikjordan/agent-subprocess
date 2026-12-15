@@ -781,9 +781,10 @@ output:
   in the reserved notice slot: `updates_dropped` for droppable frames,
   `events_discarded` for others. While that slot is taken, further counts
   accumulate and go out in the next notice once it is free.
-- A `send` is rejected with `cancelled` and reason `event_backlog_full`
-  while the reserved `turn_finished` slot still holds an unwritten frame,
-  so turns that nobody reads cannot pile up.
+- The core rejects a `send` with `cancelled` and reason
+  `event_backlog_full` while the previous `turn_finished` is still queued.
+  The writer frees that slot when it takes the frame from the queue, before
+  making it visible to a client that can immediately send another turn.
 
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding

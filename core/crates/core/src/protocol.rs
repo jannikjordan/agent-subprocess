@@ -769,7 +769,7 @@ impl Writer {
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
             .spawn(move || {
-                write_frames(&shared, &identity);
+                write_frames(&mut io::stdout().lock(), &shared, &identity);
                 command_slots.close();
             })?;
         writer.push_hello();
@@ -926,10 +926,12 @@ fn hello() -> Value {
     })
 }
 
-fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIdentity>>) {
+fn write_frames(
+    output: &mut impl Write,
+    shared: &(Mutex<Queue>, Condvar),
+    identity: &Mutex<Option<RunIdentity>>,
+) {
     let (lock, ready) = shared;
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
     let mut sequence = 0u64;
     #[cfg(debug_assertions)]
     let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
@@ -965,7 +967,12 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
                         command_credit = Some(permit);
                     }
-                    SessionCapacity::TurnEnd(permit) | SessionCapacity::ApprovalEnd(permit) => {
+                    SessionCapacity::TurnEnd(permit) => {
+                        // The reader can send its next turn as soon as the
+                        // newline reaches the pipe, before this write returns.
+                        drop(permit);
+                    }
+                    SessionCapacity::ApprovalEnd(permit) => {
                         reservation = Some(permit);
                     }
                     _ => {}
@@ -1174,6 +1181,47 @@ mod tests {
             json!({"reason":"events_discarded","count":3})
         );
         assert!(writer.take_session_event().is_none());
+    }
+
+    #[test]
+    fn writing_turn_finished_allows_an_immediate_follow_up() {
+        struct FollowUpOnWrite<'a> {
+            writer: &'a Writer,
+            next_turn: Option<OwnedSemaphorePermit>,
+        }
+
+        impl Write for FollowUpOnWrite<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.ends_with(b"\n"));
+                let frame: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(frame["kind"], "turn_finished");
+                // The reader can submit the next turn before this write returns.
+                self.next_turn = self.writer.turn_slot();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = idle_writer();
+        let terminal = writer.turn_slot().unwrap();
+        assert!(writer.session_event(
+            json!({"kind":"turn_finished"}),
+            SessionCapacity::TurnEnd(terminal),
+        ));
+        assert!(writer.turn_slot().is_none());
+        writer.close();
+        let mut output = FollowUpOnWrite {
+            writer: &writer,
+            next_turn: None,
+        };
+        write_frames(&mut output, &writer.shared, &Mutex::new(None));
+        assert!(
+            output.next_turn.is_some(),
+            "the follow-up could not reserve its turn"
+        );
     }
 
     #[tokio::test]

@@ -1,8 +1,9 @@
 //! Locating, loading and observing a scenario.
 
+use crate::staging::Staging;
 use serde_json::{Map, Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
@@ -104,6 +105,8 @@ pub fn open<'a>(args: &'a [String], usage: &str) -> Result<Opened<'a>, String> {
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_OBSERVATIONS);
     let observations = resolve(&base, name)?;
+    // Keep writing to an existing in-scenario link's target after replacement.
+    let observations = fs::canonicalize(&observations).unwrap_or(observations);
     Ok(Opened {
         scenario,
         base,
@@ -135,12 +138,112 @@ impl Observer {
         entry.insert("pid".to_owned(), json!(process::id()));
         let mut line = Value::Object(entry).to_string();
         line.push('\n');
-        // One write per line keeps entries whole when processes append concurrently.
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(line.as_bytes()))
+        append_record(&self.path, |file| file.write_all(line.as_bytes()))
             .map_err(|error| format!("cannot write observations {}: {error}", self.path.display()))
+    }
+}
+
+fn append_record(
+    path: &Path,
+    write_record: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    // Lock a stable sibling because replacing the log would leave its
+    // existing lock on the old file. The next writer must copy the new log.
+    let mut lock_name = path.file_name().unwrap_or_default().to_owned();
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = options.open(lock_path)?;
+    lock.lock()?;
+
+    let (staging, mut file) = Staging::create(path)?;
+    match File::open(path) {
+        Ok(mut current) => {
+            io::copy(&mut current, &mut file)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // The core can kill the fake during a write. Readers must still see
+    // the previous log until every byte of the new record is in place.
+    write_record(&mut file)?;
+    drop(file);
+    fs::rename(staging.path(), path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, thread};
+
+    #[test]
+    fn interrupted_append_leaves_only_complete_observations_visible() {
+        let directory = std::env::temp_dir().join(format!("fake-observations-{}", process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("observations.jsonl");
+        let before = b"{\"first\":true}\n";
+        append_record(&path, |file| file.write_all(before)).unwrap();
+
+        let failure = append_record(&path, |file| {
+            file.write_all(b"{\"second\":")?;
+            assert_eq!(fs::read(&path)?, before);
+            Err(io::Error::other("simulated interrupted write"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let after = b"{\"third\":true}\n";
+        append_record(&path, |file| file.write_all(after)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [before.as_slice(), after].concat()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn concurrent_observers_preserve_each_others_records() {
+        let directory =
+            std::env::temp_dir().join(format!("fake-concurrent-observations-{}", process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("observations.jsonl");
+        let observer = Observer::new(path.clone(), "test");
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let observer = observer.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for entry in worker * 16..(worker + 1) * 16 {
+                        observer.record(json!(entry)).unwrap();
+                    }
+                });
+            }
+        });
+        let mut entries: Vec<_> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["value"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        entries.sort_unstable();
+        assert_eq!(entries, (0..64).collect::<Vec<_>>());
+        fs::remove_dir_all(directory).unwrap();
     }
 }
