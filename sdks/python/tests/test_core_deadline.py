@@ -38,6 +38,8 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
         budgets = []
         async with asyncio.timeout(BOUND), client.start(request) as session:
             transport = session._transport
+            # Use an epoch where subtracting the two timestamps rounds the budget.
+            transport._started = 502.3
             clock = TransportClock(transport)
             chunk, write = transport._chunk, transport._write
             delayed = False
@@ -67,7 +69,8 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     (self.root / "go").touch()
                 result = await session.wait()
-        self.assertEqual(budgets, [DEADLINE - DELAY], "the SDK must debit its startup once on the wire")
+        self.assertEqual(len(budgets), 1)
+        self.assertAlmostEqual(budgets[0], DEADLINE - DELAY, msg="the SDK must debit its startup once on the wire")
         self.assertGreater(clock.now - transport._started, DEADLINE - DELAY)
         self.assertEqual((result.status, result.text), ("succeeded", "Ready."), result.error)
 

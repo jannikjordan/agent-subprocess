@@ -20,12 +20,14 @@ use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as sys;
+#[cfg(all(test, unix))]
+pub(crate) use unix::argument_limit;
 #[cfg(unix)]
 pub use unix::{install_panic_cleanup, lead_own_group};
 
@@ -185,6 +187,13 @@ pub(crate) fn map_argument_size_error(error: Error) -> Error {
     error
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Guard every launch in an opt-in run, including its help and account probes.
+    pub(crate) static CHECK_RUN_ARGUMENTS: ();
+    pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+}
+
 #[cfg(unix)]
 pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
 #[cfg(windows)]
@@ -229,6 +238,24 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
     SPAWNER
         .set(std::sync::Mutex::new(sender))
         .map_err(|_| io::Error::other("the spawner is already running"))
+}
+
+/// Keep the reactor used by the shared spawner alive across test runtimes.
+#[cfg(test)]
+pub(crate) fn start_test_spawner() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let (ready, wait) = sync_mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            ready.send(start_spawner(runtime.handle().clone())).unwrap();
+            runtime.block_on(std::future::pending::<()>());
+        });
+        wait.recv().unwrap().unwrap();
+    });
 }
 
 fn request_spawn(spec: Spec) -> io::Result<oneshot::Receiver<Result<Child>>> {
@@ -347,10 +374,19 @@ pub async fn run_child(
         stop,
         deadline,
         on_started,
-        crate::providers::child_environment(),
+        restricted_environment(),
         std::convert::identity,
     )
     .await
+}
+
+/// Snapshot used by both the restricted process and its native store lookup.
+pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
+    #[cfg(test)]
+    if let Ok(env) = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone) {
+        return env;
+    }
+    crate::providers::child_environment()
 }
 
 /// Run a probe in the same environment as a managed provider session.
@@ -372,7 +408,17 @@ pub(crate) async fn run_child_in<T>(
     };
     let mut child = match start_child(spec, stop, deadline).await {
         Ok(child) => child,
-        Err(error) => return on_exit(Err(error)),
+        Err(error) => {
+            // Unix can report execve failures after a contained child was
+            // created. Map both spawn and exec errors before probes see them.
+            #[cfg(test)]
+            let error = if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
+                map_argument_size_error(error)
+            } else {
+                error
+            };
+            return on_exit(Err(error));
+        }
     };
     if let Some(started) = on_started {
         started();
@@ -393,6 +439,13 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
         return Err(Failure::cancelled().into());
     }
     check_deadline(deadline)?;
+    #[cfg(test)]
+    {
+        if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
+            spec.check_argument_size()?;
+        }
+        crate::run_test_hooks::before_spawn(&spec)?;
+    }
     let mut child = spawn_contained(spec, stop, deadline).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
@@ -415,12 +468,16 @@ pub(crate) async fn with_session_child<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
+    close_deadline: impl FnOnce(&T) -> Option<Instant>,
 ) -> Result<T>
 where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_session_child_diagnostics(spec, stop, startup, exchange, |error, _| error).await
+    with_session_child_diagnostics(spec, stop, startup, exchange, close_deadline, |error, _| {
+        error
+    })
+    .await
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
@@ -429,6 +486,7 @@ pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
+    close_deadline: impl FnOnce(&T) -> Option<Instant>,
     classify: impl FnOnce(Error, &str) -> Error,
 ) -> Result<T>
 where
@@ -449,8 +507,13 @@ where
         () = stop.wait() => Err(Failure::cancelled().into()),
         result = exchange(input, output) => result,
     };
-    // EOF gives a native session a chance to release its writer cleanly.
-    child.tree.wait_settled(GRACE).await;
+    let tree = &mut child.tree;
+    wait_for_session_exit(
+        stop,
+        outcome.as_ref().ok().and_then(close_deadline),
+        move |limit| tree.wait_settled(limit),
+    )
+    .await;
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -461,6 +524,22 @@ where
         }
     };
     outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+async fn wait_for_session_exit<Fut: Future<Output = bool>>(
+    stop: &Stop,
+    close_deadline: Option<Instant>,
+    wait_settled: impl FnOnce(Duration) -> Fut,
+) -> bool {
+    let now = Instant::now();
+    let deadline = close_deadline.unwrap_or(now + GRACE);
+    // Keep the driver's deadline even if the first settlement poll runs late.
+    let wait = wait_settled(deadline.saturating_duration_since(now));
+    tokio::select! {
+        biased;
+        () = stop.wait(), if close_deadline.is_some() => false,
+        result = timeout_at(deadline, wait) => result.unwrap_or(false),
+    }
 }
 
 async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
@@ -764,6 +843,8 @@ async fn cleanup(child: &mut Child) {
 /// child left. Like tree cleanup it retries without limit. Elsewhere it
 /// has nothing to do.
 pub async fn settle_orphans() {
+    #[cfg(test)]
+    crate::run_test_hooks::pause_settlement().await;
     #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
@@ -804,11 +885,70 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
 /// `test_any_exit_code_belongs_to_the_provider`).
 #[cfg(test)]
 mod tests {
-    use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
+    use super::{Invocation, Reply, run_child, start_test_spawner, stop_channel};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn session_exit_uses_the_drivers_remaining_grace() {
+        use super::{GRACE, POLL, poll_until, wait_for_session_exit};
+        use std::{
+            cell::Cell,
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        for (graceful, settles) in [(false, false), (true, true), (true, false)] {
+            let close_deadline = Instant::now() + crate::session::CLOSE_GRACE;
+            tokio::time::advance(crate::session::CLOSE_GRACE / 2).await;
+            let settled = Cell::new(false);
+            let (_signal, stop) = stop_channel();
+            let waiting =
+                wait_for_session_exit(&stop, graceful.then_some(close_deadline), |limit| {
+                    poll_until(limit, || settled.get())
+                });
+            tokio::pin!(waiting);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+            tokio::time::advance(GRACE + POLL).await;
+            if !graceful {
+                assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(false));
+                continue;
+            }
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            if settles {
+                settled.set(true);
+                tokio::time::advance(POLL * 2).await;
+                assert!(Instant::now() < close_deadline);
+            } else {
+                tokio::time::advance(close_deadline - Instant::now() + POLL).await;
+            }
+            assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(settles));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_stop_ends_the_graceful_exit_wait_early() {
+        use super::{StopReason, wait_for_session_exit};
+        use std::{
+            future::{Future, pending},
+            task::{Context, Poll, Waker},
+        };
+
+        let (shutdown, stop) = stop_channel();
+        let deadline = Instant::now() + crate::session::CLOSE_GRACE;
+        let waiting = wait_for_session_exit(&stop, Some(deadline), |_| pending());
+        tokio::pin!(waiting);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+        shutdown.request(StopReason::Cancel);
+        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(false));
+        assert!(Instant::now() < deadline);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -853,8 +993,7 @@ mod tests {
 
     /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
     async fn exit_code_of(status: i32) -> i32 {
-        // Every test shares one spawner thread; a second start only reports that.
-        let _ = start_spawner(tokio::runtime::Handle::current());
+        start_test_spawner();
         let directory =
             std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a scenario directory");

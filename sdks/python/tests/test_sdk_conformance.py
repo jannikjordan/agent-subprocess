@@ -1967,8 +1967,10 @@ class CoreTransportTest(_CoreCase):
             ]
         )
         trace = RunnerTrace(self.root, {})
+        # The owner thread starts the process on a real clock. Give it the
+        # same budget as the readiness check before advancing transport time.
         transport = self.start(
-            core, self.run_operation(run_id, deadline=3), releases=["release"], watchdog_seconds=1, trace=trace
+            core, self.run_operation(run_id, deadline=CLOSE_BOUND), releases=["release"], watchdog_seconds=1, trace=trace
         )
         clock = TransportClock(transport)
         with patch.object(transport, "_loop", clock):
@@ -2264,34 +2266,35 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("exit")[2]["code"], KILLED)
         self.assertIs(await transport.result(), finished, "the expiry kill replaced the result")
 
-    async def gated_launch(self, steps, *, deadline=RUN_DEADLINE, watchdog=_core.WATCHDOG_SECONDS):
-        """Start a transport whose launch waits for the returned event before it starts the core."""
-        run_id, core = self.scenario(steps)
+    async def assert_killed_on_attach(self, code: str) -> None:
+        """Interrupt a committed spawn before the core can attach to the loop."""
+        run_id, core = self.scenario([{"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        launch, gate = _core.CoreTransport._open, asyncio.Event()
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        spawn = _core._spawn_core
 
-        async def gated(transport):
-            await gate.wait()
-            await launch(transport)
+        def held_spawn(path):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(CLOSE_BOUND):
+                raise AssertionError("the test did not release spawn")
+            return spawn(path)
 
-        patcher = patch.object(_core.CoreTransport, "_open", gated)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        transport = self.start(
-            core,
-            self.run_operation(run_id, deadline=deadline),
-            releases=["release"],
-            watchdog_seconds=watchdog,
-            trace=trace,
-        )
-        self.assertTrue(await wait_until(lambda: transport._launching, CLOSE_BOUND), "never launching")
-        return transport, trace, gate
-
-    async def assert_killed_on_attach(self, transport, trace: RunnerTrace, gate, code: str) -> None:
-        """Open the gate: the core attaches, is killed at once and settles after its exit."""
-        gate.set()
-        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
-        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        with patch.object(_core, "_spawn_core", held_spawn):
+            transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
+            try:
+                await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
+                if code == "cancelled":
+                    transport.cancel()
+                else:
+                    transport._facts.deadline = loop.time()
+                    self.assertTrue(transport._evaluate().deadline_passed)
+                self.assertIsNone(trace.first("kill"), "a kill before the core attached")
+                self.assertFalse(transport._settled.done())
+            finally:
+                release.set()
+            finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+            await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
         self.assertEqual(finished.result.error.code, code)
         self.assertEqual(trace.writes(), [], "the SDK wrote to a core it was ending")
         order = [trace.first(event) for event in ("spawn", "kill", "exit", "settle")]
@@ -2301,25 +2304,50 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("armed")[2]["by"], "terminate")
 
     async def test_a_core_attaching_after_a_cancel_is_killed(self):
-        steps = [{"wait_for_file": "release", "timeout_ms": 20000}]
-        transport, trace, gate = await self.gated_launch(steps)
-        transport.cancel()
-        self.assertIsNone(trace.first("kill"), "a kill before the core attached")
-        await self.assert_killed_on_attach(transport, trace, gate, "cancelled")
+        await self.assert_killed_on_attach("cancelled")
 
     async def test_a_core_attaching_after_the_deadline_is_killed(self):
-        steps = [{"wait_for_file": "release", "timeout_ms": 20000}]
-        transport, trace, gate = await self.gated_launch(steps, deadline=1)
-        self.assertTrue(await wait_until(lambda: trace.first("deadline") is not None, REAP_BOUND), "no deadline")
-        self.assertTrue(transport._launching, "the deadline gave up the launch")
-        await self.assert_killed_on_attach(transport, trace, gate, "timeout")
+        await self.assert_killed_on_attach("timeout")
+
+    async def test_cancelling_before_spawn_is_committed_skips_the_core(self):
+        run_id, core = self.scenario([])
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def held_check(_path):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(CLOSE_BOUND):
+                raise AssertionError("the test did not release the executable check")
+            return True
+
+        with patch.object(_core, "_runnable", held_check), patch.object(_core, "_spawn_core") as spawn:
+            transport = self.start(core, self.run_operation(run_id))
+            try:
+                await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
+                transport.cancel()
+            finally:
+                release.set()
+            finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+            await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+            self.assertEqual(finished.result.error.code, "cancelled")
+            spawn.assert_not_called()
 
     async def test_a_launch_that_never_attaches_is_given_up_at_expiry(self):
-        transport, trace, _ = await self.gated_launch([], watchdog=1)
-        launch = transport._launching
-        transport.cancel()
-        finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
-        await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
+        run_id, core = self.scenario([])
+        trace = RunnerTrace(self.root, {})
+        entered = asyncio.Event()
+
+        async def held_attach(_transport):
+            entered.set()
+            await asyncio.Future()
+
+        with patch.object(_core.CoreTransport, "_open", held_attach):
+            transport = self.start(core, self.run_operation(run_id), watchdog_seconds=1, trace=trace)
+            await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
+            launch = transport._launching
+            transport.cancel()
+            finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
+            await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
         self.assertEqual(finished.result.error.code, "core_error")
         self.assertEqual(trace.first("settle")[2]["at"], "expiry")
         self.assertIsNone(trace.first("spawn"), "a core attached")

@@ -3020,38 +3020,47 @@ fn release_core_ignores_test_hooks() {
     ] {
         env.push((hook.to_owned(), "1".to_owned()));
     }
-    env.push((hooks::EVIDENCE_OFF.to_owned(), "codex:session".to_owned()));
+    env.push((hooks::EVIDENCE_OFF.to_owned(), "claude:session".to_owned()));
     let mut core = Core::start(Launch {
         env,
         native_env: Vec::new(),
         gate: None,
         inherit: None,
     });
-    core.hello();
+    assert!(
+        !core.hello()["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("output_schema"))
+    );
+    let help = concat!(
+        include_str!("../../../../protocol/conformance/help/claude.txt"),
+        "\n",
+        include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+        "\nOptions:\n  --json-schema <JSON>\n",
+    );
     let scenario = json!({
-        "version": "codex-cli 0.174.0",
+        "help": { "raw": help },
         "account": { "result": {
-            "account": { "type": "chatgpt", "planType": "prolite" },
-            "requiresOpenaiAuth": true
+            "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"
         } },
-        "run": { "steps": [
+        "run": { "expect_argv": {"prefix": ["--print", "--input-format", "text"], "absent": ["--json-schema", "--no-session-persistence"]}, "steps": [
             { "read_stdin": {} },
-            { "emit": { "type": "thread.started", "thread_id": "hook-thread" } },
-            { "emit": { "type": "turn.started" } },
-            { "emit": { "type": "item.completed", "item": { "type": "agent_message", "text": "Ready." } } },
-            { "emit": { "type": "turn.completed", "usage": { "output_tokens": 1 } } }
+            { "emit": { "type": "system", "subtype": "init", "tools": [], "mcp_servers": [] } },
+            { "emit": { "type": "result", "subtype": "success", "is_error": false, "result": "Ready.", "structured_output": {"n": 1} } }
         ] }
     });
     core.send(&json!({
         "type": "run",
         "run_id": run_id(),
-        "provider": "codex",
+        "provider": "claude",
         "cwd": workspace.to_string_lossy(),
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
         "session": "persistent",
+        "output_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false},
         "deadline_seconds": run_deadline(),
-        "executable": fake_override(&root.path, "codex", &scenario),
+        "executable": fake_override(&root.path, "claude", &scenario),
     }));
     let (mut activity, mut result) = (false, None);
     while let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) {
@@ -3065,6 +3074,7 @@ fn release_core_ignores_test_hooks() {
     assert!(activity, "the run produced no activity event");
     assert_eq!(result["status"], "succeeded", "{result}");
     assert_eq!(result["text"], "Ready.");
+    assert!(result.get("structured_output").is_none());
     let status = core
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");

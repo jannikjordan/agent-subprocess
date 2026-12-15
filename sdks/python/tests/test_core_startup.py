@@ -1,6 +1,7 @@
 """Startup ownership through public and transport entry points and gated fakes."""
 
 import asyncio
+import math
 import os
 import signal
 import subprocess
@@ -27,13 +28,25 @@ class Clock:
 
     def __init__(self, loop):
         self.real_time = loop.time
-        self.offset = 0.0
+        now = self.real_time()
+        self._anchor = (now, now)
 
     def time(self):
-        return self.real_time() + self.offset
+        instant, reference = self._anchor
+        return instant + (self.real_time() - reference)
 
     def advance_to(self, instant):
-        self.offset = instant - self.real_time()
+        # A coarse timer may not tick between advancing and evaluating. In
+        # that case the clock must return the target instant exactly.
+        self._anchor = (instant, self.real_time())
+
+
+class ClockTest(unittest.TestCase):
+    def test_advancing_reaches_the_deadline_without_a_real_tick(self):
+        deadline = math.nextafter(180, math.inf)
+        clock = Clock(SimpleNamespace(time=lambda: 1 + math.ulp(deadline) / 2))
+        clock.advance_to(deadline)
+        self.assertEqual(clock.time(), deadline)
 
 
 def request(cwd=CORE.parent, prompt="Synthetic.", **fields):
@@ -356,7 +369,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         loop_clock = Clock(loop)
         owner_clock = Clock(SimpleNamespace(time=time.monotonic))
-        owner_clock.offset = 100_000  # The clock epochs need not match.
+        owner_clock.advance_to(owner_clock.time() + 100_000)  # The clock epochs need not match.
         notify = loop.call_soon_threadsafe
 
         for rejected, expire in ((True, True), (False, False), (False, True)):
@@ -526,7 +539,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await result(invalid)).error.code, "invalid_request")
                     await asyncio.wait_for(invalid.closed(), BOUND)
                     clock.advance_to(transport._facts.deadline)
-                    transport._evaluate()
+                    self.assertTrue(transport._evaluate().deadline_passed)
                     self.assertFalse(transport._settled.done())
                 finally:
                     release.set()

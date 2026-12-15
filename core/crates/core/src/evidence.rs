@@ -95,6 +95,52 @@ pub fn supports(provider: Provider, feature: &str) -> bool {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunRoute {
+    pub provider: Provider,
+    pub platform: crate::platform::Platform,
+    pub permission: crate::providers::Permission,
+    pub retention: Retention,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retention {
+    Ephemeral,
+    Persistent,
+    Resume,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SCHEMA_ROUTES: Vec<RunRoute>;
+}
+
+/// One evidence lookup for the run route and future inventory entry. Until
+/// activation, only an exact fixture row on the fake CLI can pass.
+#[cfg(test)]
+pub(crate) fn supports_output_schema(route: RunRoute, executable: Option<&[String]>) -> bool {
+    TEST_SCHEMA_ROUTES
+        .try_with(|rows| rows.contains(&route))
+        .unwrap_or(false)
+        && !hooks::evidence_off(route.provider.name(), "output_schema")
+        && executable
+            .and_then(|argv| argv.first())
+            .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
+}
+
+#[cfg(test)]
+pub(crate) fn schema_fake_cli() -> &'static std::path::Path {
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    static FAKE: OnceLock<PathBuf> = OnceLock::new();
+    FAKE.get_or_init(|| {
+        let fake = fake_cli::executable::fake_cli(Path::new(env!("CARGO_MANIFEST_DIR")));
+        crate::platform::resolve(&fake).expect("resolve the test fake CLI")
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
