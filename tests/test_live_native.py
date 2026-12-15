@@ -12,6 +12,7 @@ import unittest
 from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from pathlib import Path
+from select import select as wait_readable
 from unittest.mock import MagicMock, Mock, patch
 
 import test_live_run as base
@@ -921,6 +922,13 @@ assert sys.stdin.read() == ""
         help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
         ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
         real_read = os.read
+
+        def read_ready(fd, size):
+            # A pipe nobody wrote to must fail the test at once instead of blocking the suite.
+            if not wait_readable([fd], [], [], 0)[0]:
+                raise AssertionError("the watchdog never wrote the readiness byte")
+            return real_read(fd, size)
+
         for work_budget in (60, 30, 580):
             with self.subTest(work_budget=work_budget):
                 now = 100
@@ -996,7 +1004,7 @@ assert sys.stdin.read() == ""
                     patch.object(harness.subprocess, "Popen", side_effect=spawn),
                     patch.object(harness.select, "select", side_effect=select),
                     patch.object(harness.os, "read", side_effect=lambda fd, n: b"+" if fd == child.liveness
-                                 else real_read(fd, n)),
+                                 else read_ready(fd, n)),
                     patch.object(harness.socket, "socket", return_value=nullcontext(listener)),
                     patch.object(native, "NativePlan", return_value=self.plan),
                     patch.object(SyntheticPlan, "backend", return_value="file"),
