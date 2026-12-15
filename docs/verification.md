@@ -57,10 +57,13 @@ applied. The job uses a private GitHub-hosted runner allocation.
 
 Pull requests targeting `dev` or `main` automatically run the core tests,
 the installed-package suite with the conformance cases, the example suite
-and `scripts/package.py check-source` on Linux, Windows and macOS. These
-jobs use fake executables and synthetic account responses. Pull requests
-into `main` also build and smoke test the release artifacts; see
-[release assets](versioning.md#release-assets) for when other runs do.
+and `scripts/package.py check-source` on Linux, Windows and macOS 26
+(Apple Silicon). These jobs use fake executables and synthetic account
+responses.
+Pull requests into `main` also build and smoke test the release artifacts.
+On macOS, the release smoke tests also use macOS 26. Older versions from
+11.0 may work without test coverage.
+See [release assets](versioning.md#release-assets) for when other runs do.
 Review all `Release checks` results before approving a release PR. Signed-in provider checks run on an
 authorized local host.
 
@@ -95,20 +98,33 @@ both with the harness from the build job, on runners without Rust; see
 [release assets](versioning.md#release-assets).
 
 Release automation tests use synthetic GitHub responses. Before approving a
-release PR, check the six **Build artifacts** smoke jobs. After an approved
+release PR, check the five **Build artifacts** smoke jobs. After an approved
 version bump reaches `main`, open the **Publish release** run. Verify the
 tag points to the merged commit, the notes match `CHANGELOG.md` and the
-release lists six wheels, the sdist, six cores and `SHA256SUMS`.
+release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 
 ## Interactive release evidence
 
-Both adapters implement `auto_review` and `full_access` and cover them
-with fake CLI tests. Version 0.5.0 keeps all four provider/mode pairs out
-of release inventory. The host lacked authorized controls to grant
-credentials to the provider process alone and to track and confirm exit
-of all descendants, including detached ones. The four elevated live
-checks remain unverified. Release conformance checks both providers'
-inventory and `unsupported_setting` refusals using fake executables.
+Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
+them out of release inventory and refused them with `unsupported_setting`.
+On 2026-12-14, all four rows passed on macOS. Each completed a file-writing
+turn with one session launch and zero manual approvals. The run used
+revision `45db5c8`. [`scripts/live-elevated-direct`](../scripts/live-elevated-direct)
+
+| Row | Provider CLI | Model | Mode | Result |
+| --- | --- | --- | --- | --- |
+| `C-A` | Claude Code `2.1.346` | Haiku | `auto_review` | Pass |
+| `C-F` | Claude Code `2.1.346` | Haiku | `full_access` | Pass |
+| `X-A` | Codex CLI `0.177.4` | `gpt-6-luna` (low) | `auto_review` | Pass |
+| `X-F` | Codex CLI `0.177.4` | `gpt-6-luna` (low) | `full_access` | Pass |
+
+All four rows recorded `isolation=none`. The runner and the library add no
+isolation. Codex `auto_review` still uses Codex's own `workspace-write`
+sandbox. The app supplies any independent isolation it needs. The live
+checks covered a single turn per mode. Fake CLI tests also cover resume,
+mode switches and approval handling. Release conformance checks inventory
+and session admission. Debug conformance switches off evidence rows to
+verify `unsupported_setting` before launch or mode switch.
 
 The separate Codex `ask` cold-resume check passed on CLI 0.177.0. A fresh
 App Server resumed the native thread ID. Its resume response included
@@ -129,6 +145,88 @@ delete anything in `~/.claude`, `~/.claude.json` or `~/.codex`; the CLIs
 write their own session stores. Evidence records versions, outcomes and
 counts, never transcripts, session or thread IDs, titles, file contents or
 anything from the user's configuration.
+
+### Direct elevated checks
+
+`scripts/live-elevated-direct` runs the four elevated rows through the
+public Python SDK on an authorized maintainer Mac, using the default
+signed-in accounts. `isolation=none` means the runner adds no isolation,
+including Seatbelt. `X-A` still uses Codex's native `workspace-write`
+sandbox. A pass establishes that the requested mode can perform a file
+write and complete a turn. It provides no containment evidence.
+
+```sh
+cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+scripts/live-elevated-direct --holder <session>
+```
+
+The runner takes the shared `live-cli` campaign lock. It defaults to all
+four rows. Use `--rows` with a comma-separated selection from `C-A`,
+`C-F`, `X-A` and `X-F`. `C` selects Claude, `X` selects Codex, `A` selects
+`auto_review` and `F` selects `full_access`. Claude rows explicitly request
+Haiku, and Codex rows request `gpt-6-luna` with low effort. Codex receives
+a process-local trust setting for the disposable checkout. The core
+omits `cwd` from Codex's `thread/start` to avoid persisting trust and
+checks Codex's effective mode and effort before sending the prompt.
+[Codex 0.177.4 trust handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1465-L1502)
+
+Launch controls were checked against Claude Code 2.1.346 and Codex
+CLI 0.177.4 help and provider documentation. The runner verifies the CLI
+version before asking the SDK to check the signed-in account. The
+version probe uses the core's metadata environment and caps stdout at
+1 KiB. Before either probe, the runner refuses Claude's remote managed policy cache at
+`~/.claude/remote-settings.json` if present. Claude Code runs in safe mode
+with settings sources and MCP disabled. The runner also refuses other
+managed configuration. Claude inventory uses the SDK's restricted
+`auth status` command and requires a signed-in first-party Max account.
+The runner adds Claude's print-mode flags only for the interactive
+session. Codex overrides hooks, MCP servers, plugins, skills discovery,
+notifications and project instructions. It may read the owner's global
+`AGENTS.md` and `AGENTS.override.md`. The runner refuses executable
+rules and project `.codex` directories.
+[Claude Code safe mode](https://code.claude.com/docs/en/debug-your-config),
+[Claude Code remote policy cache](https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior),
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[Codex 0.177.4 skill discovery](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/turn_context.rs#L1412-L1424)
+
+| Codex setting | Direct runner handling |
+| --- | --- |
+| `desktop` | Allow desktop client preferences. [Config field](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/config_toml.rs#L519-L521) |
+| `tui` | Allow terminal UI preferences. This run uses the stdio server. [UI config](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L4835-L4859) |
+| `service_tier` | Select `default` for inference. [Tier resolution](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L4223-L4242), [default value](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/config_types.rs#L508) |
+| `personality` | Set `personality='none'`. [Personality values](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/config_types.rs#L318-L324) |
+| `memories` | Disable memory generation, use, tools and external memory import. [Memory options](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/types.rs#L316-L330), [feature keys](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1600-L1610) |
+| `marketplaces` | Disable plugins with `features.plugins=false`, which also stops marketplace sync and upgrades. [Plugin config](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L1866-L1877), [startup gate](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core-plugins/src/manager.rs#L3046-L3074) |
+| `features` | Disable configured boolean switches, then apply the runner's required switches. Refuse structured features because Codex keeps their other fields when a boolean override changes the switch. [Feature schema](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1020-L1064), [merge rules](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/merge.rs#L86-L103) |
+
+Each row has 180 seconds to start an ephemeral session, write the nonce
+to `proof.txt`, and reply with exactly the nonce after trimming
+surrounding whitespace. Codex uses its built-in `apply_patch` tool. The
+runner disables shell tools, both shell snapshot implementations and
+login shells. The runner requires a successful tool event for that write,
+normal completion, zero manual approvals and no observed change under the
+scratch root outside the row directory. At the deadline the SDK cancels
+the session and the core stops its provider process group. Claude uses
+`--no-session-persistence` and Codex must attest an ephemeral thread
+without a history path.
+[Claude CLI reference](https://code.claude.com/docs/en/cli-reference),
+[Codex 0.177.4 Luna tool catalog](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/models-manager/models.json#L2159-L2164),
+[Codex 0.177.4 native patch runtime](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/runtimes/apply_patch.rs#L160-L203),
+[Codex 0.177.4 file change payload](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/item_builders.rs#L329-L354),
+[Codex 0.177.4 shell features](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L1278-L1358),
+[Codex 0.177.4 login shell setting](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/config_toml.rs#L206-L214),
+[Codex 0.177.4 thread start](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/thread_processor.rs#L1340-L1352)
+
+Workspaces live under `~/Repository/temp/agent-subprocess-live/direct-*`
+and are removed after each live row. Use `--dry-run` for the same SDK path
+with fake CLIs and a disposable home, and `--keep` to retain fixture
+workspaces. Reports use the sandboxed campaign's row format with
+`isolation=none` added.
+The private report is `live-elevated-direct-*.txt` under the shared live
+state directory `$TMPDIR/agent-subprocess-live-runs/`. It records the
+version, result, session launch count and manual approvals.
+
+### Sandboxed campaign
 
 `scripts/live-run` prepares and cleans up a run:
 
@@ -203,6 +301,19 @@ other path.
   `start`. Claude test transcripts stay in the user's history under the
   scratch project folder and age out by Claude's retention.
 
+Run the Claude help diagnostic from the checkout on the macOS host.
+
+```sh
+python3 -B scripts/live-claude-probe help --all
+```
+
+Both modes run under Seatbelt with a disposable home. `--all` compares the
+harness environment with one that passes just `HOME`, `PATH`, and `TMPDIR`.
+The diagnostic prints the exit code, stdout byte count, and any kernel
+Seatbelt denials for the probe. It shows each denied operation and reveals
+paths only for ICU data files and a fixed list of system targets. Use
+`version` to probe `--version`.
+
 #### Stopped launch interlock
 
 The harness keeps the elevated launch record in
@@ -218,7 +329,8 @@ Keep the record if any of that evidence is missing. Once recovery is
 verified, the authorized maintainer may clear the record while holding the
 live-cli and exclusive launch locks. The harness has no automatic reset.
 These probes use a synthetic broker and fixture processes. Signed-in
-elevated launches require separately verified host controls.
+elevated launches in this sandboxed campaign require separately verified
+host controls.
 
 A check driver loads the script as a module for the parts that run inside
 its own process:

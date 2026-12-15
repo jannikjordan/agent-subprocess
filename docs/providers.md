@@ -149,21 +149,25 @@ check the OS-specific startup, pipes and process cleanup.
 ## Interactive compatibility
 
 Compatible Claude Code and Codex installations advertise `interactive`.
-Version 0.5.0 accepts `ask`, `accept_edits` and `plan`. These live checks
-ran on macOS, with fake CLI coverage on macOS, Linux and Windows.
+Version 0.5.0 supports `ask`, `accept_edits` and `plan`. Version 0.5.1 adds
+`auto_review` and `full_access` for both providers. Live checks ran on macOS,
+with fake CLI coverage on macOS, Linux and Windows.
 
 | Provider | CLI version | Live coverage |
 | --- | --- | --- |
 | Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
+| Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access` with Haiku. |
+| Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access` with `gpt-6-luna` at low effort. |
 
-Both adapters implement `auto_review` and `full_access` with fake CLI
-coverage. Claude maps them to `auto` and `bypassPermissions`. Codex maps
-them to the `auto_review` reviewer and the `danger-full-access` sandbox,
-respectively. Version 0.5.0 refuses both with `unsupported_setting` and
-omits them from both providers' inventory. The live test host lacked
-authorized controls for per-process credential isolation and confirmation
-of descendant exit. [Verification](verification.md#interactive-release-evidence)
+Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
+Codex uses its `auto_review` reviewer with `workspace-write` and uses
+`danger-full-access` for `full_access`. The library adds no isolation in
+either elevated mode. Supply an independent host boundary if your app
+needs isolation. Both modes return `unsupported_setting` in 0.5.0.
+[Live evidence](verification.md#interactive-release-evidence)
+[Claude permission modes](https://code.claude.com/docs/en/permissions#permission-modes)
+[Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
 
 ## Model, permissions and metadata
 
@@ -188,7 +192,7 @@ installation.
 
 | OS | Known layouts |
 | --- | --- |
-| macOS | Native user installs, Apple Silicon and Intel Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
+| macOS | Native user installs, Apple Silicon Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 

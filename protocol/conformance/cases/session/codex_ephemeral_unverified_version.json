@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex cannot start an ephemeral thread when its CLI version has unverified retention.",
+  "requires": ["interactive", "interactive_ephemeral"],
+  "operation": "session",
+  "request": {"provider": "codex", "approval_mode": "ask", "session": "ephemeral"},
+  "fake": {"codex": {"version": "codex-cli 0.177.3", "session": {"script": []}}},
+  "script": [],
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}, "native_session_id": null},
+    "events": {"kinds": ["finished"]},
+    "observed": {"codex": {"invocations": ["help", "version"]}}
+  }
+}

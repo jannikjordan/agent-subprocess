@@ -381,7 +381,6 @@ fn claude_plan_exit_denies_late_edits_and_reopens_only_in_the_selected_mode() {
     ] {
         let mut work = Workspace::new();
         work.gate("plan-accept-receipt");
-        work.test_env(hooks::PERMISSION_MODE_CANDIDATE, modes::CANDIDATES);
         let input = json!({"file_path":"notes.txt","content":"new"});
         let mut first = initialize(Some("plan"));
         first.extend([

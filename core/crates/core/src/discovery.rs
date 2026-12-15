@@ -66,7 +66,6 @@ impl Host {
 
     fn npm_target(&self) -> Option<&'static str> {
         Some(match (self.platform, self.machine.as_str()) {
-            (Platform::Darwin, "x64") => "x86_64-apple-darwin",
             (Platform::Darwin, "arm64") => "aarch64-apple-darwin",
             (Platform::Linux, "x64") => "x86_64-unknown-linux-musl",
             (Platform::Linux, "arm64") => "aarch64-unknown-linux-musl",

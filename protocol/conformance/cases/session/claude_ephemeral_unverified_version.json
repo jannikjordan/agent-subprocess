@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude advertises no-session-persistence, but a version with unverified retention cannot start an ephemeral session.",
+  "requires": ["interactive", "interactive_ephemeral"],
+  "operation": "session",
+  "request": {"provider": "claude", "approval_mode": "ask", "session": "ephemeral"},
+  "fake": {"claude": {"version": "2.1.345 (Claude Code)", "session": {"script": []}}},
+  "script": [],
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}, "native_session_id": null},
+    "events": {"kinds": ["finished"]},
+    "observed": {"claude": {"invocations": ["help", "version"]}}
+  }
+}

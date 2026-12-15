@@ -98,13 +98,11 @@ rows guard against SDK defects and protect the provider processes.
   requesting `auto_review` or `full_access`. Without it, the SDK returns
   `unsupported_setting` locally and sends no frame. Provider inventory lists
   `interactive_auto_review` and `interactive_full_access` only for verified
-  provider modes. Both adapters have fake CLI coverage for these modes.
-  Version 0.5.0 release cores omit both inventory features for both
-  providers and return `unsupported_setting` before launch or mode switch.
-  The live test host lacked authorized controls for per-process credential
-  isolation and confirmation of descendant exit. The separate Codex `ask`
-  cold-resume check passed, including the metadata read that attests the
-  local workspace and exact runtime roots. [Verification](verification.md#interactive-release-evidence)
+  provider modes. Version 0.5.1 advertises both features for compatible
+  Claude Code and Codex installations. Version 0.5.0 omits both and returns
+  `unsupported_setting` before launch or mode switch. The core adds no
+  isolation in either elevated mode. Codex `auto_review` uses Codex's own
+  `workspace-write` sandbox. [Verification](verification.md#interactive-release-evidence)
 
 ## Handshake
 
@@ -429,7 +427,7 @@ unchanged.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
+| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `session`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 | SDK to core | commands | [session-command](../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
 | core to SDK | `session_event` | [session-event](../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
@@ -475,6 +473,18 @@ provider without interactive support, and an untrusted workspace return
 returns `session_busy`.
 `startup_timeout_seconds` (default 120) bounds the start until the session
 is ready; expiry finishes `timed_out` with `timeout`.
+
+The SDK sends `session: "ephemeral"` only when hello advertises
+`interactive_ephemeral`. Omission keeps the persistent default. An
+ephemeral session rejects resume, title changes, and approval mode
+changes that reopen the native session. The core requires a verified CLI
+version for ephemeral sessions (Claude Code 2.1.346 or Codex CLI 0.177.4).
+Claude launch also requires `--no-session-persistence` in the CLI help.
+Codex receives `thread/start.ephemeral: true` and must report an ephemeral
+thread with no on-disk path. If an effort was requested, Codex must report that
+effort before the thread becomes ready. A mismatch returns
+`unsupported_setting` with `session_retention_mismatch` or
+`effort_mismatch`.
 
 The approval modes are `ask`, `accept_edits`, `plan`, `auto_review` and
 `full_access`. Each open, resume or switch to an available `full_access`
@@ -884,8 +894,9 @@ rejected `command_result`.
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
-In an interactive session an error may carry a `reason` that refines its
-code: `workspace_untrusted` (`unsupported_setting`),
+An interactive session error may carry a `reason` that refines its code.
+The `unsupported_setting` code can carry `workspace_untrusted`,
+`session_retention_mismatch` or `effort_mismatch`. Other reasons include
 `unrestricted_ack_required` (`permission_denied`, an available `full_access`
 request omitted the acknowledgement or supplied `false`), `event_backlog_full`
 (`cancelled`, a turn the core ended because the SDK did not read its

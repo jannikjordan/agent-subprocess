@@ -125,11 +125,19 @@ refusal unless `trust_workspace=True`. Ask the user before setting it
 because Codex can persist a trust entry in its configuration. The core
 rechecks the decision after the thread opens.
 
-Choose `ask`, `accept_edits` or `plan`. In Codex, both `ask` and
-`accept_edits` allow ordinary workspace writes without prompting. The
-core checks Codex workspace and permissions before the first prompt and
-holds Claude approvals until it has checked Claude's startup report.
-Claude's first prompt and hooks can run before the final startup check.
+Choose `ask`, `accept_edits` or `plan`. From 0.5.1, both providers also
+offer `auto_review` and `full_access`. Check `ProviderInfo.features` for
+`interactive_auto_review` or `interactive_full_access` before offering the
+mode. For each `full_access` request, pass `acknowledge_unrestricted=True`
+after getting the user's consent. The library adds no isolation in either
+elevated mode. Codex `auto_review` keeps Codex's `workspace-write` sandbox.
+Codex `full_access` disables Codex's sandbox.
+
+In Codex, both `ask` and `accept_edits` allow ordinary workspace writes
+without prompting. The core checks Codex workspace and permissions before
+the first prompt. It holds Claude approvals until it has checked Claude's
+startup report. Claude's first prompt and hooks can run before the final
+startup check.
 [Workspace and mode contract](session-contract.md#workspace-and-modes)
 
 ### Run turns and render events

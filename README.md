@@ -28,7 +28,9 @@ Rust does the work, and Python is the one SDK that ships today.
   streamed answers, tool and diff events, and approval requests. Resume
   by native session ID. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
 
-✅ Python 3.11+ on macOS, Linux and Windows with no Python dependencies.
+✅ Python 3.11+ on macOS (Apple Silicon), Linux and Windows with no Python dependencies.
+CI and release smoke tests use macOS 26. Older macOS versions from 11.0
+may work without test coverage.
 Check the [provider guide](docs/providers.md) for compatibility checks and
 platform-specific permissions.
 
@@ -83,7 +85,7 @@ has the PowerShell version.
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.4.0
+git checkout v0.5.1
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"
@@ -152,7 +154,8 @@ and resume against a fake Codex App Server.
 
 1. Version 0.4.0 ships the Rust core and the Python SDK.
 2. Version 0.5.0 adds explicit resume and interactive sessions with
-   approvals in Python. JSON Schema output,
+   approvals in Python. Version 0.5.1 adds the `auto_review` and
+   `full_access` permission modes. JSON Schema output,
    opt-in live task reports and live Codex text deltas for restricted runs follow
    after 0.5.0.
 3. The C# SDK is planned after that, then Node.js.

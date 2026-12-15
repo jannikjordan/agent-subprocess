@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.5.1
+
+### Release scope
+
+- **Elevated permission modes.** Interactive sessions in Python accept
+  `auto_review` and `full_access` for Claude Code and Codex. Release cores
+  list `interactive_auto_review` and `interactive_full_access` in provider
+  inventory. The library adds no isolation in these modes; see the entries
+  below.
+- **macOS.** Release builds and wheels cover Apple Silicon only.
+
+### Added
+
+- Enable interactive `auto_review` and `full_access` for Claude Code and
+  Codex, verified on Claude Code 2.1.346 and Codex CLI 0.177.4. The library
+  adds no isolation in either mode. The app supplies any independent
+  isolation it needs. Codex `auto_review` still uses Codex's own
+  `workspace-write` sandbox. Codex `full_access` disables Codex's sandbox.
+- Add `scripts/live-elevated-direct` to verify elevated Claude Code and
+  Codex sessions on macOS through the Python SDK. `isolation=none` records
+  that the runner adds no isolation. The Codex auto-review row still uses
+  Codex's native `workspace-write` sandbox.
+- Add maintainer tooling for sandboxed elevated checks: `scripts/live-run`
+  (`start --elevated`), `scripts/live-elevated` (with `--dry-run` for fake
+  CLIs) and `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
+  See each script's `--help` and [verification](docs/verification.md).
+- Allow ephemeral interactive sessions in the Python SDK with
+  `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
+  0.177.4.
+
+### Changed
+
+- macOS CI and release smoke tests run only on macOS 26 (Apple Silicon).
+- Unpickling a `SessionRequest` from 0.5.0 restores `session="persistent"`.
+
+### Removed
+
+- macOS Intel (x86_64) core builds and Python wheels are no longer published.
+  macOS releases support Apple Silicon only.
+- The core no longer discovers the Codex npm package's native binary on
+  Intel macOS. With a source-built core, use an absolute path in
+  `executables` to select the binary. [Binary discovery](docs/providers.md#binary-discovery)
+
 ## 0.5.0
 
 ### Release scope

@@ -885,9 +885,11 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
         "requests permission to write beneath that root for the rest of the native\nprocess."
     ));
     assert!(contract.contains("The core omits `accept_for_session` for this request."));
-    assert!(contract.contains(
-        "Codex plan notifications have fake-CLI coverage and await live verification."
-    ));
+    assert!(
+        contract.contains(
+            "Codex plan notifications have fake-CLI coverage and await live verification."
+        )
+    );
 }
 
 #[test]
@@ -898,10 +900,13 @@ fn codex_docs_record_warning_cap_and_packaged_modes() {
     assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
         && line.contains("`message` for `guardian_warning`")));
     assert!(providers.contains("start a private `codex app-server --listen stdio://`"));
-    assert!(providers.contains(
-        "Both adapters implement `auto_review` and `full_access` with fake CLI\ncoverage."
-    ));
-    assert!(providers.contains("Version 0.5.0 refuses both with `unsupported_setting`"));
+    assert!(providers.lines().any(|line| {
+        line.starts_with("| Codex | `0.177.4` |")
+            && line.contains("`auto_review`")
+            && line.contains("`full_access`")
+    }));
+    assert!(providers.contains("Both modes return `unsupported_setting` in 0.5.0."));
+    assert!(providers.contains("The library adds no isolation"));
 }
 
 #[test]
@@ -1260,12 +1265,6 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
             work.env
                 .push((hooks::EVIDENCE_OFF.into(), "codex:interactive".into()));
         }
-        if hooks_ignored() {
-            work.env.push((
-                hooks::PERMISSION_MODE_CANDIDATE.into(),
-                "codex:auto_review,codex:full_access".into(),
-            ));
-        }
         let fake = json!({
             "version":"codex-cli 0.177.0",
             "account":{"result":{"account":{"type":"chatgpt","planType":"prolite"},"requiresOpenaiAuth":true}}
@@ -1291,37 +1290,54 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
             if disabled {
                 Value::Null
             } else {
-                json!(["interactive"])
+                json!(super::INTERACTIVE_FEATURES)
             }
         );
         assert!(core.wait_exit(GIVE_UP).unwrap().success());
-        let before = work.records();
-        finished(
-            work.start(&script(preflight(&work, json!({}))), json!({})),
-            "failed",
-            Some("unsupported_setting"),
-            (!disabled).then_some("workspace_untrusted"),
-        );
-        if disabled {
-            assert_eq!(work.records(), before);
-        } else {
-            assert_eq!(
-                work.methods(),
-                [
-                    "initialize",
-                    "initialized",
-                    "configRequirements/read",
-                    "config/read"
-                ]
+        for mode in ["ask", "auto_review", "full_access"] {
+            let before = work.records().len();
+            finished(
+                work.start(
+                    &script(preflight(&work, json!({}))),
+                    json!({"approval_mode":mode,"acknowledge_unrestricted":mode == "full_access"}),
+                ),
+                "failed",
+                Some("unsupported_setting"),
+                (!disabled).then_some("workspace_untrusted"),
             );
-        }
-        if hooks_ignored() {
-            release_codex_elevated_modes_are_refused(&work);
+            let records = work.records();
+            if disabled {
+                assert_eq!(records.len(), before, "{mode}");
+            } else {
+                let methods: Vec<_> = records[before..]
+                    .iter()
+                    .filter_map(|record| record["received"]["method"].as_str())
+                    .collect();
+                assert_eq!(
+                    methods,
+                    [
+                        "initialize",
+                        "initialized",
+                        "configRequirements/read",
+                        "config/read"
+                    ],
+                    "{mode}"
+                );
+            }
         }
     }
 }
 
-fn release_codex_elevated_modes_are_refused(work: &Workspace) {
+#[test]
+fn codex_evidence_off_refuses_elevated_opens_and_switches() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.env.push((
+        hooks::EVIDENCE_OFF.into(),
+        "codex:interactive_auto_review,codex:interactive_full_access".into(),
+    ));
     let modes = ["auto_review", "full_access"];
     let before = work.records();
     for mode in modes {
@@ -1339,13 +1355,12 @@ fn release_codex_elevated_modes_are_refused(work: &Workspace) {
         assert_eq!(work.records(), before, "Codex {mode} reached the fake");
     }
 
-    let mut steps = preflight(work, work.trusted());
-    steps.insert(4, json!({"touch":"release-preflight"}));
+    let mut steps = preflight(&work, work.trusted());
+    steps.insert(4, json!({"touch":"preflight-waiting"}));
     steps.insert(5, json!({"wait_for_file":"release-config-response"}));
     let mut core = work.start(&script(steps), json!({}));
-    // Exercise release validation on a live connection before a writer claim
-    // would require access to the OS account's production claim directory.
-    work.wait("release-preflight");
+    // Keep the connection open during preflight so the switch reaches validation.
+    work.wait("preflight-waiting");
     command(
         &mut core,
         json!({"type":"set_mode","command_id":"plan","approval_mode":"plan"}),

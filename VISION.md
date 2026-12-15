@@ -97,16 +97,16 @@ Interactive sessions use a second access profile, `user_cli`,
 only for that operation. The CLI loads the user's own configuration, as it
 does when run in that folder: settings, instruction files, skills, hooks, MCP
 servers and plugins. It acts with the permissions of the chosen approval mode
-(`ask`, `accept edits` or `plan`) and asks the app where it would ask a
-person. This is not a sandbox. It differs from a terminal start in
+and sends the app any manual approval requests from the CLI. This profile
+adds no sandbox. It differs from a terminal start in
 documented ways: the app, not a trust dialog, acknowledges workspace trust;
 telemetry is off; and the CLI gets only an allowlisted environment plus the
 variable names the app lists. The core checks the effective mode and ends
-the session on a mismatch. Both providers implement `auto_review` and
-`full_access` with fake CLI coverage. Version 0.5.0 excludes them because
-the test host lacks authorized controls for per-process credential access
-and for confirming that all descendants have exited. Codex cold resume in
-`ask` passed a separate live check of the local workspace and runtime roots.
+the session on a mismatch. Version 0.5.0 shipped `ask`, `accept_edits` and
+`plan`. Version 0.5.1 adds `auto_review` and `full_access` for both providers.
+The app supplies any independent isolation it needs. Codex `auto_review`
+still uses Codex's own `workspace-write` sandbox.
+[Session contract](docs/session-contract.md#workspace-and-modes)
 
 Later, applications can expose approved web fetch and VM operations through
 provider-supported tool integrations. The app selects and authorizes those

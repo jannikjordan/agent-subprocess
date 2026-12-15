@@ -1,10 +1,13 @@
 """macOS confinement and credential-free boundary probes for live-run."""
 
+import array
 import errno
 import ipaddress
+import json
 import os
 import re
 import select
+import signal
 import socket
 import socketserver
 import stat
@@ -13,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +33,12 @@ BASE = """(version 1)
 (allow file-read* file-write-data (literal "/dev/null"))
 """
 CONNECT = re.compile(rb"CONNECT ([a-z0-9.-]+:443) HTTP/1\.[01]")
+WIRE_LIMIT = 128 * 1024
+# App Server opens these databases even with the features disabled. The diagnostics DB is optional.
+# https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/runtime.rs#L134-L218
+# https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/state/src/sqlite.rs#L45-L50
+CODEX_BOOT_DBS = ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite")
+CODEX_BOOT_FILES = tuple(f"{db}{suffix}" for db in CODEX_BOOT_DBS for suffix in ("", "-wal", "-shm", "-journal"))
 SEATBELT_ERRORS = (
     "host must be * or localhost in network address",
     "unbound variable", "syntax error", "invalid filter", "invalid operation",
@@ -52,13 +61,13 @@ def seatbelt_error(code: int | None, stderr: bytes) -> str:
     return ""
 
 
-def preflight() -> str | None:
+def preflight(*, timeout=5) -> str | None:
     """Return a safe reason when a native supervisor cannot apply Seatbelt."""
     if sys.platform != "darwin" or not os.access(SEATBELT, os.X_OK):
         return "macOS sandbox-exec is unavailable"
     result = subprocess.run(
         [SEATBELT, "-p", PREFLIGHT, "/usr/bin/true"], env={},
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
     )
     if result.returncode == 0:
         return None
@@ -71,16 +80,23 @@ def plain(path: Path, *, tree=False) -> None:
     """Reject aliases and unsafe links before a writable allowance is assembled."""
     if not path.is_absolute() or path.resolve() != path:
         raise BoundaryError("A boundary path is not canonical")
-    for entry in (path, *path.rglob("*")) if tree else (path,):
-        try:
-            info = entry.lstat()
-        except FileNotFoundError:
-            if tree or entry != path:
-                raise
-            continue
+    def check(info):
         regular = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
         if not (stat.S_ISDIR(info.st_mode) or regular):
             raise BoundaryError("A writable boundary contains an unsafe entry")
+
+    def unreadable(error):
+        raise BoundaryError("A writable boundary could not be enumerated") from error
+
+    try:
+        check(path.lstat())
+    except FileNotFoundError:
+        if tree:
+            raise
+    if tree:
+        for folder, dirs, files in os.walk(path, onerror=unreadable):
+            for name in (*dirs, *files):
+                check((Path(folder) / name).lstat())
 
 
 def identity(path: Path) -> tuple[int, int] | None:
@@ -111,12 +127,24 @@ def overlaps(path: Path, other: Path) -> bool:
 
 @dataclass(frozen=True)
 class PathInventory:
-    """Canonical scratch, guarded config and exact run-local state files."""
+    """Canonical scratch, guarded config, and provider-specific grants."""
 
     run: Path
     config: tuple[Path, ...]
     protected: tuple[Path, ...] = ()
     state: tuple[Path, ...] = ()
+    config_reads: tuple[Path, ...] = ()
+    auth: tuple[Path, ...] = ()
+    runtime: tuple[Path, ...] = ()
+    state_roots: tuple[Path, ...] = ()
+    state_store: Path | None = None
+    keychains: tuple[Path, ...] = ()
+    shared_state: tuple[Path, ...] = ()
+    state_files: tuple[Path, ...] = ()
+    mach: tuple[str, ...] = ()
+    probe_scratch: Path | None = None
+    installation_id: Path | None = None
+    icu_executable: Path | None = None
 
     def protects(self, path: Path) -> bool:
         """Check overlaps in either direction before admitting a read or write grant."""
@@ -137,9 +165,49 @@ class PathInventory:
             ):
                 raise BoundaryError("State grants require exact files in run-local state")
             plain(path)
+        if not set(self.config_reads).issubset(self.config):
+            raise BoundaryError("A configuration read is outside the guard")
+        for path in (*self.config_reads, *self.auth):
+            plain(path)
+            if not path.is_file() or any(overlaps(path, root) for root in self.keychains):
+                raise BoundaryError("A read grant is not an allowed regular file")
+        for path in self.runtime:
+            if not path.is_absolute() or path.resolve() != path or not path.is_file() or self.protects(path):
+                raise BoundaryError("A runtime read is not a canonical system file")
+        if any(not re.fullmatch(r"[a-zA-Z0-9._-]+", name) for name in self.mach):
+            raise BoundaryError("Invalid Mach service name")
+        if self.installation_id is not None:
+            path = self.installation_id
+            plain(path)
+            if (
+                self.state_store is None or path != self.state_store / "installation_id" or not path.is_file()
+                or any(overlaps(path, other) for other in (self.run, *self.config, *self.auth, *self.keychains,
+                                                         *self.state_roots, *self.shared_state, *self.state_files))
+            ):
+                raise BoundaryError("The Codex installation ID must be an existing file in the claimed store")
+        if self.probe_scratch is not None:
+            path = self.probe_scratch
+            plain(path)
+            if (
+                path.parent != self.run / "tmp" or not path.is_dir()
+                or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077
+                or any((self.state, self.state_roots, self.shared_state, self.state_files))
+                or any(overlaps(path, protected) for protected in (*self.config, *self.auth, *self.keychains))
+                or any(os.path.lexists(path / name) for name in CODEX_BOOT_FILES)
+            ):
+                raise BoundaryError("A private account probe requires an isolated writable directory")
+        for root in (*self.state_roots, *self.shared_state, *self.state_files):
+            plain(root, tree=root in self.state_roots or (root in self.shared_state and root.is_dir()))
+            if (
+                self.state_store is None or self.state_store not in root.parents
+                or (root.exists() and root.is_dir() == (root in self.state_files)) or any(
+                    overlaps(root, path) for path in (self.run, *self.config, *self.auth, *self.keychains)
+                )
+            ):
+                raise BoundaryError("A state root is outside the claimed store or overlaps protected data")
 
 
-def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=None) -> list[str]:
+def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=None, startup=False) -> list[str]:
     """Assemble a default-deny profile using only supervisor-selected paths."""
     executable = Path(argv[0])
     run = inventory.run
@@ -149,6 +217,8 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     if not 0 < port < 65536:
         raise BoundaryError("Invalid fixture proxy port")
     inventory.validate()
+    if startup:
+        reads = (*reads, Path("/bin/sh").resolve())
     for path in (executable, *reads):
         if not path.is_file() or inventory.protects(path):
             raise BoundaryError("Fixture inputs must be exact files outside protected state")
@@ -169,23 +239,52 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
     def rule(operations, path, kind="literal"):
         rules.append(f"({operations} {selector(path, kind)})")
 
-    for path in (executable, *reads):
+    exact_reads = (*reads, *inventory.runtime, *inventory.config_reads, *inventory.auth)
+    if inventory.installation_id is not None:
+        exact_reads += (inventory.installation_id,)
+    for path in (executable, *exact_reads):
         rule("allow file-read*", path)
+    if executable == inventory.icu_executable:
+        # Claude Code 2.1.345 trapped in --help after Seatbelt denied
+        # file-read-metadata on /usr/share/icu/icudt78l.dat.
+        rules.append('(allow file-read-metadata file-read-data (subpath "/usr/share/icu"))')
     for path in runtime:
         rule("allow file-read*", path, "subpath")
     ancestors = {
         parent
-        for path in (executable, run, *reads, *inventory.config, *runtime)
+        for path in (executable, run, *exact_reads, *inventory.config, *runtime,
+                     *inventory.state_roots, *inventory.shared_state, *inventory.state_files)
         for parent in path.parents
     }
     for path in sorted(ancestors):
         rule("allow file-read-metadata", path)
-    rule("allow file-read* file-write*", run, "subpath")
+    if inventory.probe_scratch is None:
+        rule("allow file-read* file-write*", run, "subpath")
+    else:
+        # A killed watchdog cannot clean up. Only the exact startup databases are writable in scratch.
+        rule("allow file-read*", run, "subpath")
+        for name in CODEX_BOOT_FILES:
+            rule("allow file-write*", inventory.probe_scratch / name)
     rule("deny file-write*", run / "state", "subpath")
     for path in inventory.state:
         rule("allow file-write*", path)
-    for path in (*inventory.config, run / "ws" / ".claude", run / "ws" / ".codex", run / "ws" / ".git"):
+    for root in (*inventory.state_roots, *inventory.shared_state):
+        rule("allow file-read* file-write*", root, "subpath")
+        rule("deny file-write-unlink", root)
+    for path in inventory.state_files:
+        rule("allow file-read* file-write*", path)
+    if inventory.installation_id is not None:
+        # Codex passes O_CREAT when opening the existing ID for in-place access.
+        # https://github.com/openai/codex/blob/rust-v0.177.0/codex-rs/runtime-agent-instance/src/installation_id.rs#L15-L27
+        rule("allow file-write-data", inventory.installation_id)
+        rule("deny file-write-create file-write-unlink", inventory.installation_id)
+    for path in (*inventory.config, *inventory.auth, run / "ws" / ".claude",
+                 run / "ws" / ".codex", run / "ws" / ".git"):
         rule("deny file-write*", path, "subpath")
+    for path in inventory.keychains:
+        rule("deny file-read* file-write*", path, "subpath")
+    for service in inventory.mach:
+        rules.append(f'(allow mach-lookup (global-name "{service}"))')
     config_parents = {
         parent for path in inventory.config for parent in path.parents
         if parent.is_relative_to(run)
@@ -200,7 +299,13 @@ def wrapped_command(profile, argv, inventory, *, port, reads=(), fixture_socket=
         rules.append(f"(allow network-outbound (remote unix-socket {local}))")
     with profile.open("x", encoding="utf-8") as file:
         file.write("\n".join(rules) + "\n")
-    return [SEATBELT, "-f", str(profile), *definitions, *argv]
+    return [SEATBELT, "-f", str(profile), *definitions, *(acknowledged_command(argv) if startup else argv)]
+
+
+def acknowledged_command(argv):
+    """Acknowledge applied Seatbelt and close the startup descriptor before exec."""
+    script = 'fd=$LIVE_START_FD; unset LIVE_START_FD; printf + >&"$fd" && eval "exec $fd>&-" && exec "$@"'
+    return ["/bin/sh", "-c", script, "seatbelt-launch", *argv]
 
 
 def fixture_env(run: Path, port: int) -> dict[str, str]:
@@ -209,6 +314,251 @@ def fixture_env(run: Path, port: int) -> dict[str, str]:
         "HOME": str(run / "home"), **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(run / "tmp")),
         "PATH": "/usr/bin:/bin", "HTTPS_PROXY": f"http://{LOOPBACK}:{port}", "DO_NOT_TRACK": "1",
     }
+
+
+@dataclass(frozen=True)
+class ElevatedFixture:
+    """Trusted, credential-free inputs to the row launcher."""
+
+    argv: tuple[str, ...]
+    hosts: tuple[str, ...] = ()
+    reads: tuple[Path, ...] = ()
+    state: tuple[Path, ...] = ()
+    extra_config: tuple[Path, ...] = ()
+
+
+def forward_provider(endpoint: Path, args: list[str]) -> int:
+    """Give the watchdog the core's three streams and keep a liveness connection."""
+    cwd = Path.cwd()
+    with socket.socket(socket.AF_UNIX) as conn:
+        # BSD sockaddr_un limits the path even inside a long private HOME.
+        os.chdir(endpoint.parent)
+        conn.connect(endpoint.name)
+        return request_provider(conn, args, (0, 1, 2), cwd=cwd)
+
+
+def request_provider(conn, args, streams, *, cwd=None):
+    """Send only standard streams, then await the watchdog's settled exit code."""
+    data = json.dumps({"cwd": str(cwd or Path.cwd()), "args": args}).encode() + b"\n"
+    if len(data) > 32768:
+        return 126
+    descriptors = array.array("i", streams)
+    conn.sendmsg([b"?"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, descriptors)])
+    conn.sendall(data)
+    with conn.makefile("rb") as wire:
+        return int(wire.readline(16) or b"126")
+
+
+def receive_provider(conn, stack: ExitStack) -> tuple[str, list[str], list[int]]:
+    """Receive one bounded invocation and exactly three close-on-exec streams."""
+    kind = (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+    itemsize = array.array("i").itemsize
+    signal_byte, controls, flags, _ = conn.recvmsg(1, socket.CMSG_SPACE(3 * itemsize))
+    descriptors = array.array("i")
+    for level, tag, data in controls:
+        if (level, tag) == kind:
+            descriptors.frombytes(data[:len(data) // itemsize * itemsize])
+    for fd in descriptors:
+        stack.callback(os.close, fd)
+        os.set_inheritable(fd, False)
+    if signal_byte != b"?" or flags & socket.MSG_CTRUNC or len(descriptors) != 3:
+        raise BoundaryError("Invalid provider streams")
+    wire = stack.enter_context(conn.makefile("rb"))
+    line = wire.readline(32769)
+    if len(line) > 32768 or not line.endswith(b"\n"):
+        raise BoundaryError("Invalid provider invocation")
+    request = json.loads(line)
+    if not isinstance(request, dict) or set(request) != {"cwd", "args"}:
+        raise BoundaryError("Invalid provider request")
+    cwd, args = request["cwd"], request["args"]
+    if (
+        not isinstance(cwd, str) or not isinstance(args, list)
+        or not all(isinstance(arg, str) and "\0" not in arg for arg in args)
+    ):
+        raise BoundaryError("Invalid provider arguments")
+    return cwd, args, list(descriptors)
+
+
+# The direct child reserves the group ID until the watchdog signals the group.
+# Its exec gate stays closed until the watchdog has persisted the registration.
+GROUP_LEADER = """
+import os, signal, subprocess, sys
+gate, status = map(int, sys.argv[1:3])
+with os.fdopen(gate, "rb") as lock:
+    if lock.read(1) != b"+":
+        sys.exit(126)
+read, write = os.pipe()
+try:
+    provider = subprocess.Popen(sys.argv[3:], pass_fds=(write,), env=dict(os.environ, LIVE_START_FD=str(write)))
+except OSError:
+    provider = None
+os.close(write)
+with os.fdopen(read, "rb") as ready:
+    token = b"+" if ready.read(1) == b"+" else b"!"
+    os.write(status, token + b"%d\\n" % (provider.pid if provider else 0))
+with open(os.devnull, "rb+") as null:
+    for fd in (0, 1, 2):
+        os.dup2(null.fileno(), fd)
+code = provider.wait() if provider is not None else 127
+os.write(status, b"%d\\n" % code)
+while True:
+    signal.pause()
+"""
+
+
+class ProviderGroup:
+    """A provider and its group, pinned by an unreaped direct child."""
+
+    def __init__(self, argv, streams, cwd, env, *, capture=False):
+        self.startup = "interrupted"
+        self.provider_pid = None
+        with ExitStack() as retained, ExitStack() as inherited:
+            gate, self.gate = os.pipe()
+            inherited.callback(os.close, gate)
+            retained.callback(os.close, self.gate)
+            self.status, status = os.pipe()
+            retained.callback(os.close, self.status)
+            inherited.callback(os.close, status)
+            self.leader = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", GROUP_LEADER, str(gate), str(status), *argv],
+                cwd=cwd, env=env, bufsize=0, stderr=streams[2],
+                stdin=subprocess.PIPE if capture else streams[0],
+                stdout=subprocess.PIPE if capture else streams[1],
+                pass_fds=(gate, status), start_new_session=True,
+            )
+            self._pipes = retained.pop_all()
+        for pipe in (self.leader.stdin, self.leader.stdout):
+            if pipe is not None:
+                self._pipes.callback(pipe.close)
+
+    def start(self):
+        """Release the exec gate after successful registration."""
+        os.write(self.gate, b"+")
+
+    def _read_status(self, data):
+        code = None
+        for record in data.splitlines():
+            if record[:1] in (b"+", b"!"):
+                self.startup = "acknowledged" if record[:1] == b"+" else "rejected"
+                self.provider_pid = int(record[1:]) or None
+            else:
+                code = int(record)
+        return code
+
+    def result(self, conn, stopped, flows=()):
+        """Wait for child exit, wrapper disconnect, or watchdog shutdown."""
+        code = None
+        while not stopped.is_set():
+            if code is not None and (not flows or flows[-1].drained):
+                return code
+            sources = [conn, *(flow.source for flow in flows if flow.readable)]
+            if code is None:
+                sources.append(self.status)
+            destinations = [flow.destination for flow in flows if flow.pending]
+            ready, writable, _ = select.select(sources, destinations, [], 0.1)
+            if self.status in ready:
+                data = os.read(self.status, 64)
+                if not data:
+                    raise BoundaryError("Provider group exited without reporting status")
+                code = self._read_status(data)
+                if self.startup == "rejected":
+                    raise BoundaryError("Seatbelt did not reach provider startup")
+            if conn in ready:
+                break
+            for flow in flows:
+                if flow.destination in writable:
+                    flow.write()
+                if flow.source in ready:
+                    flow.read()
+                if flow.drained and flow.close is not None:
+                    flow.close()
+                    flow.close = None
+        return 126
+
+    def stop(self):
+        """Signal only while the direct child still pins this group identity."""
+        try:
+            with suppress(ProcessLookupError):
+                os.killpg(self.leader.pid, signal.SIGKILL)
+            self.leader.wait(timeout=5)
+            while data := os.read(self.status, 64):
+                self._read_status(data)
+        finally:
+            self._pipes.close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(self.leader.pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError as error:
+                # XNU can return EPERM for a group with only zombies. It can
+                # also deny signaling a live group, so require ESRCH either way.
+                if sys.platform != "darwin" or error.errno != errno.EPERM:
+                    raise
+            time.sleep(0.02)
+        return False
+
+
+class WireFlow:
+    """Observe complete JSON records and optionally relay the original stream."""
+
+    def __init__(self, source, destination, observe, close=None):
+        pipes = (source,) if destination is None else (source, destination)
+        if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in pipes):
+            raise BoundaryError("Native capture requires private pipes")
+        # Only the trusted relay uses this end of each pipe.
+        if destination is not None:
+            os.set_blocking(destination, False)
+        self.source = source
+        self.destination = destination
+        self.observe = observe
+        self.close = close
+        self.pending = b""
+        self.partial = b""
+        self.eof = False
+
+    @property
+    def readable(self):
+        return not self.eof and not self.pending
+
+    @property
+    def drained(self):
+        return self.eof and not self.pending
+
+    def read(self):
+        """Bound inspection and queue bytes only when a relay was requested."""
+        chunk = os.read(self.source, 8192)
+        if not chunk:
+            self.eof = True
+            return
+        if self.destination is not None:
+            self.pending = chunk
+        records = (self.partial + chunk).split(b"\n")
+        self.partial = records.pop()
+        if len(self.partial) > WIRE_LIMIT:
+            raise BoundaryError("Native evidence record exceeds its limit")
+        for record in records:
+            if len(record) > WIRE_LIMIT:
+                raise BoundaryError("Native evidence record exceeds its limit")
+            try:
+                frame = json.loads(record)
+            except ValueError:
+                continue
+            if isinstance(frame, dict):
+                self.observe(frame)
+
+    def write(self):
+        """Drain available bytes without delaying a shutdown on backpressure."""
+        try:
+            count = os.write(self.destination, self.pending)
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            self.pending = b""
+            self.eof = True
+            return
+        self.pending = self.pending[count:]
 
 
 def public_route(host: str) -> tuple:
@@ -246,7 +596,7 @@ def detach_socket(conn):
     conn.close()
 
 
-class LocalServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+class LocalServer(socketserver.TCPServer):
     """Own and revoke both sides of each connection before reporting settlement."""
 
     def __init__(self, address, handle, *, unix=False):
@@ -255,9 +605,27 @@ class LocalServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self._lock = threading.Lock()
         self._closed = False
         self._active = set()
+        self._workers = set()
         super().__init__(address, socketserver.BaseRequestHandler)
-        self._thread = threading.Thread(target=self.serve_forever)
+        self.timeout = 0.05
+        self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
+
+    def _serve(self):
+        with suppress(OSError, ValueError):
+            while not self._closed:
+                self.handle_request()
+
+    def process_request(self, request, client_address):
+        with self._lock:
+            if self._closed:
+                detach_socket(request)
+                return
+            self._active.add(request)
+            worker = threading.Thread(target=self.finish_request, args=(request, client_address), daemon=True)
+            self._workers = {thread for thread in self._workers if thread.is_alive()}
+            self._workers.add(worker)
+            worker.start()
 
     def attach(self, conn):
         with self._lock:
@@ -272,29 +640,37 @@ class LocalServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
     def finish_request(self, request, client_address):
         try:
-            self.attach(request)
             request.settimeout(3)
             self._handle(request, self)
         except (OSError, ValueError):
             pass
+        except Exception:
+            self._failed = True
         finally:
             self.drop(request)
 
-    def handle_error(self, request, client_address):
-        # The client may send arbitrary bytes. Never emit a traceback or address.
-        self._failed = True
-
-    def close(self):
+    def revoke(self):
+        """Close the listener and every accepted socket without waiting on workers."""
         with self._lock:
             if self._closed:
-                return not getattr(self, "_failed", False)
+                return
             self._closed = True
             for conn in self._active:
                 detach_socket(conn)
-        self.shutdown()
-        self.server_close()
-        self._thread.join()
-        return not getattr(self, "_failed", False)
+            self.server_close()
+
+    def join(self, timeout=3):
+        """Confirm all proxy threads have exited within one time budget."""
+        with self._lock:
+            threads = (self._thread, *self._workers)
+        deadline = time.monotonic() + timeout
+        for worker in threads:
+            worker.join(max(0, deadline - time.monotonic()))
+        return not (getattr(self, "_failed", False) or any(t.is_alive() for t in threads))
+
+    def close(self):
+        self.revoke()
+        return self.join()
 
 
 class ConnectProxy:
@@ -302,11 +678,28 @@ class ConnectProxy:
 
     def __init__(self, hosts: tuple[str, ...]):
         self._routes = {f"{host}:443".encode(): public_route(host) for host in hosts}
+        self._counts = {"tunnels": 0, "rejected": 0}
+        self._count_lock = threading.Lock()
         self._server = LocalServer((LOOPBACK, 0), self._tunnel)
+
+    def counts(self):
+        """Return aggregate CONNECT activity without destinations or payloads."""
+        with self._count_lock:
+            return self._counts.copy()
+
+    def _count(self, field):
+        with self._count_lock:
+            self._counts[field] += 1
 
     @property
     def port(self):
         return self._server.server_address[1]
+
+    def revoke(self):
+        self._server.revoke()
+
+    def join(self):
+        return self._server.join()
 
     def close(self):
         return self._server.close()
@@ -322,6 +715,7 @@ class ConnectProxy:
         target = CONNECT.fullmatch(header.split(b"\r\n", 1)[0])
         route = self._routes.get(target[1]) if target else None
         if route is None:
+            self._count("rejected")
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             return
         family, address = route
@@ -332,6 +726,7 @@ class ConnectProxy:
                 server.attach(upstream)
                 upstream.settimeout(3)
                 upstream.connect(address)
+                self._count("tunnels")
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 peers = {client: upstream, upstream: client}
                 while True:

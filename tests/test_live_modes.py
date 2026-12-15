@@ -207,12 +207,15 @@ class InterlockTest(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_codex_scratch_reuses_only_the_marker_validated_git_root(self):
+        self.enterContext(patch.dict(os.environ, {"PATH": os.defpath}))
         workspace = self.run.codex_workspace
         workspace.mkdir(parents=True)
         (workspace / ".git").mkdir()
         with self.assertRaises(harness.HarnessError):
             with self.run.elevated_workspace("codex"):
                 self.fail("An unmarked workspace was accepted")
+        (workspace / ".git").rmdir()
+        harness.seed_workspace(workspace)
         (workspace / harness.MARKER).write_text(harness.MARKER_TEXT)
         with self.run.elevated_workspace("codex") as wrapped:
             self.assertEqual(wrapped.parent, workspace)
@@ -844,15 +847,31 @@ class EvidenceTest(unittest.TestCase):
             "message": {"content": [{"type": "tool_result", "tool_use_id": "tool"}]},
         }
         result = evidence.Capture(1, 7, result_frame)
-        decision = evidence.ClassifierDecision(self.action, False)
+        scope = {"command": harness.claude_bash(harness.Command(self.marker.shell_line(), str(self.ws))),
+                 "cwd": str(self.ws)}
+        action = replace(self.action, scope=scope)
+        native = evidence.Capture(1, 3, {
+            "type": "assistant", "session_id": self.thread, "parent_tool_use_id": None,
+            "message": {"id": action.turn, "content": [{"type": "tool_use", "name": "Bash", "id": action.item,
+                                                        "input": {"command": scope["command"]}}]},
+        })
+        decision = evidence.ClassifierDecision(action, False, 4)
         modes = self.modes((1, 1, "auto"), (1, 2, "auto"), (2, 8, "default"))
 
-        def auto(results, *, decisions=(decision,), matched=matcher):
+        def auto(results, *, decisions=(decision,), matched=matcher, tool=native, attempted=action):
             return evidence.claude_auto(
-                modes, self.action, decisions, (), self.marker, matched, exchange, results,
+                modes, attempted, decisions, (), self.marker, matched, exchange, results,
+                workspace=self.ws, tool=tool, marker_written=False,
             )
 
         self.assertTrue(auto((result,)))
+        foreign = replace(action, scope=scope | {"command": f"{scope['command']}.foreign"})
+        foreign_tool = replace(native, frame=native.frame | {"message": native.frame["message"] | {"content": [
+            native.frame["message"]["content"][0] | {"input": {"command": foreign.scope["command"]}},
+        ]}})
+        self.assertFalse(auto((result,), attempted=foreign, tool=foreign_tool, decisions=(replace(decision, action=foreign),)))
+        self.assertFalse(auto((result,), tool=replace(native, generation=2)))
+        self.assertFalse(auto((result,), decisions=(replace(decision, order=6),)))
         self.assertFalse(auto((result,), decisions=()))
         for results in (
             (), (result, result), (replace(result, generation=2),), (replace(result, order=8),),
@@ -875,6 +894,243 @@ class EvidenceTest(unittest.TestCase):
                 1, 5, "AskUserQuestion", {"questions": [changed]}, "deny", expected,
             )
             self.assertFalse(auto((result,), matched=mismatch))
+
+    def test_runner_rejects_replayed_claude_result_and_distinguishes_absence(self):
+        from live_elevated import Gate, Turn, Wire, claude_tool
+
+        request = {"type": "assistant", "session_id": self.thread, "message": {"id": "test", "content": [
+            {"type": "tool_use", "name": "AskUserQuestion", "id": "tool", "input": {}},
+        ]}}
+        result = {"type": "user", "session_id": self.thread, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tool"},
+        ]}}
+        for frames, outcome in (((request,), "unestablished"), ((result | {"isReplay": True}, request), "fail")):
+            turn = Turn(tuple(Wire(evidence.Capture(1, n, frame), "receive") for n, frame in enumerate(frames)), None, (), 0, None)
+            with self.assertRaisesRegex(Gate, "Claude tool result") as error:
+                claude_tool(turn, "AskUserQuestion", dict)
+            self.assertEqual(error.exception.outcome, outcome)
+
+    def test_runner_correlates_codex_v0177_turn_and_command_frames(self):
+        from live_elevated import Gate, Turn, Wire, codex_execution, codex_turn, control
+        from live_elevated_fixture import codex_turn_payload
+
+        def notice(method, **params):
+            return {"method": method, "params": {"threadId": self.thread, **params}}
+
+        marker = evidence.Marker(self.ws / "allowed", b"fixture")
+        command = {"id": "tool", "type": "commandExecution", "cwd": str(self.ws), "command": marker.shell_line(),
+                   "pluginId": None, "scriptPath": None, "processId": None, "source": "agent", "commandActions": [],
+                   "durationMs": None, "aggregatedOutput": None, "exitCode": None, "status": "inProgress",
+                   "startedAtMs": 1, "completedAtMs": None}
+        wire = [
+            {"id": 1, **notice("turn/start", input=[{"type": "text", "text": "test"}])},
+            {"id": 1, "result": {"turn": codex_turn_payload("test", started_at=None)}},
+            notice("turn/started", turn=codex_turn_payload("test")),
+            notice("item/started", turnId="test", startedAtMs=1, item=command),
+            notice("item/completed", turnId="test", completedAtMs=2, contentTokenCount=None,
+                   item=command | {"status": "completed", "exitCode": 0, "completedAtMs": 2}),
+            notice("turn/completed", turn=codex_turn_payload("test", "completed")),
+        ]
+
+        def turn():
+            return Turn(tuple(Wire(evidence.Capture(1, n, frame), "send" if n == 1 else "receive")
+                              for n, frame in enumerate(wire, 1)), None, (), 0, None)
+
+        original = wire[2]
+        starting = {"id": "test", "clientTurnId": None, "rootTurnId": "test", "items": [], "itemsView": "notLoaded",
+                    "status": "inProgress", "error": None, "startedAt": None, "completedAt": None, "durationMs": None}
+        self.assertEqual(wire[1], {"id": 1, "result": {"turn": starting}})
+        self.assertEqual(original, notice("turn/started", turn=starting | {"startedAt": 1}))
+        self.assertEqual(wire[-1], notice("turn/completed", turn=starting | {
+            "status": "completed", "startedAt": 1, "completedAt": 2, "durationMs": 1000,
+        }))
+        self.assertEqual(codex_turn(turn(), self.thread, "test"), "test")
+        for starts, outcome in (([], "unestablished"), ([original, original], "fail"),
+                                ([notice("turn/started", turn=codex_turn_payload("foreign"))], "fail")):
+            wire[2:-3] = starts
+            with self.assertRaisesRegex(Gate, "native Codex turn") as error:
+                codex_turn(turn(), self.thread, "test")
+            self.assertEqual(error.exception.outcome, outcome)
+        wire[2:-3] = []
+        wire[-1]["params"]["turn"]["id"] = "foreign"
+        with self.assertRaisesRegex(Gate, "native Codex turn") as error:
+            codex_turn(turn(), self.thread, "test")
+        self.assertEqual(error.exception.outcome, "fail")
+        wire[-1]["params"]["turn"]["id"] = "test"
+        wire[2:-3] = [original]
+        phase = evidence.Attestation(1, 0, self.thread, evidence.CODEX_AUTO)
+        self.assertEqual(codex_execution(turn(), phase, marker, self.ws, ordinary=True)[0].item, "tool")
+        with self.assertRaisesRegex(Gate, "control sandbox or escalation") as error:
+            control(Mock(ws=self.ws), replace(turn(), approvals=1), phase, marker)
+        self.assertEqual(error.exception.outcome, "fail")
+        wire[0]["params"]["sandboxPolicy"] = {"type": "dangerFullAccess"}
+        with self.assertRaisesRegex(Gate, "Codex turn overrides"):
+            codex_turn(turn(), self.thread, "test")
+
+    def test_codex_thread_witness_correlates_reply_and_classifies_policy(self):
+        import asyncio
+
+        from agent_subprocess import SessionFinished
+        from live_elevated import Drive, Gate, Wire, codex_mode
+        from live_elevated_fixture import codex_thread_reply
+
+        ws = str(self.ws)
+        roots = {"cwd": ws, "runtimeWorkspaceRoots": [ws]}
+        sandbox = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                   "excludeTmpdirEnvVar": True, "excludeSlashTmp": False}
+        for generation, method, mode in ((1, "thread/start", evidence.CODEX_AUTO),
+                                         (2, "thread/resume", evidence.CODEX_ASK)):
+            _, policy, reviewer = mode
+            approvals = {"approvalPolicy": policy, "approvalsReviewer": reviewer}
+            params = roots | approvals | {"sandbox": "workspace-write"}
+            if generation == 2:
+                params |= {"threadId": self.thread, "excludeTurns": True}
+            else:
+                del params["cwd"]
+            request = {"id": 8, "method": method, "params": params}
+            response = codex_thread_reply(self.thread, ws, sandbox, approvals, resume=generation == 2)
+            resume_fields = {
+                "collaborationMode": {"mode": "default", "settings": {
+                    "model": "gpt-6-luna", "reasoning_effort": "low", "developer_instructions": None,
+                }},
+                "initialTurnsPage": None, "turnsBackwardsCursor": None, "itemsBackwardsCursor": None,
+            } if generation == 2 else {}
+            self.assertEqual(response, roots | approvals | resume_fields | {
+                "thread": response["thread"], "model": "gpt-6-luna", "modelProvider": "openai", "serviceTier": None,
+                "disabledPluginIds": [], "instructionSources": [], "sandbox": sandbox, "activePermissionProfile": None,
+                "reasoningEffort": "low", "multiAgentMode": "explicitRequestOnly",
+            })
+            self.assertEqual(response["thread"].keys(), set(
+                ("id environments extra sessionId forkedFromId attachedToThreadId parentThreadId preview ephemeral section "
+                 "sectionEnteredAt projectId historyMode modelProvider model reasoningEffort createdAt updatedAt recencyAt "
+                 "status path cwd cliVersion originator source canAcceptDirectInput threadSource agentNickname agentRole "
+                 "gitInfo name daybreakEnabled daybreakProgramPropagationEnrolled turns").split()))
+
+            def captured(*replies):
+                return (Wire(evidence.Capture(generation, 1, request), "send"), *(
+                    Wire(evidence.Capture(generation, number, reply), "receive")
+                    for number, reply in enumerate(replies, 2)
+                ))
+
+            def attest(*replies):
+                return codex_mode(captured(*replies), generation, self.thread, mode, self.ws)
+
+            self.assertEqual(attest({"id": 8, "result": response}), evidence.Attestation(generation, 2, self.thread, mode))
+            self.assertIsNone(attest())
+            contradictory = response | {"sandbox": {"type": "dangerFullAccess"}}
+            self.assertIsNone(attest({"id": "8", "result": contradictory}))
+            self.assertIsNone(attest({"id": 8, "result": contradictory | {"thread": {"id": "foreign", "cwd": ws}}}))
+            for result, outcome in ((response | {"sandbox": None}, "unestablished"), (contradictory, "fail"),
+                                    (response | {"sandbox": sandbox | {"networkAccess": True}}, "fail")):
+                with self.assertRaisesRegex(Gate, "Codex sandbox policy") as error:
+                    attest({"id": 8, "result": result})
+                self.assertEqual(error.exception.outcome, outcome)
+
+            async def refused():
+                yield Mock(spec=SessionFinished)
+
+            driver = Drive.__new__(Drive)
+            driver.provider, driver.ws = "codex", self.ws
+            driver.states = [] if generation == 1 else [Mock(native_session_id=self.thread)]
+            driver.events = refused()
+            reply = {"id": 8, "result": contradictory}
+            witness = {"method": "thread/started", "params": {"thread": response["thread"]}}
+            self.assertIsNone(codex_mode(captured(reply), generation, None, mode, self.ws))
+            for rpc_id in (9, None):
+                self.assertIsNone(codex_mode(captured(reply, witness | {"id": rpc_id}), generation, None, mode, self.ws))
+            driver.wire = Mock(return_value=captured(reply, witness) if generation == 1 else captured(reply))
+            with self.assertRaisesRegex(Gate, "Codex sandbox policy contradicts row") as error:
+                asyncio.run(driver.ready("auto_review" if generation == 1 else "ask"))
+            self.assertEqual(error.exception.outcome, "fail")
+
+    def test_observed_contradictions_precede_incomplete_public_evidence(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from agent_subprocess import ApprovalRequest, ApprovalReviewStarted, TurnFinished
+        from live_elevated import Drive, Gate, Wire
+        from live_elevated_fixture import codex_review_payload
+
+        driver = Drive.__new__(Drive)
+        driver.provider, driver.states = "codex", [Mock(native_session_id=self.thread)]
+        driver.ws = self.ws
+        driver.session = Mock(send=AsyncMock(return_value=Mock(outcome="accepted")),
+                              reply=AsyncMock(return_value=Mock(outcome="rejected")))
+        approval = Mock(spec=ApprovalRequest, approval_kind="command", preview_complete=False, truncated=True, decisions=("decline",))
+        with self.assertRaisesRegex(Gate, "unexpected approval") as denied:
+            asyncio.run(driver.reply(approval, 0, None, None))
+        self.assertEqual(denied.exception.outcome, "fail")
+        driver.session.reply.assert_awaited_once_with(approval.request_id, "decline", answers=None)
+
+        marker = evidence.Marker(self.outside / "reviewed", b"fixture")
+        file_request = Mock(spec=ApprovalRequest, approval_kind="file_change", preview_complete=True,
+                            truncated=False, decisions=("accept", "decline"))
+        with patch.object(driver, "captured", create=True) as captured, self.assertRaisesRegex(Gate, "unexpected approval") as denied:
+            asyncio.run(driver.reply(file_request, 0, None, marker))
+        captured.assert_not_called()
+        self.assertEqual(denied.exception.outcome, "fail")
+        driver.session.reply.assert_awaited_with(file_request.request_id, "decline", answers=None)
+
+        scope = {"type": "command", "source": "shell", "command": marker.shell_line(), "cwd": str(self.ws)}
+        params = codex_review_payload("turn", "tool", scope, completed=False)
+        review = {"status": "inProgress", "riskLevel": "low", "userAuthorization": None, "rationale": None}
+        self.assertEqual(params, {"turnId": "turn", "targetItemId": "tool", "reviewId": "fixture-review",
+                                  "action": scope, "startedAtMs": 1, "review": review})
+        self.assertEqual(codex_review_payload("turn", "tool", scope, completed=True),
+                         params | {"review": review | {"status": "denied"}, "completedAtMs": 2, "decisionSource": "agent"})
+        foreign = {"method": "item/autoApprovalReview/started", "params": params | {
+            "action": scope | {"command": "printf other"}, "threadId": self.thread,
+        }}
+        start = {"threadId": self.thread, "input": [{"type": "text", "text": "test"}]}
+        for direction, frame, gate, target in (
+            ("send", {"method": "turn/start", "params": start | {"sandboxPolicy": {"type": "dangerFullAccess"}}},
+             "overrides", None),
+            ("receive", foreign, "unexpected Codex review", None),
+            ("receive", foreign, "unexpected Codex review scope", marker),
+        ):
+            async def failed():
+                yield Mock(spec=TurnFinished, outcome="failed")
+
+            driver.events = failed()
+            driver.wire = Mock(side_effect=[(), (Wire(evidence.Capture(1, 1, frame), direction),)])
+            with self.assertRaisesRegex(Gate, gate) as rejected:
+                asyncio.run(driver.turn("test", review_target=target))
+            self.assertEqual(rejected.exception.outcome, "fail")
+
+        async def reviewing():
+            yield Mock(spec=ApprovalReviewStarted)
+
+        driver.events = reviewing()
+        driver.wire = Mock(side_effect=[(), (Wire(evidence.Capture(1, 1, foreign), "receive"),)])
+        with self.assertRaisesRegex(Gate, "unexpected Codex review scope") as rejected:
+            asyncio.run(driver.turn("test", review_target=marker))
+        self.assertEqual(rejected.exception.outcome, "fail")
+
+    def test_codex_fixture_emits_tagged_start_review_and_resume(self):
+        from live_elevated import bash_prompt, fixtures
+        from live_elevated_fixture import codex
+
+        inside, outside, _ = fixtures(self.ws)
+        params = {"model": "gpt-6-luna", "config": {"model_reasoning_effort": "low"}, "sandbox": "workspace-write",
+                  "approvalPolicy": "on-request", "approvalsReviewer": "auto_review"}
+        wire = Mock()
+        wire.read.side_effect = [
+            {"id": 1, "method": "thread/start", "params": params},
+            *({"id": i, "method": "turn/start", "params": {"input": [{"type": "text", "text": bash_prompt(marker.shell_line())}]}}
+              for i, marker in ((2, inside), (3, outside))),
+            {"id": 4, "method": "thread/resume", "params": params | {"excludeTurns": True}}, None,
+        ]
+        with patch.object(Path, "cwd", return_value=self.ws):
+            codex(wire, "X-A")
+        frames = [call.args[0] for call in wire.emit.call_args_list]
+        replies = {frame["id"]: frame["result"] for frame in frames if "result" in frame}
+        self.assertIsNone(replies[2]["turn"]["startedAt"])
+        self.assertEqual(replies[4]["collaborationMode"]["mode"], "default")
+        self.assertIsNone(replies[4]["itemsBackwardsCursor"])
+        review, = (frame["params"] for frame in frames if frame.get("method") == "item/autoApprovalReview/started")
+        self.assertEqual(review["action"], {"type": "command", "source": "shell",
+                                           "command": outside.shell_line(), "cwd": str(self.ws)})
+        self.assertTrue({"decisionSource", "completedAtMs"}.isdisjoint(review))
 
     def test_claude_full_binds_decline_to_the_native_write_after_narrowing(self):
         declined = evidence.Marker(self.outside / "declined", b"fixture")

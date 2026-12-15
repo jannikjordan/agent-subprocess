@@ -18,8 +18,6 @@ from agent_subprocess import (
 from agent_subprocess._session_queue import SessionQueue
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
-MODE_HOOK = HOOK_PREFIX + "PERMISSION_MODE_CANDIDATE"
-CODEX_MODES = {MODE_HOOK: "codex:auto_review,codex:full_access"}
 ELEVATED_MODES = ("auto_review", "full_access")
 CONTROL_TIMEOUT_HOOK = HOOK_PREFIX + "SESSION_CONTROL_TIMEOUT"
 CLAUDE_ID = "00000000-0000-4000-8000-000000000c1a"
@@ -605,7 +603,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             claude_input("After", CLAUDE_ID),
             native("claude.result", uuid="00000000-0000-4000-8000-000000000009"), {"touch": "after-written"},
         )
-        async with self.client("claude", scenario, **{MODE_HOOK: "claude:full_access"}) as client:
+        async with self.client("claude", scenario) as client:
             async with await self.open(client, "claude", approval_mode="full_access") as denied:
                 terminal = await self.terminal(denied.events(), "failed")
                 self.assert_ack_error(terminal.error)
@@ -640,8 +638,8 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
 
     @asynccontextmanager
-    async def codex_session(self, scenario, *, hooks=None, **options):
-        async with self.client("codex", scenario, **(hooks or {})) as client:
+    async def codex_session(self, scenario, **options):
+        async with self.client("codex", scenario) as client:
             async with await self.open(client, "codex", **options) as session:
                 yield session, session.events()
 
@@ -672,7 +670,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             provider = next(info for info in await client.list_providers(include_usage=False) if info.provider == "codex")
             self.assertTrue(provider.compatible, provider.error)
             self.assertIn("interactive", provider.features)
-            self.assertTrue({"interactive_auto_review", "interactive_full_access"}.isdisjoint(provider.features))
+            self.assertTrue({"interactive_auto_review", "interactive_full_access"}.issubset(provider.features))
             write_scenario(self.root / "codex.scenario.json", scenario, "codex.observations.jsonl")
             async with await self.open(client, "codex") as session:
                 events = session.events()
@@ -699,9 +697,6 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.until(events, AnswerDelta, text="Blue")
                 await self.until(events, AnswerSnapshot, text="Blue")
                 await self.until(events, TurnFinished, outcome="completed")
-                for mode in ("auto_review", "full_access"):
-                    denied = await session.set_approval_mode(mode, acknowledge_unrestricted=mode == "full_access")
-                    self.assertEqual((denied.outcome, denied.error.code), ("rejected", "unsupported_setting"))
                 await self.accepted(session.send("Next"))
                 await self.until(events, TurnFinished, outcome="completed")
                 await self.accepted(session.close())
@@ -719,7 +714,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             codex_command(3, kind="humanCommand"), codex_decision(3, "decline"),
             codex_completed(), {"touch": "approvals-written"}, mode=mode,
         )
-        async with self.codex_session(scenario, hooks=CODEX_MODES, approval_mode=mode) as (session, events):
+        async with self.codex_session(scenario, approval_mode=mode) as (session, events):
             await self.until(events, SessionState, state="attested", approval_mode=mode)
             await self.accepted(session.send("Approve visible commands"))
             approval = await self.until(events, ApprovalRequest, preview_complete=True)
@@ -778,7 +773,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
             {"touch": done}, codex_completed("interrupted"), mode=mode,
         )
-        async with self.codex_session(scenario, hooks=CODEX_MODES, approval_mode=mode,
+        async with self.codex_session(scenario, approval_mode=mode,
                                       acknowledge_unrestricted=True) as (session, events):
             await self.until(events, SessionState, state="attested", approval_mode=mode)
             await self.accepted(session.send("Answer in full access"))
@@ -798,7 +793,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         steps = scenario["session"]["script"]
         response = next(i for i, step in enumerate(steps) if step.get("send", {}).get("id") == 4)
         steps[response:response] = [codex_command(0, threadId="foreign"), codex_decision(0, "decline")]
-        async with self.codex_session(scenario, hooks=CODEX_MODES, approval_mode=mode,
+        async with self.codex_session(scenario, approval_mode=mode,
                                       acknowledge_unrestricted=True) as (session, events):
             await self.until(events, SessionState, state="attested", approval_mode=mode)
             await self.accepted(session.close())
@@ -836,7 +831,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             review("a", "approved", turnId=second_turn), codex_completed(turn_id=second_turn),
             {"touch": "reviews-written"}, mode=mode,
         )
-        async with self.codex_session(scenario, hooks=CODEX_MODES, approval_mode=mode) as (session, events):
+        async with self.codex_session(scenario, approval_mode=mode) as (session, events):
             await self.accepted(session.send("Observe reviews"))
             await self.written("replays-written")
             (self.root / "confirm-turn").touch()
@@ -898,7 +893,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                    {"approval_mode": mode, "resume_session_id": CODEX_ID if resume else None,
                     "acknowledge_unrestricted": full})
         before = len(self.codex_methods())
-        async with self.codex_session(legacy if reopen else candidate, hooks=CODEX_MODES,
+        async with self.codex_session(legacy if reopen else candidate,
                                       **options) as (session, events):
             if reopen:
                 await self.accepted(session.send("Before reopen"))
@@ -934,7 +929,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_codex_unacknowledged_full_access_open_or_resume_never_spawns(self):
         for resume in (None, CODEX_ID):
-            async with self.codex_session(codex_scenario(self.workspace), hooks=CODEX_MODES,
+            async with self.codex_session(codex_scenario(self.workspace),
                                           approval_mode="full_access", resume_session_id=resume) as (_, events):
                 self.assert_ack_error((await self.terminal(events, "failed")).error)
         self.assertEqual(launches(self.root, "codex"), [])
@@ -1021,7 +1016,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             expected(interrupt, exact=True), {"send": {"id": 8, "result": {}}},
             {"touch": "drift-drained"}, codex_completed("interrupted"), mode=mode,
         )
-        async with self.codex_session(scenario, hooks=CODEX_MODES, approval_mode=mode,
+        async with self.codex_session(scenario, approval_mode=mode,
                                       acknowledge_unrestricted=full) as (session, events):
             await self.accepted(session.send("Check drift"))
             if acknowledged:
@@ -1070,7 +1065,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             *verdicts(capacity, 6 if closing else 2),
             {"touch": done}, codex_completed("interrupted"), mode=mode,
         )
-        async with self.client("codex", scenario, **CODEX_MODES) as client:
+        async with self.client("codex", scenario) as client:
             with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
                 session = await self.open(client, "codex", approval_mode=mode)
             async with session:

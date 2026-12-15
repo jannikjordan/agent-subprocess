@@ -218,7 +218,7 @@
           "$ref": "#/$defs/expect_argv"
         },
         "vars": {
-          "description": "Values for $var, added to and overriding the synthetic defaults (cwd, codex_home, session_id, thread_id, turn_id, item_id, tool_use_id, approval_id, server_request_id, permission_mode, title, text).",
+          "description": "Values for $var, added to and overriding the defaults (cwd, codex_home, session_id, thread_id, turn_id, item_id, tool_use_id, approval_id, server_request_id, permission_mode, title, text). codex_home uses CODEX_HOME when set to a nonempty string and otherwise uses a synthetic path.",
           "type": "object"
         },
         "before": {"$ref": "#/$defs/steps"},

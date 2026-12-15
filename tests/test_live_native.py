@@ -1,0 +1,1313 @@
+"""Regression tests for the native elevated launch interlock."""
+
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import uuid
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout, suppress
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+import test_live_run as base
+
+import live_boundary as boundary
+import live_native as native
+import live_probe as probe
+
+harness = base.live_run
+
+
+def require_unified_log(test):
+    """Check that the host can read a marker from a fresh unified log window."""
+    if sys.platform != "darwin":
+        test.skipTest("macOS unified log is unavailable on this platform")
+    marker = f"agent-subprocess-log-canary-{uuid.uuid4()}"
+    start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        subprocess.run(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live", marker],
+            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        test.skipTest("macOS logger could not write the test marker")
+    end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        for _ in range(3):
+            query = subprocess.run(
+                ["/usr/bin/log", "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+                 "--style", "ndjson", "--predicate", f'eventMessage == "{marker}"'],
+                env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=True, timeout=3,
+            )
+            events = map(json.loads, query.stdout.splitlines())
+            if any(isinstance(event, dict) and event.get("eventMessage") == marker for event in events):
+                return
+            time.sleep(0.1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        test.skipTest("macOS unified log query is unavailable")
+    test.skipTest("macOS unified log did not deliver the test marker within its window")
+
+
+class SyntheticPlan(native.NativePlan):
+    """Use a disposable home and managed settings directory."""
+
+    @property
+    def managed(self):
+        return self.home / "managed"
+
+    def config_dirs(self):
+        return (self.managed,), (self.home / "managed.plist",)
+
+
+@unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
+class ClaudeProbeDiagnosticTest(unittest.TestCase):
+    def test_diagnostic_reports_only_this_probe_and_redacts_private_targets(self):
+        script = runpy.run_path(str(base.SCRIPT.with_name("live-claude-probe")))
+        window = Mock(marker="probe-fixture", start="start")
+        sender = "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox"
+        prefix = "Sandbox: claude(123) System Policy: deny(1) "
+        allowed = "/usr/share/icu/icudt78l.dat"
+        denial = prefix + "file-read-metadata " + allowed
+        other_known_targets = (
+            "/usr/share/icu/icudt79b.dat",
+            "/System/Cryptexes/OS",
+            "/System/Cryptexes/Rosetta",
+            "/dev/dtracehelper",
+            "/dev/tty",
+            "/private/var/select/sh",
+        )
+
+        def kernel(message):
+            return {"processID": 0, "senderImagePath": sender, "eventMessage": message}
+
+        private_targets = (
+            "/Users/example/private",
+            "/System/Library/Caches/x",
+            "/usr/share/snmp/x",
+            "/usr/share-other/private",
+            "/usr/share/../../Users/example/private",
+            "/System/Volumes/Data/Users/example/private",
+            "/usr/share/icu/standard.dat extra log data",
+            "/usr/share/icu/standard.dat",
+            "/usr/share/icu/nested/icudt78l.dat",
+            "/usr/share/icu/./icudt78l.dat",
+            "/System/Cryptexes/OS/x",
+            "/dev/tty-other",
+        )
+        events = [
+            kernel(denial),
+            {"eventMessage": "probe-fixture:start"},
+            kernel(denial.replace("(123)", "(456)")),
+            kernel(f"Sandbox: other(456) deny(1) file-read-data /tmp/{denial}"),
+            kernel(denial) | {"processID": 123},
+            kernel(denial) | {"senderImagePath": "/usr/lib/OtherSender"},
+            kernel(denial + "\nextra log data"),
+            *(kernel(prefix + "file-read-data " + path) for path in other_known_targets),
+            *(kernel(prefix + "file-read-data " + path) for path in private_targets),
+            kernel(prefix + "mach-lookup com.example.private"),
+            kernel(prefix + "dynamic-code-generation"),
+            {"eventMessage": "probe-fixture:end"},
+            kernel(denial),
+        ]
+        output = io.StringIO()
+        with patch.object(probe, "log_events", return_value=events) as query, redirect_stdout(output):
+            script["show_denials"](window, 123)
+        self.assertIn('processID == 0 AND sender == "Sandbox"', query.call_args.args[3])
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"file-read-metadata {allowed}",
+            *(f"file-read-data {path}" for path in other_known_targets),
+            *(["file-read-data <redacted>"] * len(private_targets)),
+            "mach-lookup <redacted>",
+            "dynamic-code-generation",
+        ])
+
+    def test_diagnostic_help_uses_the_summary_first_header(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        with (
+            patch.object(sys, "argv", [script, "--help"]),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(output.getvalue().startswith(
+            "Diagnose a credential-free Claude help or version probe on a macOS host.\n\nUsage: live-claude-probe"
+        ))
+        self.assertNotIn("--no-sandbox", output.getvalue())
+
+    def test_diagnostic_rejects_an_unsandboxed_run(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        with (
+            patch.object(sys, "argv", [script, "help", "--no-sandbox"]),
+            patch.object(native, "native_binary") as find_binary,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 2)
+        find_binary.assert_not_called()
+
+    def test_diagnostic_compares_modes_and_closes_each_proxy(self):
+        script = str(base.SCRIPT.with_name("live-claude-probe"))
+        executable = Path(sys.executable).resolve()
+        command = [str(executable), "-I", "-B", "-c",
+                   "import sys; print('help'); print('private stderr', file=sys.stderr)"]
+        server = Mock(server_address=(boundary.LOOPBACK, 49152))
+        server.close.return_value = True
+        window = Mock(marker="probe-fixture", start="start")
+        events = [{"eventMessage": f"probe-fixture:{edge}"} for edge in ("start", "end")]
+        output = io.StringIO()
+
+        def fake_sandbox(_profile, argv, _inventory, **_options):
+            return boundary.acknowledged_command(argv)
+
+        with (
+            patch.object(sys, "argv", [script, "help", "--all"]),
+            patch.object(native, "native_binary", return_value=executable),
+            patch.object(native.NativePlan, "argv", return_value=command),
+            patch.object(native, "begin_ipc", return_value=window),
+            patch.object(probe, "log_events", return_value=events),
+            patch.object(boundary, "LocalServer", return_value=server) as listener,
+            patch.object(boundary, "wrapped_command", side_effect=fake_sandbox) as wrap,
+            patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn,
+            redirect_stdout(output),
+            self.assertRaises(SystemExit) as result,
+        ):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(listener.call_count, 2)
+        self.assertTrue(all(call.args[0] == (boundary.LOOPBACK, 0) for call in listener.call_args_list))
+        self.assertEqual(server.close.call_count, 2)
+        self.assertEqual(wrap.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"port": server.server_address[1], "startup": True}
+                            for call in wrap.call_args_list))
+        self.assertEqual(spawn.call_count, 2)
+        self.assertTrue(all(call.args[0] == boundary.acknowledged_command(command) for call in spawn.call_args_list))
+        baseline, bare = [call.kwargs["env"] for call in spawn.call_args_list]
+        self.assertEqual(baseline["HTTPS_PROXY"], "http://127.0.0.1:49152")
+        self.assertEqual(set(bare), {"HOME", "PATH", "TMPDIR", "LIVE_START_FD"})
+        self.assertEqual(output.getvalue(), "".join(
+            f"mode={mode}\nexit code=0\nstdout bytes=5\n" for mode in ("baseline", "bare-env")
+        ))
+
+
+@unittest.skipIf(os.name == "nt", "The elevated boundary requires POSIX descriptors")
+class NativeInventoryTest(unittest.TestCase):
+    def setUp(self):
+        root = base.scratch_root(self)
+        self.root = root
+        self.run = root / "run"
+        self.home = root / "home"
+        for path in (self.run / "ws", self.run / "tmp", self.run / "home",
+                     self.home / ".claude" / "projects", self.home / ".codex"):
+            path.mkdir(parents=True)
+        self.executable = Path(sys.executable).resolve()
+        self.plan = SyntheticPlan("claude", self.run, self.home, self.executable)
+        self.plan.credential.write_bytes(b"synthetic credential")
+        self.plan.credential.chmod(0o600)
+
+    def test_codex_npm_shim_resolves_only_arm64_payload(self):
+        shim = self.root / "bin" / "codex.js"
+        shim.parent.mkdir()
+        shim.touch()
+        payload = (self.root / "node_modules" / "@openai" / "codex-darwin-arm64"
+                   / "vendor" / "aarch64-apple-darwin" / "bin" / "codex")
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b"\xcf\xfa\xed\xfe")
+        payload.chmod(0o700)
+
+        with patch.object(native.shutil, "which", return_value=str(shim)):
+            with patch.object(native.platform, "machine", return_value="arm64"):
+                self.assertEqual(native.native_binary("codex"), payload)
+            with patch.object(native.platform, "machine", return_value="x86_64"):
+                with self.assertRaisesRegex(native.Unestablished, "architecture is unsupported"):
+                    native.native_binary("codex")
+
+    def test_native_claude_profiles_grant_only_icu_data_and_metadata(self):
+        executable = self.home / ".local/share/claude/versions/2.1.345"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"\xcf\xfa\xed\xfe")
+        executable.chmod(0o700)
+        shim = self.home / ".local/bin/claude"
+        shim.parent.mkdir()
+        shim.symlink_to(executable)
+        with patch.object(native.shutil, "which", return_value=str(shim)):
+            plan = replace(self.plan, executable=native.native_binary("claude"))
+        self.assertEqual(plan.executable, executable)
+
+        grant = '(allow file-read-metadata file-read-data (subpath "/usr/share/icu"))'
+        for kind, args in (
+            ("help", ["--help"]), ("version", ["--version"]), ("session", native.CLAUDE_SDK_ARGS),
+        ):
+            with self.subTest(kind=kind):
+                profile = self.root / f"{kind}.sb"
+                auth = (plan.credential,) if kind == "session" else ()
+                inventory = plan.inventory((plan.store,), auth=auth, signed_in=bool(auth))
+                boundary.wrapped_command(
+                    profile, plan.argv(args, kind), inventory, port=49152, startup=True,
+                )
+                rules = [line for line in profile.read_text().splitlines() if '"/usr/share/icu"' in line]
+                self.assertEqual(rules, [grant])
+
+        profile = self.root / "helper.sb"
+        boundary.wrapped_command(
+            profile, [str(self.executable)], plan.inventory((plan.store,)), port=49152, startup=True,
+        )
+        self.assertNotIn('"/usr/share/icu"', profile.read_text())
+
+    def test_inventory_allows_exact_auth_and_config_and_only_reserved_state(self):
+        config = self.home / ".claude.json"
+        config.write_bytes(b"{}")
+        state = self.plan.state()
+        self.addCleanup(state.close, cleanup=True)
+        state.allocate()
+        inventory = self.plan.inventory(
+            (self.plan.store,), state.paths, (self.plan.credential,), signed_in=True,
+        )
+        self.assertEqual(inventory.config_reads, (config,))
+        self.assertEqual(inventory.auth, (self.plan.credential,))
+        self.assertEqual(inventory.state_roots, (self.plan.store / "projects" / state.paths[0].name,))
+        profile = self.root / "profile.sb"
+        argv = boundary.wrapped_command(
+            profile, [str(self.executable), "-I"], inventory, port=49152, startup=True,
+        )
+        definitions = dict(arg.split("=", 1) for arg in argv[4:] if arg.startswith("PATH"))
+        lines = profile.read_text().splitlines()
+
+        def grants(path):
+            params = {name for name, value in definitions.items() if value == str(path)}
+            return [line for line in lines if any(f'"{name}"' in line for name in params)]
+
+        for path in (config, self.plan.credential):
+            self.assertTrue(any("allow file-read* (literal" in line for line in grants(path)))
+            self.assertTrue(any("deny file-write*" in line for line in grants(path)))
+            self.assertFalse(any("allow" in line and "file-write" in line for line in grants(path)))
+        store_grants = grants(self.plan.store)
+        self.assertEqual(len(store_grants), 1)
+        self.assertIn("file-read-metadata", store_grants[0])
+        self.assertTrue(any("allow file-read* file-write* (subpath" in line
+                            for line in grants(state.paths[0])))
+        self.assertTrue(all(any("deny file-read* file-write*" in line for line in grants(path))
+                            for path in inventory.keychains))
+        self.assertFalse(any("mach-lookup" in line for line in lines))
+        with self.assertRaisesRegex(boundary.BoundaryError, "outside the claimed store"):
+            replace(inventory, state_store=self.home / ".codex").validate()
+
+    def test_config_guard_covers_new_config_layers_and_never_opens_auth(self):
+        plan = self.plan
+
+        def check_change(path, change):
+            guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+            guard.paths = plan.config_paths()
+            guard.extra_snapshot = plan.snapshot
+            real_open = os.open
+
+            def check_open(name, *args, **kwargs):
+                self.assertNotEqual(name, plan.credential)
+                return real_open(name, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=check_open), guard:
+                change(path)
+            self.assertFalse(guard.unchanged)
+
+        settings = self.run / "ws" / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        check_change(settings, lambda path: path.write_text("{}"))
+        check_change(plan.managed, Path.mkdir)
+        check_change(plan.credential, lambda path: path.chmod(0o400))
+
+    def test_codex_rule_layers_are_guarded_and_refuse_allow_or_unknown_policy(self):
+        codex = replace(self.plan, provider="codex")
+        for root in (codex.store, codex.managed, self.run / ".codex", self.run / "ws" / ".codex"):
+            rules = root / "rules"
+            rules.mkdir(parents=True)
+            rule = rules / "default.rules"
+            rule.write_text('prefix_rule(pattern=["fixture"], decision="allow")')
+            with self.assertRaisesRegex(native.Unestablished, "allow rule is present"):
+                codex.rule_snapshot()
+            rule.unlink()
+            self.assertIn(rules, codex.inventory(()).config)
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.rule_snapshot = codex.rule_snapshot
+        with self.assertRaisesRegex(native.RuleGate, "rule layers changed"), guard:
+            rule.write_text('prefix_rule(pattern=["fixture"], decision="prompt")')
+        rule.write_text('load("fixture.rules", "decision")')
+        with self.assertRaisesRegex(native.Unestablished, "layers could not be inventoried"):
+            codex.rule_snapshot()
+        rule.unlink()
+        (codex.store / "config.toml").write_text('rule_files = ["elsewhere.rules"]')
+        with self.assertRaisesRegex(native.Unestablished, "rule reference is unverified"):
+            codex.rule_snapshot()
+
+    def test_backend_distinguishes_keychain_file_missing_and_codex_auto(self):
+        with patch.object(native, "keychain_item", return_value=True) as lookup:
+            self.assertEqual(self.plan.backend(), "keychain")
+            lookup.assert_called_once_with(b"Claude Code-credentials")
+        with patch.object(native, "keychain_item", return_value=False):
+            self.assertEqual(self.plan.backend(), "file")
+            self.plan.credential.unlink()
+            self.assertEqual(self.plan.backend(), "missing")
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.write_bytes(b"synthetic credential")
+        codex.credential.chmod(0o600)
+        config = codex.store / "config.toml"
+        for mode, backend, item in (("auto", "unknown", False), ("keyring", "keychain", True),
+                                    ("auto", "keychain", True), ("file", "file", False)):
+            config.write_text(f'cli_auth_credentials_store = "{mode}"\n')
+            with patch.object(native, "keychain_item", return_value=item) as lookup:
+                self.assertEqual(codex.backend(), backend)
+                if mode != "file":
+                    service, account = lookup.call_args.args
+                    self.assertEqual(service, b"Codex Auth")
+                    self.assertRegex(account, rb"^cli\|[a-f0-9]{16}$")
+                else:
+                    lookup.assert_not_called()
+        self.assertIsNone(codex.state())
+        self.assertEqual({entry.name for entry in codex.store.iterdir()}, {"config.toml", "auth.json"})
+
+    def test_codex_guard_refuses_config_created_in_working_directory(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        config = self.run / "ws" / "config.toml"
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.paths = codex.config_paths()
+        guard.extra_snapshot = codex.snapshot
+        with guard:
+            config.write_text('model_provider = "unexpected"\n')
+        self.assertFalse(guard.unchanged)
+        profile = self.root / "cwd-config.sb"
+        args = boundary.wrapped_command(
+            profile, [str(self.executable)], codex.inventory((codex.store,)), port=49152,
+        )
+        selectors = [arg.split("=")[0] for arg in args if arg.startswith("PATH") and arg.endswith(f"={config}")]
+        self.assertTrue(any(f'(deny file-write* (subpath (param "{param}")))' in profile.read_text()
+                            for param in selectors))
+
+    def test_codex_installation_id_must_exist_and_match_its_digest(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        path = codex.store / "installation_id"
+        with self.assertRaisesRegex(native.Unestablished, "installation ID is unavailable"):
+            codex.guarded_paths()
+        with self.assertRaisesRegex(native.Unestablished, "installation ID is unavailable"):
+            codex.inventory((codex.store,), signed_in=True)
+        self.assertFalse(path.exists())
+        self.assertIsNone(codex.inventory((codex.store,)).installation_id)
+
+        value = b"12345678-1234-1234-1234-123456789abc"
+        path.write_bytes(value)
+        guard = harness.ConfigGuard(self.run / "ws", {"HOME": str(self.home)})
+        guard.paths = codex.guarded_paths()
+        guard.extra_snapshot = codex.snapshot
+        with guard:
+            path.write_bytes(value)
+            self.assertTrue(guard.matches())
+            original = path.stat()
+            path.write_bytes(value[:-1] + b"d")
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertFalse(guard.matches())
+        self.assertFalse(guard.unchanged)
+
+    def test_codex_refuses_invalid_installation_id_before_granting_writes(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        path = codex.store / "installation_id"
+        for value in (b"", b"invalid\n", b"\xff", b"12345678-1234-1234-1234-123456789abc" + b" " * 100):
+            path.write_bytes(value)
+            with self.assertRaisesRegex(native.Unestablished, "installation ID is invalid"):
+                codex.guarded_paths()
+            with self.assertRaises(native.Unestablished):
+                codex.inventory((codex.store,), signed_in=True)
+            self.assertEqual(path.read_bytes(), value)
+
+    def test_codex_shared_state_refuses_nested_hard_links(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "installation_id").write_text("12345678-1234-1234-1234-123456789abc")
+        external = self.root / "external"
+        external.write_bytes(b"outside the store")
+        inventory = codex.inventory((codex.store,), signed_in=True)
+        for directory in ("sessions", "archived_sessions"):
+            nested = codex.store / directory / "nested"
+            nested.mkdir(parents=True)
+            link = nested / "alias"
+            link.hardlink_to(external)
+            with self.assertRaises(boundary.BoundaryError):
+                inventory.validate()
+            self.assertEqual(external.read_bytes(), b"outside the store")
+            link.unlink()
+
+    def assert_installation_id_grants(self, text, argv, path):
+        params = {arg.split("=", 1)[0] for arg in argv if arg.startswith("PATH") and arg.endswith(f"={path}")}
+        lines = {line for line in text.splitlines() if any(f'"{param}"' in line for param in params)}
+        self.assertEqual({line.split(' (literal ')[0] for line in lines}, {
+            "(allow file-read*", "(allow file-write-data", "(deny file-write-create file-write-unlink",
+        })
+
+    def test_codex_profile_confines_shared_state_and_leaves_auth_config_read_only(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        config = codex.store / "config.toml"
+        config.touch()
+        codex.credential.touch()
+        installation_id = codex.store / "installation_id"
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
+        for name in ("state_99.sqlite", "logs_2.sqlite", "goals_99.sqlite", "memories_v2_1.sqlite", "thread_history_1.sqlite"):
+            (codex.store / name).touch()
+        ipc = ("com.apple.securityd", "com.apple.trustd.agent")
+        for auth in ((), (codex.credential,)):
+            inventory = codex.inventory((codex.store,), auth=auth, signed_in=True, ipc=ipc)
+            self.assertEqual(inventory.config_reads, (config,))
+            self.assertEqual(set(inventory.shared_state), {codex.store / name for name in native.CODEX_DIRS})
+            required = ("state_5.sqlite", "goals_1.sqlite", "memories_1.sqlite", "queue_1.sqlite")
+            self.assertEqual({path.name for path in inventory.state_files}, {
+                "session_index.jsonl", *(f"{name}{suffix}" for name in required for suffix in ("", "-wal", "-shm", "-journal")),
+            })
+            profile = self.root / ("file.sb" if auth else "keychain.sb")
+            args = boundary.wrapped_command(
+                profile, [str(self.executable)], inventory, port=49152, startup=True,
+            )
+            text = profile.read_text()
+            self.assert_installation_id_grants(text, args, installation_id)
+            self.assertEqual(text.count("(allow mach-lookup"), len(ipc))
+            for name in ipc:
+                self.assertIn(f'(allow mach-lookup (global-name "{name}"))', text)
+            for path in (codex.store, config, codex.credential):
+                keys = [arg.split("=")[0] for arg in args if arg.startswith("PATH") and arg.endswith(f"={path}")]
+                self.assertFalse(any("allow file-read* file-write*" in line and any(
+                    f'"{key}"' in line for key in keys
+                ) for line in text.splitlines()))
+
+    def test_keychain_probe_does_not_request_password_data(self):
+        sec, cf = Mock(), Mock()
+        sec.SecKeychainGetUserInteractionAllowed.return_value = 0
+        sec.SecKeychainSetUserInteractionAllowed.return_value = 0
+        sec.SecKeychainFindGenericPassword.return_value = -25300
+        with patch.object(native.ctypes, "CDLL", side_effect=(sec, cf)):
+            self.assertFalse(native.keychain_item(b"fixture"))
+        args = sec.SecKeychainFindGenericPassword.call_args.args
+        self.assertEqual(args[2], b"fixture")
+        self.assertEqual(args[5:7], (None, None))
+        self.assertEqual(sec.SecKeychainSetUserInteractionAllowed.call_args_list[0].args, (0,))
+
+    def test_ipc_measurement_requires_exact_pid_and_service(self):
+        events = [{"eventMessage": message} for message in (
+            "fixture:start",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.securityd",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.trustd.agent",
+            "Sandbox: cli(1123) deny(1) mach-lookup com.apple.SecurityServer",
+            "fixture:end",
+            "Sandbox: cli(123) deny(1) mach-lookup com.apple.SecurityServer",
+        )]
+        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, False),
+                         (["com.apple.securityd", "com.apple.trustd.agent"], False))
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events(events[:4], "fixture", 123, False)
+
+    def test_ipc_query_collects_provider_refresh_and_kernel_denial(self):
+        source = """
+import json, sys
+start = sys.argv[sys.argv.index("--start") + 1]
+end = sys.argv[sys.argv.index("--end") + 1]
+assert (start, end) == ("2026-12-11 13:01:00", "2026-12-11 13:02:00")
+assert "--loss" in sys.argv
+assert "--process" not in sys.argv
+predicate = sys.argv[sys.argv.index("--predicate") + 1]
+assert "(456) deny(" in predicate and 'process IN {' in predicate
+print(json.dumps({"eventMessage": "fixture:start"}))
+print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}))
+if "processID == 456" in predicate:
+    print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))
+print(json.dumps({"eventMessage": "fixture:end"}))
+"""
+        start, end = "2026-12-11 13:01:00", "2026-12-11 13:02:00"
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], True))
+        refused = source.replace('    print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))',
+                                 "    sys.exit(1)")
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", refused)):
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                probe.ipc(start, end, "fixture", 456, True)
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                             (["com.apple.securityd"], False))
+        empty = source.replace('print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))', "pass")
+        elapsed = 0.0
+
+        def finish_wait(_seconds):
+            nonlocal elapsed
+            elapsed += probe.IPC_QUERY_SECONDS
+
+        for log in (empty, source.replace("Refreshing token", "thread/start completed"),
+                    source.replace("Refreshing token", "log text quotes 'account/read'")):
+            with (
+                patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", log)),
+                patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=finish_wait)),
+            ):
+                with self.assertRaisesRegex(ValueError, "auth diagnostic channel"):
+                    probe.ipc(start, end, "fixture", 456, True)
+                self.assertEqual(probe.ipc(start, end, "fixture", 456, True, provider_trace=True),
+                                 (["com.apple.securityd"], False))
+        healthy = source.replace("Refreshing token", "authentication status")
+        with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", healthy)):
+            self.assertEqual(probe.ipc(start, end, "fixture", 456, True), (["com.apple.securityd"], False))
+
+    def test_account_probe_grants_no_diagnostic_writes(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        codex.credential.touch()
+        installation_id = codex.store / "installation_id"
+        installation_id.write_text("12345678-1234-1234-1234-123456789abc")
+        scratch = self.run / "tmp" / "account-fixture"
+        scratch.mkdir(mode=0o700)
+        signed_in = codex.inventory((codex.store,), auth=(codex.credential,), signed_in=True)
+        boot_files = tuple(scratch / name for name in boundary.CODEX_BOOT_FILES)
+        inventory = replace(signed_in, probe_scratch=scratch, shared_state=(), state_files=())
+        profile = self.root / "probe.sb"
+        command = boundary.wrapped_command(profile, [str(self.executable)], inventory, port=49152)
+        text = profile.read_text()
+        self.assert_installation_id_grants(text, command, installation_id)
+        writes = [line for line in text.splitlines() if "allow" in line and "file-write*" in line]
+        params = dict(arg.split("=", 1) for arg in command if arg.startswith("PATH"))
+        self.assertEqual({params[line.split('"')[1]] for line in writes}, set(map(str, boot_files)))
+        self.assertTrue(all("(literal " in line for line in writes))
+        self.assertIn(f'sqlite_home="{scratch}"', codex.account_argv("file", scratch))
+        self.assertIn(f'log_dir="{scratch / "disabled-logs"}"', codex.account_argv("file", scratch))
+        with self.assertRaises(boundary.BoundaryError):
+            replace(inventory, state_files=(codex.store / "state_5.sqlite",)).validate()
+        with self.assertRaises(boundary.BoundaryError):
+            replace(inventory, installation_id=codex.credential).validate()
+        boot_files[0].touch()
+        with self.assertRaises(boundary.BoundaryError):
+            inventory.validate()
+        boot_files[0].unlink()
+        installation_id.unlink()
+        with self.assertRaises(boundary.BoundaryError):
+            inventory.validate()
+
+    def test_ipc_window_catches_an_early_helper_prompt_with_a_distinct_pid(self):
+        events = [
+            {"eventMessage": "fixture:start", "timestamp": "2026-12-11 13:01:00"},
+            {"eventMessage": "Showing authorization dialog", "processID": 450,
+             "processImagePath": "/usr/libexec/SecurityAgent", "timestamp": "2026-12-11 13:01:01"},
+            {"eventMessage": "Quoted Sandbox: securityd(451) deny(1) mach-lookup com.apple.securityd"},
+            {"eventMessage": "fixture:end", "timestamp": "2026-12-11 13:10:00"},
+        ]
+        self.assertEqual(probe.ipc_from_events(events, "fixture", 123, True, provider_trace=True), ([], True))
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events([events[0], {"eventType": "lossEvent"}, events[-1]], "fixture", 123, True,
+                                  provider_trace=True)
+        events[1]["eventMessage"] = "<private>"
+        with self.assertRaises(ValueError):
+            probe.ipc_from_events(events, "fixture", 123, True, provider_trace=True)
+
+    def test_probe_argv_selects_the_backend_and_exercises_tls_without_credentials(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        argv = codex.account_argv("keyring")
+        self.assertIn('cli_auth_credentials_store="keyring"', argv)
+        self.assertNotIn("login", argv)
+        for plan in (codex, self.plan):
+            tls = plan.tls_argv(12345)
+            self.assertEqual(tls[:4], ["/usr/bin/curl", "--disable", "--silent", "--head"])
+            self.assertIn("http://127.0.0.1:12345", tls)
+            self.assertEqual(tls[-1], f"https://{native.HOSTS[plan.provider][0]}/")
+            self.assertNotIn("--insecure", tls)
+
+    def test_codex_launch_controls_cover_signed_in_session_account_and_archive(self):
+        codex = SyntheticPlan("codex", self.run, self.home, self.executable)
+        (codex.store / "config.toml").write_text('[mcp_servers.fixture]\ncommand = "test"\n')
+        scratch = self.run / "tmp" / "account-fixture"
+        for argv in (codex.argv(["app-server"], "session"), codex.account_argv("file", scratch),
+                     codex.argv(["--no-daemon", "archive", base.THREAD_ONE], "archive")):
+            settings = {arg for flag, arg in zip(argv, argv[1:]) if flag == "-c"}
+            self.assertTrue({
+                "check_for_update_on_startup=false", "features.hooks=false", "features.apps=false",
+                "features.plugins=false", "features.goals=false", "features.memories=false",
+                'mcp_servers."fixture".enabled=false', "analytics.enabled=false", "notify=[]",
+            } <= settings)
+
+    def test_account_probe_rejects_valid_reply_followed_by_failed_exit(self):
+        source = """
+import json, sys
+print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+    "message": "app-server request: account/read", "connection_id": "ConnectionId(1)", "request_id": "Integer(2)",
+}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
+}}), flush=True)
+assert sys.stdin.read() == ""
+sys.exit(42)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), sys.executable, "-c", source],
+            capture_output=True, timeout=4,
+        )
+        self.assertEqual(result.returncode, 125)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_account_trace_requires_structured_witness_and_keeps_credentials_private(self):
+        source = """
+import hashlib, json, sys
+mode = sys.argv[1]
+key = hashlib.sha256(b"synthetic trace credential").hexdigest()
+print(json.dumps({"id": json.loads(input())["id"], "result": {}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+request = json.loads(input())
+if mode != "empty":
+    message = 'quoted "account/read" in an unrelated event' if mode == "quoted" else "app-server request: account/read"
+    print(json.dumps({"target": "codex_app_server::message_processor", "level": "TRACE", "fields": {
+        "message": message, "connection_id": "ConnectionId(1)", "request_id": "Integer(2)", "secret": key,
+    }}), file=sys.stderr, flush=True)
+if mode == "refresh":
+    print(json.dumps({"target": "codex_login::auth::manager", "level": "INFO",
+                      "fields": {"message": "Refreshing token", "secret": key}}), file=sys.stderr, flush=True)
+print(json.dumps({"id": request["id"], "result": {
+    "requiresOpenaiAuth": True, "account": {"type": "chatgpt"},
+}}), flush=True)
+assert sys.stdin.read() == ""
+"""
+        for mode, verdict in (("empty", 75), ("quoted", 75), ("refresh", 76), ("healthy", 0)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), sys.executable, "-c", source, mode],
+                    capture_output=True, timeout=4, cwd=self.run / "ws",
+                )
+                self.assertEqual(result.returncode, verdict)
+                self.assertEqual((result.stdout, result.stderr), (b"", b""))
+                self.assertEqual(list((self.run / "ws").iterdir()), [])
+
+    def test_state_cleanup_after_partial_allocation_preserves_preexisting_directory(self):
+        first, second = self.plan.store / "projects" / "first", self.plan.store / "projects" / "second"
+        second.mkdir()
+        (second / "unrelated.jsonl").write_text("protected")
+        state = native.StateReservation((first, second))
+        try:
+            with self.assertRaises(FileExistsError):
+                state.allocate()
+            (first / "partial").touch()
+        finally:
+            state.close(cleanup=True)
+        self.assertFalse(first.exists())
+        self.assertEqual((second / "unrelated.jsonl").read_text(), "protected")
+
+    def test_state_cleanup_refuses_substituted_identity(self):
+        path = self.plan.state().paths[0]
+        state = native.StateReservation((path,))
+        state.allocate()
+        path.rename(path.with_suffix(".original"))
+        path.mkdir(mode=0o700)
+        with self.assertRaises(boundary.BoundaryError):
+            state.close(cleanup=True)
+        self.assertTrue(path.is_dir())
+
+    def test_provider_flags_and_proxy_are_derived_from_the_row(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fixture", "NO_PROXY": "*",
+                                     "https_proxy": "unexpected", "CODEX_HOME": "/unexpected"}):
+            env = self.plan.environment(12345, native=True)
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertEqual(env["HTTP_PROXY"], env["HTTPS_PROXY"])
+        self.assertEqual({env[name] for name in ("TMPDIR", "TMP", "TEMP")}, {str(self.run / "tmp")})
+        self.assertFalse({"ANTHROPIC_API_KEY", "NO_PROXY", "https_proxy", "CODEX_HOME"} & env.keys())
+        self.assertEqual(native.HOSTS, {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)})
+        flags = [*native.CLAUDE_SDK_ARGS, "--permission-mode", "auto", "--model", "haiku"]
+        self.assertTrue(self.plan.permits(flags, "session", "C-A"))
+        self.assertFalse(self.plan.permits(flags, "session", "C-F"))
+        self.assertFalse(self.plan.permits(flags + ["--settings", "foreign"], "session", "C-A"))
+        self.assertIn("--strict-mcp-config", self.plan.argv(flags, "session"))
+        self.assertIn("--safe-mode", self.plan.argv(flags, "session"))
+
+    def test_auth_status_requires_existing_first_party_subscription(self):
+        payload = {"loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai",
+                   "configDirectory": str(self.plan.store), "subscriptionType": "max"}
+        self.assertTrue(native.valid_claude_auth(payload, self.plan.store))
+        for override in ({"authMethod": "api_key"}, {"loggedIn": False},
+                         {"configDirectory": "/unexpected"}, {"apiProvider": "thirdParty"},
+                         {"subscriptionType": "team"}, {"subscriptionType": None}):
+            self.assertFalse(native.valid_claude_auth(payload | override, self.plan.store))
+
+    def test_proxy_refuses_all_refresh_and_sign_in_targets(self):
+        forbidden = ("platform.claude.com", "claude.ai", "auth.openai.com", "chat.openai.com",
+                     "mcp-proxy.anthropic.com")
+        for allowed in native.HOSTS.values():
+            with patch.object(boundary, "LocalServer"), patch.object(boundary, "public_route") as resolve:
+                proxy = boundary.ConnectProxy(allowed)
+            for host in forbidden:
+                header = f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode()
+                client = Mock(recv=Mock(side_effect=[bytes([byte]) for byte in header]))
+                proxy._tunnel(client, Mock())
+                client.sendall.assert_called_once_with(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            self.assertEqual(proxy.counts(), {"tunnels": 0, "rejected": len(forbidden)})
+            resolve.assert_called_once_with(allowed[0])
+
+    def test_native_keychain_gate_accepts_healthy_login_and_refuses_observed_auth_activity(self):
+        system_security = Path("/usr/bin/security")
+        security = self.root / "security"
+        security.touch()
+        build_inventory = self.plan.inventory
+
+        def inventory_with_fixture_security(*args, **kwargs):
+            inventory = build_inventory(*args, **kwargs)
+            runtime = tuple(security if path == system_security else path for path in inventory.runtime)
+            return replace(inventory, runtime=runtime)
+
+        self.enterContext(patch.object(self.plan, "inventory", side_effect=inventory_with_fixture_security))
+        healthy = {
+            "loggedIn": True, "apiProvider": "firstParty", "authMethod": "claude.ai",
+            "configDirectory": str(self.plan.store), "subscriptionType": "max",
+        }
+        for observation in ("", "Keychain access prompt", "refresh token requested", "fallback login"):
+            with self.subTest(observation=observation):
+                watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+                watch.native = self.plan
+                watch.inventory = self.plan.inventory((self.plan.store,))
+                watch.ipc = {"com.apple.securityd"}
+                watch.row_blocked = False
+                watch._native_sentinel = Mock()
+                help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+                status = json.dumps(healthy | {"diagnostic": observation}).encode()
+                self.assertTrue(native.valid_auth("claude", status, self.plan.store))
+                watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (0, b""), (0, status)])
+                try:
+                    with patch.object(native, "keychain_item", side_effect=[True, (b"creation", b"modified")]):
+                        if observation:
+                            with self.assertRaisesRegex(native.Unestablished, "subscription login was not attested"):
+                                watch._native_gate()
+                        else:
+                            watch._native_gate()
+                    self.assertEqual(watch.inventory.mach, ("com.apple.securityd",))
+                    self.assertEqual(watch.inventory.auth, ())
+                    self.assertIn(security, watch.inventory.runtime)
+                    self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                                     ["help", "ipc_probe", "tls_probe", "auth"])
+                finally:
+                    watch.native_state.close(cleanup=True)
+
+    def test_keychain_metadata_change_stops_the_watchdog(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.native_state = None
+        watch.stopped = threading.Event()
+        watch.guard = Mock(matches=Mock(return_value=True))
+        watch.keychain_before = (b"creation", b"before")
+        with patch.object(native, "keychain_item", return_value=(b"creation", b"after")) as lookup:
+            with self.assertRaisesRegex(harness.HarnessError, "Keychain item changed"):
+                watch._check_guard()
+            lookup.assert_called_once_with(*self.plan.keychain_key(), stamp=True)
+        self.assertTrue(watch.stopped.is_set())
+        self.assertTrue(watch.config_changed)
+
+    def test_native_gate_refuses_state_collision_before_auth(self):
+        self.plan.state().paths[0].mkdir(mode=0o700)
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.row_blocked = False
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (0, b"")])
+        with patch.object(native, "keychain_item", return_value=False):
+            with self.assertRaisesRegex(native.Unestablished, "state could not be reserved"):
+                watch._native_gate()
+        watch.native_state.close(cleanup=True)
+        self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                         ["help", "ipc_probe", "tls_probe"])
+
+    def test_native_gate_requires_tls_evidence_before_auth(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.row_blocked = False
+        watch.ipc = frozenset()
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        watch._probe_call = Mock(side_effect=[(0, help_text), (1, b""), (125, b"")])
+        with patch.object(native, "keychain_item", return_value=False):
+            with self.assertRaisesRegex(native.Unestablished, "TLS probe failed"):
+                watch._native_gate()
+        self.assertEqual([call.args[1] for call in watch._probe_call.call_args_list],
+                         ["help", "ipc_probe", "tls_probe"])
+
+    def test_native_ipc_window_observes_both_witnesses(self):
+        require_unified_log(self)
+        window = native.begin_ipc()
+        services, issue = native.observe_ipc(window, os.getpid())
+        self.assertEqual((services, issue), (frozenset(), False))
+
+    def test_native_log_queries_collect_denial_and_refresh(self):
+        require_unified_log(self)
+        window = native.begin_ipc()
+        with subprocess.Popen(
+            ["/usr/bin/logger", "-t", "agent-subprocess-live"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as logger:
+            pid = logger.pid
+            logger.communicate(
+                f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd\n"
+                "refresh token requested\n".encode(), timeout=3,
+            )
+            self.assertEqual(logger.returncode, 0)
+        self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset({"com.apple.securityd"}), True))
+
+    def test_native_preflight_budgets_provider_and_audit_separately(self):
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.deadline = 22
+        watch.stopped = threading.Event()
+        watch.unsettled_groups = watch.archive_only = False
+        watch.row_blocked = watch.trace = None
+        watch.inventory = self.plan.inventory(())
+        watch.hosts = watch.reads = watch.argv = ()
+        watch.ipc = frozenset()
+        watch.liveness = 0
+        watch.ticket = self.root
+        watch.lock = threading.Lock()
+        watch._admitting = Mock(return_value=True)
+        watch._check_guard = Mock()
+        watch._reserve = Mock(return_value={})
+        watch._record = Mock()
+        elapsed = 0
+        timers = []
+
+        def timer(delay, callback):
+            entry = Mock(deadline=elapsed + delay, callback=callback, active=False)
+            entry.start.side_effect = lambda: setattr(entry, "active", True)
+            entry.cancel.side_effect = lambda: setattr(entry, "active", False)
+            timers.append(entry)
+            return entry
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            for entry in timers:
+                if entry.active and elapsed >= entry.deadline:
+                    entry.callback()
+                    entry.active = False
+
+        def audit(window, _pid, **_kwargs):
+            advance(10)
+            self.assertFalse(watch.stopped.is_set())
+            self.assertEqual(window.deadline, watch.deadline)
+            return frozenset(), False
+
+        proxy = Mock(port=12345, join=Mock(return_value=True), counts=Mock(return_value={"tunnels": 1, "rejected": 0}))
+        group = Mock(startup="acknowledged", provider_pid=456)
+        group.result.side_effect = lambda *_: advance(7) or 0
+        with (
+            patch.object(harness, "time", Mock(monotonic=lambda: elapsed)),
+            patch.object(harness.threading, "Timer", side_effect=timer),
+            patch.object(boundary, "ConnectProxy", return_value=proxy),
+            patch.object(boundary, "wrapped_command"),
+            patch.object(boundary, "ProviderGroup", return_value=group),
+            patch.object(native.IpcWindow, "emit"),
+            patch.object(native, "observe_ipc", side_effect=audit),
+        ):
+            self.assertEqual(watch._probe_call([], "tls_probe"), (0, b""))
+        self.assertEqual(elapsed, 17)
+        self.assertEqual([entry.deadline for entry in timers], [16])
+
+    def test_native_readiness_shares_a_startup_deadline_for_all_probes_and_cleanup(self):
+        help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
+        ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
+        real_read, real_select = os.read, harness.select.select
+        for campaign_budget in (60, 50, 600):
+            with self.subTest(campaign_budget=campaign_budget):
+                now = 100
+                campaign_deadline = now + campaign_budget
+                with patch.object(harness, "control_dir", return_value=self.root):
+                    launch = harness.ElevatedLaunch(
+                        Mock(path=self.run), "C-F", campaign_deadline, self.plan.inventory(()),
+                        None, False, self.executable,
+                    )
+                listener = Mock()
+                channel, report = io.BytesIO(), io.StringIO()
+                child_process = Mock(stdout=channel)
+                phases = []
+                child = ready_fd = None
+
+                def probe_call(_args, kind):
+                    nonlocal now
+                    phases.append(kind)
+                    if kind in {"ipc_probe", "tls_probe", "auth"}:
+                        # Seven seconds for provider execution, ten for audit and one for cleanup.
+                        now = min(now + 18, child.deadline)
+                        if now == child.deadline:
+                            raise native.Unestablished("The fixture preflight reached its startup deadline.")
+                    return (1, b"") if kind == "ipc_probe" else (0, help_text if kind == "help" else b"")
+
+                def spawn(*_args, pass_fds, **_kwargs):
+                    nonlocal child, now, ready_fd
+                    now += 2
+                    ready_fd = os.dup(pass_fds[1])
+                    child = harness.ElevatedWatchdog(
+                        launch.ticket, os.dup(pass_fds[0]), harness.read_json(launch.ticket / "fixture.json"),
+                    )
+                    child.guard = MagicMock(unchanged=True)
+                    child._probe_call = probe_call
+                    child._native_sentinel = lambda: probe_call([], "boundary_probe")
+                    return child_process
+
+                def select(readers, writers, errors, timeout):
+                    if listener in readers:
+                        self.assertEqual(child.deadline, campaign_deadline)
+                        return [child.liveness], [], []
+                    if readers == [child.liveness]:
+                        return [], [], []
+                    driver_cutoff = now + timeout
+                    startup_cutoff = child.deadline
+                    with redirect_stdout(report):
+                        child_process.wait.return_value = child.watch(ready_fd)
+                    channel.write(report.getvalue().encode())
+                    channel.seek(0)
+                    self.assertEqual(driver_cutoff, startup_cutoff)
+                    if campaign_budget == 600:
+                        self.assertLess(startup_cutoff, campaign_deadline)
+                    return real_select(readers, writers, errors, 0) if now < driver_cutoff else ([], [], [])
+
+                timed_out = campaign_budget == 50
+                outcome = (self.assertRaisesRegex(native.Unestablished, "reached its startup deadline")
+                           if timed_out else nullcontext())
+                with (
+                    patch.object(harness, "time", Mock(monotonic=lambda: now)),
+                    patch.object(harness, "control_dir", return_value=self.root),
+                    patch.object(harness.subprocess, "Popen", side_effect=spawn),
+                    patch.object(harness.select, "select", side_effect=select),
+                    patch.object(harness.os, "read", side_effect=lambda fd, n: b"+" if fd == child.liveness
+                                 else real_read(fd, n)),
+                    patch.object(harness.socket, "socket", return_value=nullcontext(listener)),
+                    patch.object(native, "NativePlan", return_value=self.plan),
+                    patch.object(SyntheticPlan, "backend", return_value="file"),
+                    patch.object(native, "valid_auth", return_value=True),
+                ):
+                    try:
+                        with outcome, launch.watch(-1):
+                            self.assertFalse(timed_out)
+                            self.assertEqual(now, 156)
+                    finally:
+                        if child is not None:
+                            os.close(child.liveness)
+                        if ready_fd is not None:
+                            with suppress(OSError):
+                                os.close(ready_fd)
+                self.assertEqual(phases, ready_probes)
+                self.assertEqual(now, min(156, campaign_deadline))
+                child_process.wait.assert_called_once_with(timeout=0 if timed_out else 20)
+
+    def test_native_inventory_sentinel(self):
+        from test_live_modes import require_seatbelt, require_socket
+
+        require_seatbelt(self)
+        require_socket(self, ("127.0.0.1", 0))
+        state = self.plan.state()
+        state.allocate()
+        self.addCleanup(state.close, cleanup=True)
+        watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
+        watch.native = self.plan
+        watch.unsettled_groups = False
+        watch.ticket = self.root
+        watch.inventory = self.plan.inventory((self.plan.store,), state.paths)
+        self.assertEqual(type(watch.inventory), boundary.PathInventory)
+
+        def probe(_, kind):
+            self.assertEqual(kind, "boundary_probe")
+            with closing(boundary.ConnectProxy(())) as proxy:
+                argv, reads = watch._sentinel_command(proxy.port)
+                command = boundary.wrapped_command(
+                    self.root / "profile", argv, watch.inventory, port=proxy.port, reads=reads,
+                    startup=False,
+                )
+                result = subprocess.run(
+                    command, cwd=self.run / "ws", env=self.plan.environment(proxy.port),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+                )
+                self.assertEqual(proxy.counts(), {"tunnels": 0, "rejected": 2})
+                return result.returncode, result.stdout
+
+        watch._probe_call = probe
+        watch._native_sentinel()
+        self.assertEqual(list(state.paths[0].iterdir()), [])
+
+
+class NativeIpcFixtureTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
+    def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
+        source = """
+import json, sys, time
+time.sleep(float(sys.argv[1]))
+print(json.dumps({"eventMessage": "fixture:start"}))
+print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}))
+print(json.dumps({"processID": 456, "eventMessage": "refresh token requested"}))
+print(json.dumps({"eventMessage": "fixture:end"}))
+"""
+        command = (sys.executable, "-c", source, str(probe.LOG_QUERY_SECONDS + 0.1))
+        with patch.object(probe, "LOG_COMMAND", command):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), (["com.apple.securityd"], True))
+
+    def test_ipc_refuses_a_timed_out_query_even_after_both_witnesses(self):
+        elapsed = 0.0
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+        process.stdout.fileno.return_value = 15
+        witnesses = b'{"eventMessage":"fixture:start"}\n{"eventMessage":"fixture:end"}\n'
+        delivered = []
+
+        def read(_fd, _size):
+            delivered.append(witnesses)
+            return witnesses
+
+        def ready(fds, _write, _exception, timeout):
+            nonlocal elapsed
+            if not delivered:
+                return fds, [], []
+            self.assertEqual(delivered, [witnesses])
+            elapsed += timeout
+            return [], [], []
+
+        with (
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe.os, "read", side_effect=read) as log_read,
+            patch.object(probe.select, "select", side_effect=ready),
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed)),
+            self.assertRaises(ValueError),
+        ):
+            probe.log_events("start", "end", deadline=0.25, query_timeout=None)
+        self.assertEqual(elapsed, 0.25)
+        log_read.assert_called_once_with(15, 8192)
+        process.stdout.close.assert_called_once()
+        process.kill.assert_called_once()
+
+    def test_log_query_bounds_cleanup_when_the_killed_child_cannot_be_reaped(self):
+        elapsed = 0.0
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+
+        def ready(_read, _write, _exception, timeout):
+            nonlocal elapsed
+            elapsed += timeout
+            return [], [], []
+
+        def wait(*, timeout):
+            nonlocal elapsed
+            process.stdout.close.assert_called_once()
+            process.kill.assert_called_once()
+            elapsed += timeout
+            raise subprocess.TimeoutExpired([], timeout)
+
+        process.wait.side_effect = wait
+        with (
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe.select, "select", side_effect=ready),
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed)),
+            self.assertRaises(ValueError),
+        ):
+            probe.log_events("start", "end", deadline=0.25)
+        process.wait.assert_called_once_with(timeout=probe.LOG_REAP_SECONDS)
+        process.__exit__.assert_not_called()
+        self.assertEqual(elapsed, 0.25 + probe.LOG_REAP_SECONDS)
+
+    def test_ipc_waits_for_both_exact_witnesses_and_the_provider_channel(self):
+        open_window = [
+            {"eventMessage": "fixture:start"},
+            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"eventMessage": "other-window:end"},
+        ]
+        closed_window = [*open_window, {"eventMessage": "fixture:end"}]
+        refresh = {"processID": 456, "eventMessage": "refresh token requested"}
+        responses = [open_window, closed_window[1:], closed_window, [*open_window, refresh, closed_window[-1]]]
+        with patch.object(probe, "log_events", side_effect=responses) as query, patch.object(probe.time, "sleep"):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), (["com.apple.securityd"], True))
+        self.assertEqual(query.call_count, 4)
+        self.assertEqual(len({call.args for call in query.call_args_list}), 1)
+        self.assertEqual(query.call_args.args[:3], ("start", "end", "--predicate"))
+        self.assertIn("processID == 456", query.call_args.args[3])
+
+    def test_ipc_refuses_when_an_adverse_record_disappears_between_queries(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        denial = {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}
+        for adverse in (prompt, denial):
+            with self.subTest(adverse=adverse):
+                snapshots = iter([[start, adverse], [start, coverage, end]])
+
+                def query(_start, _end, filter_name, *_args, **_kwargs):
+                    return [coverage] if filter_name == "--process" else next(snapshots)
+
+                with (
+                    patch.object(probe, "log_events", side_effect=query),
+                    patch.object(probe.time, "sleep"),
+                    self.assertRaisesRegex(ValueError, "omitted earlier adverse evidence"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
+
+    def test_ipc_accounts_for_an_adverse_record_when_a_delayed_witness_places_it_outside(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        cases = (([start, prompt], [start, coverage, end, prompt]),
+                 ([prompt, end], [prompt, start, coverage, end]))
+        for first, last in cases:
+            with (
+                self.subTest(first=first),
+                patch.object(probe, "log_events", side_effect=[first, last]),
+                patch.object(probe.time, "sleep"),
+            ):
+                self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+
+    def test_ipc_refuses_adverse_records_that_cross_an_already_observed_witness(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        cases = (([start, prompt], [prompt, start, coverage, end]),
+                 ([prompt, end], [start, coverage, end, prompt]))
+        for first, last in cases:
+            for middle in ([], [[prompt]]):
+                with (
+                    self.subTest(first=first, middle=middle),
+                    patch.object(probe, "log_events", side_effect=[first, *middle, last]),
+                    patch.object(probe.time, "sleep"),
+                    self.assertRaisesRegex(ValueError, "omitted earlier adverse evidence"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
+
+    def test_ipc_requires_provider_coverage_strictly_inside_the_witnesses(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        for snapshot in ([coverage, start, end], [start, end, coverage]):
+            with self.subTest(snapshot=snapshot):
+                elapsed = 0.0
+
+                def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def query(_start, _end, filter_name, *_args, **_kwargs):
+                    return [coverage] if filter_name == "--process" else snapshot
+
+                with (
+                    patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+                    patch.object(probe, "IPC_QUERY_SECONDS", 0.25, create=True),
+                    patch.object(probe, "log_events", side_effect=query),
+                    self.assertRaisesRegex(ValueError, "auth diagnostic channel"),
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True)
+
+    @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
+    def test_log_query_refuses_an_unterminated_final_record(self):
+        source = """import sys; sys.stdout.write('{"eventMessage": "fixture:end"}')"""
+        with (
+            patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)),
+            self.assertRaisesRegex(ValueError, "Invalid native diagnostics"),
+        ):
+            probe.log_events("start", "end", deadline=time.monotonic() + 10, query_timeout=None)
+
+    def test_ipc_does_not_retry_a_window_with_log_loss(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        lost = [start, {"eventType": "lossEvent"}, end]
+        for events in (lost, lost[:-1], lost[1:], [start, end, lost[1]]):
+            with (
+                self.subTest(events=events),
+                patch.object(probe, "log_events", side_effect=[events, [start, end]]) as query,
+            ):
+                with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
+                    probe.ipc("start", "end", "fixture", 456, False)
+                query.assert_called_once()
+
+    def test_ipc_stops_at_the_witness_deadline(self):
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+            patch.object(probe, "IPC_QUERY_SECONDS", 0.25),
+            patch.object(probe, "log_events", return_value=[]) as query,
+        ):
+            with self.assertRaisesRegex(probe.IpcEvidencePending, "did not include both witnesses"):
+                probe.ipc("start", "end", "fixture", 456, False)
+        self.assertEqual(elapsed, 0.25)
+        self.assertEqual(query.call_count, 3)
+        self.assertTrue(all(call.kwargs["deadline"] == 0.25 for call in query.call_args_list))
+
+    def test_observe_ipc_reports_only_fixed_reasons_and_allows_the_full_probe_budget(self):
+        window = Mock(start="start", marker="fixture", deadline=None)
+        result = subprocess.CompletedProcess([], probe.IPC_LOG_TIMEOUT, b"private fixture", b"private fixture")
+        timeout = subprocess.TimeoutExpired([], 0, output=b"private fixture")
+        cases = ((result, None, probe.IPC_ERRORS[probe.IPC_LOG_TIMEOUT]),
+                 (None, timeout, "The probe exceeded its deadline."))
+        for completed, error, reason in cases:
+            with (
+                patch.object(native.subprocess, "run", return_value=completed, side_effect=error) as run,
+                self.assertRaises(native.Unestablished) as failure,
+            ):
+                native.observe_ipc(window, 456, auth=True)
+            self.assertGreater(run.call_args.kwargs["timeout"], probe.IPC_QUERY_SECONDS)
+            self.assertTrue(str(failure.exception).endswith(reason))
+            self.assertNotIn("private fixture", str(failure.exception))
+
+    def test_observe_ipc_shares_the_remaining_campaign_budget_with_the_probe(self):
+        elapsed = 10.0
+        window = native.IpcWindow("start", "fixture", deadline=12.0)
+        calls = []
+
+        def run(command, **kwargs):
+            nonlocal elapsed
+            calls.append((command, kwargs["timeout"]))
+            if command[0] == "/usr/bin/logger":
+                elapsed += 0.5
+                return subprocess.CompletedProcess(command, 0)
+            return subprocess.CompletedProcess(command, 0, stdout=b"[[], false]")
+
+        with patch.object(native, "time", Mock(monotonic=lambda: elapsed)), patch.object(native.subprocess, "run", run):
+            self.assertEqual(native.observe_ipc(window, 456), (frozenset(), False))
+        self.assertEqual([timeout for _, timeout in calls], [2.0, 1.5])
+        self.assertEqual(float(calls[-1][0][-1]), window.deadline - probe.IPC_PROBE_GRACE_SECONDS)
+
+    def test_native_ipc_window_requires_both_witnesses(self):
+        pid = os.getpid()
+        cases = (
+            (None, False, (frozenset(), False)),
+            (None, True, (frozenset({"com.apple.securityd"}), True)),
+            ("start", False, None),
+            ("end", False, None),
+        )
+        for missing_witness, auth, expected in cases:
+            with self.subTest(missing_witness=missing_witness, auth=auth):
+                events = []
+
+                # The host can drop or withhold unified log records even when Seatbelt works.
+                def run(command, **_):
+                    if command[:3] == ["/usr/bin/logger", "-t", "agent-subprocess-live"]:
+                        message = command[3]
+                        if message.rsplit(":", 1)[-1] != missing_witness:
+                            events.append({"eventMessage": message})
+                        return subprocess.CompletedProcess(command, 0)
+                    self.assertEqual(command[:5], [sys.executable, "-I", "-B", str(native.PROBE_SCRIPT), "ipc"])
+                    start, _, marker, child_pid, mode, _deadline = command[5:]
+                    self.assertEqual((start, marker, child_pid, mode),
+                                     (window.start, window.marker, str(pid), "auth" if auth else "fixture"))
+                    try:
+                        verdict = probe.ipc_from_events(events, marker, pid, auth)
+                    except ValueError:
+                        return subprocess.CompletedProcess(command, 125)
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps(verdict).encode())
+
+                with patch.object(native.subprocess, "run", side_effect=run):
+                    window = native.begin_ipc()
+                    if auth:
+                        events.extend([
+                            {"eventMessage": f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd"},
+                            {"processID": pid, "eventMessage": "refresh token requested"},
+                        ])
+                    if missing_witness:
+                        with self.assertRaisesRegex(native.Unestablished, "IPC diagnostics were incomplete"):
+                            native.observe_ipc(window, pid, auth=auth)
+                    else:
+                        self.assertEqual(native.observe_ipc(window, pid, auth=auth), expected)
+
+if __name__ == "__main__":
+    unittest.main()

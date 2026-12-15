@@ -22,6 +22,7 @@ pub const FEATURES: &[&str] = &[
     "session",
     "interactive",
     "interactive_permission_modes",
+    "interactive_ephemeral",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -347,6 +348,7 @@ const OPEN_SESSION: &[Field] = &[
     consent("acknowledge_unrestricted"),
     plain("model"),
     plain("effort"),
+    consent("session"),
     plain("resume_session_id"),
     plain("title"),
     plain("startup_timeout_seconds"),

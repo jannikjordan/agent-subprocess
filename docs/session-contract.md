@@ -66,6 +66,15 @@ effort as you would for a run. Check `ProviderInfo.features` for
 Codex CLI installations. A disabled provider or an older core without
 interactive support returns `unsupported_setting` before CLI launch.
 
+Interactive sessions are persistent by default. Select
+`SessionRequest(session="ephemeral", ...)` to keep the conversation out
+of native session history. An older core without this option refuses the
+request before launching a provider. The core supports ephemeral sessions
+with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
+versions. Ephemeral sessions cannot resume, set a title, or change approval
+modes. Codex also verifies any requested effort before accepting a turn in
+an ephemeral session.
+
 ```python
 from agent_subprocess import (
     AnswerSnapshot, ApprovalRequest, Client, SessionError, SessionFinished, SessionRequest,
@@ -127,11 +136,15 @@ servers need in `env_passthrough`, up to 64 distinct names.
 | `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
 | `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
 | `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
+| `auto_review` (0.5.1+) | Use Claude's `auto` mode. | `workspace-write` with `on-request` and the `auto_review` reviewer. |
+| `full_access` (0.5.1+) | Use Claude's `bypassPermissions`. | `danger-full-access` with `never` and the `user` reviewer. |
 
-Both adapters implement `auto_review` and `full_access` with fake CLI
-coverage. Version 0.5.0 excludes them for both providers. The live test
-host lacked authorized controls for per-process credential isolation and
-confirmation of descendant exit. [Verification](verification.md#interactive-release-evidence)
+Version 0.5.0 supports the first three modes. For `auto_review` and
+`full_access`, check provider inventory for `interactive_auto_review` and
+`interactive_full_access`, respectively. The library adds no isolation in
+either elevated mode. Codex `auto_review` uses Codex's own `workspace-write`
+sandbox. Codex `full_access` disables Codex's sandbox. The app supplies
+any additional isolation it needs. [Live evidence](verification.md#interactive-release-evidence)
 
 Claude runs without a workspace trust dialog. Codex also checks its own
 trust configuration, using the workspace entry before the repository root.
@@ -141,11 +154,12 @@ consent before passing `trust_workspace=True`. A write-capable start can
 then record trust in Codex's user configuration. The core rechecks the
 native decision after opening the thread.
 
-A core without `interactive_permission_modes` refuses either elevated
-mode locally with `unsupported_setting`. On a core that supports the
-mode, missing consent for `full_access` gives `permission_denied` with
-reason `unrestricted_ack_required`. The refusal appears in the terminal
-result for an open and in the command result for a switch.
+The SDK refuses either elevated mode locally with `unsupported_setting` if
+the core handshake lacks `interactive_permission_modes`. The core returns
+the same error if it lacks evidence for the requested provider and mode.
+Where `full_access` is available, missing consent gives `permission_denied`
+with reason `unrestricted_ack_required`. The refusal appears in the
+terminal result for an open and in the command result for a switch.
 
 The core checks `current_permission_mode` in Claude's `initialize` response
 before the first prompt. A matching report is required on resume, reopen,
@@ -182,8 +196,7 @@ Codex already started can still have effects.
 Codex needs a saved thread and a reported effort to switch modes. Reopening
 expires approval IDs and repeats workspace and permission checks.
 
-The fake-tested `auto_review` mapping can send Codex approval requests
-to the app. The usual
+In `auto_review`, Codex can send approval requests to the app. The usual
 preview rules apply to those requests. `ApprovalReviewStarted` and
 `ApprovalReviewCompleted` report Codex's own reviews. A completion can
 arrive on its own, and several reviews can refer to the same `call_id`.
@@ -191,10 +204,9 @@ Only IDs from `ApprovalRequest` can be used with `reply()`. Codex review
 warnings appear as `SessionNotice` with reason `guardian_warning` and
 a message capped at 4096 UTF-8 bytes.
 
-Under the fake-tested `full_access` mapping, the app can answer
-questions. If Codex requests an action
-approval for the active turn, the core declines it and ends the session with
-`unsupported_setting`.
+In `full_access`, the app can answer questions. If Codex requests an action
+approval for the active turn, the core declines it and ends the session
+with `unsupported_setting`.
 
 ### Turns and approvals
 
