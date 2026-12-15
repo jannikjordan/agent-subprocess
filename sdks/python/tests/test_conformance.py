@@ -668,9 +668,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         the same cases and asserts that report is absent.
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
-        # Codex must recognize the real home boundary for fake workspaces under this checkout.
-        if HOOK_PREFIX + "FIXTURE_CLI" in environment and os.name != "nt":
-            environment["HOME"] = os.environ.get("HOME", "")
+        # Codex must recognize the real home boundary for fake workspaces under this checkout. The core reads
+        # USERPROFILE on Windows: left confined, a real `.codex` above the temp dir would count as project config.
+        home = "USERPROFILE" if os.name == "nt" else "HOME"
+        environment[home] = os.environ.get(home, "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.
             started = resolve_core().resolve()
