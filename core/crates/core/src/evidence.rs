@@ -135,7 +135,8 @@ pub(crate) fn schema_fake_cli() -> &'static std::path::Path {
     use std::sync::OnceLock;
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
     FAKE.get_or_init(|| {
-        let fake = fake_cli::executable::fake_cli(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fake = fake_cli::executable::fake_cli(&workspace);
         crate::platform::resolve(&fake).expect("resolve the test fake CLI")
     })
 }

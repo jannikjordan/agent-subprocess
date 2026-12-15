@@ -142,6 +142,7 @@
       "description": "What the runner does besides starting the operation.",
       "type": "object",
       "additionalProperties": false,
+      "not": {"required": ["deadline_after_started", "deadline_after_file"]},
       "properties": {
         "cancel": {
           "description": "The caller cancels at the start, or once the core created this file (relative to the scenario directory).",
@@ -183,6 +184,16 @@
               "type": "string",
               "minLength": 1
             }
+          }
+        },
+        "deadline_after_file": {
+          "description": "The transport runner sets a new deadline once the SDK attached the core and the core created this file beside its scenario.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file", "seconds"],
+          "properties": {
+            "file": {"type": "string", "minLength": 1},
+            "seconds": {"type": "number", "exclusiveMinimum": 0}
           }
         },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},

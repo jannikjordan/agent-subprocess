@@ -1330,7 +1330,9 @@ afterwards.
 With `deadline_after_started`, the runner starts a new deadline when it
 receives the fake core's `started` event after the request read. The
 optional `touch_on_deadline` file releases a scenario waiting for the
-SDK to observe the deadline.
+SDK to observe the deadline. `deadline_after_file` starts a new deadline
+once the SDK attached the core and the core created the named file. It lets
+the runner start the short deadline during a pre-hello wait.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,

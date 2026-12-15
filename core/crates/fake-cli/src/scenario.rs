@@ -365,8 +365,10 @@ mod tests {
                 file.write_all(b"{\"second\":")?;
                 println!("{READY}");
                 io::stdout().flush()?;
-                // The parent kills this process while its lock and stage are open.
-                io::stdin().read_exact(&mut [0])
+                // Keep the lock and stage until the kill, even if stdin closes.
+                loop {
+                    thread::park();
+                }
             })
             .unwrap();
             return;
@@ -385,7 +387,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD_PATH, &path)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

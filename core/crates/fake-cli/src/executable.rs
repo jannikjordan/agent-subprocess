@@ -11,8 +11,8 @@
 //! descriptor, and once the writer has exited nobody does.
 
 use serde_json::Value;
-#[cfg(windows)]
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -125,18 +125,60 @@ fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Resul
     opened.and(released)
 }
 
-/// The fake CLI for a test suite: the file `AGENT_SUBPROCESS_FAKE_CLI`
-/// names, else the executable cargo reports after building it with the
-/// locked dependencies in the workspace that holds `directory`.
-pub fn fake_cli(directory: &Path) -> PathBuf {
+/// Use the supplied fake CLI or build and retain one inside the Cargo workspace.
+pub fn fake_cli(workspace: &Path) -> PathBuf {
     if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
         return PathBuf::from(path);
     }
+    let target = std::path::absolute(workspace)
+        .expect("an absolute Cargo workspace")
+        .join("target/rust-fixtures");
+    fs::create_dir_all(&target).expect("create the fake CLI build directory");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target.join("fixture.lock"))
+        .expect("open the fake CLI build lock");
+    // Cargo republishes its named executable even on fresh builds. Keep other
+    // builders out of this target until we have copied the executable.
+    lock.lock().expect("lock the fake CLI build");
+    let built = build_fake_cli(workspace, &target);
+    let binary = fs::read(&built).expect("read the built fake CLI");
+    let mut hash = DefaultHasher::new();
+    hash.write(&binary);
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let fixture = target.join(format!("fake-cli-{:016x}{suffix}", hash.finish()));
+    match fs::read(&fixture) {
+        Ok(existing) => assert!(
+            existing == binary,
+            "a different fake CLI uses the same fixture path"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let staging = target.join("fixture.staging");
+            // A killed builder can leave a partial copy here.
+            if let Err(error) = fs::remove_file(&staging)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                panic!("clear the partial fake CLI: {error}");
+            }
+            copy(&built, &staging).expect("copy the built fake CLI");
+            fs::rename(staging, &fixture).expect("publish the retained fake CLI");
+        }
+        Err(error) => panic!("read the retained fake CLI: {error}"),
+    }
+    fixture
+}
+
+fn build_fake_cli(workspace: &Path, target: &Path) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--locked", "--quiet", "--package", "fake-cli"])
+        .arg("--target-dir")
+        .arg(target)
         .args(["--message-format", "json"])
-        .current_dir(directory)
+        .current_dir(workspace)
         .stderr(Stdio::inherit())
         .output()
         .expect("run cargo build for fake-cli");
