@@ -1,6 +1,6 @@
 //! Extract provisional reports from identified primary answer blocks.
 
-use crate::exact_json::{ExactValue, Payload, Scalar};
+use crate::exact_json::{ExactValue, Payload, Scalar, ScalarKind};
 use crate::failure::Failure;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,36 +14,7 @@ const MAX_MARKER_BYTES: usize = 4096;
 const MAX_OCCURRENCES: usize = 4096;
 
 type Members = HashMap<String, ExactValue>;
-type Fields = BTreeMap<String, FieldType>;
-
-#[derive(Clone, Copy)]
-enum FieldType {
-    String,
-    Number,
-    Integer,
-    Boolean,
-}
-
-impl FieldType {
-    fn read(value: &ExactValue) -> Option<Self> {
-        match value.as_str()? {
-            "string" => Some(Self::String),
-            "number" => Some(Self::Number),
-            "integer" => Some(Self::Integer),
-            "boolean" => Some(Self::Boolean),
-            _ => None,
-        }
-    }
-
-    fn accepts(self, value: &Scalar) -> bool {
-        match (self, value) {
-            (Self::String, Scalar::String(text)) => text.len() <= MAX_STRING_BYTES,
-            (Self::Integer, Scalar::Number(number)) => number.as_i64().is_some(),
-            (Self::Number, Scalar::Number(_)) | (Self::Boolean, Scalar::Boolean(_)) => true,
-            _ => false,
-        }
-    }
-}
+type Fields = BTreeMap<String, ScalarKind>;
 
 pub(crate) struct ReportSpec(BTreeMap<String, Fields>);
 
@@ -74,10 +45,11 @@ impl ReportSpec {
             }
             let mut declared = BTreeMap::new();
             for (key, value) in fields {
-                if !valid_name(&key) {
+                let kind = ScalarKind::from_name(value.as_str()?)?;
+                if !valid_name(&key) || matches!(kind, ScalarKind::Null) {
                     return None;
                 }
-                declared.insert(key, FieldType::read(&value)?);
+                declared.insert(key, kind);
             }
             if types.insert(name, declared).is_some() {
                 return None;
@@ -99,7 +71,9 @@ impl ReportSpec {
             let ExactValue::Scalar(scalar) = value else {
                 return None;
             };
-            if !declared.get(&key)?.accepts(&scalar) {
+            if !declared.get(&key)?.matches(&scalar)
+                || matches!(&scalar, Scalar::String(text) if text.len() > MAX_STRING_BYTES)
+            {
                 return None;
             }
             accepted.insert(key, scalar);
@@ -168,40 +142,74 @@ struct Replay {
 }
 
 impl Replay {
-    fn record(
+    fn batch(
         &mut self,
         block: &BlockId,
+        collect: impl FnOnce(&mut ReplayBatch<'_>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let seen = self.blocks.get(block);
+        let mut batch = ReplayBatch {
+            seen,
+            new: BTreeSet::new(),
+            identity_bytes: if seen.is_none() {
+                block.message.len()
+            } else {
+                0
+            },
+            bytes_left: self.bytes_left,
+            slots_left: MAX_OCCURRENCES - self.count,
+        };
+        collect(&mut batch)?;
+        // A failed call never returns its reports, so it must leave no replay history.
+        let ReplayBatch {
+            new, bytes_left, ..
+        } = batch;
+        if !new.is_empty() {
+            self.bytes_left = bytes_left;
+            self.count += new.len();
+            if let Some(seen) = self.blocks.get_mut(block) {
+                seen.extend(new);
+            } else {
+                self.blocks.insert(block.clone(), new);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ReplayBatch<'a> {
+    seen: Option<&'a BTreeSet<Occurrence>>,
+    new: BTreeSet<Occurrence>,
+    identity_bytes: usize,
+    bytes_left: usize,
+    slots_left: usize,
+}
+
+impl ReplayBatch<'_> {
+    fn record(
+        &mut self,
         offset: usize,
         marker_bytes: usize,
         report: TaskReport,
     ) -> Result<Option<TaskReport>, Failure> {
         let occurrence = (offset, report);
-        let seen = self.blocks.get_mut(block);
-        if seen.as_ref().is_some_and(|seen| seen.contains(&occurrence)) {
+        if self.seen.is_some_and(|seen| seen.contains(&occurrence))
+            || self.new.contains(&occurrence)
+        {
             return Ok(None);
         }
         // Meter the source spelling as an upper bound on retained variable
         // payload bytes. Block identities have their own variable byte cost.
-        let identity_bytes = if seen.is_none() {
-            block.message.len()
-        } else {
-            0
-        };
-        let charge = marker_bytes.saturating_add(identity_bytes);
-        if self.count == MAX_OCCURRENCES || charge > self.bytes_left {
+        let charge = marker_bytes.saturating_add(std::mem::take(&mut self.identity_bytes));
+        if self.slots_left == 0 || charge > self.bytes_left {
             return Err(Failure::protocol(
                 "The CLI exceeded the task report replay limit.",
             ));
         }
-        self.count += 1;
+        self.slots_left -= 1;
         self.bytes_left -= charge;
         let emitted = occurrence.1.clone();
-        if let Some(seen) = seen {
-            seen.insert(occurrence);
-        } else {
-            self.blocks
-                .insert(block.clone(), BTreeSet::from([occurrence]));
-        }
+        self.new.insert(occurrence);
         Ok(Some(emitted))
     }
 }
@@ -209,7 +217,7 @@ impl Replay {
 /// One run's optional reporting parser and replay history.
 pub(crate) struct Parser {
     spec: Option<ReportSpec>,
-    active: Option<Block>,
+    active: Option<(BlockId, Block)>,
     replay: Replay,
 }
 
@@ -231,7 +239,7 @@ impl Parser {
     pub(crate) fn begin(&mut self, id: Option<BlockId>) -> Vec<Output> {
         let output = self.interrupt();
         if self.spec.is_some() {
-            self.active = id.map(Block::new);
+            self.active = id.map(|id| (id, Block::new()));
         }
         output
     }
@@ -239,8 +247,16 @@ impl Parser {
     /// Consume decoded text. Ordinary text is available immediately.
     pub(crate) fn append(&mut self, text: &str) -> Result<Vec<Output>, Failure> {
         let mut output = Vec::new();
-        if let (Some(spec), Some(block)) = (&self.spec, &mut self.active) {
-            block.append(text, spec, &mut self.replay, &mut output)?;
+        if let (Some(spec), Some((id, block))) = (&self.spec, &mut self.active) {
+            if text.contains('\n') {
+                // Only a finished line can fail. Stage the block alongside its reports.
+                let mut next = block.clone();
+                self.replay
+                    .batch(id, |batch| next.append(text, spec, batch, &mut output))?;
+                *block = next;
+            } else {
+                block.fragment(text, &mut output);
+            }
         } else {
             delta(&mut output, text);
         }
@@ -250,8 +266,9 @@ impl Parser {
     /// A confirmed block end can finish a marker without a newline.
     pub(crate) fn complete(&mut self) -> Result<Vec<Output>, Failure> {
         let mut output = Vec::new();
-        if let (Some(spec), Some(block)) = (&self.spec, self.active.take()) {
-            block.complete(spec, &mut self.replay, &mut output)?;
+        if let (Some(spec), Some((id, block))) = (&self.spec, self.active.take()) {
+            self.replay
+                .batch(&id, |batch| block.complete(spec, batch, &mut output))?;
         }
         Ok(output)
     }
@@ -259,7 +276,7 @@ impl Parser {
     /// Flush pending prose when a stop or boundary leaves a line unconfirmed.
     pub(crate) fn interrupt(&mut self) -> Vec<Output> {
         let mut output = Vec::new();
-        if let Some(mut block) = self.active.take() {
+        if let Some((_, mut block)) = self.active.take() {
             block.line.flush(&mut output);
         }
         output
@@ -272,15 +289,23 @@ impl Parser {
         text: &str,
     ) -> Result<Vec<Output>, Failure> {
         let (Some(spec), Some(id)) = (&self.spec, id) else {
-            return Ok(vec![Output::Snapshot(text.to_owned())]);
+            let mut parts = self.interrupt();
+            parts.push(Output::Snapshot(text.to_owned()));
+            return Ok(parts);
         };
-        if self.active.as_ref().is_some_and(|block| block.id == id) {
+        let mut block = Block::new();
+        let mut parts = Vec::new();
+        self.replay.batch(&id, |batch| {
+            block.append(text, spec, batch, &mut parts)?;
+            block.complete(spec, batch, &mut parts)
+        })?;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+        {
             self.active = None;
         }
-        let mut block = Block::new(id);
-        let mut parts = Vec::new();
-        block.append(text, spec, &mut self.replay, &mut parts)?;
-        block.complete(spec, &mut self.replay, &mut parts)?;
         let mut snapshot = String::new();
         parts.retain(|part| {
             if let Output::Delta(text) = part {
@@ -295,8 +320,8 @@ impl Parser {
     }
 }
 
+#[derive(Clone)]
 struct Block {
-    id: BlockId,
     offset: usize,
     line_start: usize,
     line: Line,
@@ -304,9 +329,8 @@ struct Block {
 }
 
 impl Block {
-    fn new(id: BlockId) -> Self {
+    fn new() -> Self {
         Self {
-            id,
             offset: 0,
             line_start: 0,
             line: Line::new(None),
@@ -314,23 +338,28 @@ impl Block {
         }
     }
 
+    fn fragment(&mut self, text: &str, output: &mut Vec<Output>) {
+        self.offset += text.len();
+        self.line.append(text, self.fence, output);
+    }
+
     fn append(
         &mut self,
         text: &str,
         spec: &ReportSpec,
-        replay: &mut Replay,
+        replay: &mut ReplayBatch<'_>,
         output: &mut Vec<Output>,
     ) -> Result<(), Failure> {
         for piece in text.split_inclusive('\n') {
-            self.offset += piece.len();
             if let Some(content) = piece.strip_suffix('\n') {
-                self.line.append(content, self.fence, output);
+                self.fragment(content, output);
+                self.offset += 1; // The LF is part of the original byte offsets.
                 self.finish_line(spec, replay, output, true)?;
                 self.fence = self.line.fence.next(self.fence);
                 self.line_start = self.offset;
                 self.line = Line::new(self.fence);
             } else {
-                self.line.append(piece, self.fence, output);
+                self.fragment(piece, output);
             }
         }
         Ok(())
@@ -339,7 +368,7 @@ impl Block {
     fn complete(
         mut self,
         spec: &ReportSpec,
-        replay: &mut Replay,
+        replay: &mut ReplayBatch<'_>,
         output: &mut Vec<Output>,
     ) -> Result<(), Failure> {
         // At end of block a lone CR is content, so it counts against the cap.
@@ -352,16 +381,14 @@ impl Block {
     fn finish_line(
         &mut self,
         spec: &ReportSpec,
-        replay: &mut Replay,
+        replay: &mut ReplayBatch<'_>,
         output: &mut Vec<Output>,
         newline: bool,
     ) -> Result<(), Failure> {
         if let Some(candidate) = &self.line.candidate
             && let Some(report) = spec.parse_marker(&candidate.text)
         {
-            if let Some(report) =
-                replay.record(&self.id, self.line_start, candidate.text.len(), report)?
-            {
+            if let Some(report) = replay.record(self.line_start, candidate.text.len(), report)? {
                 output.push(Output::Report(report));
             }
         } else {
@@ -384,6 +411,7 @@ fn delta(output: &mut Vec<Output>, text: &str) {
     }
 }
 
+#[derive(Clone)]
 struct Line {
     candidate: Option<Candidate>,
     trailing_cr: bool,
@@ -442,7 +470,7 @@ impl Line {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Candidate {
     text: String,
     object_started: bool,
@@ -493,6 +521,7 @@ impl Fence {
     }
 }
 
+#[derive(Clone)]
 enum FenceLine {
     Indent(u8),
     Run(Fence),
@@ -595,6 +624,10 @@ mod tests {
         json!({"name":"checks_finished","fields":{"passed":true}})
     }
 
+    fn marker_of_size(bytes: usize) -> String {
+        format!("{MARKER}{}", " ".repeat(bytes - MARKER.len()))
+    }
+
     #[test]
     fn report_spec_checks_counts_names_types_and_duplicate_keys() {
         let make_spec = |types: usize, fields: usize| {
@@ -645,6 +678,7 @@ mod tests {
             r#"{"reports":[{"name":"r","fields":{"f":"boolean"}}],"extra":true}"#,
             r#"{"reports":[{"name":"r","fields":{"f":"boolean"},"extra":true}]}"#,
             r#"{"reports":[{"name":"r","fields":{"f":"object"}}]}"#,
+            r#"{"reports":[{"name":"r","fields":{"f":"null"}}]}"#,
             r#"{"reports":[{"name":"r","fields":{"f":null}}]}"#,
             r#"{"reports":[{"name":"r","fields":{"f":"boolean"}},{"name":"\u0072","fields":{"g":"number"}}]}"#,
             r#"{"reports":[{"name":"r","fields":{"f":"boolean","\u0066":"boolean"}}]}"#,
@@ -828,7 +862,8 @@ mod tests {
             "@@report  \tnot an object"
         );
         assert_eq!(observed(parser.append("\n").unwrap()).text, "\n");
-        let at_limit = format!("{MARKER}{}", " ".repeat(MAX_MARKER_BYTES - MARKER.len()));
+        let at_limit = marker_of_size(4096);
+        let above_limit = marker_of_size(4097);
         assert!(parser.append(&at_limit).unwrap().is_empty());
         assert!(parser.append("\r").unwrap().is_empty());
         assert_eq!(
@@ -838,8 +873,8 @@ mod tests {
 
         assert!(parser.append(&at_limit).unwrap().is_empty());
         assert_eq!(
-            observed(parser.append(" ").unwrap()).text,
-            format!("{at_limit} ")
+            observed(parser.append(&above_limit[4096..]).unwrap()).text,
+            above_limit
         );
         let same_line = format!("{MARKER}\r\n");
         assert_eq!(observed(parser.append(&same_line).unwrap()).text, same_line);
@@ -1009,6 +1044,101 @@ mod tests {
             }
         );
         assert!(parser.interrupt().is_empty());
+    }
+
+    #[test]
+    fn unidentified_replacement_flushes_pending_text_and_clears_its_identity() {
+        let mut parser = enabled_parser();
+        start(&mut parser);
+        let (prefix, suffix) = MARKER.split_at(PREFIX.len() + 1);
+        assert!(parser.append(prefix).unwrap().is_empty());
+        let snapshot = format!("{MARKER}\r\n");
+        let parts = parser.replace(None, &snapshot).unwrap();
+        assert!(matches!(
+            parts.as_slice(),
+            [Output::Delta(pending), Output::Snapshot(text)] if pending == prefix && text == &snapshot
+        ));
+        let prose = format!("{suffix}\n");
+        assert_eq!(
+            observed(parser.append(&prose).unwrap()),
+            Observed {
+                text: prose,
+                ..Observed::default()
+            }
+        );
+    }
+
+    #[test]
+    fn snapshots_strip_accepted_markers_and_preserve_every_other_line() {
+        let fenced = format!("~~~\r\n{MARKER}\r\n~~~\n");
+        let malformed = "@@report {\"name\":\r\n";
+        let undeclared = "@@report {\"name\":\"not_declared\",\"fields\":{\"passed\":true}}\n";
+        let oversized = marker_of_size(4097);
+        let source = format!("{fenced}{MARKER}\n{malformed}{undeclared}{oversized}\r\n");
+        let expected = format!("{fenced}{malformed}{undeclared}{oversized}\r\n");
+        let mut parser = enabled_parser();
+        assert_eq!(
+            observed(parser.replace(id("m", 0), &source).unwrap()),
+            Observed {
+                snapshot: Some(expected),
+                reports: vec![milestone()],
+                ..Observed::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_append_does_not_consume_replay_budget_or_lose_the_pending_line() {
+        let mut parser = Parser::new(
+            Some(ReportSpec::read(SPEC.as_bytes()).unwrap()),
+            MARKER.len() + "message".len(),
+        );
+        start(&mut parser);
+        let (prefix, suffix) = MARKER.split_at(PREFIX.len() + 1);
+        assert!(parser.append(prefix).unwrap().is_empty());
+        assert_eq!(
+            parser
+                .append(&format!("{suffix}\n{MARKER}\n"))
+                .err()
+                .unwrap()
+                .code,
+            "protocol_error"
+        );
+        assert_eq!(
+            observed(parser.append(&format!("{suffix}\n")).unwrap()).reports,
+            vec![milestone()]
+        );
+        assert!(
+            observed(parser.replace(id("message", 0), MARKER).unwrap())
+                .reports
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_does_not_remember_unpublished_reports() {
+        let block = id("m", 0);
+        let mut parser = Parser::new(
+            Some(ReportSpec::read(SPEC.as_bytes()).unwrap()),
+            MARKER.len() + 1,
+        );
+        assert_eq!(
+            parser
+                .replace(block.clone(), &format!("{MARKER}\n{MARKER}"))
+                .err()
+                .unwrap()
+                .code,
+            "protocol_error"
+        );
+        assert_eq!(
+            observed(parser.replace(block.clone(), MARKER).unwrap()).reports,
+            vec![milestone()]
+        );
+        assert!(
+            observed(parser.replace(block, MARKER).unwrap())
+                .reports
+                .is_empty()
+        );
     }
 
     #[test]
