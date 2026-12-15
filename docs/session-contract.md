@@ -71,9 +71,14 @@ Interactive sessions are persistent by default. Since 0.5.1, select
 of native session history. An older core without this option refuses the
 request before launching a provider. Ephemeral sessions require Claude Code
 2.1.346 or newer, or Codex CLI 0.177.4 or newer. The core returns
-`unsupported_setting` for older or prerelease versions and when it
-cannot parse the CLI version. An ephemeral request with
-`resume_session_id` or `title` fails with `invalid_request`. During the chat,
+`unsupported_setting` if the version is older or the banner is invalid.
+The banner must be exactly `X.Y.Z (Claude Code)` or `codex-cli X.Y.Z`,
+with an optional final LF or CRLF. Each component is a decimal unsigned
+32-bit integer without leading zeros. Suffixes, surrounding whitespace
+and extra lines make the banner invalid.
+
+An ephemeral request with `resume_session_id` or `title` fails with
+`invalid_request`. During the chat,
 `set_title()` and `set_approval_mode()` return a rejected command result
 with `unsupported_operation`. Codex verifies any requested effort before
 accepting a turn in an ephemeral session.

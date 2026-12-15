@@ -102,16 +102,12 @@ impl Help {
 
 struct CliVersion {
     numbers: [u32; 3],
-    prerelease: bool,
+    max_component_digits: usize,
+    has_leading_zero: bool,
+    has_suffix: bool,
 }
 
-impl CliVersion {
-    fn is_stable_at_least(&self, minimum: [u32; 3]) -> bool {
-        !self.prerelease && self.numbers >= minimum
-    }
-}
-
-/// Parse the same version format used for inventory metadata.
+/// Parse the provider banner and retain the details checked by each caller.
 fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
     let version = match provider {
         Provider::Codex => line.strip_prefix("codex-cli "),
@@ -120,12 +116,16 @@ fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
     let (core, suffix) = version.split_at(version.find(['-', '+']).unwrap_or(version.len()));
     let mut parts = core.split('.');
     let mut numbers = [0; 3];
+    let mut max_component_digits = 0;
+    let mut has_leading_zero = false;
     for number in &mut numbers {
         let part = parts.next()?;
-        if !(1..=9).contains(&part.len()) || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
         *number = part.parse().ok()?;
+        max_component_digits = max_component_digits.max(part.len());
+        has_leading_zero |= part.len() > 1 && part.starts_with('0');
     }
     if parts.next().is_some() {
         return None;
@@ -143,8 +143,31 @@ fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
     }
     Some(CliVersion {
         numbers,
-        prerelease: suffix.starts_with('-'),
+        max_component_digits,
+        has_leading_zero,
+        has_suffix: !suffix.is_empty(),
     })
+}
+
+fn inventory_version(provider: Provider, output: &[u8]) -> Option<&str> {
+    let line = std::str::from_utf8(output.trim_ascii()).ok()?;
+    // Keep the legacy inventory grammar when the ephemeral check accepts a wider number.
+    parse_cli_version(provider, line)
+        .filter(|version| version.max_component_digits <= 9)
+        .map(|_| line)
+}
+
+fn meets_ephemeral_minimum(provider: Provider, output: &[u8], minimum: [u32; 3]) -> bool {
+    let line = output
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.strip_suffix(b"\n"))
+        .unwrap_or(output);
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| parse_cli_version(provider, line))
+        .is_some_and(|version| {
+            !version.has_suffix && !version.has_leading_zero && version.numbers >= minimum
+        })
 }
 
 /// The first CLI release verified to support ephemeral interactive sessions.
@@ -255,33 +278,27 @@ impl<'a> Installation<'a> {
 
     /// The version metadata, or None when the probe does not deliver it.
     pub async fn read_version(&self) -> Result<Option<String>> {
-        Ok(self.probe_version().await?.map(|(line, _)| line))
+        let output = self.probe_version().await?;
+        Ok(inventory_version(self.provider, &output).map(str::to_owned))
     }
 
-    async fn probe_version(&self) -> Result<Option<(String, CliVersion)>> {
+    async fn probe_version(&self) -> Result<Vec<u8>> {
         let args = ["--version".to_owned()];
         let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
         let probe = self.capture(&args, MAX_VERSION_BYTES, deadline).await;
-        let output = metadata(probe, self.stop.is_set())?.unwrap_or_default();
-        let Ok(line) = std::str::from_utf8(output.trim_ascii()) else {
-            return Ok(None);
-        };
-        Ok(parse_cli_version(self.provider, line).map(|version| (line.to_owned(), version)))
+        Ok(metadata(probe, self.stop.is_set())?.unwrap_or_default())
     }
 
     /// Require a stable CLI release at or above the verified minimum.
     pub(crate) async fn require_ephemeral_session_version(&self) -> Result<()> {
         let minimum = minimum_ephemeral_version(self.provider);
-        if !self
-            .probe_version()
-            .await?
-            .is_some_and(|(_, version)| version.is_stable_at_least(minimum))
-        {
+        let output = self.probe_version().await?;
+        if !meets_ephemeral_minimum(self.provider, &output, minimum) {
             let [major, minor, patch] = minimum;
             return Err(Failure::new(
                 "unsupported_setting",
                 format!(
-                    "Ephemeral interactive sessions require a stable CLI release of {major}.{minor}.{patch} or newer."
+                    "Ephemeral interactive sessions require a plain CLI version banner for {major}.{minor}.{patch} or newer."
                 ),
             )
             .into());
@@ -398,13 +415,18 @@ mod tests {
     }
 
     #[test]
-    fn inventory_accepts_well_formed_versions_including_prereleases() {
-        assert!(parse_cli_version(Provider::Codex, "codex-cli 0.1.0").is_some());
-        assert!(parse_cli_version(Provider::Codex, "codex-cli 9.9.9-rc.1").is_some());
-        assert!(parse_cli_version(Provider::Codex, "codex-cli 0.171").is_none());
-        assert!(parse_cli_version(Provider::Claude, "7.0.0 (Claude Code)").is_some());
-        assert!(parse_cli_version(Provider::Claude, "2.1.330").is_none());
-        assert!(parse_cli_version(Provider::Claude, "2.1.330 (Other)").is_none());
+    fn inventory_keeps_its_legacy_version_grammar() {
+        assert!(inventory_version(Provider::Codex, b"codex-cli 0.1.0").is_some());
+        assert!(inventory_version(Provider::Codex, b"codex-cli 9.9.9-rc.1").is_some());
+        assert_eq!(
+            inventory_version(Provider::Codex, b" \n codex-cli 0.177.4+build.1 \n"),
+            Some("codex-cli 0.177.4+build.1")
+        );
+        assert!(inventory_version(Provider::Codex, b"codex-cli 0.171").is_none());
+        assert!(inventory_version(Provider::Codex, b"codex-cli 0.178.1000000000").is_none());
+        assert!(inventory_version(Provider::Claude, b"02.1.346 (Claude Code)").is_some());
+        assert!(inventory_version(Provider::Claude, b"2.1.330").is_none());
+        assert!(inventory_version(Provider::Claude, b"2.1.330 (Other)").is_none());
     }
 
     #[test]
@@ -412,6 +434,7 @@ mod tests {
         for (provider, line, allowed) in [
             (Provider::Claude, "2.1.346 (Claude Code)", true),
             (Provider::Claude, "2.1.347 (Claude Code)", true),
+            (Provider::Claude, "2.1.1000 (Claude Code)", true),
             (Provider::Claude, "2.10.0 (Claude Code)", true),
             (Provider::Claude, "3.0.0 (Claude Code)", true),
             (Provider::Claude, "2.1.345 (Claude Code)", false),
@@ -421,16 +444,18 @@ mod tests {
             (Provider::Codex, "codex-cli 0.177.10", true),
             (Provider::Codex, "codex-cli 0.178.0", true),
             (Provider::Codex, "codex-cli 1.0.0", true),
-            (Provider::Codex, "codex-cli 0.177.4+build.1", true),
+            (Provider::Codex, "codex-cli 0.177.4+build.1", false),
             (Provider::Codex, "codex-cli 0.177.3", false),
             (Provider::Codex, "codex-cli 0.178.0-rc.1+build.1", false),
             (Provider::Codex, "codex-cli 0.178.0+", false),
-            (Provider::Codex, "codex-cli 0.178.1000000000", false),
+            (Provider::Codex, "codex-cli 0.178.1000000000", true),
+            (Provider::Codex, "codex-cli 0.178.4294967295", true),
+            (Provider::Codex, "codex-cli 0.178.4294967296", false),
+            (Provider::Codex, "codex-cli 0.178.0\r", false),
         ] {
             let minimum = minimum_ephemeral_version(provider);
             assert_eq!(
-                parse_cli_version(provider, line)
-                    .is_some_and(|version| version.is_stable_at_least(minimum)),
+                meets_ephemeral_minimum(provider, line.as_bytes(), minimum),
                 allowed,
                 "{line}"
             );

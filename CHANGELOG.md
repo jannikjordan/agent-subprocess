@@ -36,9 +36,9 @@
   (`start --elevated`), `scripts/live-elevated` (with `--dry-run` for fake
   CLIs) and `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
   See each script's `--help` and [verification](docs/verification.md).
-- Allow ephemeral interactive sessions in the Python SDK with
-  `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
-  0.177.4.
+- Add ephemeral interactive sessions in the Python SDK with
+  `SessionRequest(session="ephemeral")`. Verified on Claude Code 2.1.346
+  and Codex CLI 0.177.4.
 
 ### Changed
 

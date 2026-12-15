@@ -15,11 +15,12 @@ for chat.
 
 Before the account check and the prompt, each operation probes the binary:
 
-- Restricted runs check CLI help. Ephemeral chat also requires an exact
-  verified version. Provider inventory reads `--version` after its other
-  checks, for at most 5 seconds.
-  `ProviderInfo.version` is null when that probe gets no answer in time or the
-  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Restricted runs check CLI help. Provider inventory reads `--version`
+  after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when the probe times out or returns an
+  unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Ephemeral chat checks the CLI version before opening a session.
+  [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
   block of the matching `--help` output. An option that is only mentioned in a
   description does not count. Help is read from stdout, up to 256 KiB.
