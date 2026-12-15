@@ -277,6 +277,13 @@ fn temp_bases() -> Vec<PathBuf> {
 }
 
 fn temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
+    raw_temp_bases_from(var, cwd)
+        .iter()
+        .filter_map(|base| absolute_normalized(base).ok())
+        .collect()
+}
+
+fn raw_temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
     let set = |name| var(name).filter(|value| !value.is_empty());
     let mut bases: Vec<PathBuf> = ["TMPDIR", "TEMP", "TMP"]
         .into_iter()
@@ -296,9 +303,6 @@ fn temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
     }
     bases.push(cwd.unwrap_or_else(|| ".".into()));
     bases
-        .iter()
-        .filter_map(|base| absolute_normalized(base).ok())
-        .collect()
 }
 
 /// An absolute path with `.` and `..` removed lexically, as Python's
@@ -437,7 +441,7 @@ fn extended_length(path: &Path) -> Vec<u16> {
     }
 }
 
-/// A file-system identity for a directory path or an already open file.
+/// A directory's file-system identity, without following a final link.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity(pub(crate) u64, pub(crate) u64);
 
@@ -452,43 +456,20 @@ impl Identity {
         Ok(Self(metadata.dev(), metadata.ino()))
     }
 
-    #[cfg(all(unix, test))]
-    pub(crate) fn of_file(file: &std::fs::File) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(Self(metadata.dev(), metadata.ino()))
-    }
-
     #[cfg(windows)]
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
         };
         let file = std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        Self::of_handle(&file, true)
-    }
-
-    #[cfg(all(windows, test))]
-    pub(crate) fn of_file(file: &std::fs::File) -> io::Result<Self> {
-        Self::of_handle(file, false)
-    }
-
-    #[cfg(windows)]
-    fn of_handle(file: &std::fs::File, directory: bool) -> io::Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            GetFileInformationByHandle,
-        };
         // SAFETY: zero is a valid value for the plain struct the call fills.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: the handle is open and the out pointer is valid.
@@ -496,14 +477,24 @@ impl Identity {
             return Err(io::Error::last_os_error());
         }
         let attributes = info.dwFileAttributes;
-        if (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
             || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || (!directory && info.nNumberOfLinks != 1)
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::other("not a directory"));
         }
         let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
         Ok(Self(u64::from(info.dwVolumeSerialNumber), index))
+    }
+}
+
+struct DirectoryBinding<I> {
+    path: PathBuf,
+    identity: I,
+}
+
+impl<I: PartialEq> DirectoryBinding<I> {
+    fn matches(&self, identity: &I) -> bool {
+        &self.identity == identity
     }
 }
 
@@ -512,12 +503,7 @@ impl Identity {
 /// removed. Like Python's `mkdtemp`, it trusts the parent: a principal that
 /// can replace entries there can still swap the directory between the
 /// identity checks.
-pub struct TemporaryDirectory {
-    path: PathBuf,
-    identity: Identity,
-    #[cfg(test)]
-    recursive_cleanup: bool,
-}
+pub struct TemporaryDirectory(DirectoryBinding<Identity>);
 
 impl TemporaryDirectory {
     /// Create one in the first usable temporary base.
@@ -548,8 +534,15 @@ impl TemporaryDirectory {
         unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
-        let path = exclusive_directory(base, "provider-cli-check", create_private_directory)?;
-        Self::bind(path, unicode, resolve)
+        for attempt in 0u32..100 {
+            let path = base.join(unique_name("provider-cli-check", attempt));
+            match create_private_directory(&path) {
+                Ok(()) => return Self::bind(path, unicode, resolve),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("no unique probe directory"))
     }
 
     /// Own the new directory by identity before anything else can fail,
@@ -567,55 +560,33 @@ impl TemporaryDirectory {
                 return Err(error);
             }
         };
-        let mut directory = Self {
+        let mut directory = Self(DirectoryBinding {
             path: created,
             identity,
-            #[cfg(test)]
-            recursive_cleanup: true,
-        };
-        let resolved = resolve(&directory.path)?;
-        if Identity::of(&resolved)? != directory.identity {
+        });
+        let resolved = resolve(directory.path())?;
+        if !directory.0.matches(&Identity::of(&resolved)?) {
             return Err(io::Error::other("the probe directory changed"));
         }
         if unicode && resolved.to_str().is_none() {
             return Err(io::Error::other("the probe directory is not Unicode"));
         }
-        directory.path = resolved;
+        directory.0.path = resolved;
         Ok(directory)
     }
 
     /// The resolved directory. From `new_unicode`, its path is Unicode.
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.0.path
     }
 }
 
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        #[cfg(test)]
-        if !self.recursive_cleanup {
-            return;
-        }
-        if Identity::of(&self.path).is_ok_and(|identity| identity == self.identity) {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if Identity::of(self.path()).is_ok_and(|identity| self.0.matches(&identity)) {
+            let _ = std::fs::remove_dir_all(self.path());
         }
     }
-}
-
-fn exclusive_directory(
-    base: &Path,
-    prefix: &str,
-    create: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    for attempt in 0u32..100 {
-        let path = base.join(unique_name(prefix, attempt));
-        match create(&path) {
-            Ok(()) => return Ok(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::other("no unique temporary directory"))
 }
 
 /// Remove the `\\?\` prefix Windows adds to canonical paths when the plain

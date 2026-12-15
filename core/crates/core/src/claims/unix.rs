@@ -1,11 +1,10 @@
-use super::DirectoryAccess;
 use crate::platform;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(crate) struct Namespace(u32);
+pub(crate) struct Namespace(pub(crate) u32);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
@@ -27,26 +26,15 @@ impl Namespace {
         platform::create_private_directory(path)
     }
 
-    pub(crate) fn verify_directory(&self, path: &Path, access: DirectoryAccess) -> io::Result<()> {
+    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let info = fs::symlink_metadata(path)?;
         // On Linux the group mode bits include the POSIX ACL mask, which bounds
         // write access for named users and groups as well as the owning group.
         let mode = info.mode() & 0o777;
-        let private = |mask| info.uid() == self.0 && info.mode() & mask == 0o700;
-        let ancestor = || (info.uid() == self.0 || info.uid() == 0) && mode & 0o022 == 0;
-        // The sticky bit gives the directory owner and a child's owner control of
-        // that entry. Both owners are checked before we traverse the child.
-        #[cfg(test)]
-        let sticky = || info.uid() == 0 && info.mode() & 0o1000 != 0;
-        let allowed = match access {
-            DirectoryAccess::Ancestor => ancestor(),
-            DirectoryAccess::Private => private(0o777),
-            #[cfg(test)]
-            DirectoryAccess::Schema => private(0o7777),
-            #[cfg(test)]
-            DirectoryAccess::TemporaryAncestor => ancestor() || sticky(),
-            #[cfg(test)]
-            DirectoryAccess::TemporaryBase => private(0o7777) || sticky(),
+        let allowed = if private {
+            info.uid() == self.0 && mode == 0o700
+        } else {
+            (info.uid() == self.0 || info.uid() == 0) && mode & 0o022 == 0
         };
         if !info.is_dir() || !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -57,65 +45,30 @@ impl Namespace {
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = no_follow()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
-        self.verify_file(&file, true)?;
-        Ok(file)
-    }
-
-    fn verify_file(&self, file: &File, empty: bool) -> io::Result<()> {
         let info = file.metadata()?;
-        let mode = if empty { 0o777 } else { 0o7777 };
         if !info.is_file()
             || info.uid() != self.0
-            || info.mode() & mode != 0o600
-            || (empty && info.len() != 0)
+            || info.mode() & 0o777 != 0o600
+            || info.len() != 0
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         #[cfg(target_os = "macos")]
-        darwin_acl::check_file(file)?;
-        Ok(())
-    }
-}
-
-fn no_follow() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    options
-}
-
-#[cfg(test)]
-impl Namespace {
-    pub(crate) fn temporary_root(path: &Path) -> io::Result<&Path> {
-        if path.is_absolute() {
-            Ok(Path::new("/"))
-        } else {
-            Err(io::ErrorKind::PermissionDenied.into())
-        }
-    }
-
-    pub(crate) fn create_schema_file(&self, path: &Path) -> io::Result<File> {
-        no_follow().write(true).create_new(true).open(path)
-    }
-
-    pub(crate) fn reopen_schema_file(&self, path: &Path) -> io::Result<File> {
-        no_follow().open(path)
-    }
-
-    pub(crate) fn verify_schema_file(&self, file: &File) -> io::Result<()> {
-        self.verify_file(file, false)
+        darwin_acl::check_file(&file)?;
+        Ok(file)
     }
 }
 
 #[cfg(target_os = "macos")]
-mod darwin_acl {
+pub(crate) mod darwin_acl {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io;
@@ -146,7 +99,7 @@ mod darwin_acl {
         check(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
     }
 
-    pub(super) fn check_file(file: &File) -> io::Result<()> {
+    pub(crate) fn check_file(file: &File) -> io::Result<()> {
         // SAFETY: file owns the descriptor for this call.
         check(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })
     }

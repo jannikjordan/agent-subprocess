@@ -1,4 +1,3 @@
-use super::DirectoryAccess;
 use crate::platform;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -22,10 +21,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDriveTypeW, GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW,
-    READ_CONTROL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+    GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -51,7 +49,7 @@ static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
     service: [956008885, 3418522649, 1831038044, 1853292631, 2271478464],
 };
 
-fn drive_letter(path: &Path) -> Option<u8> {
+pub(crate) fn drive_letter(path: &Path) -> Option<u8> {
     let Component::Prefix(prefix) = path.components().next()? else {
         return None;
     };
@@ -72,10 +70,9 @@ fn is_substituted_target(target: &[u16]) -> bool {
     target.starts_with(&b"\\??\\".map(u16::from))
 }
 
-fn verified_volume_root(path: &Path) -> Option<&Path> {
+fn mapped_drive(path: &Path, buffer: &mut [u16]) -> Option<u8> {
     let drive = drive_letter(path)?;
     let device = [u16::from(drive), u16::from(b':'), 0];
-    let mut buffer = vec![0u16; 32_768];
     // SAFETY: device is NUL-terminated and the output buffer has the given length.
     let count =
         unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
@@ -84,6 +81,17 @@ fn verified_volume_root(path: &Path) -> Option<&Path> {
         return None;
     }
 
+    Some(drive)
+}
+
+#[cfg(test)]
+pub(crate) fn verified_drive(path: &Path) -> Option<u8> {
+    mapped_drive(path, &mut vec![0; 32_768])
+}
+
+fn verified_volume_root(path: &Path) -> Option<&Path> {
+    let mut buffer = vec![0u16; 32_768];
+    let drive = mapped_drive(path, &mut buffer)?;
     let wide_path = platform::wide_path(path);
     // SAFETY: the path is NUL-terminated and the output buffer has the given length.
     if unsafe { GetVolumePathNameW(wide_path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
@@ -106,20 +114,17 @@ fn verified_volume_root(path: &Path) -> Option<&Path> {
 }
 
 fn default_profile_container(path: &Path) -> bool {
-    let Some(root) = volume_root(path) else {
-        return false;
-    };
-    if path != root
-        && !path
-            .strip_prefix(root)
-            .is_ok_and(|relative| relative.as_os_str().eq_ignore_ascii_case("Users"))
-    {
+    if path.ancestors().nth(2).is_some() {
         return false;
     }
     platform::known_folder(&FOLDERID_Windows)
         .as_deref()
-        .and_then(drive_letter)
-        .is_some_and(|drive| drive_letter(root) == Some(drive))
+        .and_then(volume_root)
+        .is_some_and(|root| {
+            [root.to_path_buf(), root.join("Users")]
+                .iter()
+                .any(|container| path.as_os_str().eq_ignore_ascii_case(container.as_os_str()))
+        })
 }
 
 pub(crate) struct Namespace(Vec<usize>);
@@ -160,7 +165,7 @@ impl Namespace {
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
-    fn descriptor(&self, flags: &str) -> io::Result<platform::SecurityDescriptor> {
+    pub(crate) fn descriptor(&self, flags: &str) -> io::Result<platform::SecurityDescriptor> {
         let mut sid = null_mut();
         // SAFETY: the token SID and out pointer are valid.
         if unsafe { ConvertSidToStringSidW(self.user(), &mut sid) } == 0 {
@@ -184,29 +189,16 @@ impl Namespace {
         Ok(())
     }
 
-    pub(crate) fn verify_directory(&self, path: &Path, access: DirectoryAccess) -> io::Result<()> {
+    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let file = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        self.verify(&file, true, access, default_profile_container(path))
+        self.verify(&file, true, private, default_profile_container(path))
     }
 
     pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = self.open_private_file(path, OPEN_ALWAYS)?;
-        if file.metadata()?.len() != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        self.verify(&file, false, DirectoryAccess::Private, false)?;
-        Ok(file)
-    }
-
-    fn open_private_file(
-        &self,
-        path: &Path,
-        disposition: FILE_CREATION_DISPOSITION,
-    ) -> io::Result<File> {
         let descriptor = self.descriptor("")?;
         let path = platform::wide_path(path);
         // SAFETY: the path and descriptor stay alive and a successful handle is ours.
@@ -216,7 +208,7 @@ impl Namespace {
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &descriptor.attributes(),
-                disposition,
+                OPEN_ALWAYS,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )
@@ -224,14 +216,16 @@ impl Namespace {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { File::from_raw_handle(handle) })
+        let file = unsafe { File::from_raw_handle(handle) };
+        self.verify(&file, false, true, false)?;
+        Ok(file)
     }
 
     fn verify(
         &self,
         file: &File,
         directory: bool,
-        access: DirectoryAccess,
+        private: bool,
         default_container: bool,
     ) -> io::Result<()> {
         let info = file.metadata()?;
@@ -239,11 +233,21 @@ impl Namespace {
             || if directory {
                 !info.is_dir()
             } else {
-                !info.is_file()
+                !info.is_file() || info.len() != 0
             }
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.verify_acl(file, private, default_container, |_| true)
+    }
+
+    pub(crate) fn verify_acl(
+        &self,
+        file: &File,
+        private: bool,
+        default_container: bool,
+        descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
+    ) -> io::Result<()> {
         let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: the handle and out pointers are valid. Both outputs point into descriptor.
         let status = unsafe {
@@ -261,24 +265,10 @@ impl Namespace {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let private = access.private();
-        // SAFETY: the descriptor, its owner and ACL remain valid until LocalFree.
+        // SAFETY: the returned owner and ACL are valid until descriptor is freed.
         let allowed = unsafe {
             self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
-        };
-        #[cfg(test)]
-        let allowed = allowed
-            && (!matches!(access, DirectoryAccess::Schema) || {
-                use windows_sys::Win32::Security::{
-                    GetSecurityDescriptorControl, SE_DACL_PROTECTED,
-                };
-                let (mut control, mut revision) = (0, 0);
-                // SAFETY: the descriptor and out pointers are valid through the call.
-                let read = unsafe {
-                    GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
-                };
-                read != 0 && control & SE_DACL_PROTECTED != 0
-            });
+        } && descriptor_check(descriptor);
         unsafe { LocalFree(descriptor) };
         if !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -347,30 +337,6 @@ impl Namespace {
 }
 
 #[cfg(test)]
-impl Namespace {
-    pub(crate) fn temporary_root(path: &Path) -> io::Result<&Path> {
-        verified_volume_root(path).ok_or_else(|| io::ErrorKind::PermissionDenied.into())
-    }
-
-    pub(crate) fn create_schema_file(&self, path: &Path) -> io::Result<File> {
-        use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
-        self.open_private_file(path, CREATE_NEW)
-    }
-
-    pub(crate) fn reopen_schema_file(&self, path: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-    }
-
-    pub(crate) fn verify_schema_file(&self, file: &File) -> io::Result<()> {
-        self.verify(file, false, DirectoryAccess::Schema, false)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -392,12 +358,28 @@ mod tests {
         let security = Namespace::new().unwrap();
         for path in [root.to_path_buf(), root.join("Users")] {
             assert!(default_profile_container(&path));
-            security
-                .verify_directory(&path, DirectoryAccess::Ancestor)
-                .unwrap();
+            let verbatim = PathBuf::from(format!(r"\\?\{}", path.display()));
+            assert!(!default_profile_container(&verbatim));
+            security.verify_directory(&path, false).unwrap();
         }
         let (anchor, base) = Namespace::account_paths().unwrap();
         assert_eq!(Some(anchor.as_path()), volume_root(&base));
+    }
+
+    #[test]
+    fn existing_nonempty_claim_is_rejected_without_truncating_it() {
+        use std::io::Write;
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let security = Namespace::new().unwrap();
+        let path = directory.path().join("nonempty.lock");
+        let mut file = security.open_file(&path).unwrap();
+        file.write_all(b"owned").unwrap();
+        drop(file);
+        assert_eq!(
+            security.open_file(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"owned");
     }
 
     #[test]
@@ -409,9 +391,7 @@ mod tests {
         let security = Namespace::new().unwrap();
         security.create_directory(&target).unwrap();
         security.create_directory(&profile).unwrap();
-        security
-            .verify_directory(&profile, DirectoryAccess::Ancestor)
-            .unwrap();
+        security.verify_directory(&profile, false).unwrap();
         let redirected = root.join("redirected");
         fake_cli::executable::link_directory(&redirected, &target);
         let result = super::super::open_claim_in(

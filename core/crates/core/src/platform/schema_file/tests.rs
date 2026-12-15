@@ -1,4 +1,7 @@
+use super::super::TemporaryDirectory;
 use super::*;
+use std::cell::RefCell;
+use std::fs;
 use std::io::Read;
 
 const SCHEMA: &[u8] = br#"{"type":"object"}"#;
@@ -48,24 +51,14 @@ impl Fixture {
 }
 
 #[test]
-fn default_selection_prepares_a_file_outside_the_workspace() {
-    let fixture = Fixture::new();
-    let schema = SchemaFile::new(&fixture.workspace, SCHEMA).unwrap();
-    let path = schema.path_for_launch().unwrap().to_owned();
-    assert!(!path.starts_with(&fixture.workspace));
-    assert_eq!(fs::read(&path).unwrap(), SCHEMA);
-    drop(schema);
-    assert!(!path.parent().unwrap().exists());
-}
-
-#[test]
 fn private_unicode_path_is_readable_after_close_and_cleaned_up() {
     let fixture = Fixture::new();
+    drop(SchemaFile::new(&fixture.workspace, SCHEMA).unwrap());
     let base = fixture.base("schéma-測");
     let schema = fixture.schema(&base);
     let path = schema.path_for_launch().unwrap();
     let directory = path.parent().unwrap().to_owned();
-    assert!(directory.starts_with(resolve(&base).unwrap()));
+    assert_base(&directory, &base);
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -97,7 +90,16 @@ fn refuses_workspace_ancestors_of_the_destination() {
     assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
     let base = fixture.base("outside");
     let schema = SchemaFile::new_in([inside, base.clone()], &fixture.workspace, SCHEMA).unwrap();
-    assert!(schema.path_for_launch().unwrap().starts_with(base));
+    assert_base(schema.path_for_launch().unwrap().parent().unwrap(), &base);
+}
+
+fn assert_base(run: &Path, base: &Path) {
+    let actual = os::open_root(run.parent().unwrap()).unwrap();
+    let expected = os::open_workspace(base).unwrap();
+    assert_eq!(
+        os::identity(&actual, Kind::Directory).unwrap(),
+        os::identity(&expected, Kind::Directory).unwrap()
+    );
 }
 
 #[cfg(unix)]
@@ -111,15 +113,17 @@ fn unsafe_grants_above_a_private_base_refuse_before_writing() {
     let fixture = Fixture::new();
     let ancestor = fixture.base("ancestor");
     let base = fixture.private(&ancestor, "private");
-    let proof = fixture.schema(&base);
-    drop(proof);
+    drop(fixture.schema(&base));
     #[cfg(unix)]
     chmod(&ancestor, 0o777);
     #[cfg(windows)]
     change_dacl(&ancestor, &["/grant", "*S-1-1-0:F"]);
-    let result = SchemaFile::write_in([base.clone()], &fixture.workspace, |_| {
-        panic!("writing under an unsafe ancestor")
-    });
+    let result = SchemaFile::prepare(
+        [base.clone()],
+        &fixture.workspace,
+        |_| panic!("writing under an unsafe ancestor"),
+        Hooks::default(),
+    );
     assert_eq!(
         result.err().unwrap().kind(),
         io::ErrorKind::PermissionDenied
@@ -127,32 +131,16 @@ fn unsafe_grants_above_a_private_base_refuse_before_writing() {
     assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
 }
 
-#[cfg(unix)]
-#[test]
-fn posix_resolves_a_temp_alias_once_and_uses_the_verified_target() {
-    use std::os::unix::fs::symlink;
-    let fixture = Fixture::new();
-    let base = fixture.base("actual");
-    let alias = fixture.root.path().join("alias");
-    symlink(&base, &alias).unwrap();
-    let schema = fixture.schema(&alias);
-    let launched_path = schema.path_for_launch().unwrap().to_owned();
-    fs::remove_file(&alias).unwrap();
-    symlink(&fixture.workspace, &alias).unwrap();
-    fixture.refuse(&alias);
-    assert!(launched_path.starts_with(base));
-    assert_eq!(schema.path_for_launch().unwrap(), launched_path);
-}
-
 #[cfg(windows)]
 #[test]
 fn windows_rejects_a_junction_even_when_its_target_is_private() {
     let fixture = Fixture::new();
     let base = fixture.base("actual");
+    let child = fixture.private(&base, "child");
     let alias = fixture.root.path().join("alias");
     fake_cli::executable::link_directory(&alias, &base);
-    fixture.refuse(&alias);
-    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    fixture.refuse(&alias.join("child"));
+    assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
     fs::remove_dir(&alias).unwrap();
 }
 
@@ -164,9 +152,8 @@ fn posix_requires_a_private_or_system_sticky_base() {
     chmod(&base, 0o755);
     fixture.refuse(&base);
     // Verify the system base without creating any fixture there.
-    let temp = resolve(Path::new("/tmp")).unwrap();
-    let workspace = Identity::of(&fixture.workspace).unwrap();
-    verified_base(&fixture.security, &temp, &workspace).unwrap();
+    let location = os::location(Path::new("/tmp")).unwrap();
+    Base::walk(&fixture.security, &location, os::verify_mount).unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -242,46 +229,23 @@ fn change_dacl(path: &Path, args: &[&str]) {
 
 #[cfg(windows)]
 #[test]
-fn windows_refuses_a_file_with_an_extra_dacl_grant() {
+fn windows_requires_protected_user_only_file_and_directory_dacls() {
     let fixture = Fixture::new();
-    let schema = fixture.schema(&fixture.base("sub"));
-    let path = schema.path_for_launch().unwrap().to_owned();
-    change_dacl(&path, &["/grant", "*S-1-1-0:R"]);
-    assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
-    drop(schema);
-    assert_eq!(fs::read(path).unwrap(), SCHEMA);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_requires_a_protected_dacl() {
-    let fixture = Fixture::new();
-    let schema = fixture.schema(&fixture.base("sub"));
-    let path = schema.path_for_launch().unwrap().to_owned();
-    change_dacl(&path, &["/inheritance:e"]);
-    assert_eq!(schema.path_for_launch().unwrap_err().code, "provider_error");
-}
-
-#[test]
-fn schema_creation_is_exclusive() {
-    let fixture = Fixture::new();
-    let schema = fixture.schema(&fixture.base("sub"));
-    let path = schema.path_for_launch().unwrap();
-    let error = fixture.security.create_schema_file(path).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-    assert_eq!(fs::read(path).unwrap(), SCHEMA);
-}
-
-#[test]
-fn partial_write_removes_the_owned_file_before_reporting_failure() {
-    let fixture = Fixture::new();
-    let base = fixture.base("partial");
-    let result = SchemaFile::write_in([base.clone()], &fixture.workspace, |file| {
-        file.write_all(&SCHEMA[..5])?;
-        Err(io::Error::other("injected partial write"))
-    });
-    assert_eq!(result.err().unwrap().to_string(), "injected partial write");
-    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    let base = fixture.base("sub");
+    for (directory, args) in [
+        (false, &["/grant", "*S-1-1-0:R"][..]),
+        (false, &["/inheritance:e"][..]),
+        (true, &["/inheritance:e"][..]),
+    ] {
+        let schema = fixture.schema(&base);
+        let path = if directory {
+            &schema.directory.path
+        } else {
+            &schema.path
+        };
+        change_dacl(path, args);
+        assert!(schema.path_for_launch().is_err());
+    }
 }
 
 #[test]
@@ -291,9 +255,24 @@ fn replaced_file_blocks_launch_and_preserves_both_files() {
     let path = schema.path_for_launch().unwrap().to_owned();
     let moved = path.with_file_name("original.json");
     fs::rename(&path, &moved).unwrap();
-    let mut replacement = fixture.security.create_schema_file(&path).unwrap();
+    let mut replacement = os::create(
+        &fixture.security,
+        &schema.directory.identity.handle,
+        OsStr::new(FILE_NAME),
+        Kind::File,
+    )
+    .unwrap();
     replacement.write_all(b"replacement").unwrap();
     drop(replacement);
+    assert!(
+        os::remove(
+            &schema.directory.identity.handle,
+            OsStr::new(FILE_NAME),
+            schema.file.as_ref().unwrap(),
+            Kind::File,
+        )
+        .is_err()
+    );
     assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
     drop(schema);
     assert_eq!(fs::read(path).unwrap(), b"replacement");
@@ -315,6 +294,17 @@ fn replaced_run_directory_blocks_launch_and_preserves_the_replacement() {
     fixture.security.create_directory(&directory).unwrap();
     let keep = directory.join("unrelated");
     fs::write(&keep, b"keep").unwrap();
+    // Both directories pass policy. The directory check runs without consulting the file.
+    let replacement = os::open_root(&directory).unwrap();
+    os::verify(
+        &fixture.security,
+        &replacement,
+        Kind::Directory,
+        Access::Private,
+        false,
+    )
+    .unwrap();
+    assert!(schema.verify_directory().is_err());
     assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
     drop(schema);
     assert_eq!(fs::read(keep).unwrap(), b"keep");
@@ -346,17 +336,220 @@ fn refuses_a_final_hard_link_and_leaves_both_names() {
     assert_eq!(fs::read(link).unwrap(), SCHEMA);
 }
 
+#[test]
+fn mkdir_after_base_replacement_targets_the_held_parent_and_refuses_handoff() {
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    let moved = base.with_file_name("original");
+    let result = SchemaFile::prepare(
+        [base.clone()],
+        &fixture.workspace,
+        |_| panic!("detached base reached the writer"),
+        Hooks {
+            before_directory: &|_| {
+                fs::rename(&base, &moved).unwrap();
+                fixture.security.create_directory(&base).unwrap();
+            },
+            ..Hooks::default()
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    let residue = fs::read_dir(moved).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_dir(residue).unwrap().count(), 0);
+}
+
+#[test]
+fn directory_and_file_creation_are_exclusive() {
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    let collision = RefCell::new(None);
+    let schema = SchemaFile::prepare(
+        [base],
+        &fixture.workspace,
+        |file| file.write_all(SCHEMA),
+        Hooks {
+            before_directory: &|path| {
+                if collision.borrow().is_none() {
+                    fixture.security.create_directory(path).unwrap();
+                    fs::write(path.join("keep"), b"existing").unwrap();
+                    collision.replace(Some(path.to_owned()));
+                }
+            },
+            ..Hooks::default()
+        },
+    )
+    .unwrap();
+    let existing = collision.into_inner().unwrap();
+    let path = schema.path_for_launch().unwrap();
+    assert_ne!(path.parent().unwrap(), existing);
+    let error = os::create(
+        &fixture.security,
+        &schema.directory.identity.handle,
+        OsStr::new(FILE_NAME),
+        Kind::File,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path).unwrap(), SCHEMA);
+    drop(schema);
+    assert_eq!(fs::read(existing.join("keep")).unwrap(), b"existing");
+}
+
+#[test]
+fn partial_write_and_sync_failures_remove_the_owned_entries() {
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    for fail_write in [true, false] {
+        let result = SchemaFile::prepare(
+            [base.clone()],
+            &fixture.workspace,
+            |file| {
+                file.write_all(&SCHEMA[..5])?;
+                if fail_write {
+                    Err(io::Error::other("injected partial write"))
+                } else {
+                    Ok(())
+                }
+            },
+            Hooks {
+                sync: |_| Err(io::Error::other("injected sync failure")),
+                ..Hooks::default()
+            },
+        );
+        let expected = if fail_write {
+            "injected partial write"
+        } else {
+            "injected sync failure"
+        };
+        assert_eq!(result.err().unwrap().to_string(), expected);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn unknown_acl_model_refuses_before_creating_a_directory() {
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    let handle = os::open_root(&base).unwrap();
+    let base_id = os::identity(&handle, Kind::Directory).unwrap();
+    let result = SchemaFile::prepare(
+        [base.clone()],
+        &fixture.workspace,
+        |_| panic!("wrote on an unverified filesystem"),
+        Hooks {
+            mount: &|directory| {
+                if os::identity(directory, Kind::Directory)? != base_id {
+                    return os::verify_mount(directory);
+                }
+                #[cfg(target_os = "linux")]
+                return os::verify_linux_filesystem(libc::NFS_SUPER_MAGIC);
+                #[cfg(not(target_os = "linux"))]
+                Err(refused())
+            },
+            before_directory: &|_| panic!("created on an unverified filesystem"),
+            ..Hooks::default()
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
-fn refuses_a_final_symlink_and_leaves_its_target_untouched() {
+fn retained_handle_rejects_a_simulated_reused_id() {
     let fixture = Fixture::new();
     let schema = fixture.schema(&fixture.base("sub"));
+    let expected = schema.file.as_ref().unwrap();
     let path = schema.path_for_launch().unwrap().to_owned();
-    let moved = path.with_file_name("original.json");
-    fs::rename(&path, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &path).unwrap();
-    assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
-    drop(schema);
-    assert!(path.is_symlink());
-    assert_eq!(fs::read(moved).unwrap(), SCHEMA);
+    fs::remove_file(&path).unwrap();
+    let current = Node {
+        handle: os::create(
+            &fixture.security,
+            &schema.directory.identity.handle,
+            OsStr::new(FILE_NAME),
+            Kind::File,
+        )
+        .unwrap(),
+        id: expected.id,
+    };
+    assert!(expected.require(&current, Kind::File).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_requires_a_fixed_drive_and_preserves_ordinary_and_verbatim_names() {
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    assert!(os::location_with(&base, |_| DRIVE_REMOTE).is_err());
+    let exact = std::fs::canonicalize(&base).unwrap();
+    let first = fixture.schema(&base);
+    let second = fixture.schema(&exact);
+    let expected = first
+        .path_for_launch()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let actual = second
+        .path_for_launch()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    assert_eq!(expected, actual);
+    assert_base(second.path_for_launch().unwrap().parent().unwrap(), &base);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_compares_both_halves_of_file_ids() {
+    let fixture = Fixture::new();
+    let schema = fixture.schema(&fixture.base("sub"));
+    let expected = schema.file.as_ref().unwrap();
+    let mut id = expected.id;
+    id.1[15] ^= 1;
+    let current = Node {
+        handle: expected.handle.try_clone().unwrap(),
+        id,
+    };
+    assert!(expected.require(&current, Kind::File).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_an_actual_substituted_drive() {
+    use std::process::Command;
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    struct Substitution(String);
+    impl Drop for Substitution {
+        fn drop(&mut self) {
+            let _ = Command::new("subst.exe").args([&self.0, "/d"]).status();
+        }
+    }
+
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    // SAFETY: this call reads the current logical drive bitmap.
+    let used = unsafe { GetLogicalDrives() };
+    let letter = (3..26)
+        .rev()
+        .find(|index| used & (1 << index) == 0)
+        .unwrap();
+    let drive = format!("{}:", char::from(b'A' + letter));
+    assert!(
+        Command::new("subst.exe")
+            .arg(&drive)
+            .arg(&base)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let substitution = Substitution(drive);
+    fixture.refuse(Path::new(&format!("{}\\", substitution.0)));
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
 }
