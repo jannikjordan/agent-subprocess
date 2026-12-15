@@ -4,9 +4,9 @@
 
 ### Added
 
-- Add `RunRequest.output_schema` and `RunResult.structured_output` to
-  the Python SDK and negotiate structured output in protocol 1. Provider
-  routes require separate live qualification. Invalid final objects report
+- Add `RunRequest.output_schema` and `RunResult.structured_output` for
+  fresh ephemeral `prompt_only` runs on macOS, verified with Claude Code
+  2.1.347 and codex-cli 0.177.4. Invalid final objects report
   `output_invalid`. Python raises `RunSettingError` on a refused schema setting.
 
 ### Fixed

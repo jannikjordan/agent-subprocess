@@ -239,9 +239,10 @@ changes still affect what the provider accepts when a job starts.
 
 ## Structured output
 
-Availability requires live evidence for the exact provider, host OS,
-permission profile and session mode. The Python API and protocol support
-the request. Live qualification of the first routes is pending.
+On December 15, 2026, fresh ephemeral `prompt_only` runs passed on
+Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
+0.177.4 (`gpt-6-luna`, low effort). Other run routes return
+`unsupported_setting` for `output_schema`.
 
 Claude Code print mode accepts an inline `--json-schema` argument. The
 schema can appear in the process list. Use schemas without secrets. The

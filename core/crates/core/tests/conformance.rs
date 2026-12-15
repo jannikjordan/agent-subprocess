@@ -3159,7 +3159,7 @@ fn release_core_ignores_test_hooks() {
         inherit: None,
     });
     assert!(
-        !core.hello()["features"]
+        core.hello()["features"]
             .as_array()
             .unwrap()
             .contains(&json!("output_schema"))
@@ -3189,7 +3189,6 @@ fn release_core_ignores_test_hooks() {
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
         "session": "persistent",
-        "output_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false},
         "deadline_seconds": run_deadline(),
         "executable": fake_override(&root.path, "claude", &scenario),
     }));

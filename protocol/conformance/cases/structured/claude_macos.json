@@ -1,0 +1,18 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A verified Claude run returns an exact structured object with empty prose.",
+  "operation": "run",
+  "tags": ["macos_only"],
+  "requires": ["output_schema"],
+  "request": {"provider": "claude", "prompt": {"text": "Return the synthetic count."},
+    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"},
+  "fake": {"claude": {
+    "account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}},
+    "run": {"expect_argv": {"contains": ["--json-schema", "--no-session-persistence"]}, "steps": [
+      {"read_stdin": {"expect": "Return the synthetic count."}},
+      {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
+      {"emit_raw": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"n\":9007199254740993.0}}"}
+    ]}
+  }},
+  "expect": {"result": {"status": "succeeded", "error": null, "text": "", "structured_output_json": "{\"n\":9007199254740993}"}}
+}

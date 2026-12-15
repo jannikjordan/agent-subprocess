@@ -133,7 +133,26 @@ impl RunRoute {
 }
 
 // Each enabled row needs a passing receipt from the reviewed core and SDK.
-const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[];
+const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
+    (
+        RunRoute {
+            provider: Provider::Claude,
+            platform: Platform::Darwin,
+            permission: Permission::PromptOnly,
+            retention: Retention::Ephemeral,
+        },
+        "2026-12-15 macOS live receipt, Claude Code 2.1.347",
+    ),
+    (
+        RunRoute {
+            provider: Provider::Codex,
+            platform: Platform::Darwin,
+            permission: Permission::PromptOnly,
+            retention: Retention::Ephemeral,
+        },
+        "2026-12-15 macOS live receipt, codex-cli 0.177.4",
+    ),
+];
 
 #[cfg(test)]
 tokio::task_local! {
@@ -193,6 +212,27 @@ pub(crate) fn schema_fake_cli() -> &'static std::path::Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_schema_is_verified_only_for_fresh_prompt_only_macos_runs() {
+        for provider in Provider::ALL {
+            for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
+                for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
+                    for session in [
+                        Session::Ephemeral,
+                        Session::Persistent,
+                        Session::Resume("id"),
+                    ] {
+                        let route = RunRoute::new(provider, platform, permission, session);
+                        let verified = platform == Platform::Darwin
+                            && permission == Permission::PromptOnly
+                            && session == Session::Ephemeral;
+                        assert_eq!(supports_output_schema(route, None), verified);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn features_without_rows_are_unsupported() {

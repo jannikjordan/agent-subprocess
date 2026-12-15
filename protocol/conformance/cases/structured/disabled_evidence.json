@@ -18,7 +18,7 @@
     "events": {"kinds": ["finished"]},
     "result": {"status": "failed", "error": {
       "code": "unsupported_setting",
-      "message_contains": "output_schema is unavailable for the selected run route. This provider has no verified fresh prompt_only route on this platform. Omit output_schema."
+      "message_contains": "output_schema is unavailable for the selected run route."
     }, "structured_output_json": null},
     "observed": {"codex": {"invocations": []}}
   }
