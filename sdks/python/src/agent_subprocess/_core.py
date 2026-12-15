@@ -522,12 +522,12 @@ class _CorePipe(asyncio.Protocol):
     """
 
     def __init__(self, owner: "CoreTransport", process: "_CoreProcess", fd: int):
+        process.reserve(fd)
         self._owner = owner
         self._process = process
         self._fd = fd
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self._process.adopt(self._fd)
         self._owner._on_pipe_made(self._fd, transport)
 
     def data_received(self, data: bytes) -> None:
@@ -691,6 +691,10 @@ class _StartupState(Enum):
     DONE = auto()
 
 
+class _StartupEnded(Exception):
+    """The owner expired the claim before the loop finished attaching pipes."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Prepared:
     core: Path
@@ -701,6 +705,7 @@ class _Prepared:
 @dataclass(frozen=True, slots=True)
 class _StartupFailure:
     error: RunError
+    at: float
     rejected: bool = False
     internal: bool = False
 
@@ -724,15 +729,16 @@ class _CoreProcess:
         self._inputs = (transport._operation, transport._core, host_cwd)
         self._context = copy_context()
         # Relate the two clocks by their remaining durations, never by epoch.
-        remaining = transport._facts.deadline - self._loop.time()
-        self._deadline = self._clock() + remaining
+        self._loop_at, self._owner_at = self._loop.time(), self._clock()
+        self._deadline = self._owner_at + (transport._facts.deadline - self._loop_at)
         self._expiry = self._deadline + transport._watchdog_seconds
         self._startup_lock = threading.Lock()
         self._state = _StartupState.PREPARING
         self._interrupted = False
         self._offer: _Prepared | None = None
+        self._report: tuple[_StartupFailure | None, int | None] | None = None
         self._changed = threading.Event()
-        self._adopted: set[int] = set()
+        self._reserved: set[int] = set()
         self._kill_requests: list[str] = []
         self._close_attempts: dict[int, int] = {}
         self._lock = threading.Lock()
@@ -747,7 +753,7 @@ class _CoreProcess:
         self._thread.start()
 
     def interrupt(self, remaining: float) -> None:
-        """Disallow entry into Popen and shorten the unclaimed-offer cutoff."""
+        """Disallow entry into Popen and shorten the attachment cutoff."""
         expiry = self._clock() + remaining
         with self._startup_lock:
             if self._interrupted:
@@ -765,17 +771,22 @@ class _CoreProcess:
             offer, self._offer = self._offer, None
             return offer
 
-    def adopt(self, fd: int) -> None:
-        """Record a pipe as soon as its asyncio transport takes ownership."""
+    def reserve(self, fd: int) -> None:
+        """Reserve a raw end immediately before asyncio registers it."""
         with self._startup_lock:
-            self._adopted.add(fd)
+            self._check_claim()
+            self._reserved.add(fd)
 
     def attached(self) -> None:
         """Give asyncio the pipes after it has installed exit reporting."""
         with self._startup_lock:
-            assert self._state is _StartupState.ATTACHING
+            self._check_claim()
             self._state = _StartupState.ATTACHED
         self._changed.set()
+
+    def _check_claim(self) -> None:
+        if self._state is not _StartupState.ATTACHING or self._clock() >= self._expiry:
+            raise _StartupEnded
 
     def stop(self, *, expired: bool = False) -> None:
         """Give up startup and let the owner clean up any child."""
@@ -815,7 +826,7 @@ class _CoreProcess:
             )
             inbound = operation.inbound()
         except WireError as error:
-            return _StartupFailure(RunError(error.code, error.message), rejected=True)
+            return self._failure(RunError(error.code, error.message), rejected=True)
 
         if not self._may_start():
             return None
@@ -824,7 +835,7 @@ class _CoreProcess:
         if not self._may_start():
             return None
         if not _runnable(core):
-            return _StartupFailure(RunError("core_error", _cannot_run(core)))
+            return self._failure(RunError("core_error", _cannot_run(core)))
         # This check commits process creation. An interruption after it still
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
@@ -832,7 +843,7 @@ class _CoreProcess:
         try:
             popen, self._pipes = _spawn_core(core)
         except (OSError, NotImplementedError):
-            return _StartupFailure(RunError("core_error", _cannot_run(core)))
+            return self._failure(RunError("core_error", _cannot_run(core)))
         self._popen, self.pid = popen, popen.pid
         self._thread.name = f"agent-subprocess-core-{self.pid}"
         # Open the watch before any kill can see (and inside Popen reap) the child.
@@ -840,6 +851,10 @@ class _CoreProcess:
             self._watch = _ExitWatch.open(self.pid)
         self._await_attachment(_Prepared(core, request, inbound))
         return None
+
+    def _failure(self, error: RunError, *, rejected: bool = False, internal: bool = False) -> _StartupFailure:
+        at = self._loop_at + (self._clock() - self._owner_at)
+        return _StartupFailure(error, at, rejected=rejected, internal=internal)
 
     def _await_attachment(self, offer: _Prepared) -> None:
         with self._startup_lock:
@@ -860,11 +875,7 @@ class _CoreProcess:
             with self._startup_lock:
                 if self._state in (_StartupState.ATTACHED, _StartupState.STOPPING):
                     return
-                wait = self.CHECK
-                if self._state is _StartupState.OFFERED:
-                    wait = min(wait, self._expiry - self._clock())
-                # An attaching loop may be paused with registered descriptors.
-                # Only that loop or its closure can relinquish those handles.
+                wait = min(self.CHECK, self._expiry - self._clock())
                 if self._loop.is_closed() or wait <= 0:
                     self._state = _StartupState.STOPPING
                     self._offer = None
@@ -906,26 +917,35 @@ class _CoreProcess:
     def unpiped(self, fd: int) -> None:
         """The loop finished closing a pipe and relinquished it to the owner."""
         with self._startup_lock:
-            self._adopted.discard(fd)
+            self._reserved.discard(fd)
         self._changed.set()
 
     def _run(self) -> None:
+        failure = None
         try:
             failure = self._context.run(self._prepare_and_spawn)
-        except Exception as error:
+        except BaseException as error:
+            failure = self._failure(RunError("core_error", _INTERNAL), internal=True)
             _LOG.error("Core startup failed: %s.", type(error).__name__)
-            failure = _StartupFailure(RunError("core_error", _INTERNAL), internal=True)
         finally:
             del self._context
-        with self._startup_lock:
-            attached = self._state is _StartupState.ATTACHED
+            try:
+                self._finish(failure)
+            finally:
+                self._release_lifecycle()
+
+    def _finish(self, failure: _StartupFailure | None) -> None:
+        self.stop()
+        attached = self._state is _StartupState.ATTACHED
         if self._popen is not None:
             if not attached:
                 self._close_owned_pipes()
                 try:
                     self.kill()
                 except OSError:
-                    pass  # stdin EOF can still end the child; keep supervising it
+                    # A second try at an open stdin may deliver the EOF that
+                    # ends a child the OS would not let us kill.
+                    self._close_owned_pipes(retry_stdin=True)
             self._await_exit()
             with self._lock:
                 self._returncode = self._popen.wait()
@@ -933,12 +953,7 @@ class _CoreProcess:
         if attached:
             self._report_exit()
         self._wait_for_pipes()
-        if attached:
-            self._release_lifecycle()
-        else:
-            with self._startup_lock:
-                self._state = _StartupState.DONE
-                self._offer = None
+        if not attached:
             self._complete_startup(failure)
 
     def _report_exit(self) -> None:
@@ -956,12 +971,19 @@ class _CoreProcess:
         return False
 
     def _complete_startup(self, failure: _StartupFailure | None) -> None:
+        with self._startup_lock:
+            self._state = _StartupState.DONE
+            self._report = (failure, self._returncode)
         transport = self._transport()
         if transport is not None:
             # The queued bound method holds the lifecycle if the loop resumes.
             # Closing the loop discards it. Neither case needs an acknowledgement.
-            self._queue(transport._startup_finished, failure, self._returncode)
-            _LIVE.discard(transport._task)
+            self._queue(transport._startup_finished)
+
+    def report(self) -> tuple[_StartupFailure | None, int | None] | None:
+        """Read completed startup facts even if the notification is still queued."""
+        with self._startup_lock:
+            return self._report
 
     def _wait_for_pipes(self) -> None:
         while True:
@@ -970,25 +992,25 @@ class _CoreProcess:
                 return
             self._changed.wait(self.CHECK)
 
-    def _close_owned_pipes(self, *, after_exit: bool = False) -> bool:
+    def _close_owned_pipes(self, *, after_exit: bool = False, retry_stdin: bool = False) -> bool:
         """Close owner-held ends and report whether any loop-held ends remain."""
         with self._startup_lock:
-            adopted = set() if self._loop.is_closed() else self._adopted.copy()
-        limit = 2 if after_exit else 1
+            reserved = set() if self._loop.is_closed() else self._reserved.copy()
         for fd, pipe in enumerate(self._pipes):
-            if pipe is None or fd in adopted:
+            if pipe is None or fd in reserved:
                 continue
+            limit = 2 if after_exit or (retry_stdin and fd == 0) else 1
             attempts = self._close_attempts.get(fd, 0)
             while attempts < limit and not _pipe_closed(pipe):
                 _close_resource(pipe.close)
                 attempts += 1
                 self._close_attempts[fd] = attempts
-                if attempts == 2 and not _pipe_closed(pipe):
-                    _LOG.warning("A core pipe could not be closed after reaping.")
-                    self._pipes = self._pipes[:fd] + (None,) + self._pipes[fd + 1:]
+            if after_exit and attempts == 2 and not _pipe_closed(pipe):
+                _LOG.warning("A core pipe could not be closed after reaping.")
+                self._pipes = self._pipes[:fd] + (None,) + self._pipes[fd + 1:]
         # Use the same ownership snapshot. If the loop just relinquished an
         # open handle, the next pass will take responsibility for closing it.
-        return all(_pipe_closed(self.pipe(fd)) for fd in adopted)
+        return all(_pipe_closed(self.pipe(fd)) for fd in reserved)
 
     def _release_lifecycle(self) -> None:
         transport = self._transport()
@@ -1385,6 +1407,8 @@ class CoreTransport:
             self._evaluate()
             return False
         self._facts.deadline = self._started + budget
+        if self._expired or self._evaluate().expire:
+            return False
         host_cwd = None
         if isinstance(self._operation, RunOperation) and self._operation.executable is not None:
             try:
@@ -1393,11 +1417,16 @@ class CoreTransport:
                 host_cwd = error.with_traceback(None)  # only relative launchers need it
         self._startup = _CoreProcess(self, host_cwd)
         self._evaluate()
+        if self._expired:
+            return False
         try:
             self._startup.start()
         except Exception as error:
             _LOG.error("Core startup failed: %s.", type(error).__name__)
-            self._startup_finished(_StartupFailure(RunError("core_error", _INTERNAL), internal=True), None)
+            if not self._evaluate().expire:
+                self._facts.process = "never"
+                self._facts.internal_at = self._now()
+                self._evaluate()
             return False
         await self._launch()
         if self._process is None:
@@ -1446,8 +1475,14 @@ class CoreTransport:
                 (1, self._loop.connect_read_pipe),
                 (2, self._loop.connect_read_pipe),
             ):
-                await connect(lambda fd=fd: _CorePipe(self, process, fd), process.pipe(fd))
+                try:
+                    await connect(lambda fd=fd: _CorePipe(self, process, fd), process.pipe(fd))
+                finally:
+                    if fd not in self._pipes:
+                        process.unpiped(fd)  # registration failed before connection_made
             self._connected(process)
+        except _StartupEnded:
+            self._stop_startup()
         except asyncio.CancelledError:
             self.cancel()
             self._stop_startup()
@@ -1477,13 +1512,23 @@ class CoreTransport:
         if not self._startup_ready.done():
             self._startup_ready.set_result(None)
 
-    def _startup_finished(self, failure: _StartupFailure | None, returncode: int | None) -> None:
-        """Record definitive startup cleanup without erasing a due watchdog."""
-        if self._released.done():
+    def _startup_finished(self) -> None:
+        self._evaluate()
+
+    def _accept_startup_report(self, now: float) -> None:
+        """Apply terminal startup facts even if the notification is still queued."""
+        if self._released.done() or self._startup is None:
             return
-        if decide(self._facts, self._loop.time(), self._watchdog_seconds).expire:
-            self._evaluate()
-        if not self._expired:
+        report = self._startup.report()
+        if report is None:
+            return
+        failure, returncode = report
+        pending = decide(self._facts, now, self._watchdog_seconds)
+        # A late callback must not hide a failure recorded within the watchdog.
+        if not pending.expire or (
+            failure is not None and pending.armed is not None
+            and failure.at < pending.armed[0][0] + self._watchdog_seconds
+        ):
             if returncode is None:
                 self._facts.process = "never"
             else:
@@ -1492,16 +1537,15 @@ class CoreTransport:
                 self._facts.eof = True
                 self._exited.set_result(None)
             if failure is not None:
+                at = (failure.at, next(self._observations))
                 if failure.rejected:
                     self._facts.rejected = failure.error
                 elif failure.internal:
-                    self._facts.internal_at = self._now()
-                elif self._facts.handshake_error is None:
-                    self._facts.handshake_error = (self._now(), failure.error)
-            self._evaluate()
+                    self._facts.internal_at = at
+                elif self._facts.handshake_error is None or at < self._facts.handshake_error[0]:
+                    self._facts.handshake_error = (at, failure.error)
         self._startup_offered()
-        if not self._released.done():
-            self._released.set_result(None)
+        self._released.set_result(None)
 
     def _on_pipe_made(self, fd: int, pipe: asyncio.BaseTransport) -> None:
         """A pipe of the core connected; it counts as open from now on."""
@@ -1513,12 +1557,12 @@ class CoreTransport:
         stdin = self._pipes[0]
         # Pause at any unsent byte, so `_on_flushed` means "all written".
         stdin.set_write_buffer_limits(high=0)  # type: ignore[attr-defined]
-        if self._trace is not None:
-            self._trace.record("spawn", pid=process.pid, stdin=stdin)
+        process.attached()
         self._stdin = stdin  # type: ignore[assignment]
         self._process = process
         self._facts.process = "running"
-        process.attached()
+        if self._trace is not None:
+            self._trace.record("spawn", pid=process.pid, stdin=stdin)
         self._evaluate()  # a cancel or the deadline during the launch kills it now
 
     def _reaped(self) -> bool:
@@ -1775,7 +1819,10 @@ class CoreTransport:
         The first outcome settles the operation; the cleanup steps keep
         applying after it.
         """
-        decision = decide(self._facts, self._loop.time(), self._watchdog_seconds)
+        now = self._loop.time()
+        if self._process is None:
+            self._accept_startup_report(now)
+        decision = decide(self._facts, now, self._watchdog_seconds)
         if self._settled.done() and self._cleaned.done():  # nothing is left to act on
             return decision
         if self._trace is not None:

@@ -322,6 +322,20 @@ verified live.
   (an invalid deadline, prompt text or run ID, an unknown provider, a
   permission profile that is not text) settles that way before the core
   starts, so no process is launched for it.
+- Startup guarantees bounded caller waiting, finite SDK-controlled startup
+  waits and retries, and eventual owner termination once external
+  operations return and the OS permits cleanup. Alongside the working
+  directory snapshot, the event loop makes short synchronous calls to
+  start the owner thread and attach pipes through asyncio. On POSIX,
+  attachment includes inspecting the descriptors and setting them to
+  nonblocking mode. A caller's `__fspath__()` or process creation can occupy
+  the owner thread indefinitely. The owner keeps supervising a child even
+  when cleanup outlasts the watchdog. If a kill is refused and stdin fails
+  to close, a child waiting for EOF can stay alive. The owner retries
+  once if it still owns an open stdin. On Windows, a failed close can leave
+  a child-side pipe descriptor open and prevent EOF. If a paused loop has
+  begun registering a pipe, the owner leaves that handle with the loop
+  until it resumes or closes.
 - A valid `finished` from the core settles the run at once, even while the
   core is still exiting; the SDK reaps it in the background under the
   watchdog below. When the event loop shuts down first (`asyncio.run`
@@ -377,15 +391,8 @@ verified live.
 - During startup, cancellation waits for the owner to confirm that no child
   was created or that it was reaped. If startup exceeds the watchdog, the
   SDK settles and releases the operation. The owner still kills and reaps
-  any child that returns from process creation after expiry.
-- Startup guarantees bounded caller waiting, finite SDK-controlled startup
-  waits and retries, and eventual owner termination once external
-  operations return and the OS permits cleanup. The owner keeps supervising
-  a child even when cleanup outlasts the watchdog. A caller's
-  `__fspath__()` or process creation can occupy the owner thread
-  indefinitely. A permanently refused kill or failing handle close can
-  prevent resource release. If a paused loop has already adopted a pipe,
-  the owner leaves that handle with the loop until it resumes or closes.
+  any child whose process creation or pipe attachment outlasts the watchdog,
+  even if the loop has stopped.
 
 ## Provider inventory
 
