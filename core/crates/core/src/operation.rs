@@ -3570,12 +3570,13 @@ mod report_tests {
             .unwrap_err();
             assert_eq!(error.code, "unsupported_setting");
             assert!(error.message.contains("fresh ephemeral run"));
-            // No Codex row exists, so the remedy cannot point at another route.
-            assert!(
-                error.message.ends_with("Omit reports."),
-                "{}",
-                error.message
-            );
+            // The remedy names the fresh route only where its row exists.
+            let remedy = if platform == Platform::Darwin {
+                "omit resume_session_id."
+            } else {
+                "Omit reports."
+            };
+            assert!(error.message.ends_with(remedy), "{}", error.message);
         }
         for provider in [Provider::Claude, Provider::Codex] {
             // Combined with a schema, even an invalid spec is a static refusal.

@@ -268,8 +268,9 @@ the route's live evidence and returns `unsupported_setting` with the
 remedy before validating the spec, the workspace or the CLI. On an
 eligible route an invalid spec is `invalid_request`, and a CLI whose
 help lacks the instruction option is `unsupported_setting` naming it.
-No route has live evidence yet, so release cores refuse every reports
-request before any CLI starts.
+Only fresh ephemeral `prompt_only` Codex runs on macOS have live
+evidence; release cores refuse every other reports request before any
+CLI starts.
 
 The core adds one fixed instruction built from the declared names and
 types. The model may then put a line `@@report {"name":...,"fields":{...}}`

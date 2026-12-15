@@ -1,0 +1,11 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "On macOS, the Codex persistent refusal names the verified fresh ephemeral route as the remedy.",
+  "operation": "run",
+  "tags": ["macos_only"],
+  "requires": ["reports", "session"],
+  "setup": {"codex_config_in_parent": true},
+  "request": {"provider": "codex", "session": "persistent", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": []}},
+  "fake": {"codex": {"version": "codex-cli 0.177.4"}},
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "reports on Codex require a fresh ephemeral run. Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."}, "text": null}, "observed": {"codex": {"invocations": []}}}
+}

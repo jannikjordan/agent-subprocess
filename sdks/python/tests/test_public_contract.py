@@ -210,12 +210,17 @@ class RunValidationTest(_FakeCodexTest):
                 await self.assert_rejected(self.request(reports=reports))
 
     async def test_refused_reports_raise_before_any_launch(self):
-        async with self.client(READ_PROMPT, *ANSWER).start(self.request(reports=SPEC)) as session:
+        # Fresh prompt_only Codex reports are verified on macOS only, so
+        # there the refused route is workspace_read and the remedy names it.
+        verified = sys.platform == "darwin"
+        request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
+        async with self.client(READ_PROMPT, *ANSWER).start(request) as session:
             with self.assertRaises(RunSettingError) as refusal:
                 await session.wait()
         self.assertEqual(refusal.exception.code, "unsupported_setting")
         self.assertIn("reports is unavailable", refusal.exception.message)
-        self.assertIn("Omit reports.", refusal.exception.message)
+        remedy = "omit resume_session_id." if verified else "Omit reports."
+        self.assertTrue(refusal.exception.message.endswith(remedy), refusal.exception.message)
         self.assertEqual(observations(self.root), [], "a provider was launched")
 
     async def test_invalid_deadlines_fail_before_any_launch(self):

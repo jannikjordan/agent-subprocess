@@ -81,4 +81,5 @@ pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker a
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
 ];

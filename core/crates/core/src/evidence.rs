@@ -252,7 +252,10 @@ mod tests {
                             supports_route(RunOptIn::OutputSchema, route, None),
                             verified
                         );
-                        assert!(!supports_route(RunOptIn::Reports, route, None));
+                        assert_eq!(
+                            supports_route(RunOptIn::Reports, route, None),
+                            verified && provider == Provider::Codex
+                        );
                     }
                 }
             }

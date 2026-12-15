@@ -92,4 +92,5 @@ RUN_REMEDY = {'fallback_permissions': 'prompt_only', 'retention': 'ephemeral', '
 RUN_EVIDENCE = frozenset({
     ('output_schema', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
+    ('reports', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
 })

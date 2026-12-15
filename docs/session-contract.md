@@ -55,7 +55,9 @@ unverified and never act on it without your own check. Reports drop with
 other live events when a queue overflows; the result stays
 authoritative. `Client.run()` and `Session.wait()` raise
 `RunSettingError` on an `unsupported_setting` refusal, which every route
-returns until one is verified. [Wire rules](protocol.md#task-reports)
+without live evidence returns. Only fresh ephemeral `prompt_only` Codex
+runs on macOS are verified ([providers](providers.md#task-reports)).
+[Wire rules](protocol.md#task-reports)
 
 ## Sessions
 

@@ -145,6 +145,7 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
             ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
         })
 
 
@@ -214,7 +215,10 @@ class GeneratorTest(unittest.TestCase):
         forward = self.generate(edit_routes=lambda rows: rows.append(row))["evidence"]
         backward = self.generate(edit_routes=lambda rows: (rows.append(row), rows.reverse()))["evidence"]
         self.assertEqual(forward, backward)
-        self.assertEqual(forward[-1], ("reports", "claude", "darwin", "prompt_only", "ephemeral"))
+        self.assertEqual(forward[-2:], [
+            ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
+            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+        ])
 
     def test_both_languages_carry_the_same_rules(self):
         rust = generator.render_rust(generator.tables())
