@@ -64,6 +64,8 @@ def serve(commands, reports, spec: dict) -> None:
 async def _serve(commands, reports, spec: dict) -> None:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
+    launch_released = asyncio.Event()
+    launch_released.set()
     answers: queue.Queue[tuple[str, int]] = queue.Queue()
     hold_bound = spec.get("hold_bound", HOLD_BOUND)
     # Held while a core is spawned and while cores are killed, so a core is
@@ -92,8 +94,8 @@ async def _serve(commands, reports, spec: dict) -> None:
     spawn = _core._spawn_core
 
     def held_spawn(core):
-        # Called by the constructor of `launched[-1]`, which publishes the
-        # core only after this returns, so nothing reaps it meanwhile.
+        # The owner publishes the core only after this returns, so nothing
+        # reaps it while the test is opening its handle.
         process = launched[-1]
         with guard:
             popen, pipes = spawn(core)
@@ -114,11 +116,19 @@ async def _serve(commands, reports, spec: dict) -> None:
         raise RuntimeError(f"the test did not hold core {popen.pid}")
 
     class Launched(_core._CoreProcess):
-        def __init__(self, *args):
+        def start(self):
             self.spawned = None
             with guard:
                 launched.append(self)
-            super().__init__(*args)
+            launch_released.clear()
+            super().start()
+
+        def _prepare_and_spawn(self):
+            try:
+                return super()._prepare_and_spawn()
+            finally:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(launch_released.set)
 
     _core._spawn_core = held_spawn
     _core._CoreProcess = Launched
@@ -137,6 +147,8 @@ async def _serve(commands, reports, spec: dict) -> None:
         except BaseException:
             reports.send(("failed", traceback.format_exc()))
     await stopping
+    # Keep the worker alive until the test finishes taking ownership by PID.
+    await launch_released.wait()
     kill_launched()
     # A context exit awaits again after the first cancel, so cancel until
     # the task ends; one that absorbs every cancel is killed by the test.

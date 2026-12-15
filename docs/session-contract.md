@@ -302,8 +302,7 @@ verified live.
   `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments. Choose
   executables in deployment configuration. A directly built
-  `Session(request, executable)` also accepts a relative program, which
-  resolves against the host's working directory when the session is built. Windows uses native `.exe`
+  `Session(request, executable)` also accepts a relative program. Windows uses native `.exe`
   launchers and the default Proactor event loop. Each run checks that the
   CLI declares the options it needs and the subscription sign-in before
   sending the prompt. See
@@ -313,9 +312,11 @@ verified live.
   `session.events()` for one async event iterator, `await session.wait()` for
   the result and `await session.cancel()` to request cancellation. Events
   and `wait()` refer to the same run. A directly built `Session` resolves
-  a relative program against the working directory in effect when its
-  operation is prepared, on the session's first loop step. Leaving the
-  context requests cleanup
+  a relative program against the host's working directory. The SDK captures
+  it with one synchronous `os.getcwd()` call on the session's first loop
+  step, before another loop turn can change it. The owner thread resolves
+  paths, converts request path objects, checks the executable and creates
+  the core process. Leaving the context requests cleanup
   of a still-active run. Expected startup failures yield a session with a
   failed result and a `finished` event. A request the wire cannot carry
   (an invalid deadline, prompt text or run ID, an unknown provider, a
@@ -373,6 +374,18 @@ verified live.
   refuses the kill, cleanup then stays with the core and is not awaited:
   the SDK closes its pipes to the core, drops the operation's state and
   leaves the process to its owner thread, which outlives the event loop.
+- During startup, cancellation waits for the owner to confirm that no child
+  was created or that it was reaped. If startup exceeds the watchdog, the
+  SDK settles and releases the operation. The owner still kills and reaps
+  any child that returns from process creation after expiry.
+- Startup guarantees bounded caller waiting, finite SDK-controlled startup
+  waits and retries, and eventual owner termination once external
+  operations return and the OS permits cleanup. The owner keeps supervising
+  a child even when cleanup outlasts the watchdog. A caller's
+  `__fspath__()` or process creation can occupy the owner thread
+  indefinitely. A permanently refused kill or failing handle close can
+  prevent resource release. If a paused loop has already adopted a pipe,
+  the owner leaves that handle with the loop until it resumes or closes.
 
 ## Provider inventory
 
