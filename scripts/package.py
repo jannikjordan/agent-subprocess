@@ -21,6 +21,7 @@ import time
 import tomllib
 import venv
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,10 +55,12 @@ CONFIG_HOMES = ("XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
 # The fixed macOS roots core discovery reads besides the environment ones:
 # the system binary directories of discovery.rs `Host::current`, the npm
 # module directories beside them and the applications directory. The
-# argument gate hides them in an unprivileged sandbox. Linux offers no such
-# sandbox without privileges (Ubuntu restricts user namespaces), so there
-# they stay reachable; Windows has none.
+# argument gate hides them with sandbox-exec. Linux uses a fresh root
+# filesystem instead, and Windows has no fixed system discovery roots.
 MAC_FIXED_ROOTS = ("/opt/homebrew", "/usr/local", "/usr/bin", "/usr/lib/node_modules", "/Applications")
+# A Linux canary exercises a real Codex candidate without writing to a system directory.
+LINUX_CANARY = "/usr/local/bin/codex"
+CANARY_VISIBLE = 19  # fake-cli --package-paths-absent
 # Windows process creation flag: start suspended until the job holds it.
 CREATE_SUSPENDED = 0x4
 # How much of a core's stdout the gate reads at once; it keeps only the count.
@@ -190,6 +193,14 @@ def elf_interpreter(data: bytes) -> bool:
     )
 
 
+def check_static_elf(path: Path, data: bytes) -> None:
+    """Require a 64-bit ELF executable that can start without an interpreter."""
+    if data[:5] != b"\x7fELF\x02":
+        raise ValueError(f"{path} is not a 64-bit ELF file.")
+    if elf_interpreter(data):
+        raise ValueError(f"{path} is dynamically linked and requires an ELF interpreter.")
+
+
 def check_core(triple: str, path: Path) -> None:
     """Check that a core matches its target and has no test hooks."""
     spec = target(triple)
@@ -202,11 +213,8 @@ def check_core(triple: str, path: Path) -> None:
         if minimum != spec.macos:
             raise ValueError(f"{path} needs macOS {minimum}, the tag says {spec.macos}.")
     elif data[:4] == b"\x7fELF":
-        if data[4] != 2:
-            raise ValueError(f"{path} is not a 64-bit ELF file.")
+        check_static_elf(path, data)
         machine = struct.unpack_from("<H", data, 18)[0]
-        if elf_interpreter(data):
-            raise ValueError(f"{path} is dynamically linked; the wheel tags need a static core.")
     elif data[:2] == b"MZ":
         header = struct.unpack_from("<I", data, 0x3C)[0]
         if data[header : header + 4] != b"PE\0\0":
@@ -226,18 +234,22 @@ def check_argument_gate(core: Path, fake: Path) -> None:
 
     Started with `--test-discover codex`, stdin open, a copy of the fake CLI
     alone on PATH, every environment root and configuration home redirected
-    to an empty directory, which is also its working directory, and on
-    macOS the fixed roots hidden, the core must exit with status 2 within the time limit, leave
-    stdout closed and empty (no hello) and start no provider: the fake
-    records every invocation. Exit and stdout share one deadline, so a
-    descendant that holds stdout fails the check instead of stalling it, and
-    the core's process group (a job object on Windows) is killed afterwards.
+    to an empty directory, which is also its working directory, and on macOS
+    and Linux the fixed roots hidden, the core must exit with status 2 within
+    the time limit, leave stdout closed and empty (no hello) and start no
+    provider. The fake records every invocation. Exit and stdout share one
+    deadline, so a descendant that holds stdout fails the check. The core's
+    process group (a job object on Windows) is killed afterwards.
     """
     # The core runs in an empty working directory, so a relative path would miss it.
     core = Path(core).resolve()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary).resolve()
-        directory = root / "bin"
+        linux = sys.platform == "linux"
+        if linux:
+            root = root / "rootfs"
+            root.mkdir()
+        directory = root / ("fixture-bin" if linux else "bin")
         directory.mkdir()
         codex = directory / ("codex.exe" if os.name == "nt" else "codex")
         shutil.copy2(fake, codex)
@@ -245,11 +257,12 @@ def check_argument_gate(core: Path, fake: Path) -> None:
         codex.with_name(codex.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
         empty = root / "empty"
         empty.mkdir()
-        redirected = (*DISCOVERY_ROOTS, *CONFIG_HOMES)
-        roots = {name.upper() for name in (*redirected, "PATH")}
-        env = {key: value for key, value in os.environ.items() if key.upper() not in roots}
-        env.update(dict.fromkeys(redirected, str(empty)), PATH=str(directory))
-        status, written, held = run_refused(hidden([str(core), "--test-discover", "codex"]), env, empty)
+        command = [str(core), "--test-discover", "codex"]
+        if linux:
+            command, env = linux_gate_command(command, codex)
+        else:
+            command, env = hidden(command), gate_environment(directory, empty, os.environ)
+        status, written, held = run_refused(command, env, empty)
         if status != ARGUMENT_GATE_EXIT:
             raise ValueError(
                 f"{core} must exit with {ARGUMENT_GATE_EXIT} within {ARGUMENT_GATE_SECONDS} s "
@@ -270,6 +283,62 @@ def hidden(command: list[str]) -> list[str]:
     paths = " ".join(f'(subpath "{root}")' for root in MAC_FIXED_ROOTS)
     profile = f"(version 1)(allow default)(deny file-read* {paths})"
     return ["/usr/bin/sandbox-exec", "-p", profile, *command]
+
+
+def gate_environment(directory: Path, empty: Path, inherited: Mapping[str, str]) -> dict[str, str]:
+    """Point discovery and configuration at the gate fixtures, including on case-insensitive hosts."""
+    redirected = (*DISCOVERY_ROOTS, *CONFIG_HOMES)
+    roots = {name.upper() for name in (*redirected, "PATH")}
+    env = {key: value for key, value in inherited.items() if key.upper() not in roots}
+    env.update(dict.fromkeys(redirected, str(empty)), PATH=str(directory))
+    return env
+
+
+def linux_gate_command(command: list[str], fake: Path) -> tuple[list[str], dict[str, str]]:
+    """Prepare and verify the Linux filesystem view for the trusted staging check."""
+    proot = shutil.which("proot")
+    if proot is None:
+        raise ValueError("The Linux argument gate requires PRoot on PATH.")
+    proot = os.path.abspath(proot)
+
+    root = fake.parent.parent
+    scratch = root.parent
+    shutil.copy2(command[0], root / "package-core")
+    # The fake uses /proc/self/exe for its scenario and /dev/null for stdio.
+    # PRoot's -R/-S aliases would bind extra host paths into this view.
+    gate = [proot, "-r", str(root), "-w", "/empty", "-b", "/proc", "-b", "/dev/null"]
+    env = gate_environment(Path("/fixture-bin"), Path("/empty"), {})
+    env["PROOT_TMP_DIR"] = str(scratch)
+
+    # Give the positive control its own view with a fake at a fixed absolute
+    # path. A host installation is never executed or overwritten.
+    outside = scratch / "outside"
+    canary = outside / LINUX_CANARY.lstrip("/")
+    canary.parent.mkdir(parents=True)
+    shutil.copy2(fake, canary)
+    check_gate_canary(
+        [proot, "-r", str(outside), "-w", "/", LINUX_CANARY, "--package-paths-absent", LINUX_CANARY],
+        env, expected=CANARY_VISIBLE, description="visible outside the gate",
+    )
+    # All Linux fixed binary directories and their derived npm directories
+    # descend from these roots, including /lib/node_modules via /bin.
+    check_gate_canary(
+        [*gate, "/fixture-bin/codex", "--package-paths-absent", LINUX_CANARY, "/usr", "/bin", "/home", "/lib"],
+        env, expected=0, description="absent inside the gate",
+    )
+    return [*gate, "/package-core", *command[1:]], env
+
+
+def check_gate_canary(command: list[str], env: dict[str, str], *, expected: int, description: str) -> None:
+    """Require the filesystem probe to return the expected visibility result."""
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=ARGUMENT_GATE_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"Linux argument gate canary timed out while checking that it is {description}.") from error
+    if result.returncode != expected:
+        raise ValueError(
+            f"Linux argument gate canary must be {description}, got exit {result.returncode}. {result.stderr.strip()}"
+        )
 
 
 def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int | None, int, bool]:
@@ -414,13 +483,17 @@ def stage(triple: str, release: Path, messages: Path, out: Path) -> None:
     """Copy one target's core, test fakes and conformance harness to `out`."""
     spec = target(triple)
     core = release / spec.executable(CORE)
+    fake = release / spec.executable("fake-cli")
     check_core(triple, core)
+    if "-linux-" in triple:
+        # The PRoot filesystem has no system loader for the canary to use.
+        check_static_elf(fake, fake.read_bytes())
     # Staging runs on the target's own runner, so the core can run here.
-    check_argument_gate(core, release / spec.executable("fake-cli"))
+    check_argument_gate(core, fake)
     out.mkdir(parents=True, exist_ok=True)
     for source, name in (
         (core, CORE),
-        (release / spec.executable("fake-cli"), "fake-cli"),
+        (fake, "fake-cli"),
         (release / spec.executable("fake-core"), "fake-core"),
         (harness_executable(messages), "conformance"),
     ):
