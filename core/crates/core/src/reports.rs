@@ -383,14 +383,14 @@ impl Parser {
     pub(crate) fn strip_aggregate<'a>(
         &self,
         text: &str,
-        blocks: impl Iterator<Item = (Option<&'a BlockId>, &'a str)> + Clone,
+        blocks: impl IntoIterator<Item = (Option<&'a BlockId>, &'a str)>,
     ) -> String {
         let Some(spec) = &self.spec else {
             return text.to_owned();
         };
         let mut source = String::new();
         let mut accepted = BTreeMap::new();
-        for (id, raw) in blocks.clone() {
+        for (id, raw) in blocks {
             let start = source.len();
             if let Some(history) = id.and_then(|id| self.replay.blocks.get(id)) {
                 scan_markers(spec, raw, |offset, bytes, report| {
@@ -405,33 +405,16 @@ impl Parser {
         if accepted.is_empty() || text.is_empty() {
             return text.to_owned();
         }
-        // A unique byte alignment distinguishes repeated lines by position.
-        // Fall back to unique verbatim lines only when the aggregate rewrites prose.
-        let aligned = source
+        let Some(start) = source
             .find(text)
-            .filter(|start| source.rfind(text) == Some(*start));
-        let source_lines = aligned.is_none().then(|| {
-            let origins = blocks.scan(0, |offset, (_, block)| {
-                let start = *offset;
-                *offset += block.len();
-                Some((start, block))
-            });
-            unique_lines(origins.chain([(0, source.as_str())]))
-        });
-        let target_lines = aligned.is_none().then(|| unique_lines([(0, text)]));
+            .filter(|start| source.rfind(text) == Some(*start))
+        else {
+            return text.to_owned();
+        };
         let mut snapshot = String::new();
         let mut tail = 0;
         scan_markers(spec, text, |offset, bytes, _| {
-            let origin = if let Some(start) = aligned {
-                Some(start + offset)
-            } else {
-                let line = &text[offset..offset + bytes];
-                target_lines
-                    .as_ref()
-                    .and_then(|lines| lines.get(line).copied().flatten())
-                    .and_then(|_| source_lines.as_ref()?.get(line).copied().flatten())
-            };
-            if origin.and_then(|start| accepted.get(&start)) == Some(&bytes) {
+            if accepted.get(&(start + offset)) == Some(&bytes) {
                 snapshot.push_str(&text[tail..offset]);
                 let end = offset + bytes;
                 tail = text[end..].find('\n').map_or(text.len(), |lf| end + lf + 1);
@@ -441,23 +424,6 @@ impl Parser {
         snapshot.push_str(&text[tail..]);
         snapshot
     }
-}
-
-fn unique_lines<'a>(
-    sources: impl IntoIterator<Item = (usize, &'a str)>,
-) -> HashMap<&'a str, Option<usize>> {
-    let mut lines = HashMap::new();
-    for (mut offset, text) in sources {
-        for piece in text.split_inclusive('\n') {
-            let line = piece.lines().next().unwrap_or("");
-            let position = lines.entry(line).or_insert(Some(offset));
-            if *position != Some(offset) {
-                *position = None;
-            }
-            offset += piece.len();
-        }
-    }
-    lines
 }
 
 type RecordOccurrence<'a> =

@@ -2160,7 +2160,11 @@ mod report_tests {
     }
 
     fn completed(id: Option<&str>, blocks: &[&str]) -> Value {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut event = assistant(id, "");
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        event["uuid"] = json!(format!("00000000-0000-0000-0000-{sequence:012x}"));
         let mut content: Vec<_> = blocks
             .iter()
             .map(|text| json!({"type":"text","text":text}))
@@ -2190,7 +2194,7 @@ mod report_tests {
     async fn claude_native_byte_chunks_and_authoritative_block_index() {
         let mut decoder = decoder(Provider::Claude);
         let mut seen = Observed::default();
-        let body = format!("Préface\n{MARKER}");
+        let body = format!("Préface\n{MARKER}\nFinal prose");
         let records = [
             init(),
             message_start(Some("primary")),
@@ -2203,8 +2207,7 @@ mod report_tests {
             completion("primary", &body),
             block_end(1),
             stream(json!({"type":"message_stop"})),
-            completion("primary", &body),
-            result(&format!("{body}\nFinal prose")),
+            result(&body),
         ];
         let steps: Vec<_> = records
             .iter()
@@ -2241,7 +2244,7 @@ mod report_tests {
         assert_eq!(seen.reports, vec![milestone("café")]);
         assert_eq!(seen.text, "Préface\nFinal prose");
         assert_eq!(decoder.text.as_deref(), Some(seen.text.as_str()));
-        assert_eq!(seen.source_bytes, body.len() * 4 + "\nFinal prose".len());
+        assert_eq!(seen.source_bytes, body.len() * 3 - "\nFinal prose".len());
     }
 
     #[test]
@@ -2325,7 +2328,6 @@ mod report_tests {
                 block_start(0, "text"),
                 delta(0, &first),
                 completion("primary", &corrected),
-                completion("primary", &corrected),
                 block_end(0),
             ],
         );
@@ -2338,7 +2340,9 @@ mod report_tests {
             [block_start(1, "text"), delta(1, MARKER), block_end(1)],
         );
         assert_eq!(seen.reports, vec![milestone("café"); 3]);
-        seen.feed(&mut decoder, [assistant(Some("primary"), &repeated)]);
+        let mut next = completion("primary", &repeated);
+        next["uuid"] = json!("11234567-89ab-cdef-0123-456789abcdef");
+        seen.feed(&mut decoder, [next]);
         assert_eq!(seen.text, "Corrected prose\nMore");
         assert_eq!(seen.reports, vec![milestone("café"); 4]);
     }
@@ -2395,6 +2399,10 @@ mod report_tests {
             seen.text,
             format!("One\n{MARKER}Two\n{MARKER}Three Four Five {MARKER}")
         );
+        assert!(seen.reports.is_empty());
+        decoder = self::decoder(Provider::Claude);
+        seen = Observed::default();
+        seen.feed(&mut decoder, [init()]);
         let duplicated = |event: Value| {
             event
                 .to_string()
@@ -2444,9 +2452,11 @@ mod report_tests {
         let body: String = (0..1024)
             .map(|index| format!("Prose\n{}\n", MARKER.replace("café", &index.to_string())))
             .collect();
-        let record = delta(0, &body);
-        seen.feed(&mut decoder, [block_start(0, "text")]);
-        decoder.decode(record.to_string().as_bytes()).unwrap();
+        seen.feed(&mut decoder, [block_start(0, "text"), delta(0, &body)]);
+        assert_eq!(seen.text, format!("Old{later}"));
+        decoder
+            .decode(completion("m", &body).to_string().as_bytes())
+            .unwrap();
         let mut events = decoder.take_report_record().events;
         let prose = "Prose\n".repeat(1024);
         assert!(
@@ -2457,10 +2467,154 @@ mod report_tests {
             assert!(matches!(event, Output::Report(report)
                 if serde_json::to_value(&report).unwrap() == milestone(&index.to_string())));
         }
-        seen.feed(&mut decoder, [delta(0, "@@rep")]);
+        seen.feed(&mut decoder, [block_start(0, "text"), delta(0, "@@rep")]);
         assert!(matches!(decoder.interrupt_reports().as_slice(),
             [Output::Snapshot(text)] if text == &format!("{prose}@@rep{later}")));
         assert!(decoder.interrupt_reports().is_empty());
+    }
+
+    #[test]
+    fn claude_replayed_completion_cannot_replace_the_open_block() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let first = completion("m", &format!("First\n{MARKER}"));
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                first.clone(),
+                block_end(0),
+                block_start(1, "text"),
+                delta(1, "Second"),
+                first,
+                delta(1, " continues"),
+                block_end(1),
+            ],
+        );
+        assert_eq!(seen.text, "First\nSecond continues");
+        assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[test]
+    fn claude_conflicting_snapshot_freezes_before_any_block_claims() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("a")),
+                block_start(0, "text"),
+                delta(0, MARKER),
+                completed(Some("b"), &["Snapshot\n", MARKER]),
+            ],
+        );
+        assert_eq!(seen.text, format!("{MARKER}Snapshot\n{MARKER}"));
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_freeze_survives_a_new_valid_message_and_completion() {
+        for (unknown, raw_text) in [
+            (
+                assistant(Some("a"), "No completion identity"),
+                "No completion identity",
+            ),
+            (json!({"type":"assistant"}), ""),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(
+                &mut decoder,
+                [
+                    init(),
+                    message_start(Some("a")),
+                    block_start(0, "text"),
+                    delta(0, &format!("{MARKER}\n")),
+                    block_end(0),
+                    block_start(1, "text"),
+                    delta(1, "@@rep"),
+                    unknown,
+                    block_end(1),
+                    stream(json!({"type":"message_stop"})),
+                    message_start(Some("b")),
+                    block_start(0, "text"),
+                    delta(0, &format!("{MARKER}\n")),
+                    completion("b", &format!("{MARKER}\n")),
+                ],
+            );
+            assert_eq!(seen.text, format!("@@rep{raw_text}{MARKER}\n"));
+            assert_eq!(seen.reports, vec![milestone("café")]);
+        }
+    }
+
+    #[test]
+    fn claude_partial_replay_keeps_the_completed_revision() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                completion("m", "Completed"),
+                block_end(0),
+                block_start(0, "text"),
+                delta(0, "@@rep"),
+            ],
+        );
+        assert_eq!(seen.text, "Completed");
+        seen.output(decoder.interrupt_reports());
+        assert_eq!(seen.text, "Completed@@rep");
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_tail_output_and_terminal_flush_follow_parser_order() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [init(), message_start(Some("m")), block_start(0, "text")],
+        );
+        let mut read = |native: Value| {
+            decoder.decode(native.to_string().as_bytes()).unwrap();
+            decoder.take_report_record().events
+        };
+        assert!(
+            matches!(read(delta(0, &format!("Before\n{MARKER}\nAfter\n"))).as_slice(),
+            [Output::Delta(before), Output::Report(_), Output::Delta(after)]
+            if before == "Before\n" && after == "After\n")
+        );
+        assert!(read(delta(0, "@@rep")).is_empty());
+        assert!(matches!(read(result("Final")).as_slice(),
+            [Output::Delta(pending), Output::Snapshot(answer)]
+            if pending == "@@rep" && answer == "Final"));
+    }
+
+    #[test]
+    fn claude_rewritten_aggregate_keeps_the_mid_line_competing_origin() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                completed(Some("one"), &[&format!("{MARKER}\n")]),
+                assistant(None, "Ordinary prose without a newline"),
+                assistant(None, "@@rep"),
+                assistant(None, MARKER.strip_prefix("@@rep").unwrap()),
+            ],
+        );
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        let aggregate = format!("Revised prose\n{MARKER}\n");
+        seen.feed(&mut decoder, [result(&aggregate)]);
+        assert_eq!(seen.text, aggregate);
+        assert_eq!(decoder.text, Some(aggregate));
+        assert_eq!(seen.reports, vec![milestone("café")]);
     }
 
     #[test]
@@ -2470,18 +2624,16 @@ mod report_tests {
         let duplicates = format!("{MARKER}\n{MARKER}");
         let repeated = format!("{duplicates}\nAnswer");
         let fenced = format!("```\n{MARKER}\n```\n");
-        let joined = vec![
+        let separate_copy = vec![
             completed(Some("one"), &[&format!("{MARKER}\n")]),
-            assistant(None, "@@rep"),
-            assistant(None, MARKER.strip_prefix("@@rep").unwrap()),
+            assistant(None, MARKER),
+            assistant(None, "Tail"),
         ];
-        let mut separate_copy = joined.clone();
-        separate_copy[1] = assistant(None, MARKER);
         for (history, aggregate, expected, count) in [
             (
                 vec![single.clone()],
                 ordinary.as_str(),
-                "Different final prose\r\n",
+                ordinary.as_str(),
                 1,
             ),
             (vec![single.clone()], &duplicates, &duplicates, 1),
@@ -2497,7 +2649,6 @@ mod report_tests {
                 "Answer",
                 2,
             ),
-            (joined, MARKER, MARKER, 1),
             (separate_copy, &ordinary, &ordinary, 1),
             (vec![single], &fenced, &fenced, 1),
             (vec![], &ordinary, &ordinary, 0),
