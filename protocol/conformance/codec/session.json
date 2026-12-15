@@ -22,6 +22,18 @@
       "expect": {"accept": true}
     },
     {
+      "name": "overwritten data is deferred even without a tool data budget",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":\"\\ud800\",\"data\":{\"text\":\"ok\"}}",
+      "expect": {"accept": true, "fields": {"data.text": "ok"}}
+    },
+    {
+      "name": "an overwritten notice count still requires a representable decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"events_discarded\",\"count\":1e-999999999999999999999,\"count\":1}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
       "name": "answer_snapshot truncated",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_snapshot\",\"turn_id\":\"t1\",\"data\":{\"text\":\"x\",\"truncated\":true}}",
@@ -78,10 +90,40 @@
       "expect": {"accept": false, "code": "core_error"}
     },
     {
+      "name": "opaque tool input accepts a finite decimal outside binary64",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"values\":[1e309,1e-1999999999999999997]}}}",
+      "expect": {"accept": true, "fields": {"data.input.values.0": "1E+309", "data.input.values.1": "1E-1999999999999999997"}}
+    },
+    {
+      "name": "opaque tool input rejects an exponent below the decimal range",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":[1e-999999999999999999999]}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "an overwritten sequence still requires decodable text",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":\"\\ud800\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
+      "name": "an overwritten capped input is skipped before decoding",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":\"\\ud800\",\"input\":1e309}}",
+      "expect": {"accept": true, "fields": {"data.input": "1E+309"}}
+    },
+    {
       "name": "field assertion uses the decoded opaque number",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"n\":1.5e0}}}",
       "expect": {"accept": true, "fields": {"data.input.n": "1.5"}}
+    },
+    {
+      "name": "field assertion preserves an opaque integer wider than u64",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"tool_call\",\"turn_id\":\"t1\",\"data\":{\"call_id\":\"k1\",\"tool\":\"test\",\"category\":\"other\",\"status\":\"completed\",\"input\":{\"n\":18446744073709551617}}}",
+      "expect": {"accept": true, "fields": {"data.input.n": "18446744073709551617"}}
     },
     {
       "name": "complete tool approval with opaque input of exactly 1 MiB",
@@ -93,6 +135,12 @@
         "suffix": "\"}}}}"
       },
       "expect": {"accept": true}
+    },
+    {
+      "name": "a budgeted network object skips an overwritten host",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"network\":{\"host\":\"\\ud800\",\"host\":\"example.test\",\"protocol\":\"https\"}}}}",
+      "expect": {"accept": true, "fields": {"data.action.network.host": "example.test"}}
     },
     {
       "name": "complete tool approval with opaque input of 1 MiB plus one byte",
@@ -298,6 +346,18 @@
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[{\"text\":\"Step\",\"status\":\"in_progress\"}]}}",
       "expect": {"accept": true}
+    },
+    {
+      "name": "an overwritten plan array skips the contents of non-object entries",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[1e-999999999999999999999],\"entries\":[]}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "a retained plan array still rejects non-object entries",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[1e-999999999999999999999]}}",
+      "expect": {"accept": false, "code": "core_error"}
     },
     {
       "name": "usage at 2^64-1",

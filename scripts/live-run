@@ -87,13 +87,12 @@ DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
 NATIVE_PROBE_SECONDS = 16
-WATCHDOG_SETTLE_SECONDS = 20
+# Provider teardown and post-exit evidence collection share the campaign reserve.
+WATCHDOG_SETTLE_SECONDS = 20 + live_native.IPC_OBSERVATION_SECONDS
 # Help, backend, optional security fallback, TLS and its retry, sentinel and auth.
 # Five probes can audit IPC. Each probe can spend 10 s settling its group, 3 s
-# joining its proxy and 1 s draining its reply. Allow setup and final cleanup too.
-NATIVE_STARTUP_SECONDS = (
-    7 * (NATIVE_PROBE_SECONDS + 14) + 5 * live_native.IPC_OBSERVATION_SECONDS + WATCHDOG_SETTLE_SECONDS
-)
+# joining its proxy and 1 s draining its reply.
+NATIVE_STARTUP_SECONDS = 7 * (NATIVE_PROBE_SECONDS + 14) + 5 * live_native.IPC_OBSERVATION_SECONDS
 RULE_GUARD_FAILED = 3
 
 
@@ -251,6 +250,12 @@ def time_limit(deadline, ceiling=None):
     if remaining <= 0:
         raise TimeoutError("The campaign reached its deadline.")
     return remaining if ceiling is None else min(ceiling, remaining)
+
+
+def archive_retry_deadline(deadline):
+    """Allow the archive work budget and its full cleanup reserve within the campaign."""
+    local_deadline = time.monotonic() + ARCHIVE_RETRY_SECONDS + WATCHDOG_SETTLE_SECONDS
+    return local_deadline if deadline is None else min(deadline, local_deadline)
 
 
 def git(path: Path, *args: str, capture=False, deadline=None) -> bytes | None:
@@ -916,21 +921,22 @@ class Run:
         """Retry pending archive work under the lease without a login or inference launch."""
         pending = pending_archive_rows(data)
         bounded = deadline is not None
-        deadline = min(deadline if bounded else float("inf"), time.monotonic() + ARCHIVE_RETRY_SECONDS)
-        if not pending or time.monotonic() >= deadline or (bounded and data["launches"] >= data["max_launches"]):
+        deadline = archive_retry_deadline(deadline)
+        work_deadline = deadline - WATCHDOG_SETTLE_SECONDS
+        if not pending or time.monotonic() >= work_deadline or (bounded and data["launches"] >= data["max_launches"]):
             return
-        unavailable = live_boundary.preflight(timeout=time_limit(deadline, 5))
+        unavailable = live_boundary.preflight(timeout=time_limit(work_deadline, 5))
         if unavailable is not None:
             raise HarnessError(f"Seatbelt unavailable: {unavailable}.")
         live_native.check_default_homes(os.environ)
         executable = live_native.native_binary("codex")
         for root, row in sorted(pending):
             current = self.state()
-            if time.monotonic() >= deadline or (bounded and current["launches"] >= current["max_launches"]):
+            if time.monotonic() >= work_deadline or (bounded and current["launches"] >= current["max_launches"]):
                 return
             path = Path(root)
             if (row not in {"X-A", "X-F"} or root not in data["scratch"] or not RUN_NAME.fullmatch(path.name)
-                    or path.parent != self._elevated_codex_root(deadline=deadline)):
+                    or path.parent != self._elevated_codex_root(deadline=work_deadline)):
                 raise HarnessError("The recorded Codex archive has no claimed scratch.")
             guard = ConfigGuard(path / "ws", {"HOME": str(path / "home")})
             inventory = self._elevated_inventory(path, guard, {})
@@ -1027,6 +1033,7 @@ class ElevatedLaunch:
         self.run = run
         self.row = row
         self.deadline = deadline
+        self.work_deadline = deadline - WATCHDOG_SETTLE_SECONDS
         self.inventory = inventory
         self.fixture = fixture
         self.native_executable = native_executable
@@ -1049,7 +1056,7 @@ class ElevatedLaunch:
     def invoke(self, args: list[str], *, read_stdout=False) -> subprocess.CompletedProcess:
         """Route an explicit version, auth, or archive helper through the same gate."""
         return run_cli([*self.executable, *args], read_stdout=read_stdout, cwd=self.inventory.run / "ws",
-                       timeout=time_limit(self.deadline, CLI_TIMEOUT))
+                       timeout=time_limit(self.work_deadline, CLI_TIMEOUT))
 
     def frames(self) -> tuple[dict, ...]:
         """Snapshot in-memory native frames stamped by the registered launcher."""
@@ -1074,7 +1081,8 @@ class ElevatedLaunch:
         fixture = self.fixture
         return {
             "run": str(self.run.path), "row": self.row, "deadline": self.deadline,
-            "startup_deadline": self.deadline if startup_deadline is None else startup_deadline,
+            "work_deadline": self.work_deadline,
+            "startup_deadline": self.work_deadline if startup_deadline is None else startup_deadline,
             "root": str(self.inventory.run), "config": list(map(str, self.inventory.config)),
             "protected": list(map(str, self.inventory.protected)),
             "state": list(map(str, self.inventory.state)),
@@ -1089,7 +1097,11 @@ class ElevatedLaunch:
     def watch(self, lease_lock):
         """Hold the lease in a child that survives the driver and takes over on EOF."""
         startup_seconds = 5 if self.fixture is not None else 45 if self.archive_only else NATIVE_STARTUP_SECONDS
-        startup_deadline = min(self.deadline, time.monotonic() + startup_seconds)
+        now = time.monotonic()
+        # A provider group may take ten seconds to stop before other cleanup can finish.
+        startup_deadline = min(self.work_deadline, now + startup_seconds)
+        if startup_deadline <= now:
+            raise WatchdogStartupError("The campaign has no time left for watchdog startup and cleanup.")
         self.ticket.mkdir(mode=0o700)
         config = self.ticket / "fixture.json"
         lease = control_dir() / ELEVATED_LEASE
@@ -1141,17 +1153,14 @@ class ElevatedLaunch:
                     finally:
                         if self.native_executable and ELEVATED_ROWS[self.row][0] == "codex":
                             for entry in pending_threads(self.run.state(), root=self.inventory.run):
-                                if entry.get("row") == self.row and time.monotonic() < self.deadline:
+                                if entry.get("row") == self.row and time.monotonic() < self.work_deadline:
                                     archived = self.invoke(["--no-daemon", "archive", entry["id"]])
                                     archive_failed |= archived.returncode != 0
             finally:
                 with suppress(BrokenPipeError):
                     os.write(live_write, b"+")
-                settle_timeout = WATCHDOG_SETTLE_SECONDS
-                if not started:
-                    settle_timeout = min(settle_timeout, max(0, startup_deadline - time.monotonic()))
                 try:
-                    code = watcher.wait(timeout=settle_timeout)
+                    code = watcher.wait(timeout=live_boundary.settle_time(self.deadline, WATCHDOG_SETTLE_SECONDS))
                 except subprocess.TimeoutExpired:
                     if not started:
                         publish_lease("failed", self.ticket, self.inventory.run)
@@ -1176,7 +1185,7 @@ class ElevatedLaunch:
                         reason = f"child exited before acknowledging readiness, status {code}"
                     raise WatchdogStartupError(f"The elevated watchdog did not start ({reason}).")
                 if trace_worker is not None:
-                    trace_worker.join(timeout=2)
+                    trace_worker.join(timeout=live_boundary.settle_time(self.deadline, 2))
                     self._trace_failed |= trace_worker.is_alive()
                 if code == 124 and not os.path.lexists(lease):
                     raise HarnessError("The elevated campaign reached its deadline.")
@@ -1215,7 +1224,8 @@ class ElevatedWatchdog:
         self.run = Run(Path(data["run"]))
         self.row = data["row"]
         self.campaign_deadline = data["deadline"]
-        self.deadline = min(data.get("startup_deadline", self.campaign_deadline), self.campaign_deadline)
+        self.work_deadline = data["work_deadline"]
+        self.deadline = data["startup_deadline"]
         root = Path(data["root"])
         config, protected, state = (tuple(map(Path, data[key])) for key in ("config", "protected", "state"))
         self.inventory = live_boundary.PathInventory(root, config, protected, state)
@@ -1385,7 +1395,7 @@ class ElevatedWatchdog:
                     ], probe=kind, probe_scratch=scratch, provider_deadline=provider_deadline,
                 )
         finally:
-            worker.join(timeout=min(1, max(0, self.deadline - time.monotonic())))
+            worker.join(timeout=live_boundary.settle_time(self.campaign_deadline, 1))
             self.unsettled_groups |= worker.is_alive()
         if self.stopped.is_set() or self.unsettled_groups or len(output) > 65536 or time.monotonic() >= self.deadline:
             raise live_native.Unestablished(f"The native {kind} probe did not complete.")
@@ -1566,7 +1576,7 @@ class ElevatedWatchdog:
                     self.rollout_baseline = self.native.rollouts()
                 if audit_needed:
                     try:
-                        audit = live_native.begin_ipc(deadline=self.deadline)
+                        audit = live_native.begin_ipc(deadline=self.campaign_deadline, start_deadline=self.deadline)
                     except (OSError, subprocess.SubprocessError, live_native.Unestablished):
                         self._block(f"The native {kind} IPC audit could not be started.")
                         return 125
@@ -1585,7 +1595,7 @@ class ElevatedWatchdog:
                     env.update(live_native.CODEX_TRACE_ENV)
                 if codex_session:
                     try:
-                        trace = live_native.CodexTracePipe(self.deadline)
+                        trace = live_native.CodexTracePipe(self.campaign_deadline)
                     except (OSError, subprocess.SubprocessError):
                         self._block("The private Codex App Server trace reader could not be started.")
                         return 125
@@ -1635,17 +1645,17 @@ class ElevatedWatchdog:
                     proxy.revoke()
             finally:
                 try:
-                    group_stopped = group is None or group.stop()
+                    group_stopped = group is None or group.stop(deadline=self.campaign_deadline)
                 finally:
                     if not group_stopped:
                         self.unsettled_groups = True
                         self.stopped.set()
                     proxy_closed = False
                     try:
-                        proxy_closed = proxy is None or proxy.join()
+                        proxy_closed = proxy is None or proxy.join(deadline=self.campaign_deadline)
                     finally:
                         self.unsettled_groups |= not proxy_closed
-                        trace_code = trace.finish() if trace is not None else code
+                        trace_code = trace.finish(deadline=self.campaign_deadline) if trace is not None else code
             if group is not None and group.startup == "rejected":
                 self._record(receipt, "boundary_failed", exec_released=True)
                 raise HarnessError("Seatbelt did not reach provider startup.")
@@ -1725,11 +1735,13 @@ class ElevatedWatchdog:
                 self.failed = True
                 code = 126
             with suppress(OSError):
+                conn.settimeout(live_boundary.settle_time(self.campaign_deadline, 2))
                 conn.sendall(f"{code if code >= 0 else 128 - code}\n".encode())
 
     def watch(self, ready):
         """Stop on driver EOF or deadline, then publish the final guard result."""
         workers = []
+        workers_pending = False
         driver_lost = timed_out = False
         guarding = listening = False
         startup_stage = "native plan setup"
@@ -1766,7 +1778,7 @@ class ElevatedWatchdog:
                 self._publish("active")
                 os.write(ready, b"+")
                 os.close(ready)
-                self.deadline = self.campaign_deadline
+                self.deadline = self.work_deadline
                 startup_stage = None
                 try:
                     while not self.stopped.is_set():
@@ -1776,7 +1788,7 @@ class ElevatedWatchdog:
                             driver_lost = not os.read(self.liveness, 1)
                             timed_out = time.monotonic() >= self.deadline
                             break
-                        if remaining <= 0:
+                        if time.monotonic() >= self.deadline:
                             timed_out = True
                             break
                         if listener in readable:
@@ -1788,7 +1800,9 @@ class ElevatedWatchdog:
                     self.stopped.set()
                     listener.close()
                     for worker in workers:
-                        worker.join()
+                        worker.join(timeout=live_boundary.settle_time(self.campaign_deadline))
+                    workers_pending = any(worker.is_alive() for worker in workers)
+                    self.unsettled_groups |= workers_pending
         except live_native.Unestablished as error:
             if guarding and isinstance(error, live_native.RuleGate):
                 self._fail_rule_guard(error)
@@ -1802,7 +1816,8 @@ class ElevatedWatchdog:
         finally:
             if not listening and select.select([self.liveness], [], [], 0)[0]:
                 driver_lost = not os.read(self.liveness, 1)
-            if self.native_state is not None:
+            # Keep ownership intact while any worker can still use the native state.
+            if self.native_state is not None and not workers_pending:
                 try:
                     self.native_state.close(cleanup=not self.unsettled_groups)
                 except (OSError, live_boundary.BoundaryError):
@@ -2473,7 +2488,7 @@ def finish(holder: str, dry_run: bool, *, deadline=None) -> dict | None:
             if not elevated:
                 archive_pending(run, data)
             else:
-                settlement_deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + ARCHIVE_RETRY_SECONDS)
+                settlement_deadline = archive_retry_deadline(deadline)
                 run.retry_archives(data, lease_lock, deadline=deadline)
                 data = run.state()
                 if pending_archive_rows(data):

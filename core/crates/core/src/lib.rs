@@ -41,10 +41,11 @@ mod session;
 mod time;
 mod user_cli;
 
-use process::{StopReason, stop_channel};
+use process::{Stop, StopHandle, StopReason, stop_channel};
 use protocol::{Inbound, RunIdentity, Writer};
+use std::io;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 /// Exit status for an unattributable invalid operation frame.
@@ -63,34 +64,60 @@ pub fn main_entry() -> ! {
         Ok(runtime) => runtime,
         Err(_) => std::process::exit(STARTUP_EXIT),
     };
-    let identity = Arc::new(Mutex::new(None));
-    let Ok((writer, output)) = Writer::start(Arc::clone(&identity)) else {
-        std::process::exit(STARTUP_EXIT);
-    };
-    let code = runtime.block_on(serve(&writer, &identity));
-    if code == 0 {
-        // Wait until `finished` is written or stdout fails. A stalled reader
-        // keeps the core here; the SDK watchdog closes the pipe in that case.
-        let _ = output.join();
-    }
+    let code = runtime.block_on(serve(start_stdio));
     std::process::exit(code)
 }
 
-async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
-    if process::start_spawner(tokio::runtime::Handle::current()).is_err() {
-        return STARTUP_EXIT;
-    }
+fn start_stdio(
+    identity: Arc<Mutex<Option<RunIdentity>>>,
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+) -> io::Result<(Writer, impl FnOnce())> {
+    let (writer, output) = Writer::start(identity)?;
+    process::start_spawner(tokio::runtime::Handle::current())?;
+    protocol::spawn_reader(sender, close, stop)?;
+    // A stalled reader keeps the core here until the SDK watchdog closes its pipe.
+    Ok((writer, move || {
+        let _ = output.join();
+    }))
+}
+
+async fn serve<F: FnOnce()>(
+    start_io: impl FnOnce(
+        Arc<Mutex<Option<RunIdentity>>>,
+        mpsc::Sender<Inbound>,
+        watch::Sender<Option<String>>,
+        StopHandle,
+    ) -> io::Result<(Writer, F)>,
+) -> i32 {
+    let identity = Arc::new(Mutex::new(None));
     // The stdin reader reserves one slot for an ordered overflow marker.
-    let (sender, mut frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
+    let (sender, frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
     let (stop_handle, stop) = stop_channel();
-    let (close_tx, close) = tokio::sync::watch::channel(None);
-    if protocol::spawn_reader(sender, close_tx, stop_handle.clone()).is_err() {
+    let (close_tx, close) = watch::channel(None);
+    let Ok((writer, finish_output)) =
+        start_io(Arc::clone(&identity), sender, close_tx, stop_handle.clone())
+    else {
         return STARTUP_EXIT;
+    };
+    let code = dispatch(&writer, &identity, frames, close, stop_handle, stop).await;
+    if code == 0 {
+        finish_output();
     }
+    code
+}
+
+async fn dispatch(
+    writer: &Writer,
+    identity: &Mutex<Option<RunIdentity>>,
+    mut frames: mpsc::Receiver<Inbound>,
+    close: watch::Receiver<Option<String>>,
+    stop_handle: StopHandle,
+    stop: Stop,
+) -> i32 {
     let first = frames.recv().await.unwrap_or(Inbound::Eof);
-    // The SDK sends the budget left at its write, so the core counts it from
-    // the receipt of the complete request frame and only pipe transit stays
-    // uncounted (docs/protocol.md "Deadlines").
+    // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
         Inbound::OpenSession(id, request) => {
@@ -115,7 +142,8 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
                 run_id: request.run_id.clone(),
                 provider: request.provider,
             });
-            let outcome = operation::run(request, writer, &stop, start).await;
+            let deadline = operation::deadline_after(request.deadline_seconds, start);
+            let outcome = operation::run(request, writer, &stop, deadline).await;
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
         }
@@ -133,4 +161,49 @@ async fn serve(writer: &Writer, identity: &Mutex<Option<RunIdentity>>) -> i32 {
         _ => return INVALID_FRAME_EXIT,
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn work_crossing_the_hello_based_deadline_fits_the_budget_from_receipt() {
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let before_write = Duration::from_secs(1);
+        let budget = Duration::from_secs(2);
+        let frame = json!({
+            "type": "run", "run_id": "r1", "provider": "codex", "cwd": "/w",
+            "prompt": "Hi", "permissions": "prompt_only", "deadline_seconds": budget.as_secs_f64(),
+        });
+        let frame = protocol::parse_frame(frame.to_string().as_bytes(), true);
+        let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
+            let writer = Writer::new();
+            let output = writer.clone();
+            assert!(hello_tx.send((Instant::now(), sender)).is_ok());
+            Ok((writer, move || {
+                let finished = output.take_finished_for_test().expect("run did not finish");
+                assert_eq!(finished["result"]["run_id"], "r1");
+                assert_eq!(finished["result"]["status"], "succeeded", "{finished}");
+            }))
+        };
+        let send = async {
+            // The SDK can send only after the core started its writer.
+            let (hello, sender) = hello_rx.await.unwrap();
+            advance(before_write).await;
+            assert!(sender.send(frame).await.is_ok());
+            hello
+        };
+
+        let run = operation::TEST_RUN_DELAY.scope(Duration::from_millis(1500), serve(start_io));
+        let (code, hello) = tokio::join!(biased; run, send);
+        assert_eq!(code, 0);
+        let finished = Instant::now();
+        assert!(finished > hello + budget);
+        assert!(finished < hello + before_write + budget);
+    }
 }

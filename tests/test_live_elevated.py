@@ -596,7 +596,8 @@ class CampaignTest(base.ScratchTest):
         with run.elevated_workspace("codex") as root:
             rules = root / "ws" / ".codex" / "rules"
             rules.parent.mkdir(exist_ok=True)
-            spec = harness.ElevatedLaunch(run, "X-F", time.monotonic() + 10, boundary.PathInventory(root, ()),
+            deadline = time.monotonic() + 10 + harness.WATCHDOG_SETTLE_SECONDS
+            spec = harness.ElevatedLaunch(run, "X-F", deadline, boundary.PathInventory(root, ()),
                                           fixture_for(PYTHON), False)
             report, channel = io.StringIO(), io.BytesIO()
 
@@ -1210,12 +1211,12 @@ else:
             server = Mock(_lock=threading.Lock(), _thread=worker, _workers=set(), _failed=False)
             stopped = []
 
-            def confirm():
+            def confirm(*, deadline):
                 try:
                     os.killpg(run.state()["generations"][0]["pgid"], 0)
                 except ProcessLookupError:
                     stopped.append(True)
-                return boundary.LocalServer.join(server, timeout=0.01)
+                return boundary.LocalServer.join(server, timeout=0.01, deadline=deadline)
 
             proxy.join.side_effect = confirm
             with (
@@ -1295,7 +1296,8 @@ else:
         watcher, driver = socket.socketpair()
         self.addCleanup(driver.close)
         inventory = boundary.PathInventory(root, ())
-        spec = harness.ElevatedLaunch(run, "C-A", time.monotonic() + 10, inventory, fixture_for(PYTHON), True)
+        deadline = time.monotonic() + 10 + harness.WATCHDOG_SETTLE_SECONDS
+        spec = harness.ElevatedLaunch(run, "C-A", deadline, inventory, fixture_for(PYTHON), True)
         spec.ticket.mkdir(mode=0o700)
         g = harness.ElevatedWatchdog(spec.ticket, read, spec._description(), watcher.detach())
         self.addCleanup(g.trace.close)
@@ -1485,7 +1487,7 @@ else:
         self.core()
         if not kill:
             with run._update() as data:
-                data["deadline"] = time.monotonic() + 8
+                data["deadline"] = time.monotonic() + 8 + harness.WATCHDOG_SETTLE_SECONDS
         with socket.create_server(("127.0.0.1", 0)) as upstream:
             upstream.settimeout(12)
             driver = subprocess.Popen(  # The driver imports the SDK from the active venv.

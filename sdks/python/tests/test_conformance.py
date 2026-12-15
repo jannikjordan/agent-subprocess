@@ -887,7 +887,7 @@ class CaseFilesTest(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):
     """Mark a whole-module run, which must account for every case."""
-    OUTCOMES.whole_module = True
+    OUTCOMES.loaded(loader)
     return tests
 
 
