@@ -53,17 +53,21 @@ pub(super) fn verify_mount(file: &File, _access: Access) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn verify_linux_filesystem(magic: libc::c_long, access: Access) -> io::Result<()> {
+pub(super) fn verify_linux_filesystem(magic: impl Into<i128>, access: Access) -> io::Result<()> {
+    // Widen losslessly because the supported musl and glibc targets differ
+    // in the signedness of statfs::f_type.
+    let magic = magic.into();
     let supported = [
-        libc::EXT4_SUPER_MAGIC,
-        libc::BTRFS_SUPER_MAGIC,
-        libc::XFS_SUPER_MAGIC,
-        libc::TMPFS_MAGIC,
+        i128::from(libc::EXT4_SUPER_MAGIC),
+        i128::from(libc::BTRFS_SUPER_MAGIC),
+        i128::from(libc::XFS_SUPER_MAGIC),
+        i128::from(libc::TMPFS_MAGIC),
     ];
     // OverlayFS enforces DAC on overlay inodes. Keep storage on a verified
     // native filesystem so schema identity does not depend on overlay copy-up.
-    (supported.contains(&magic)
-        || access == Access::Ancestor && magic == libc::OVERLAYFS_SUPER_MAGIC)
+    let overlay_ancestor =
+        access == Access::Ancestor && magic == i128::from(libc::OVERLAYFS_SUPER_MAGIC);
+    (supported.contains(&magic) || overlay_ancestor)
         .then_some(())
         .ok_or_else(refused)
 }

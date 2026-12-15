@@ -443,7 +443,7 @@ fn unknown_acl_model_refuses_before_creating_a_directory() {
 #[test]
 fn linux_accepts_overlay_ancestors_only() {
     use libc::{FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC};
-    os::verify_linux_filesystem(OVERLAYFS_SUPER_MAGIC, Access::Ancestor).unwrap();
+    assert!(os::verify_linux_filesystem(OVERLAYFS_SUPER_MAGIC as u64, Access::Ancestor).is_ok());
     os::verify_linux_filesystem(TMPFS_MAGIC, Access::Base).unwrap();
     assert!(os::verify_linux_filesystem(OVERLAYFS_SUPER_MAGIC, Access::Base).is_err());
     for magic in [FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC] {
