@@ -6,7 +6,6 @@
 use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
-#[cfg(test)]
 use crate::reports::TaskReport;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -27,6 +26,7 @@ pub const FEATURES: &[&str] = &[
     "interactive_permission_modes",
     "interactive_ephemeral",
     crate::evidence::OUTPUT_SCHEMA,
+    crate::evidence::REPORTS,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -56,6 +56,8 @@ pub struct RunFrame {
     /// Keep the exact JSON for the schema compiler, including duplicate
     /// names and numeric spelling.
     pub(crate) output_schema: Option<Box<RawValue>>,
+    /// The exact report specification, compiled once the route is eligible.
+    pub(crate) reports: Option<Box<RawValue>>,
 }
 
 /// A validated `list_providers` frame.
@@ -188,22 +190,29 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             executable: executable(frame.get("executable"))?,
             persistent: persistent(frame)?,
             resume_session_id: string_if_present(frame, "resume_session_id")?,
-            output_schema: frame
-                .get("output_schema")
-                .map(|value| {
-                    let raw = value.as_str().ok_or(())?;
-                    if !raw.starts_with('{') {
-                        return Err(());
-                    }
-                    RawValue::from_string(raw.to_owned()).map_err(|_| ())
-                })
-                .transpose()?,
+            output_schema: raw_object(frame, "output_schema")?,
+            reports: raw_object(frame, "reports")?,
         })
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
         Err(()) => Inbound::InvalidRun { run_id, provider },
     }
+}
+
+/// An exact opt-in object captured by its `Raw` projection. A repeated
+/// member projects to null and makes the frame invalid.
+fn raw_object(frame: &Map<String, Value>, key: &str) -> Result<Option<Box<RawValue>>, ()> {
+    frame
+        .get(key)
+        .map(|value| {
+            let raw = value.as_str().ok_or(())?;
+            if !raw.starts_with('{') {
+                return Err(());
+            }
+            RawValue::from_string(raw.to_owned()).map_err(|_| ())
+        })
+        .transpose()
 }
 
 fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
@@ -279,6 +288,17 @@ const fn payload(name: &'static str) -> Field {
         projection: Projection::Payload {
             unique: false,
             format: PayloadFormat::Decoded,
+        },
+    }
+}
+
+/// A unique exact opt-in object whose bytes reach its own validator.
+const fn raw_payload(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Raw,
         },
     }
 }
@@ -470,13 +490,8 @@ const RUN: &[Field] = &[
     plain("executable"),
     plain("session"),
     plain("resume_session_id"),
-    Field {
-        name: "output_schema",
-        projection: Projection::Payload {
-            unique: true,
-            format: PayloadFormat::Raw,
-        },
-    },
+    raw_payload("output_schema"),
+    raw_payload("reports"),
 ];
 const INVENTORY: &[Field] = &[
     plain("type"),
@@ -628,7 +643,6 @@ enum Pending {
 
 pub(crate) enum RunEvent {
     Plain(EventKind, Option<String>),
-    #[cfg(test)]
     Report(TaskReport),
 }
 
@@ -636,7 +650,6 @@ struct RunEventFrame<'a> {
     activity: Option<String>,
     kind: &'static str,
     provider: &'static str,
-    #[cfg(test)]
     report: Option<TaskReport>,
     run_id: &'a str,
     sequence: u64,
@@ -649,7 +662,6 @@ impl Serialize for RunEventFrame<'_> {
         frame.serialize_entry("activity", &self.activity)?;
         frame.serialize_entry("kind", self.kind)?;
         frame.serialize_entry("provider", self.provider)?;
-        #[cfg(test)]
         if let Some(report) = &self.report {
             frame.serialize_entry("report", report)?;
         }
@@ -667,7 +679,6 @@ impl RunEvent {
             activity: None,
             kind: "started",
             provider: run.provider.name(),
-            #[cfg(test)]
             report: None,
             run_id: &run.run_id,
             sequence,
@@ -682,7 +693,6 @@ impl RunEvent {
                     EventKind::Started => {}
                 }
             }
-            #[cfg(test)]
             Self::Report(report) => {
                 frame.kind = "report";
                 frame.report = Some(report);
@@ -1239,13 +1249,7 @@ mod tests {
             plain("type"),
             plain("run_id"),
             plain("provider"),
-            Field {
-                name: "output_schema",
-                projection: Projection::Payload {
-                    unique: true,
-                    format: PayloadFormat::Raw,
-                },
-            },
+            raw_payload("output_schema"),
         ];
         let project = |body: &str| {
             members(

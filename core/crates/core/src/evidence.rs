@@ -12,6 +12,7 @@ use crate::providers::{Permission, Provider, Session};
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
 pub(crate) const OUTPUT_SCHEMA: &str = "output_schema";
+pub(crate) const REPORTS: &str = "reports";
 const AUTO_REVIEW: &str = "interactive_auto_review";
 const FULL_ACCESS: &str = "interactive_full_access";
 pub(crate) const PERMISSION_MODES: [(&str, &str); 2] =
@@ -154,14 +155,22 @@ const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
     ),
 ];
 
+// No task report route has a live receipt yet (R2c.2 qualifies each cell).
+const REPORT_ROUTES: &[(RunRoute, &str)] = &[];
+
 #[cfg(test)]
 tokio::task_local! {
-    pub(crate) static TEST_SCHEMA_ROUTES: Vec<RunRoute>;
+    /// The routes a test enables for every run opt-in.
+    pub(crate) static TEST_RUN_ROUTES: Vec<RunRoute>;
 }
 
-/// Use the same evidence for inventory and inference.
-pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[String]>) -> bool {
-    if hooks::evidence_off(route.provider.name(), OUTPUT_SCHEMA) {
+/// Use the same evidence for inventory and inference of a run opt-in.
+pub(crate) fn supports_route(
+    feature: &str,
+    route: RunRoute,
+    _executable: Option<&[String]>,
+) -> bool {
+    if hooks::evidence_off(route.provider.name(), feature) {
         return false;
     }
     // The test runner supplies an explicit fake and a scenario inside its confined root.
@@ -176,7 +185,7 @@ pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[Stri
         return true;
     }
     #[cfg(test)]
-    if let Ok(allowed) = TEST_SCHEMA_ROUTES.try_with(|rows| rows.contains(&route)) {
+    if let Ok(allowed) = TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)) {
         return allowed
             && crate::operation::TEST_DISCOVERY_CANDIDATES
                 .try_with(|candidates| {
@@ -192,8 +201,12 @@ pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[Stri
                         .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
                 });
     }
-    SCHEMA_ROUTES
-        .iter()
+    let rows = if feature == OUTPUT_SCHEMA {
+        SCHEMA_ROUTES
+    } else {
+        REPORT_ROUTES
+    };
+    rows.iter()
         .any(|&(candidate, receipt)| candidate == route && !receipt.is_empty())
 }
 
@@ -214,7 +227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_schema_is_verified_only_for_fresh_prompt_only_macos_runs() {
+    fn only_verified_routes_enable_run_opt_ins() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
                 for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
@@ -227,7 +240,8 @@ mod tests {
                         let verified = platform == Platform::Darwin
                             && permission == Permission::PromptOnly
                             && session == Session::Ephemeral;
-                        assert_eq!(supports_output_schema(route, None), verified);
+                        assert_eq!(supports_route(OUTPUT_SCHEMA, route, None), verified);
+                        assert!(!supports_route(REPORTS, route, None));
                     }
                 }
             }

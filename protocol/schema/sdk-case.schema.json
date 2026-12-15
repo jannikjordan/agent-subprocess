@@ -46,6 +46,10 @@
       "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "output_schema"}}}}
     },
     {
+      "if": {"properties": {"operation": {"const": "run"}, "request": {"required": ["reports"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "reports"}}}}
+    },
+    {
       "if": {"properties": {"operation": {"const": "list_providers"}}},
       "then": {
         "properties": {
@@ -269,6 +273,7 @@
         "session": {"description": "RunRequest.session.", "enum": ["ephemeral", "persistent"]},
         "resume_session_id": {"description": "RunRequest.resume_session_id.", "type": "string"},
         "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"},
+        "reports": {"$ref": "conformance-case.schema.json#/$defs/run_request/properties/reports"},
         "opt_in": {
           "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
           "type": "array",

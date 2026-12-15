@@ -60,6 +60,37 @@
     "output_schema": {
       "description": "Opt-in feature output_schema. A closed object schema in the common subset, limited to 16 KiB of compact UTF-8 JSON.",
       "type": "object"
+    },
+    "reports": {
+      "description": "Opt-in feature reports. 1 to 16 milestone types, each with 1 to 16 required fields. Names match ^[A-Za-z][A-Za-z0-9_]{0,63}$. A run carries output_schema or reports, not both.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reports"],
+      "properties": {
+        "reports": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "fields"],
+            "properties": {
+              "name": {"$ref": "#/$defs/report_name"},
+              "fields": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 16,
+                "propertyNames": {"$ref": "#/$defs/report_name"},
+                "additionalProperties": {"enum": ["string", "number", "integer", "boolean"]}
+              }
+            }
+          }
+        }
+      }
     }
+  },
+  "$defs": {
+    "report_name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"}
   }
 }
