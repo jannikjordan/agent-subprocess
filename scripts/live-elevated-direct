@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -159,6 +160,33 @@ def fixture_executable(row):
     return sys.executable, "-B", HERE / "live_elevated_fixture.py", row, "--direct"
 
 
+def stop_version_probe(probe, deadline):
+    """Reap the version probe and distinguish a vanished group from a refused kill."""
+    refused = None
+    try:
+        os.killpg(probe.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        if sys.platform != "darwin" or error.errno != errno.EPERM:
+            raise
+        refused = error
+    try:
+        probe.wait(timeout=max(0, min(5, deadline - time.monotonic())))
+    except subprocess.TimeoutExpired:
+        if refused is not None:
+            raise refused from None
+        raise
+    if refused is not None:
+        # XNU can refuse to signal a zombie group. Reaping the leader only
+        # clears that refusal if no descendants still hold the group alive.
+        try:
+            os.killpg(probe.pid, 0)
+        except ProcessLookupError:
+            return
+        raise refused
+
+
 def check_cli_version(executable, cwd, provider, evidence, deadline):
     """Read only CLI metadata before the SDK starts a signed-in account probe."""
     env = {key: os.environ[key] for key in METADATA_ENV_KEYS if key in os.environ}
@@ -166,25 +194,26 @@ def check_cli_version(executable, cwd, provider, evidence, deadline):
     env["PATH"] = os.pathsep.join(entry for entry in path if os.path.isabs(entry)) or "/bin:/usr/bin"
     env.update(METADATA_ENV_FIXED)
     limit = min(deadline, time.monotonic() + 5)
-    with selectors.DefaultSelector() as selector, subprocess.Popen(
-        [*executable, "--version"], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, start_new_session=True, env=env,
-    ) as probe:
+    with selectors.DefaultSelector() as selector:
+        probe = subprocess.Popen(
+            [*executable, "--version"], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True, env=env,
+        )
         try:
-            selector.register(probe.stdout, selectors.EVENT_READ)
-            output = bytearray()
-            while True:
-                if not selector.select(harness.time_limit(limit)):
-                    raise TimeoutError
-                chunk = os.read(probe.stdout.fileno(), MAX_VERSION_BYTES + 1 - len(output))
-                if not chunk:
-                    break
-                output.extend(chunk)
-                require(len(output) <= MAX_VERSION_BYTES, "CLI version unavailable", "fail")
+            with probe.stdout as stdout:
+                selector.register(stdout, selectors.EVENT_READ)
+                output = bytearray()
+                while True:
+                    if not selector.select(harness.time_limit(limit)):
+                        raise TimeoutError
+                    chunk = os.read(stdout.fileno(), MAX_VERSION_BYTES + 1 - len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    require(len(output) <= MAX_VERSION_BYTES, "CLI version unavailable", "fail")
             probe.wait(timeout=harness.time_limit(limit))
         except (Gate, OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt):
-            with suppress(ProcessLookupError):
-                os.killpg(probe.pid, signal.SIGKILL)
+            stop_version_probe(probe, deadline)
             raise
     reported = output.strip()
     version = VERSION.fullmatch(reported) if probe.returncode == 0 else None
