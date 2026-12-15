@@ -473,11 +473,14 @@ fn claude_help_gates_inventory_and_launch_and_hidden_flag_rejection_is_safe() {
         assert_eq!(frame["providers"][1]["compatible"], restricted, "{frame}");
         assert_eq!(
             frame["providers"][1]["features"],
-            if interactive {
-                json!(super::INTERACTIVE_FEATURES)
-            } else {
-                Value::Null
-            }
+            super::expected_inventory_features(
+                restricted,
+                if interactive {
+                    super::INTERACTIVE_FEATURES
+                } else {
+                    &[]
+                },
+            )
         );
         assert!(core.wait_exit(GIVE_UP).unwrap().success());
         if interactive {
@@ -924,7 +927,10 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
     let executable = fake_override(&work.root.path, "claude", &script);
     let entry = inventory(&work, json!(executable));
     assert_eq!(entry["compatible"], true);
-    assert_eq!(entry["features"], Value::Null);
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features(true, &[])
+    );
     let before = work.records();
     finish(
         work.open(&script, json!({})),
@@ -950,7 +956,10 @@ fn claude_evidence_off_refuses_elevated_opens_before_probing() {
     let entry = inventory(&work, json!(executable));
     assert_eq!(entry["provider"], "claude");
     assert_eq!(entry["compatible"], true);
-    assert_eq!(entry["features"], json!(["interactive"]));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features(true, &["interactive"])
+    );
     let before = work.records();
     for mode in ["auto_review", "full_access"] {
         let extra = json!({"approval_mode":mode,
@@ -1191,7 +1200,10 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
             .unwrap(),
     );
     let entry = inventory(&work, Value::Null);
-    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features(true, super::INTERACTIVE_FEATURES)
+    );
     assert_eq!(entry["compatible"], true);
     assert_eq!(entry["version"], "2.1.340 (Claude Code)");
     assert_eq!(entry["auth_status"], "signed_in");
@@ -2066,7 +2078,10 @@ fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
     let entry = &result["providers"][1];
     assert_eq!(entry["compatible"], false);
     assert_eq!(entry["error"]["code"], "timeout");
-    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features(false, super::INTERACTIVE_FEATURES)
+    );
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     let probes = observations(&interactive.join("records.jsonl")).unwrap();
     assert_eq!(

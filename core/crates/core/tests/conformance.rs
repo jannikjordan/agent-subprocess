@@ -53,7 +53,7 @@ mod exact_json;
 const SHELL_RAN: &str = "shell-ran";
 
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
-const INTERACTIVE_FEATURES: [&str; 3] = [
+const INTERACTIVE_FEATURES: &[&str] = &[
     "interactive",
     "interactive_auto_review",
     "interactive_full_access",
@@ -221,6 +221,15 @@ fn host_allows(tag: &str) -> bool {
         "non_macos" => !cfg!(target_os = "macos"),
         other => panic!("unknown tag {other}"),
     }
+}
+
+fn expected_inventory_features(schema_capable: bool, interactive: &[&str]) -> Value {
+    let features: Vec<_> = (schema_capable && host_allows("macos_only"))
+        .then_some("output_schema")
+        .into_iter()
+        .chain(interactive.iter().copied())
+        .collect();
+    json!((!features.is_empty()).then_some(features))
 }
 
 /// The wire and discovery cases. The `sdk` area next to them belongs to the
