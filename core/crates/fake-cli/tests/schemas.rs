@@ -503,72 +503,49 @@ fn number_start(byte: u8) -> bool {
     matches!(byte, b'-' | b'0'..=b'9')
 }
 
-/// Byte spans of number tokens in valid JSON, with their dotted paths.
-/// A repeated key replaces the earlier member, so the last one wins as in
-/// every decoder the SDKs use.
+/// Byte spans of retained number tokens, in source order for replacement.
 fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
-    fn value(
-        bytes: &[u8],
-        mut i: usize,
+    fn visit(
+        raw: &RawValue,
+        base: usize,
         path: &mut Vec<String>,
         out: &mut Vec<(String, Range<usize>)>,
-    ) -> usize {
-        let skip = |mut i: usize| {
-            while bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            i
-        };
-        let string = |start: usize| {
-            let end = string_end(bytes, start);
-            // Keys compare decoded, so an escaped spelling names the same member.
-            let key = serde_json::from_slice::<String>(&bytes[start..end]).unwrap();
-            (key, end)
-        };
-        i = skip(i);
-        match bytes[i] {
-            b'{' | b'[' => {
-                let object = bytes[i] == b'{';
-                i = skip(i + 1);
-                let mut index = 0;
-                while bytes[i] != b'}' && bytes[i] != b']' {
-                    if object {
-                        let (key, next) = string(i);
-                        path.push(key);
-                        let member = path.join(".");
-                        out.retain(|(found, _)| {
-                            found != &member && !found.starts_with(&format!("{member}."))
-                        });
-                        i = skip(next) + 1;
-                    } else {
-                        path.push(index.to_string());
-                        index += 1;
-                    }
-                    i = skip(value(bytes, i, path, out));
+    ) {
+        match raw.get().as_bytes()[0] {
+            b'{' => {
+                let fields: BTreeMap<String, &RawValue> = raw_members(raw)
+                    .map(|(key, value)| (serde_json::from_str(key).unwrap(), value))
+                    .collect();
+                for (key, value) in fields {
+                    path.push(key);
+                    visit(value, base, path, out);
                     path.pop();
-                    if bytes[i] == b',' {
-                        i = skip(i + 1);
-                    }
                 }
-                i + 1
             }
-            b'"' => string_end(bytes, i),
+            b'[' => {
+                for (index, value) in raw_items(raw).into_iter().enumerate() {
+                    path.push(index.to_string());
+                    visit(value, base, path, out);
+                    path.pop();
+                }
+            }
             byte if number_start(byte) => {
-                let start = i;
-                i = number_end(bytes, start);
-                out.push((path.join("."), start..i));
-                i
+                // RawValue borrows its original token from the source string.
+                let start = raw.get().as_ptr() as usize - base;
+                out.push((path.join("."), start..start + raw.get().len()));
             }
-            _ => {
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                i
-            }
+            _ => {}
         }
     }
+
     let mut out = Vec::new();
-    value(text.as_bytes(), 0, &mut Vec::new(), &mut out);
+    visit(
+        serde_json::from_str(text).unwrap(),
+        text.as_ptr() as usize,
+        &mut Vec::new(),
+        &mut out,
+    );
+    out.sort_unstable_by_key(|(_, span)| span.start);
     out
 }
 
@@ -678,6 +655,31 @@ const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
 const INBOUND_CAP: usize = 32 * 1024 * 1024;
 const SEND_TEXT_CAP: usize = 1024 * 1024;
 
+/// Keep the serialized order so eagerly decoded duplicates can still fail.
+fn raw_members(raw: &RawValue) -> impl Iterator<Item = (&str, &RawValue)> {
+    let mut remaining = raw.get().strip_prefix('{').unwrap_or("}").trim_start();
+    std::iter::from_fn(move || {
+        if remaining.starts_with('}') {
+            return None;
+        }
+        let end = string_end(remaining.as_bytes(), 0);
+        let key = &remaining[..end];
+        remaining = remaining[end..].trim_start()[1..].trim_start();
+        let mut stream = serde_json::Deserializer::from_str(remaining).into_iter::<&RawValue>();
+        // The enclosing RawValue already established the JSON syntax.
+        let value = stream.next().unwrap().unwrap();
+        remaining = remaining[stream.byte_offset()..].trim_start();
+        if let Some(next) = remaining.strip_prefix(',') {
+            remaining = next.trim_start();
+        }
+        Some((key, value))
+    })
+}
+
+fn raw_items(raw: &RawValue) -> Vec<&RawValue> {
+    serde_json::from_str(raw.get()).unwrap()
+}
+
 /// Follow a protocol content path while retaining source byte spans.
 fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
     let mut nodes = vec![root];
@@ -686,7 +688,7 @@ fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
             .into_iter()
             .flat_map(|node| match node.get().as_bytes()[0] {
                 b'[' => {
-                    let entries: Vec<&RawValue> = serde_json::from_str(node.get()).unwrap();
+                    let entries = raw_items(node);
                     if member == "*" {
                         entries
                     } else {
@@ -698,9 +700,12 @@ fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
                             .collect()
                     }
                 }
-                b'{' => serde_json::from_str::<BTreeMap<String, &RawValue>>(node.get())
-                    .ok()
-                    .and_then(|mut entries| entries.remove(member))
+                b'{' => raw_members(node)
+                    .filter(|(key, _)| {
+                        serde_json::from_str::<String>(key).is_ok_and(|key| key == member)
+                    })
+                    .last()
+                    .map(|(_, value)| value)
                     .into_iter()
                     .collect(),
                 _ => Vec::new(),
@@ -757,11 +762,103 @@ fn validate_opaque_scalars(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Project the retained opaque members to their schema-visible types. Each
-/// enclosing object goes through a map so overwritten payloads stay skipped.
-fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>, String> {
+#[derive(Clone, Copy)]
+struct FrameShape<'a> {
+    document: &'a Value,
+    node: &'a Value,
+    common: &'a Value,
+}
+
+impl<'a> FrameShape<'a> {
+    fn lookup(self, pick: impl Fn(&'a Value) -> Option<&'a Value> + Copy) -> Option<Self> {
+        if let Some(node) = pick(self.node) {
+            return Some(Self { node, ..self });
+        }
+        if let Some(reference) = self.node["$ref"].as_str() {
+            let (file, pointer) = reference.split_once('#').unwrap();
+            let document = match file {
+                "" => self.document,
+                "common.schema.json" => self.common,
+                _ => panic!("unexpected session event schema reference {reference}"),
+            };
+            let node = document.pointer(pointer).unwrap();
+            if let Some(found) = (Self {
+                document,
+                node,
+                ..self
+            })
+            .lookup(pick)
+            {
+                return Some(found);
+            }
+        }
+        ["allOf", "oneOf"]
+            .iter()
+            .flat_map(|keyword| self.node[keyword].as_array().into_iter().flatten())
+            .find_map(|node| Self { node, ..self }.lookup(pick))
+    }
+}
+
+/// Decode eager members in order. Deferred members only use their retained span.
+fn project_members<'a, 'schema>(
+    raw: &'a RawValue,
+    shape: FrameShape<'schema>,
+    defer: impl Fn(&str) -> bool,
+    mut project: impl FnMut(&str, &'a RawValue, FrameShape<'schema>) -> Result<Cow<'a, str>, String>,
+) -> Result<Cow<'a, str>, String> {
+    let mut fields = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let additional = shape.lookup(|node| {
+        node.get("additionalProperties")
+            .filter(|schema| schema.is_object())
+    });
+    for (key, value) in raw_members(raw) {
+        let key: String = match serde_json::from_str(key) {
+            Ok(key) => key,
+            Err(error) if additional.is_some() => return Err(error.to_string()),
+            // A key with a lone surrogate can only name an unknown member.
+            Err(_) => continue,
+        };
+        let Some(member) = shape
+            .lookup(|node| node["properties"].get(&key))
+            .or(additional)
+        else {
+            continue;
+        };
+        if defer(&key) {
+            pending.insert(key, (value, member));
+        } else {
+            let value = project(&key, value, member)?;
+            fields.insert(key, value);
+        }
+    }
+    for (key, (value, member)) in pending {
+        let value = project(&key, value, member)?;
+        fields.insert(key, value);
+    }
+
+    let mut text = String::from("{");
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index != 0 {
+            text.push(',');
+        }
+        text.push_str(&serde_json::to_string(&key).unwrap());
+        text.push(':');
+        text.push_str(&value);
+    }
+    text.push('}');
+    Ok(text.into())
+}
+
+fn project_field<'a>(
+    raw: &'a RawValue,
+    shape: FrameShape<'_>,
+    path: &str,
+    budgeted: bool,
+    opaque: &[&str],
+) -> Result<Cow<'a, str>, String> {
     let text = raw.get();
-    if paths.contains(&"") {
+    if opaque.contains(&path) {
         validate_opaque_scalars(text)?;
         // The schema still checks the payload type, while assertions use the original bytes.
         return Ok(match text.as_bytes()[0] {
@@ -772,76 +869,44 @@ fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>,
         }
         .into());
     }
-    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
-        return Ok(text.into());
-    };
-    let mut projected = String::from("{");
-    for (index, (key, value)) in fields.into_iter().enumerate() {
-        if index != 0 {
-            projected.push(',');
+    match text.as_bytes()[0] {
+        b'{' => project_members(
+            raw,
+            shape,
+            |_| budgeted,
+            |key, value, member| {
+                project_field(value, member, &format!("{path}.{key}"), budgeted, opaque)
+            },
+        ),
+        b'[' => {
+            let Some(items) = shape.lookup(|node| node.get("items")) else {
+                return Ok("[]".into());
+            };
+            let projected = raw_items(raw)
+                .into_iter()
+                .map(|entry| project_field(entry, items, path, budgeted, opaque))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(format!("[{}]", projected.join(",")).into())
         }
-        projected.push_str(&serde_json::to_string(&key).unwrap());
-        projected.push(':');
-        let nested: Vec<_> = paths
-            .iter()
-            .filter_map(|path| {
-                let (head, tail) = path.split_once('.').unwrap_or((path, ""));
-                (head == key).then_some(tail)
-            })
-            .collect();
-        if nested.is_empty() {
-            projected.push_str(value.get());
-        } else {
-            projected.push_str(&project_opaque(value, &nested)?);
-        }
-    }
-    projected.push('}');
-    Ok(projected.into())
-}
-
-/// Validate each eagerly decoded envelope member before projecting its last
-/// value. The Python decoder defers `data`, so only its last value is decoded.
-fn validate_event_envelope(frame: &RawValue) -> Result<(), String> {
-    let mut remaining = frame.get()[1..].trim_start();
-    let mut saw_type = false;
-    while !remaining.starts_with('}') {
-        let end = string_end(remaining.as_bytes(), 0);
-        let key: String =
-            serde_json::from_str(&remaining[..end]).map_err(|error| error.to_string())?;
-        remaining = remaining[end..].trim_start()[1..].trim_start();
-        let mut stream = serde_json::Deserializer::from_str(remaining).into_iter::<&RawValue>();
-        let value = stream.next().unwrap().map_err(|error| error.to_string())?;
-        match key.as_str() {
-            "type" => {
-                if saw_type {
-                    return Err("duplicate frame type".into());
-                }
-                saw_type = true;
-                validate_scalar(value.get())?;
-            }
-            "session_ref" | "provider" | "sequence" | "kind" | "turn_id" => {
-                validate_scalar(value.get())?;
-            }
-            _ => {}
-        }
-        remaining = remaining[stream.byte_offset()..].trim_start();
-        if let Some(next) = remaining.strip_prefix(',') {
-            remaining = next.trim_start();
+        _ => {
+            validate_scalar(text)?;
+            Ok(text.into())
         }
     }
-    Ok(())
 }
 
-/// Check the cap on retained source spans before projecting the event for
-/// schema validation. Field assertions can still read the original spans.
+/// The event envelope decodes the retained data after it knows the event kind.
 fn project_session_event<'a>(
     frame: &'a RawValue,
     kind: &str,
-    spec: &Value,
+    schema: &Value,
+    common: &Value,
 ) -> Result<Cow<'a, str>, String> {
-    validate_event_envelope(frame)?;
-    let fields = spec["fields"][kind].as_array().into_iter().flatten();
+    let spec = &schema["x-tool-data"];
+    let fields = spec["fields"][kind].as_array();
     let size: usize = fields
+        .into_iter()
+        .flatten()
         .flat_map(|path| raw_values(frame, &format!("data.{}", path.as_str().unwrap())))
         .map(|value| value.get().len())
         .sum();
@@ -849,11 +914,42 @@ fn project_session_event<'a>(
         return Err("over the tool data cap".into());
     }
 
-    let paths = opaque_payload_paths(kind);
-    if paths.is_empty() {
-        return Ok(frame.get().into());
-    }
-    project_opaque(frame, paths)
+    let root = FrameShape {
+        document: schema,
+        node: schema,
+        common,
+    };
+    let data = schema["allOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["if"]["properties"]["kind"]["const"] == kind)
+        .map_or(&Value::Null, |rule| &rule["then"]["properties"]["data"]);
+    let data = FrameShape { node: data, ..root };
+    let mut saw_type = false;
+    project_members(
+        frame,
+        root,
+        |key| key == "data",
+        |key, value, shape| {
+            if key == "type" {
+                if saw_type {
+                    return Err("duplicate frame type".into());
+                }
+                saw_type = true;
+            }
+            if key == "data" {
+                return project_field(
+                    value,
+                    data,
+                    key,
+                    fields.is_some(),
+                    opaque_payload_paths(kind),
+                );
+            }
+            project_field(value, shape, key, false, &[])
+        },
+    )
 }
 
 /// Render a decoded scalar for an assertion, without rounding opaque numbers.
@@ -876,7 +972,8 @@ fn field_text(raw: &RawValue) -> String {
 /// written once so each vector's expectation is checked, rejections included.
 struct ReferenceCodec<'a> {
     frames: &'a jsonschema::Validator,
-    tool_data: &'a Value,
+    session_schema: &'a Value,
+    common_schema: &'a Value,
     context: Value,
     started: bool,
     sequence: i128,
@@ -900,7 +997,7 @@ impl ReferenceCodec<'_> {
             if raw_string(raw, "type").as_deref() == Some("session_event") {
                 let kind = raw_string(raw, "kind").unwrap_or_default();
                 (projected, integers) = normalize_session_integers(
-                    project_session_event(raw, &kind, self.tool_data)?,
+                    project_session_event(raw, &kind, self.session_schema, self.common_schema)?,
                     &kind,
                 )?;
             }
@@ -982,6 +1079,7 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
     let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
+    let common_schema = read_json(&repository().join("protocol/schema/common.schema.json"));
     let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
     assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
     assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
@@ -1002,7 +1100,8 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
             let outbound = vector["direction"] == "outbound";
             let mut codec = ReferenceCodec {
                 frames: &frames,
-                tool_data: &session_schema["x-tool-data"],
+                session_schema: &session_schema,
+                common_schema: &common_schema,
                 started: context["start"] != "before_hello",
                 context: context.clone(),
                 sequence: 0,

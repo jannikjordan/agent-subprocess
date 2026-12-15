@@ -853,6 +853,7 @@ assert sys.stdin.read() == ""
         watch = harness.ElevatedWatchdog.__new__(harness.ElevatedWatchdog)
         watch.native = self.plan
         watch.deadline = 22
+        watch.campaign_deadline = watch.deadline + harness.WATCHDOG_SETTLE_SECONDS
         watch.stopped = threading.Event()
         watch.unsettled_groups = watch.archive_only = False
         watch.row_blocked = watch.trace = None
@@ -895,6 +896,7 @@ assert sys.stdin.read() == ""
         group.result.side_effect = lambda *_: advance(7) or 0
         with (
             patch.object(harness, "time", Mock(monotonic=lambda: elapsed)),
+            patch.object(boundary, "time", Mock(monotonic=lambda: elapsed)),
             patch.object(harness.threading, "Timer", side_effect=timer),
             patch.object(boundary, "ConnectProxy", return_value=proxy),
             patch.object(boundary, "wrapped_command"),
@@ -909,7 +911,7 @@ assert sys.stdin.read() == ""
     def test_native_readiness_reserves_cleanup_within_the_campaign_deadline(self):
         help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
         ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
-        real_read, real_select = os.read, harness.select.select
+        real_read = os.read
         for campaign_budget in (80, 50, 600):
             with self.subTest(campaign_budget=campaign_budget):
                 now = 100
@@ -950,7 +952,7 @@ assert sys.stdin.read() == ""
 
                 def select(readers, writers, errors, timeout):
                     if listener in readers:
-                        self.assertEqual(child.deadline, campaign_deadline)
+                        self.assertEqual(child.deadline, campaign_deadline - harness.WATCHDOG_SETTLE_SECONDS)
                         return [child.liveness], [], []
                     if readers == [child.liveness]:
                         return [], [], []
@@ -974,12 +976,13 @@ assert sys.stdin.read() == ""
                         child_process.wait.side_effect = settle
                     else:
                         child_process.wait.return_value = code
-                    return real_select(readers, writers, errors, 0) if now < driver_cutoff else ([], [], [])
+                    return (readers if now < driver_cutoff else []), [], []
 
                 outcome = (self.assertRaisesRegex(native.Unestablished, "reached its startup deadline")
                            if timed_out else nullcontext())
                 with (
                     patch.object(harness, "time", Mock(monotonic=lambda: now)),
+                    patch.object(boundary, "time", Mock(monotonic=lambda: now)),
                     patch.object(harness, "control_dir", return_value=self.root),
                     patch.object(harness.subprocess, "Popen", side_effect=spawn),
                     patch.object(harness.select, "select", side_effect=select),
@@ -1004,6 +1007,110 @@ assert sys.stdin.read() == ""
                 self.assertEqual(now, campaign_deadline - harness.WATCHDOG_SETTLE_SECONDS + 1 if timed_out else 156)
                 child_process.wait.assert_called_once_with(timeout=harness.WATCHDOG_SETTLE_SECONDS)
                 self.assertFalse((self.root / harness.ELEVATED_LEASE).exists())
+
+    def test_native_watchdog_refuses_a_short_budget_before_spawning(self):
+        with (
+            patch.object(harness, "control_dir", return_value=self.root),
+            patch.object(harness, "time", Mock(monotonic=lambda: 100)),
+            patch.object(harness.subprocess, "Popen", side_effect=AssertionError("watchdog started")) as spawn,
+        ):
+            launch = harness.ElevatedLaunch(
+                Mock(path=self.run), "C-F", 110, self.plan.inventory(()), None, False, self.executable,
+            )
+            with self.assertRaisesRegex(harness.WatchdogStartupError, "startup and cleanup"):
+                with launch.watch(-1):
+                    self.fail("admitted a native row with only ten seconds left")
+            spawn.assert_not_called()
+        self.assertFalse(launch.ticket.exists())
+        self.assertFalse((self.root / harness.ELEVATED_LEASE).exists())
+
+    def test_ready_watchdog_and_archive_share_the_campaign_cleanup_reserve(self):
+        now, deadline = 100, 150
+        lease = self.root / harness.ELEVATED_LEASE
+        entry = {"row": "X-F", "id": "synthetic"}
+        trace = Mock(is_alive=Mock(return_value=False))
+        description = {}
+
+        def wait(*, timeout):
+            nonlocal now
+            now += 7
+            lease.unlink()
+            return 0
+
+        def join(*, timeout):
+            nonlocal now
+            now += timeout
+
+        trace.join.side_effect = join
+        watcher = Mock(stdout=io.BytesIO(), wait=Mock(side_effect=wait))
+
+        def spawn(*args, pass_fds, cwd, **kwargs):
+            description.update(harness.read_json(cwd / "fixture.json"))
+            os.write(pass_fds[1], b"+")
+            return watcher
+
+        with (
+            patch.object(harness, "control_dir", return_value=self.root),
+            patch.object(harness, "time", Mock(monotonic=lambda: now)),
+            patch.object(boundary, "time", Mock(monotonic=lambda: now)),
+            patch.object(harness.subprocess, "Popen", side_effect=spawn),
+            patch.object(harness.select, "select", side_effect=lambda readers, *args: (readers, [], [])),
+            patch.object(harness.socket, "socketpair", return_value=(Mock(), Mock(fileno=Mock(return_value=4)))),
+            patch.object(harness.threading, "Thread", return_value=trace),
+            patch.object(harness, "pending_threads", return_value=[entry]),
+        ):
+            launch = harness.ElevatedLaunch(
+                Mock(path=self.run), "X-F", deadline, self.plan.inventory(()), None, True, self.executable,
+                archive_only=True,
+            )
+            with patch.object(launch, "invoke", return_value=Mock(returncode=0)) as archive, launch.watch(-1):
+                # The driver is scheduled late, after the child must have stopped admitting work.
+                now = deadline - 8
+        archive.assert_not_called()
+        self.assertEqual(description["work_deadline"], deadline - harness.WATCHDOG_SETTLE_SECONDS)
+        watcher.wait.assert_called_once_with(timeout=8)
+        trace.join.assert_called_once_with(timeout=1)
+        self.assertEqual(now, deadline)
+
+    def test_watchdog_keeps_the_lease_when_a_worker_outlasts_settlement(self):
+        now, deadline = 100, 130
+        listener = Mock(accept=Mock(return_value=(Mock(), None)))
+        worker = Mock(is_alive=Mock(return_value=True))
+        live_read, live_write = os.pipe()
+        ready_read, ready_write = os.pipe()
+        for fd in (live_read, live_write, ready_read):
+            self.addCleanup(os.close, fd)
+        os.write(live_write, b"+")
+
+        def select(*_args):
+            nonlocal now
+            if not worker.start.called:
+                return [listener], [], []
+            now = deadline - 2
+            return [live_read], [], []
+
+        with (
+            patch.object(harness, "control_dir", return_value=self.root),
+            patch.object(harness, "time", Mock(monotonic=lambda: now)),
+            patch.object(boundary, "time", Mock(monotonic=lambda: now)),
+            patch.object(harness.select, "select", side_effect=select),
+            patch.object(harness.socket, "socket", return_value=nullcontext(listener)),
+            patch.object(harness.threading, "Thread", return_value=worker),
+        ):
+            launch = harness.ElevatedLaunch(
+                Mock(path=self.run), "C-F", deadline, self.plan.inventory(()), None, False,
+            )
+            watch = harness.ElevatedWatchdog(launch.ticket, live_read, launch._description())
+            watch.guard = MagicMock(unchanged=True)
+            watch.native_state = Mock()
+            watch.run = Mock(_update=Mock(return_value=nullcontext({"config_changes": 0, "timeouts": 0})))
+            launch.ticket.mkdir()
+            self.assertEqual(watch.watch(ready_write), 1)
+
+        worker.join.assert_called_once_with(timeout=2)
+        watch.native_state.close.assert_not_called()
+        self.assertTrue(launch.ticket.exists())
+        self.assertEqual(harness.read_json(self.root / harness.ELEVATED_LEASE)["status"], "failed")
 
     def test_native_inventory_sentinel(self):
         from test_live_modes import require_seatbelt, require_socket

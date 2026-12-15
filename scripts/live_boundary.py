@@ -49,6 +49,11 @@ class BoundaryError(Exception):
     """The host boundary could not be established or settled."""
 
 
+def settle_time(deadline, ceiling=float("inf")):
+    """Keep cleanup waits within the campaign, including a final poll at expiry."""
+    return ceiling if deadline is None else min(ceiling, max(0, deadline - time.monotonic()))
+
+
 def seatbelt_error(code: int | None, stderr: bytes) -> str:
     """Keep the compiler's error category without profile paths or child content."""
     if code == 65:
@@ -475,18 +480,20 @@ class ProviderGroup:
                     flow.close = None
         return 126
 
-    def stop(self):
+    def stop(self, *, deadline=None):
         """Signal only while the direct child still pins this group identity."""
         try:
             with suppress(ProcessLookupError):
                 os.killpg(self.leader.pid, signal.SIGKILL)
-            self.leader.wait(timeout=5)
+            self.leader.wait(timeout=settle_time(deadline, 5))
             while data := os.read(self.status, 64):
                 self._read_status(data)
         finally:
             self._pipes.close()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+        linger_deadline = time.monotonic() + 5
+        if deadline is not None:
+            linger_deadline = min(linger_deadline, deadline)
+        while (remaining := linger_deadline - time.monotonic()) > 0:
             try:
                 os.killpg(self.leader.pid, 0)
             except ProcessLookupError:
@@ -496,7 +503,7 @@ class ProviderGroup:
                 # also deny signaling a live group, so require ESRCH either way.
                 if sys.platform != "darwin" or error.errno != errno.EPERM:
                     raise
-            time.sleep(0.02)
+            time.sleep(min(0.02, remaining))
         return False
 
 
@@ -659,13 +666,14 @@ class LocalServer(socketserver.TCPServer):
                 detach_socket(conn)
             self.server_close()
 
-    def join(self, timeout=3):
+    def join(self, timeout=3, *, deadline=None):
         """Confirm all proxy threads have exited within one time budget."""
         with self._lock:
             threads = (self._thread, *self._workers)
-        deadline = time.monotonic() + timeout
+        local_deadline = time.monotonic() + timeout
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         for worker in threads:
-            worker.join(max(0, deadline - time.monotonic()))
+            worker.join(settle_time(deadline))
         return not (getattr(self, "_failed", False) or any(t.is_alive() for t in threads))
 
     def close(self):
@@ -698,8 +706,8 @@ class ConnectProxy:
     def revoke(self):
         self._server.revoke()
 
-    def join(self):
-        return self._server.join()
+    def join(self, *, deadline=None):
+        return self._server.join(deadline=deadline)
 
     def close(self):
         return self._server.close()

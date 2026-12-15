@@ -110,12 +110,13 @@ def run_row(run, row, deadline, dry_run, termination):
             ws = scratch / "ws"
             context = FixtureLaunch(scratch, row, deadline) if dry_run else run.launch(ws, os.environ, row=row, native=True, capture=True)
             with context as launch:
-                termination.check(deadline)
+                work_deadline = deadline if dry_run else launch.work_deadline
+                termination.check(work_deadline)
                 cli_version = version(launch)
                 require(cli_version != "unavailable", "CLI version")
                 require(provider != "codex" or cli_version == "0.177.0", "Codex executable rule loader version")
                 driver = Drive(harness, launch, provider, ws, mode)
-                asyncio.run(termination.drive(driver, row, deadline))
+                asyncio.run(termination.drive(driver, row, work_deadline))
             driver.check_native_receipts()
             require(row != "C-A", CLASSIFIER_GATE)
         outcome = "pass"

@@ -22,6 +22,18 @@
       "expect": {"accept": true}
     },
     {
+      "name": "overwritten data is deferred even without a tool data budget",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_delta\",\"turn_id\":\"t1\",\"data\":\"\\ud800\",\"data\":{\"text\":\"ok\"}}",
+      "expect": {"accept": true, "fields": {"data.text": "ok"}}
+    },
+    {
+      "name": "an overwritten notice count still requires a representable decimal",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"notice\",\"turn_id\":null,\"data\":{\"reason\":\"events_discarded\",\"count\":1e-999999999999999999999,\"count\":1}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
       "name": "answer_snapshot truncated",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"answer_snapshot\",\"turn_id\":\"t1\",\"data\":{\"text\":\"x\",\"truncated\":true}}",
@@ -123,6 +135,12 @@
         "suffix": "\"}}}}"
       },
       "expect": {"accept": true}
+    },
+    {
+      "name": "a budgeted network object skips an overwritten host",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"approval_request\",\"turn_id\":\"t1\",\"data\":{\"request_id\":\"a1\",\"kind\":\"command\",\"decisions\":[\"accept\"],\"preview_complete\":true,\"action\":{\"network\":{\"host\":\"\\ud800\",\"host\":\"example.test\",\"protocol\":\"https\"}}}}",
+      "expect": {"accept": true, "fields": {"data.action.network.host": "example.test"}}
     },
     {
       "name": "complete tool approval with opaque input of 1 MiB plus one byte",

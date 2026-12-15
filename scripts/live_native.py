@@ -243,14 +243,14 @@ class CodexTracePipe:
             self.writer.close()
             raise
 
-    def finish(self):
+    def finish(self, *, deadline):
         """Collect only the verdict after the provider group stops."""
         self.writer.close()
         try:
-            return self.reader.wait(timeout=1)
+            return self.reader.wait(timeout=boundary.settle_time(deadline, 1))
         except subprocess.TimeoutExpired:
             self.reader.kill()
-            self.reader.wait()
+            self.reader.wait(timeout=boundary.settle_time(deadline, 1))
             return TRACE_NO_EOF
 
 
