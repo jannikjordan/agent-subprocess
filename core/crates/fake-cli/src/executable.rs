@@ -11,10 +11,14 @@
 //! descriptor, and once the writer has exited nobody does.
 
 use serde_json::Value;
+#[cfg(windows)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+use crate::staging::Staging;
 
 #[cfg(windows)]
 mod junction;
@@ -42,43 +46,7 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     let (staging, mut file) = Staging::create(path)?;
     file.write_all(contents)?;
     drop(file);
-    copy(&staging.0, path)
-}
-
-/// A staging file this module created, removed on drop.
-#[cfg(unix)]
-struct Staging(PathBuf);
-
-#[cfg(unix)]
-impl Staging {
-    /// Create a staging file beside `path` under a name no file has yet, so
-    /// an existing file is never truncated or removed.
-    fn create(path: &Path) -> io::Result<(Self, fs::File)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let base = path.file_name().unwrap_or_default().to_string_lossy();
-        loop {
-            let next = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("{base}.{}-{next}.staging", std::process::id());
-            let staging = path.with_file_name(name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging)
-            {
-                Ok(file) => return Ok((Self(staging), file)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+    copy(staging.path(), path)
 }
 
 /// Copy the executable `source` to `path`, as [`write`] does.

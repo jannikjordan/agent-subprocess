@@ -781,9 +781,10 @@ output:
   in the reserved notice slot: `updates_dropped` for droppable frames,
   `events_discarded` for others. While that slot is taken, further counts
   accumulate and go out in the next notice once it is free.
-- A `send` is rejected with `cancelled` and reason `event_backlog_full`
-  while the reserved `turn_finished` slot still holds an unwritten frame,
-  so turns that nobody reads cannot pile up.
+- The core rejects a `send` with `cancelled` and reason
+  `event_backlog_full` while the previous `turn_finished` is still queued.
+  The writer frees that slot when it takes the frame from the queue, before
+  making it visible to a client that can immediately send another turn.
 
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
@@ -1029,8 +1030,10 @@ control messages up to 1 MiB, one generated string or raw write up to
 records per step. It checks a size before allocating. A step over a limit
 is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
 `hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
-scenario's directory, also after resolving symbolic links and junctions;
-anything else fails the step.
+scenario's directory, including after resolving symbolic links and junctions.
+The fake reserves `.fake-observations` for its lock and staging file.
+If a writer is killed mid-record, the next writer reclaims the staging file
+under the lock before appending.
 
 ### Fake core
 

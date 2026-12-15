@@ -801,6 +801,7 @@ fn claude_interrupt_refuses_pending_approval_and_waits_for_the_turn_result() {
         accepted && ended
     });
     prompt(&mut core, "two", "two");
+    status(&core, "two", true);
     let frame = until(&core, |frame| frame["kind"] == "turn_finished");
     assert_eq!(frame["data"]["outcome"], "completed", "{frame}");
     work.close_after_output(&mut core, false);
