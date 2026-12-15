@@ -595,6 +595,17 @@ class ExactSnapshotTest(unittest.TestCase):
         numbers = ExactPayloadTest.decode(snapshot.compact())["nested"]
         self.assertEqual(numbers[1:3], [decimal.Decimal("1.2e-308"), decimal.Decimal("1.25")])
 
+    def test_run_frame_carries_the_report_spec_and_its_opt_in(self):
+        from agent_subprocess import ReportSpec, ReportType
+
+        run = request(reports=ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),)))
+        frame, opt_ins = _core.RunOperation("r1", run).prepare(100)
+        self.assertEqual(opt_ins, frozenset({"reports"}))
+        self.assertTrue(frame.endswith(
+            b',"reports":{"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]}}\n'))
+        self.assertEqual(json.loads(frame)["type"], "run")
+        self.assertNotIn(b'"reports"', encode_run("r1", request()))
+
     def test_run_frame_snapshots_the_schema_once(self):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
@@ -778,6 +789,70 @@ class HandshakeTest(unittest.TestCase):
     def test_a_second_hello_is_out_of_order(self):
         with self.assertRaises(WireError):
             run_stream().accept(dump(HELLO))
+
+
+class ReportFrameTest(unittest.TestCase):
+    """Each check on an inbound report fails closed as core_error."""
+
+    FIELDS = {"label": "string", "ratio": "number", "count": "integer", "passed": "boolean"}
+
+    def stream(self, fields=None) -> InboundFrames:
+        from agent_subprocess import ReportSpec, ReportType
+
+        spec = ReportSpec((ReportType("done", self.FIELDS if fields is None else fields),))
+        stream = InboundFrames("r1", "claude", frozenset({"reports"}), spec)
+        stream.accept(dump({**HELLO, "features": ["reports"]}))
+        return stream
+
+    def frame(self, fields, **members) -> bytes:
+        event = {"type": "event", "run_id": "r1", "provider": "claude", "sequence": 1,
+                 "kind": "report", "report": {"name": "done", "fields": fields}, **members}
+        return dump(event)
+
+    def valid(self, **changes) -> dict:
+        return {"label": "é" * 512, "ratio": 2, "count": 3, "passed": True, **changes}
+
+    def test_declared_fields_at_their_limits_are_accepted(self):
+        for ratio in (2, 1.5):
+            with self.subTest(ratio=ratio):
+                event = self.stream().accept(self.frame(self.valid(ratio=ratio)))
+                self.assertEqual(event.report.fields["label"], "é" * 512)
+                self.assertEqual(type(event.report.fields["ratio"]), int if ratio == 2 else decimal.Decimal)
+
+    def test_each_report_defect_is_a_core_error(self):
+        missing = self.valid()
+        del missing["passed"]
+        # A "report" member replaces the whole payload the helper builds.
+        cases = {
+            "extra payload key": (None, {"report": {"name": "done", "fields": self.valid(), "z": 1}}),
+            "undeclared name": (None, {"report": {"name": "other", "fields": self.valid()}}),
+            "fields not an object": (None, {"report": {"name": "done", "fields": [1]}}),
+            "integer for boolean": (self.valid(passed=1), {}),
+            "integer for string": (self.valid(label=1), {}),
+            "missing declared field": (missing, {}),
+            "extra field": (self.valid(extra=1), {}),
+            "string over 1024 bytes": (self.valid(label="é" * 512 + "x"), {}),
+            "fraction for integer": (self.valid(count=1.5), {}),
+            "string for number": (self.valid(ratio="2"), {}),
+            "activity on a report": (self.valid(), {"activity": "thinking"}),
+        }
+        for name, (fields, members) in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(WireError) as caught:
+                    self.stream().accept(self.frame(fields, **members))
+                self.assertEqual(caught.exception.code, "core_error")
+
+    def test_report_frames_over_16_kib_are_refused(self):
+        fields = {f"f{index}": "string" for index in range(16)}
+        values = {name: "x" * 1024 for name in fields}
+        with self.assertRaises(WireError) as caught:
+            self.stream(fields).accept(self.frame(values))
+        self.assertEqual(caught.exception.code, "core_error")
+
+    def test_an_unknown_declared_kind_is_a_core_error(self):
+        with self.assertRaises(WireError) as caught:
+            self.stream({"when": "date"}).accept(self.frame({"when": "today"}))
+        self.assertEqual(caught.exception.code, "core_error")
 
 
 class FeatureTest(unittest.TestCase):

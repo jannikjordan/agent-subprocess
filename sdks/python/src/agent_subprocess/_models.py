@@ -1,7 +1,9 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 MAX_PROMPT_BYTES = 1_048_576
@@ -14,8 +16,9 @@ Permission = Literal["prompt_only", "workspace_read"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
-    "started", "activity", "answer_delta", "answer_snapshot", "finished"
+    "started", "activity", "answer_delta", "answer_snapshot", "report", "finished"
 ]
+ReportFieldType = Literal["string", "number", "integer", "boolean"]
 
 
 def _restore_slots(instance: object, state: list[object]) -> None:
@@ -50,6 +53,76 @@ class Prompt:
 
 
 @dataclass(frozen=True, slots=True)
+class ReportType:
+    """One milestone the provider may report: its name and typed fields.
+
+    The fields mapping is copied once, so the request cannot change after
+    construction. The core checks names, counts and types.
+    """
+
+    name: str
+    fields: Mapping[str, ReportFieldType]
+
+    def __post_init__(self) -> None:
+        _freeze_fields(self)
+
+    def __reduce__(self):
+        return _reduce_fields(self)
+
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ReportSpec:
+    """The milestone types a run may report, 1 to 16 of them."""
+
+    reports: tuple[ReportType, ...]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.reports, Sequence) and not isinstance(self.reports, str):
+            object.__setattr__(self, "reports", tuple(self.reports))
+
+
+@dataclass(frozen=True, slots=True)
+class TaskReport:
+    """A provisional milestone the model claimed in its answer.
+
+    It is display data, not proof: a model can repeat, omit or invent one.
+    Integral numbers are `int`, fractions `Decimal`.
+    """
+
+    name: str
+    fields: Mapping[str, str | int | Decimal | bool] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _freeze_fields(self)
+
+    def __reduce__(self):
+        return _reduce_fields(self)
+
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
+
+def _freeze_fields(item: "ReportType | TaskReport") -> None:
+    """Copy a fields mapping once into a read-only view."""
+    if isinstance(item.fields, Mapping):
+        object.__setattr__(item, "fields", MappingProxyType(dict(item.fields)))
+
+
+def _hash_fields(item: "ReportType | TaskReport") -> int:
+    # Field values are hashable scalars, so equal reports can be deduplicated.
+    return hash((type(item), item.name, frozenset(item.fields.items())))
+
+
+def _reduce_fields(item: "ReportType | TaskReport"):
+    # A mappingproxy cannot be pickled; rebuild from a plain copy instead.
+    fields = dict(item.fields) if isinstance(item.fields, Mapping) else item.fields
+    return type(item), (item.name, fields)
+
+
+@dataclass(frozen=True, slots=True)
 class _ProviderTarget:
     provider: Provider
     cwd: str | Path = field(repr=False)
@@ -78,7 +151,7 @@ class RunRequest(_ModelSelection, _RunInput):
     session and needs `persistent`. Resume only an ID your application
     stored for the same provider, account and workspace.
     Pass `output_schema` to request a final object validated against a
-    supported JSON Schema.
+    supported JSON Schema, or `reports` to receive typed milestone events.
     """
 
     permissions: Permission = "prompt_only"
@@ -86,6 +159,7 @@ class RunRequest(_ModelSelection, _RunInput):
     session: SessionMode = "ephemeral"
     resume_session_id: str | None = field(default=None, repr=False)
     output_schema: Mapping[str, object] | None = field(default=None, repr=False)
+    reports: ReportSpec | None = field(default=None, repr=False)
 
     __setstate__ = _restore_slots
 
@@ -195,3 +269,6 @@ class RunEvent:
     text: str | None = field(default=None, repr=False)
     activity: str | None = None
     result: RunResult | None = None
+    report: TaskReport | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots

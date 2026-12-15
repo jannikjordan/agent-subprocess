@@ -255,14 +255,41 @@ It removes the schema file after process settlement and before the
 terminal result. A forced core exit or refused cleanup can leave private
 residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
 
+## Task reports
+
+On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
+on Apple Silicon macOS with codex-cli 0.177.4 (`gpt-6-luna`, low
+effort). Every other route returns `unsupported_setting` for `reports`
+before any CLI starts. Claude Code routes are not verified yet: with
+Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
+instructed report line, and the persistent run delivered its report after
+the final answer's completion. Claude resume stays off until the
+persistent step it starts from passes.
+
+Each cell qualifies on its own with a local candidate build and the
+test-only timing observer (`sdks/python/tests/_report_timing.py`): a
+public report must arrive before the core receives the final answer's
+completion. Codex must also complete an intermediate message with a
+different item ID first. The candidate build carries the cell's row in
+the static evidence table. The debug fixture bypass
+(`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as live evidence.
+
+Claude Code receives the instruction through `--append-system-prompt` and
+keeps `--system-prompt-snapshot off` on persistent launches. Codex exec
+receives it as `--config developer_instructions=...` with strict config,
+only in fresh ephemeral runs. Both instructions can appear in the process
+list. Inventory never lists `reports` for Codex, because no probe can show
+that Codex applies the key without inference.
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
 CLI is compatible, sign-in status, and the plan when available.
 
-`features` includes `output_schema` when the displayed executable has
-the required help for the verified fresh ephemeral `prompt_only` route.
+`features` includes `output_schema`, and for Claude `reports`, when the
+displayed executable has the required help for the verified fresh
+ephemeral `prompt_only` route.
 Interactive discovery can select another compatible installation.
 A direct run checks the installation it selects.
 

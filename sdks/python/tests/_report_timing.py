@@ -1,0 +1,117 @@
+"""Local timing observer for report and delta qualification (R2c.2).
+
+A proxy sits between the core and a provider CLI and samples the host's
+monotonic clock right before it forwards the first completion record of
+each primary answer message. The test samples the same clock when public
+iteration yields a report. A report qualifies only if it was delivered
+before the proxy forwarded the final message's completion, so before the
+core could receive it. Receipt times cannot show when a provider emitted a
+buffered completion, and a tie proves nothing.
+
+The proxy keeps no raw record. Its log holds only message ordinals and
+times; provider item and message IDs stay in its memory.
+
+Use as a launcher: `install(root, argv)` writes an executable launcher and
+its config and returns the executable override `[launcher, config]`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
+
+
+def install(root: Path, argv: list[str], log: Path) -> list[str]:
+    """Write a POSIX launcher that proxies `argv`; return the executable override."""
+    config = root / "observer.json"
+    config.write_text(json.dumps({"argv": argv, "log": str(log)}), "utf-8")
+    launcher = root / "observer"
+    launcher.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__))!r}, run_name='__main__')\n")
+    launcher.chmod(0o700)
+    return [str(launcher), str(config)]
+
+
+class Messages:
+    """Number primary answer messages and report each first completion once."""
+
+    def __init__(self) -> None:
+        self._ordinals: dict[str, int] = {}
+        self._completed: set[int] = set()
+        self._current: int | None = None
+
+    def _ordinal(self, key: str) -> int:
+        return self._ordinals.setdefault(key, len(self._ordinals) + 1)
+
+    def completion(self, record: dict) -> int | None:
+        """The ordinal this record completes for the first time, if any."""
+        ordinal = None
+        kind = record.get("type")
+        if kind == "item.completed" and (record.get("item") or {}).get("type") == "agent_message":
+            ordinal = self._ordinal("codex:" + str(record["item"].get("id")))
+        elif kind == "stream_event" and record.get("parent_tool_use_id") is None:
+            event = record.get("event") or {}
+            if event.get("type") == "message_start":
+                self._current = self._ordinal("claude:" + str((event.get("message") or {}).get("id")))
+            elif event.get("type") == "message_stop":
+                ordinal = self._current
+        elif kind == "assistant" and record.get("parent_tool_use_id") is None:
+            ordinal = self._ordinal("claude:" + str((record.get("message") or {}).get("id")))
+        if ordinal is None or ordinal in self._completed:
+            return None
+        self._completed.add(ordinal)
+        return ordinal
+
+
+def proxy(config_path: str, args: list[str]) -> int:
+    """Run the provider, forward its output and log completion times."""
+    config = json.loads(Path(config_path).read_text("utf-8"))
+    messages = Messages()
+    child = subprocess.Popen([*config["argv"], *args], stdout=subprocess.PIPE)
+    out = sys.stdout.buffer
+    with open(config["log"], "a", encoding="utf-8") as log:
+        for line in child.stdout:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = None
+            ordinal = messages.completion(record) if isinstance(record, dict) else None
+            if ordinal is not None:
+                log.write(json.dumps({"message": ordinal, "t": time.monotonic_ns()}) + "\n")
+                log.flush()
+            out.write(line)
+            out.flush()
+    return child.wait()
+
+
+def read_log(log: Path) -> list[tuple[int, int]]:
+    """The (message ordinal, forward time) pairs, in forwarding order."""
+    if not log.exists():
+        return []
+    entries = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+    return [(entry["message"], entry["t"]) for entry in entries]
+
+
+def verdict(provider: str, completions: list[tuple[int, int]], reports: list[int]) -> str:
+    """Qualify one run: a public report before the final message's completion.
+
+    Codex must also complete an intermediate message distinct from its final
+    one, so a report taken from the final item never qualifies.
+    """
+    if not completions or not reports:
+        return FAIL
+    final, final_at = completions[-1]
+    if provider == "codex" and len({message for message, _ in completions}) < 2:
+        return FAIL
+    first = min(reports)
+    if first == final_at:
+        return INCONCLUSIVE
+    return PASS if first < final_at else FAIL
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(proxy(sys.argv[1], sys.argv[2:]))

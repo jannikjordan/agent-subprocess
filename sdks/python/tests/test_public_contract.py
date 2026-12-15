@@ -31,7 +31,12 @@ from _scenarios import (
     observations,
     with_run_id,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, RunResult, RunSettingError, SessionRequest, _client, _core
+from agent_subprocess import (
+    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionRequest, TaskReport, _client, _core,
+)
+
+SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -73,7 +78,9 @@ class RunPickleTest(unittest.TestCase):
     def test_pre_schema_state_gets_a_none_default(self):
         for original, name in (
             (RunRequest("claude", ".", Prompt.text("Synthetic.")), "output_schema"),
+            (RunRequest("claude", ".", Prompt.text("Synthetic."), output_schema={}), "reports"),
             (RunResult("r1", "claude", "succeeded", "Ready."), "structured_output"),
+            (RunEvent("r1", "claude", 1, "started"), "report"),
         ):
             with self.subTest(name=name):
                 cls = type(original)
@@ -82,6 +89,43 @@ class RunPickleTest(unittest.TestCase):
                 self.assertIsNone(getattr(restored, name))
                 self.assertEqual(restored, original)
                 self.assertEqual(pickle.loads(pickle.dumps(original)), original)
+
+
+class ReportTypesTest(unittest.TestCase):
+    def test_report_types_snapshot_their_input_once(self):
+        fields = {"passed": "boolean"}
+        kinds = [ReportType("checks_finished", fields)]
+        spec = ReportSpec(kinds)
+        fields["count"] = "integer"
+        kinds.append(ReportType("other", {"n": "number"}))
+        self.assertEqual(spec, SPEC)
+        with self.assertRaises(TypeError):
+            spec.reports[0].fields["count"] = "integer"
+
+    def test_report_requests_and_events_pickle_for_worker_processes(self):
+        report = TaskReport("checks_finished", {"passed": True})
+        for original in (
+            RunRequest("claude", ".", Prompt.text("Synthetic."), reports=SPEC),
+            RunEvent("r1", "claude", 1, "report", report=report),
+        ):
+            with self.subTest(kind=type(original).__name__):
+                restored = pickle.loads(pickle.dumps(original))
+                self.assertEqual(restored, original)
+        with self.assertRaises(TypeError):
+            pickle.loads(pickle.dumps(report)).fields["passed"] = False
+
+    def test_equal_reports_hash_equal(self):
+        claims = {TaskReport("done", {"count": 2}), TaskReport("done", {"count": 2}), TaskReport("done", {"count": 3})}
+        self.assertEqual(len(claims), 2)
+        self.assertEqual(hash(SPEC), hash(ReportSpec([ReportType("checks_finished", {"passed": "boolean"})])))
+
+    def test_reprs_hide_report_requests_and_payloads(self):
+        report = TaskReport("checks_finished", {"secret": "synthetic-private"})
+        event = RunEvent("r1", "claude", 1, "report", report=report)
+        request = RunRequest("claude", ".", Prompt.text("Synthetic."), reports=SPEC)
+        for value in (report, event, request):
+            self.assertNotIn("synthetic-private", repr(value))
+            self.assertNotIn("passed", repr(value))
 
 
 class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
@@ -152,6 +196,32 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
 class RunValidationTest(_FakeCodexTest):
     async def test_malformed_schema_run_selector_is_invalid_request(self):
         await self.assert_rejected(self.request(permissions=123, output_schema={}))
+
+    async def test_report_specs_the_sdk_cannot_encode_fail_before_any_launch(self):
+        # The core checks names, counts and kinds once a route is eligible.
+        for reports in (
+            {"reports": []},
+            ReportSpec(({"name": "ok", "fields": {"n": "integer"}},)),
+            ReportSpec((ReportType("ok", {1: "integer"}),)),
+            ReportSpec((ReportType("ok", {"n": 1}),)),
+            ReportSpec((ReportType(1, {"n": "integer"}),)),
+        ):
+            with self.subTest(reports=reports):
+                await self.assert_rejected(self.request(reports=reports))
+
+    async def test_refused_reports_raise_before_any_launch(self):
+        # Fresh prompt_only Codex reports are verified on macOS only, so
+        # there the refused route is workspace_read and the remedy names it.
+        verified = sys.platform == "darwin"
+        request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
+        async with self.client(READ_PROMPT, *ANSWER).start(request) as session:
+            with self.assertRaises(RunSettingError) as refusal:
+                await session.wait()
+        self.assertEqual(refusal.exception.code, "unsupported_setting")
+        self.assertIn("reports is unavailable", refusal.exception.message)
+        remedy = "omit resume_session_id." if verified else "Omit reports."
+        self.assertTrue(refusal.exception.message.endswith(remedy), refusal.exception.message)
+        self.assertEqual(observations(self.root), [], "a provider was launched")
 
     async def test_invalid_deadlines_fail_before_any_launch(self):
         for deadline in (math.nan, math.inf, -math.inf, True, 0, -1, "1", None):

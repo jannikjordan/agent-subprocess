@@ -158,6 +158,7 @@ impl Fake {
             persistent: false,
             resume_session_id: None,
             output_schema: schema.map(|text| RawValue::from_string(text.to_owned()).unwrap()),
+            reports: None,
         }
     }
 
@@ -205,7 +206,7 @@ async fn drive<C: Future<Output = ()>>(
         Ok((writer.clone(), || {}))
     });
     let control = async { control(open.await.unwrap(), writer.clone()).await };
-    let run = evidence::TEST_SCHEMA_ROUTES.scope(routes, serve);
+    let run = evidence::TEST_RUN_ROUTES.scope(routes, serve);
     let (code, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(run, control)
     })

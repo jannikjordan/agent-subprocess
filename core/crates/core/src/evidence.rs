@@ -12,6 +12,7 @@ use crate::providers::{Permission, Provider, Session};
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
 pub(crate) const OUTPUT_SCHEMA: &str = "output_schema";
+pub(crate) const REPORTS: &str = "reports";
 const AUTO_REVIEW: &str = "interactive_auto_review";
 const FULL_ACCESS: &str = "interactive_full_access";
 pub(crate) const PERMISSION_MODES: [(&str, &str); 2] =
@@ -154,29 +155,72 @@ const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[
     ),
 ];
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_SCHEMA_ROUTES: Vec<RunRoute>;
+// Each enabled row needs a passing R2c.2 receipt for its exact cell.
+const REPORT_ROUTES: &[(RunRoute, &str)] = &[(
+    RunRoute {
+        provider: Provider::Codex,
+        platform: Platform::Darwin,
+        permission: Permission::PromptOnly,
+        retention: Retention::Ephemeral,
+    },
+    "2026-12-15 macOS live receipt, codex-cli 0.177.4, gpt-6-luna low",
+)];
+
+/// A run opt-in a request may carry. Each feature's name, evidence rows and
+/// CLI option (`flag`, in providers) are mapped once, exhaustively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunOptIn {
+    OutputSchema,
+    Reports,
 }
 
-/// Use the same evidence for inventory and inference.
-pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[String]>) -> bool {
-    if hooks::evidence_off(route.provider.name(), OUTPUT_SCHEMA) {
+impl RunOptIn {
+    pub(crate) const ALL: [Self; 2] = [Self::OutputSchema, Self::Reports];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::OutputSchema => OUTPUT_SCHEMA,
+            Self::Reports => REPORTS,
+        }
+    }
+
+    const fn routes(self) -> &'static [(RunRoute, &'static str)] {
+        match self {
+            Self::OutputSchema => SCHEMA_ROUTES,
+            Self::Reports => REPORT_ROUTES,
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The routes a test enables for every run opt-in.
+    pub(crate) static TEST_RUN_ROUTES: Vec<RunRoute>;
+}
+
+/// Use the same evidence for inventory and inference of a run opt-in.
+pub(crate) fn supports_route(
+    opt_in: RunOptIn,
+    route: RunRoute,
+    _executable: Option<&[String]>,
+) -> bool {
+    if hooks::evidence_off(route.provider.name(), opt_in.name()) {
         return false;
     }
     // The test runner supplies an explicit fake and a scenario inside its confined root.
+    // Live qualification never uses this bypass: it needs the row in the table.
     #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
     if route.permission == Permission::PromptOnly
         && route.retention == Retention::Ephemeral
         && let Some([binary, scenario]) = _executable
-        && hooks::get("AGENT_SUBPROCESS_CORE_TEST_SCHEMA_CLI").as_deref() == Some(binary.as_ref())
+        && hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref() == Some(binary.as_ref())
         && let Some(root) = hooks::get(hooks::CONFINE)
         && std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root))
     {
         return true;
     }
     #[cfg(test)]
-    if let Ok(allowed) = TEST_SCHEMA_ROUTES.try_with(|rows| rows.contains(&route)) {
+    if let Ok(allowed) = TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)) {
         return allowed
             && crate::operation::TEST_DISCOVERY_CANDIDATES
                 .try_with(|candidates| {
@@ -192,7 +236,8 @@ pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[Stri
                         .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
                 });
     }
-    SCHEMA_ROUTES
+    opt_in
+        .routes()
         .iter()
         .any(|&(candidate, receipt)| candidate == route && !receipt.is_empty())
 }
@@ -214,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_schema_is_verified_only_for_fresh_prompt_only_macos_runs() {
+    fn only_verified_routes_enable_run_opt_ins() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
                 for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
@@ -227,7 +272,14 @@ mod tests {
                         let verified = platform == Platform::Darwin
                             && permission == Permission::PromptOnly
                             && session == Session::Ephemeral;
-                        assert_eq!(supports_output_schema(route, None), verified);
+                        assert_eq!(
+                            supports_route(RunOptIn::OutputSchema, route, None),
+                            verified
+                        );
+                        assert_eq!(
+                            supports_route(RunOptIn::Reports, route, None),
+                            verified && provider == Provider::Codex
+                        );
                     }
                 }
             }

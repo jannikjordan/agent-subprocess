@@ -8,6 +8,11 @@
   fresh ephemeral `prompt_only` runs on macOS, verified with Claude Code
   2.1.347 and codex-cli 0.177.4. Invalid final objects report
   `output_invalid`. Python raises `RunSettingError` on a refused schema setting.
+- Add `RunRequest.reports` with `ReportSpec` and `ReportType`, and typed
+  `report` events carrying a `TaskReport`, for fresh ephemeral
+  `prompt_only` Codex runs on macOS, verified with codex-cli 0.177.4.
+  Claude Code routes are not verified yet. Other reports requests raise
+  `RunSettingError` before any CLI starts.
 
 ### Fixed
 

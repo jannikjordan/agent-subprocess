@@ -6,7 +6,7 @@ use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 #[cfg(test)]
 use crate::evidence::Retention;
-use crate::evidence::{self, RunRoute};
+use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::platform::schema_file::SchemaFile;
@@ -19,7 +19,6 @@ use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
     claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
 };
-#[cfg(test)]
 use crate::reports::{Output as ReportOutput, ReportSpec};
 use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
 use serde_json::value::RawValue;
@@ -56,13 +55,6 @@ tokio::task_local! {
     static BEFORE_OUTPUT_VALIDATION: std::cell::RefCell<Option<ValidationHook>>;
     static OBSERVE_SCHEMA_EXIT: Arc<tokio::sync::Notify>;
     static OBSERVE_VALIDATION: Arc<ValidationObservation>;
-    static TEST_REPORT_REQUEST: TestReportRequest;
-}
-
-#[cfg(test)]
-struct TestReportRequest {
-    route: RunRoute,
-    spec: Box<RawValue>,
 }
 
 #[cfg(test)]
@@ -223,33 +215,94 @@ fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
-/// Prepare the report option after the base settings and before discovery.
-#[cfg(test)]
-fn prepare_report_launch(
-    launch: &mut Launch,
+/// The one run opt-in a request carries. Combinations are static exclusions.
+fn opt_in_feature(
+    request: &RunFrame,
+) -> std::result::Result<Option<(RunOptIn, &RawValue)>, Failure> {
+    match (&request.output_schema, &request.reports) {
+        (Some(_), Some(_)) => Err(Failure::new(
+            "unsupported_setting",
+            "output_schema and reports cannot be combined in one run. Omit one of them.",
+        )),
+        (Some(raw), None) => Ok(Some((RunOptIn::OutputSchema, &**raw))),
+        (None, Some(raw)) => Ok(Some((RunOptIn::Reports, &**raw))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Refuse a run opt-in its route excludes, before its payload is read or any
+/// CLI launches. Each message names the feature, the reason and the remedy.
+fn check_opt_in_route(
+    opt_in: RunOptIn,
     provider: Provider,
-    session: Session<'_>,
-    reports: Option<&RawValue>,
-    other_run_opt_in: bool,
-) -> std::result::Result<Option<ReportSpec>, Failure> {
-    let Some(reports) = reports else {
-        return Ok(None);
+    platform: Platform,
+    (permission, session): (Permission, Session<'_>),
+    executable: Option<&[String]>,
+) -> std::result::Result<(), Failure> {
+    let feature = opt_in.name();
+    let fresh = RunRoute::new(
+        provider,
+        platform,
+        Permission::PromptOnly,
+        Session::Ephemeral,
+    );
+    // Name only a remedy that the evidence table actually enables.
+    let remedy = || {
+        if evidence::supports_route(opt_in, fresh, executable) {
+            "Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."
+                .to_owned()
+        } else {
+            format!(
+                "This provider has no verified fresh prompt_only route on this platform. Omit {feature}."
+            )
+        }
     };
-    if other_run_opt_in {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "Request task reports without an output schema or answer deltas.",
-        ));
+    let reason = if opt_in == RunOptIn::Reports
+        && provider == Provider::Codex
+        && session != Session::Ephemeral
+    {
+        "reports on Codex require a fresh ephemeral run."
+    } else if evidence::supports_route(
+        opt_in,
+        RunRoute::new(provider, platform, permission, session),
+        executable,
+    ) {
+        return Ok(());
+    } else {
+        &format!("{feature} is unavailable for the selected run route.")
+    };
+    Err(Failure::new(
+        "unsupported_setting",
+        format!("{reason} {}", remedy()),
+    ))
+}
+
+/// A compiled run opt-in payload.
+enum OptIn {
+    Schema(Schema),
+    Reports(ReportSpec),
+}
+
+impl OptIn {
+    fn compile(opt_in: RunOptIn, raw: &RawValue) -> std::result::Result<Self, Failure> {
+        let bytes = raw.get().as_bytes();
+        match opt_in {
+            RunOptIn::Reports => ReportSpec::read(bytes).map(Self::Reports),
+            RunOptIn::OutputSchema => Schema::compile(bytes).map(Self::Schema).map_err(|_| {
+                Failure::new(
+                    "invalid_request",
+                    "The output schema is outside the supported subset.",
+                )
+            }),
+        }
     }
-    if provider == Provider::Codex && session != Session::Ephemeral {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "Codex task reports require a fresh ephemeral run. Disable persistence and omit the resume session ID.",
-        ));
+
+    fn kind(&self) -> RunOptIn {
+        match self {
+            Self::Schema(_) => RunOptIn::OutputSchema,
+            Self::Reports(_) => RunOptIn::Reports,
+        }
     }
-    let spec = ReportSpec::read(reports.get().as_bytes())?;
-    launch.add_reports(provider, &spec);
-    Ok(Some(spec))
 }
 
 /// State shared by a run's record handler.
@@ -432,25 +485,18 @@ fn validate_output(
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        #[cfg(test)]
         let event = self
             .decoder
             .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
-        #[cfg(not(test))]
-        let event = self.decoder.decode(record)?;
         self.publish(event, true)?;
-        #[cfg(test)]
-        {
-            let record = self.decoder.take_report_record();
-            // The adapter accepted the original native bytes before editing
-            // its report state. Reassembled snapshots add no source bytes.
-            self.answer_bytes += record.original_answer_bytes;
-            self.publish_report_updates(record.events);
-        }
+        let record = self.decoder.take_report_record();
+        // The adapter accepted the original native bytes before editing
+        // its report state. Reassembled snapshots add no source bytes.
+        self.answer_bytes += record.original_answer_bytes;
+        self.publish_report_updates(record.events);
         Ok(Reply::Nothing)
     }
 
-    #[cfg(test)]
     fn publish_report_updates(&self, updates: Vec<ReportOutput>) {
         for update in updates {
             let event = match update {
@@ -548,37 +594,19 @@ async fn execute(
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),
     };
-    let schema = if let Some(raw) = &request.output_schema {
-        let selection = select_run(&settings, true)?;
-        let (permission, session) = selection;
-        let route = RunRoute::new(request.provider, platform, permission, session);
-        if !evidence::supports_output_schema(route, request.executable.as_deref()) {
-            let fresh = RunRoute::new(
+    let opt_in = match opt_in_feature(request)? {
+        Some((feature, raw)) => {
+            let selection = select_run(&settings, true)?;
+            check_opt_in_route(
+                feature,
                 request.provider,
                 platform,
-                Permission::PromptOnly,
-                Session::Ephemeral,
-            );
-            let remedy = if evidence::supports_output_schema(fresh, request.executable.as_deref()) {
-                "Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."
-            } else {
-                "This provider has no verified fresh prompt_only route on this platform. Omit output_schema."
-            };
-            return Err(Failure::new(
-                "unsupported_setting",
-                format!("output_schema is unavailable for the selected run route. {remedy}"),
-            )
-            .into());
+                selection,
+                request.executable.as_deref(),
+            )?;
+            Some((selection, OptIn::compile(feature, raw)?))
         }
-        let schema = Schema::compile(raw.get().as_bytes()).map_err(|_| {
-            Failure::new(
-                "invalid_request",
-                "The output schema is outside the supported subset.",
-            )
-        })?;
-        Some((selection, schema))
-    } else {
-        None
+        None => None,
     };
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
@@ -596,42 +624,26 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
-    let selection = match &schema {
+    let selection = match &opt_in {
         Some((selection, _)) => *selection,
         None => select_run(&settings, false)?,
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
-
-    // The wire cannot select this route before feature activation.
-    #[cfg(test)]
-    if let Ok(reports) = TEST_REPORT_REQUEST.try_with(|test| {
-        let route = RunRoute::new(request.provider, platform, selection.0, session);
-        let executable = request.executable.as_deref().and_then(|argv| argv.first());
-        if test.route != route
-            || !executable.is_some_and(|path| Path::new(path) == evidence::schema_fake_cli())
-        {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "This run route does not support task reports.",
-            ));
+    let opt_in_flag = opt_in.as_ref().map(|(_, opt_in)| opt_in.kind());
+    let schema_operand = match opt_in {
+        Some((_, OptIn::Schema(schema))) => {
+            state.schema = Some(SchemaRun::new(schema));
+            state.decoder.enable_output_schema();
+            Some(run.add_output_schema(request.provider))
         }
-        prepare_report_launch(
-            &mut run,
-            request.provider,
-            session,
-            Some(&test.spec),
-            schema.is_some(),
-        )
-    }) && let Some(spec) = reports?
-    {
-        state.decoder.enable_reports(spec);
-    }
-    let schema_operand = schema.map(|(_, schema)| {
-        state.schema = Some(SchemaRun::new(schema));
-        state.decoder.enable_output_schema();
-        run.add_output_schema(request.provider)
-    });
+        Some((_, OptIn::Reports(spec))) => {
+            run.add_reports(request.provider, &spec);
+            state.decoder.enable_reports(spec);
+            None
+        }
+        None => None,
+    };
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
@@ -646,11 +658,11 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
-            if schema_operand.is_some() {
-                let flag = crate::providers::output_schema_flag(request.provider);
+            if let Some(opt_in) = opt_in_flag {
+                let (feature, flag) = (opt_in.name(), opt_in.flag(request.provider));
                 return Err(Failure::new(
                     "unsupported_setting",
-                    format!("output_schema is unavailable on the selected CLI. {problem} Install a compatible CLI with {flag}."),
+                    format!("{feature} is unavailable on the selected CLI. {problem} Install a compatible CLI with {flag}."),
                 )
                 .into());
             }
@@ -867,9 +879,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema_file: None,
         structured_output: None,
     };
-    let guarded = request.output_schema.is_some();
-    #[cfg(test)]
-    let guarded = guarded || TEST_REPORT_REQUEST.try_with(|_| ()).is_ok();
+    let guarded = request.output_schema.is_some() || request.reports.is_some();
     let execution = execute(&request, &mut state, stop, deadline);
     let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
@@ -878,7 +888,6 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     } else {
         execution.await
     };
-    #[cfg(test)]
     if outcome.is_err() {
         let pending = state.decoder.interrupt_reports();
         state.publish_report_updates(pending);
@@ -900,7 +909,8 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
-    output_schema: bool,
+    /// The run opt-ins requestable on the local fresh prompt_only route.
+    features: Vec<&'static str>,
     interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
@@ -922,10 +932,7 @@ impl ProviderInfo {
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
-        let mut features = Vec::new();
-        if self.output_schema {
-            features.push(evidence::OUTPUT_SCHEMA);
-        }
+        let mut features = self.features.clone();
         if self.interactive {
             features.push(evidence::INTERACTIVE);
             features.extend(
@@ -954,22 +961,45 @@ async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
-    let mut run = match info.provider {
-        Provider::Codex => codex_run_launch(
-            Permission::PromptOnly,
-            None,
-            None,
-            config_path(check.path())?,
-            Session::Ephemeral,
-        ),
-        Provider::Claude => claude_launch(
-            Permission::PromptOnly,
-            None,
-            None,
-            "text",
-            Session::Ephemeral,
-        ),
+    let base_run = || -> Result<Launch> {
+        Ok(match info.provider {
+            Provider::Codex => codex_run_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                config_path(check.path())?,
+                Session::Ephemeral,
+            ),
+            Provider::Claude => claude_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                "text",
+                Session::Ephemeral,
+            ),
+        })
     };
+    let run = base_run()?;
+    let mut opt_in_runs = Vec::new();
+    for opt_in in RunOptIn::ALL {
+        let route = RunRoute::new(
+            info.provider,
+            platform,
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        // Inventory cannot prove that Codex accepts its report instruction key
+        // without inference, so Codex never lists reports.
+        let probeable = match opt_in {
+            RunOptIn::OutputSchema => true,
+            RunOptIn::Reports => info.provider == Provider::Claude,
+        };
+        if probeable && evidence::supports_route(opt_in, route, executable) {
+            let mut launch = base_run()?;
+            launch.add_opt_in_option(info.provider, opt_in);
+            opt_in_runs.push((opt_in.name(), launch));
+        }
+    }
     let account = account_launch(info.provider, check.path())?;
     let provider = info.provider;
     let help = HelpCache::default();
@@ -990,18 +1020,16 @@ async fn probe_provider(
                 .first()
                 .map(|path| platform::display_path(path));
             info.compatible = installation.compatible();
-            let route = RunRoute::new(
-                provider,
-                platform,
-                Permission::PromptOnly,
-                Session::Ephemeral,
-            );
-            if info.compatible && evidence::supports_output_schema(route, executable) {
-                run.add_output_schema(provider);
-                info.output_schema = installation
-                    .missing(&[&run])
-                    .await
-                    .is_ok_and(|problem| problem.is_none());
+            if info.compatible {
+                for (feature, launch) in &opt_in_runs {
+                    if installation
+                        .missing(&[launch])
+                        .await
+                        .is_ok_and(|problem| problem.is_none())
+                    {
+                        info.features.push(feature);
+                    }
+                }
             }
             let outcome = account_info(
                 info,
@@ -1091,7 +1119,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
-        output_schema: false,
+        features: Vec::new(),
         interactive: false,
         auth_status: "unknown",
         plan: None,
@@ -1202,13 +1230,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inventory_schema_belongs_to_the_base_candidate() {
+    async fn inventory_opt_ins_belong_to_the_base_candidate() {
+        for opt_in in RunOptIn::ALL {
+            inventory_opt_in_belongs_to_the_base_candidate(opt_in).await;
+        }
+    }
+
+    async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
+        let feature = opt_in.name();
         crate::process::start_test_spawner();
         let provider = Provider::Claude;
         let platform = platform::current().unwrap();
         let a_version = "2.1.350 (Claude Code)";
         let b_version = "2.1.351 (Claude Code)";
-        let flag = crate::providers::output_schema_flag(provider);
+        let flag = opt_in.flag(provider);
         let route = RunRoute::new(
             provider,
             platform,
@@ -1228,7 +1263,7 @@ mod tests {
             TEST_DISCOVERY_CANDIDATES
                 .scope(
                     vec![a.clone(), b.clone()],
-                    evidence::TEST_SCHEMA_ROUTES.scope(vec![route], async {
+                    evidence::TEST_RUN_ROUTES.scope(vec![route], async {
                         let info = provider_info(provider, None, false, &stop, deadline).await;
                         let (base, version, has_schema) = if a_base {
                             (&a, a_version, a_schema)
@@ -1238,7 +1273,7 @@ mod tests {
                         assert_eq!(info.executable.as_deref(), base.to_str());
                         assert_eq!(info.version.as_deref(), Some(version));
                         assert!(info.compatible);
-                        assert_eq!(info.output_schema, has_schema);
+                        assert_eq!(info.features.contains(&feature), has_schema);
                         assert!(info.interactive);
 
                         for (binary, version, base, schema, interactive) in [
@@ -1255,7 +1290,7 @@ mod tests {
                             let entry = info.to_json();
                             assert_eq!(
                                 entry["features"].as_array().is_some_and(|names| {
-                                    names.iter().any(|name| name == evidence::OUTPUT_SCHEMA)
+                                    names.iter().any(|name| name == feature)
                                 }),
                                 schema
                             );
@@ -1268,7 +1303,7 @@ mod tests {
                             "text",
                             Session::Ephemeral,
                         );
-                        run.add_output_schema(provider);
+                        run.add_opt_in_option(provider, opt_in);
                         let account = account_launch(provider, root.path()).unwrap();
                         let direct = find_installation(
                             provider,
@@ -1294,6 +1329,42 @@ mod tests {
                 )
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn codex_inventory_never_lists_unprobeable_reports() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let scenario = root.path().join("codex.json");
+        let help = concat!(
+            include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+            "\n",
+            include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+        );
+        let account =
+            json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true});
+        let fixture =
+            json!({"help":{"raw":help},"version":"codex-cli 0.177.4","account":{"result":account}});
+        std::fs::write(&scenario, fixture.to_string()).unwrap();
+        let argv = [
+            evidence::schema_fake_cli().to_str().unwrap().to_owned(),
+            scenario.to_str().unwrap().to_owned(),
+        ];
+        let route = RunRoute::new(
+            Provider::Codex,
+            platform::current().unwrap(),
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        let (_handle, stop) = crate::process::stop_channel();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let info = evidence::TEST_RUN_ROUTES
+            .scope(vec![route], async {
+                provider_info(Provider::Codex, Some(&argv), false, &stop, deadline).await
+            })
+            .await;
+        assert!(info.compatible, "{:?}", info.error.map(|f| f.message));
+        assert_eq!(info.features, [evidence::OUTPUT_SCHEMA]);
     }
 
     #[test]
@@ -1368,6 +1439,11 @@ mod schema_tests {
         .await
     }
 
+    tokio::task_local! {
+        /// The report specification a wire test sends in its run frame.
+        pub(super) static WIRE_REPORTS: Box<RawValue>;
+    }
+
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
         provider: Provider,
         schema: Option<&str>,
@@ -1393,7 +1469,7 @@ mod schema_tests {
             Provider::Claude => (
                 concat!(
                     include_str!("../../../../protocol/conformance/help/claude.txt"),
-                    "\n  --append-system-prompt <value>\n\n",
+                    "\n",
                     include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
                 ),
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
@@ -1423,6 +1499,7 @@ mod schema_tests {
             persistent: false,
             resume_session_id: None,
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
+            reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
@@ -1451,7 +1528,7 @@ mod schema_tests {
         };
         // The slow probe and filesystem bounds on Windows run under CI too.
         let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(evidence::TEST_SCHEMA_ROUTES.scope(routes, serve), control)
+            tokio::join!(evidence::TEST_RUN_ROUTES.scope(routes, serve), control)
         })
         .await
         .expect("run or controller stalled");
@@ -2285,7 +2362,7 @@ mod schema_tests {
 #[cfg(test)]
 mod report_tests {
     use super::run_producer_barrier::RunProducerBarrier;
-    use super::schema_tests::{codex_item, emit, run_wire_with, terminal, wire};
+    use super::schema_tests::{WIRE_REPORTS, codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
     use crate::protocol::Inbound;
     use crate::reports::Output;
@@ -2296,16 +2373,8 @@ mod report_tests {
     const MARKER: &str = r#"@@report {"name":"checked","fields":{"name":"café"}}"#;
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 
-    fn test_request(provider: Provider, spec: &str) -> TestReportRequest {
-        TestReportRequest {
-            route: RunRoute {
-                provider,
-                platform: platform::current().unwrap(),
-                permission: Permission::PromptOnly,
-                retention: Retention::Ephemeral,
-            },
-            spec: RawValue::from_string(spec.to_owned()).unwrap(),
-        }
+    fn report_spec(spec: &str) -> Box<RawValue> {
+        RawValue::from_string(spec.to_owned()).unwrap()
     }
 
     fn all_frames(bytes: &[u8]) -> impl Iterator<Item = Value> {
@@ -2333,9 +2402,9 @@ mod report_tests {
         const PRECISE_SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}},{"name":"precision","fields":{"number":"number"}}]}"#;
         let precise_marker =
             format!(r#"@@report {{"name":"precision","fields":{{"number":{PRECISE_NUMBER}}}}}"#);
-        TEST_REPORT_REQUEST
+        WIRE_REPORTS
             .scope(
-                test_request(Provider::Codex, PRECISE_SPEC),
+                report_spec(PRECISE_SPEC),
                 run_wire_with(
                     Provider::Codex,
                     None,
@@ -2431,9 +2500,9 @@ mod report_tests {
 
     #[tokio::test]
     async fn cancellation_flushes_pending_report_text_without_another_report() {
-        let bytes = TEST_REPORT_REQUEST
+        let bytes = WIRE_REPORTS
             .scope(
-                test_request(Provider::Claude, SPEC),
+                report_spec(SPEC),
                 run_wire_with(
                     Provider::Claude,
                     None,
@@ -2526,8 +2595,8 @@ mod report_tests {
         crate::run_test_hooks::BEFORE_FINISHED
             .scope(
                 Box::new(move || settled.send(()).unwrap()),
-                TEST_REPORT_REQUEST.scope(
-                    test_request(Provider::Codex, SPEC),
+                WIRE_REPORTS.scope(
+                    report_spec(SPEC),
                     run_wire_with(
                         Provider::Codex,
                         None,
@@ -2600,9 +2669,9 @@ mod report_tests {
             let mut repeat = emit(codex_item("repeat", Some("commentary"), &body));
             repeat["repeat"] = json!(5);
             let tail = format!("{tail}{}", "z".repeat(remainder + extra));
-            let bytes = TEST_REPORT_REQUEST
+            let bytes = WIRE_REPORTS
                 .scope(
-                    test_request(Provider::Codex, SPEC),
+                    report_spec(SPEC),
                     wire(
                         Provider::Codex,
                         None,
@@ -2658,9 +2727,9 @@ mod report_tests {
             delta(1, "Rejected mismatched delta"),
             completed(Some("other"), &["Rejected replacement"]),
         ] {
-            let bytes = TEST_REPORT_REQUEST
+            let bytes = WIRE_REPORTS
                 .scope(
-                    test_request(Provider::Claude, SPEC),
+                    report_spec(SPEC),
                     wire(
                         Provider::Claude,
                         None,
@@ -3436,7 +3505,6 @@ mod report_tests {
         session: Session<'_>,
         cwd: &Path,
         raw: Option<&str>,
-        other_run_opt_in: bool,
     ) -> std::result::Result<Launch, Failure> {
         let mut launch = match provider {
             Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text", session),
@@ -3448,11 +3516,9 @@ mod report_tests {
                 session,
             ),
         };
-        let spec = raw
-            .map(serde_json::from_str::<&RawValue>)
-            .transpose()
-            .unwrap();
-        prepare_report_launch(&mut launch, provider, session, spec, other_run_opt_in)?;
+        if let Some(raw) = raw {
+            launch.add_reports(provider, &ReportSpec::read(raw.as_bytes())?);
+        }
         Ok(launch)
     }
 
@@ -3465,7 +3531,7 @@ mod report_tests {
             (Session::Resume(ID), Some(changed.as_str()), "reviewed"),
             (Session::Resume(ID), None, ""),
         ] {
-            let launch = report_argv(Provider::Claude, session, root.path(), spec, false).unwrap();
+            let launch = report_argv(Provider::Claude, session, root.path(), spec).unwrap();
             let argv: Vec<_> = launch.argv().map(String::as_str).collect();
             assert!(
                 argv.windows(2)
@@ -3489,25 +3555,49 @@ mod report_tests {
         }
     }
 
-    #[test]
-    fn report_static_refusals_precede_spec_validation() {
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+    #[tokio::test]
+    async fn report_static_refusals_precede_spec_validation() {
+        let platform = platform::current().unwrap();
         for session in [Session::Persistent, Session::Resume(ID)] {
-            let error = report_argv(Provider::Codex, session, root.path(), Some("{}"), false)
-                .err()
-                .unwrap();
+            let selection = (Permission::PromptOnly, session);
+            let error = check_opt_in_route(
+                RunOptIn::Reports,
+                Provider::Codex,
+                platform,
+                selection,
+                None,
+            )
+            .unwrap_err();
             assert_eq!(error.code, "unsupported_setting");
             assert!(error.message.contains("fresh ephemeral run"));
+            // The remedy names the fresh route only where its row exists.
+            let remedy = if platform == Platform::Darwin {
+                "omit resume_session_id."
+            } else {
+                "Omit reports."
+            };
+            assert!(error.message.ends_with(remedy), "{}", error.message);
         }
         for provider in [Provider::Claude, Provider::Codex] {
-            let error = report_argv(provider, Session::Ephemeral, root.path(), Some("{}"), true)
-                .err()
-                .unwrap();
-            assert_eq!(error.code, "unsupported_setting");
-            let error = report_argv(provider, Session::Ephemeral, root.path(), Some("{}"), false)
-                .err()
-                .unwrap();
-            assert_eq!(error.code, "invalid_request");
+            // Combined with a schema, even an invalid spec is a static refusal.
+            let combined = WIRE_REPORTS
+                .scope(
+                    report_spec("{}"),
+                    wire(provider, Some(r#"{"type":"string"}"#), vec![]),
+                )
+                .await;
+            let error = &terminal(&combined)["error"];
+            assert_eq!(error["code"], "unsupported_setting", "{error}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot be combined")
+            );
+            let invalid = WIRE_REPORTS
+                .scope(report_spec("{}"), wire(provider, None, vec![]))
+                .await;
+            assert_eq!(terminal(&invalid)["error"]["code"], "invalid_request");
         }
     }
 
@@ -3515,20 +3605,7 @@ mod report_tests {
     async fn report_arguments_use_guarded_native_launch_with_strict_codex_config() {
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
         let cwd = root.path();
-        let mut launch =
-            report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
-        let prepared = |launch: &mut Launch| {
-            prepare_report_launch(
-                launch,
-                Provider::Codex,
-                Session::Ephemeral,
-                Some(serde_json::from_str(SPEC).unwrap()),
-                false,
-            )
-            .unwrap()
-            .unwrap()
-        };
-        prepared(&mut launch);
+        let launch = report_argv(Provider::Codex, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
         let argv: Vec<_> = launch.argv().map(String::as_str).collect();
         let key = "developer_instructions=";
         let instruction = argv
@@ -3572,8 +3649,7 @@ mod report_tests {
 
         let padding = "x".repeat(256);
         let padded = |count| command(&prefix, std::iter::repeat_n(&padding, count));
-        let mut unchanged =
-            report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
+        let unchanged = report_argv(Provider::Codex, Session::Ephemeral, cwd, None).unwrap();
         assert!(!unchanged.argv().any(|arg| arg.starts_with(key)));
         let fits = |count| {
             crate::process::Spec {
@@ -3594,8 +3670,7 @@ mod report_tests {
         }
         assert!(low > 0 && !fits(low + 1));
         let near_limit = padded(low);
-        prepared(&mut unchanged);
-        let oversized = command(&near_limit, unchanged.argv());
+        let oversized = command(&near_limit, launch.argv());
         let refused = guarded(&oversized).await;
         assert_eq!(
             refused.err().unwrap().into_failure().code,
@@ -3607,9 +3682,8 @@ mod report_tests {
     async fn claude_report_launch_requires_instruction_flag_in_native_help() {
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
         let cwd = root.path();
-        let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None, false).unwrap();
-        let opted_in =
-            report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC), false).unwrap();
+        let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None).unwrap();
+        let opted_in = report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
         let argv = fake_reports_command(cwd, json!({"help":{"omit":["--append-system-prompt"]}}));
         crate::process::start_test_spawner();
         let (_handle, stop) = crate::process::stop_channel();

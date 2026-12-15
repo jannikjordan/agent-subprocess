@@ -2,7 +2,7 @@
 
 use crate::exact_json::{ExactValue, Payload, Scalar, ScalarKind};
 use crate::failure::Failure;
-use serde::Serialize;
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const PREFIX: &str = "@@report ";
@@ -149,10 +149,20 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// Compare decoded keys and scalars, including exact decimal equality.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct TaskReport {
     name: String,
     fields: BTreeMap<String, Scalar>,
+}
+
+// Written by hand: the standalone core builds without serde's derive feature.
+impl Serialize for TaskReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut report = serializer.serialize_struct("TaskReport", 2)?;
+        report.serialize_field("name", &self.name)?;
+        report.serialize_field("fields", &self.fields)?;
+        report.end()
+    }
 }
 
 /// A provider-attested primary message and its text block.

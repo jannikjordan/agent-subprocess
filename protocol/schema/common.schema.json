@@ -182,12 +182,13 @@
       ]
     },
     "event_kind": {
-      "description": "Event kinds the core sends. The SDK adds the public finished event and stream_truncated.",
+      "description": "Event kinds the core sends. report only reaches a run that opted into reports. The SDK adds the public finished event and stream_truncated.",
       "enum": [
         "started",
         "activity",
         "answer_delta",
-        "answer_snapshot"
+        "answer_snapshot",
+        "report"
       ]
     },
     "usage": {

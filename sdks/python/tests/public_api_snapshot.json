@@ -9,6 +9,8 @@
     "ProviderInfo",
     "RateLimitKind",
     "RateLimitWindow",
+    "ReportSpec",
+    "ReportType",
     "RunError",
     "RunEvent",
     "RunRequest",
@@ -17,6 +19,7 @@
     "RunStatus",
     "Session",
     "SessionMode",
+    "TaskReport",
     "UsageStatus",
     "AnswerDelta",
     "AnswerSnapshot",
@@ -89,6 +92,7 @@
         "activity",
         "answer_delta",
         "answer_snapshot",
+        "report",
         "finished"
       ]
     },
@@ -265,6 +269,51 @@
         ]
       }
     },
+    "ReportSpec": {
+      "kind": "class",
+      "doc": "The milestone types a run may report, 1 to 16 of them.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(reports: tuple[agent_subprocess.ReportType, ...]) -> None",
+        "fields": [
+          {
+            "name": "reports",
+            "type": "tuple[agent_subprocess.ReportType, ...]",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ReportType": {
+      "kind": "class",
+      "doc": "One milestone the provider may report: its name and typed fields.\n\nThe fields mapping is copied once, so the request cannot change after\nconstruction. The core checks names, counts and types.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, fields: collections.abc.Mapping[str, Literal['string', 'number', 'integer', 'boolean']]) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "fields",
+            "type": "collections.abc.Mapping[str, Literal['string', 'number', 'integer', 'boolean']]",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "RunError": {
       "kind": "class",
       "doc": "A stable error code and a summary free of raw provider diagnostics.",
@@ -298,7 +347,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None, report: agent_subprocess.TaskReport | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -323,7 +372,7 @@
           },
           {
             "name": "kind",
-            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'finished']",
+            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'finished']",
             "default": null,
             "default_factory": false,
             "repr": true
@@ -348,18 +397,25 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "report",
+            "type": "agent_subprocess.TaskReport | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -427,6 +483,13 @@
           {
             "name": "output_schema",
             "type": "collections.abc.Mapping[str, object] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "reports",
+            "type": "agent_subprocess.ReportSpec | None",
             "default": "None",
             "default_factory": false,
             "repr": false
@@ -556,7 +619,7 @@
         "wait": {
           "kind": "coroutine",
           "signature": "(self) -> agent_subprocess.RunResult",
-          "doc": "Return the terminal result, or raise on a refused schema setting."
+          "doc": "Return the terminal result, or raise on a refused schema or reports setting."
         }
       }
     },
@@ -566,6 +629,32 @@
         "ephemeral",
         "persistent"
       ]
+    },
+    "TaskReport": {
+      "kind": "class",
+      "doc": "A provisional milestone the model claimed in its answer.\n\nIt is display data, not proof: a model can repeat, omit or invent one.\nIntegral numbers are `int`, fractions `Decimal`.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, fields: collections.abc.Mapping[str, str | int | decimal.Decimal | bool]) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "fields",
+            "type": "collections.abc.Mapping[str, str | int | decimal.Decimal | bool]",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
     },
     "UsageStatus": {
       "kind": "literal",
