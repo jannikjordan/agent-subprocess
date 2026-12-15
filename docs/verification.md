@@ -64,7 +64,7 @@ responses.
 
 Release checks run the native IPC witness tests serially on macOS before
 the fixture suites. The tests use synthetic messages in the real unified
-log and fail if either test is skipped. To run them from a checkout on macOS,
+log. Both tests must run and pass. To run them from a checkout on macOS,
 use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 
 Pull requests into `main` also build and smoke test the release artifacts.

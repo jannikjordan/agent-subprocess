@@ -1158,6 +1158,28 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    def test_bad_production_predicate_refuses_ipc_window(self):
+        predicate = "INVALID PRODUCTION PREDICATE"
+        window = Mock(start="start", marker="fixture", deadline=None)
+
+        def run_probe(command, **_kwargs):
+            start, end, marker, pid, _, deadline = command[5:]
+            try:
+                verdict = probe.ipc(start, end, marker, int(pid), False, deadline=float(deadline))
+            except ValueError:
+                return subprocess.CompletedProcess(command, 125)
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(verdict).encode())
+
+        with (
+            patch.object(native.subprocess, "run", side_effect=run_probe),
+            patch.object(probe, "ipc_predicate", return_value=predicate),
+            patch.object(probe, "log_events", side_effect=ValueError("Native diagnostics are unavailable")) as query,
+            self.assertRaisesRegex(native.Unestablished, "IPC diagnostics were incomplete"),
+        ):
+            native.observe_ipc(window, 456)
+        query.assert_called_once()
+        self.assertEqual(query.call_args.args[2:], ("--predicate", predicate))
+
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
         source = """

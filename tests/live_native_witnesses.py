@@ -29,4 +29,4 @@ class NativeIpcWitnessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False).result
-    raise SystemExit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)
+    raise SystemExit(0 if result.wasSuccessful() and result.testsRun == 2 and not result.skipped else 1)
