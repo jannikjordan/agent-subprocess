@@ -1,12 +1,12 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "The verified Claude CLI starts an interactive print session with session persistence disabled.",
+  "description": "Claude Code newer than the minimum starts an interactive print session with session persistence disabled.",
   "requires": ["interactive", "interactive_ephemeral"],
   "operation": "session",
   "request": {"provider": "claude", "approval_mode": "ask", "session": "ephemeral"},
   "fake": {
     "claude": {
-      "version": "2.1.346 (Claude Code)",
+      "version": "2.1.347 (Claude Code)",
       "session": {
         "expect_argv": {"contains": ["--no-session-persistence", "--print"]},
         "script": [

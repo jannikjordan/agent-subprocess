@@ -73,6 +73,9 @@ fn main() {
     if args.first().map(String::as_str) == Some(GRANDCHILD_FLAG) {
         process::exit(grandchild(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("--package-paths-absent") {
+        process::exit(package_paths_absent(&args[1..]));
+    }
     let opened = match scenario::open(&args, USAGE) {
         Ok(opened) => opened,
         Err(message) => {
@@ -108,6 +111,24 @@ fn main() {
             process::exit(ASSERTION_EXIT);
         }
     }
+}
+
+/// Observe paths from the same filesystem view as the trusted packaging check.
+fn package_paths_absent(paths: &[String]) -> i32 {
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("fake-cli: checking {path}: {error}");
+                return 1;
+            }
+            Ok(_) => {
+                eprintln!("fake-cli: {path} is visible");
+                return 19;
+            }
+        }
+    }
+    0
 }
 
 /// Record what this invocation received, including who started it.

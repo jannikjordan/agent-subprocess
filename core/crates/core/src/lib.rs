@@ -26,6 +26,8 @@ mod claims;
 mod compat;
 pub mod discovery;
 mod evidence;
+#[cfg(test)]
+mod exact_json;
 mod failure;
 #[cfg(debug_assertions)]
 pub mod hooks;
@@ -37,6 +39,8 @@ pub mod platform;
 mod process;
 mod protocol;
 pub mod providers;
+#[cfg(test)]
+mod schema_subset;
 mod session;
 mod time;
 mod user_cli;

@@ -269,6 +269,76 @@ fn nul_free(value: &OsStr) -> io::Result<CString> {
     CString::new(value.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
+struct ExecArguments {
+    argv: Vec<CString>,
+    env: Vec<CString>,
+}
+
+impl ExecArguments {
+    fn encode(spec: &Spec) -> io::Result<Self> {
+        let argv = spec
+            .argv
+            .iter()
+            .map(|argument| nul_free(argument))
+            .collect::<io::Result<_>>()?;
+        let env = spec
+            .env
+            .iter()
+            .map(|(key, value)| {
+                nul_free(OsStr::from_bytes(
+                    &[key.as_bytes(), b"=", value.as_bytes()].concat(),
+                ))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { argv, env })
+    }
+
+    #[cfg(test)]
+    fn check_size(&self, arg_max: usize) -> Result<(), Failure> {
+        const HEADROOM: usize = 4 * 1024;
+        const POINTER: usize = size_of::<*const libc::c_char>();
+        #[cfg(target_os = "linux")]
+        let string_max = 32 * launch_limit(libc::_SC_PAGESIZE)?;
+        // The extra space covers OS-supplied data. Both pointer arrays end
+        // in a null pointer in addition to the NUL on each string.
+        let mut remaining = arg_max
+            .checked_sub(HEADROOM + 2 * POINTER)
+            .ok_or_else(super::argument_size_failure)?;
+        for value in self.argv.iter().chain(&self.env) {
+            let bytes = value.as_bytes_with_nul().len();
+            #[cfg(target_os = "linux")]
+            if bytes > string_max {
+                return Err(super::argument_size_failure());
+            }
+            remaining = remaining
+                .checked_sub(bytes + POINTER)
+                .ok_or_else(super::argument_size_failure)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn launch_limit(name: libc::c_int) -> Result<usize, Failure> {
+    // SAFETY: the selector is constant and sysconf takes no pointers.
+    let value = unsafe { libc::sysconf(name) };
+    usize::try_from(value)
+        .ok()
+        .filter(|&value| value > 0)
+        .ok_or_else(|| {
+            Failure::new(
+                "provider_error",
+                "The core could not read a host launch limit.",
+            )
+        })
+}
+
+#[cfg(test)]
+pub(super) fn check_argument_size(spec: &Spec) -> crate::failure::Result<()> {
+    let arg_max = launch_limit(libc::_SC_ARG_MAX)?;
+    Ok(ExecArguments::encode(spec)?.check_size(arg_max)?)
+}
+
 /// A pipe whose ends are both closed on exec.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
@@ -686,20 +756,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
         .argv
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let argv: Vec<CString> = spec
-        .argv
-        .iter()
-        .map(|argument| nul_free(argument))
-        .collect::<io::Result<_>>()?;
-    let env: Vec<CString> = spec
-        .env
-        .iter()
-        .map(|(key, value)| {
-            nul_free(OsStr::from_bytes(
-                &[key.as_bytes(), b"=", value.as_bytes()].concat(),
-            ))
-        })
-        .collect::<io::Result<_>>()?;
+    let arguments = ExecArguments::encode(spec)?;
     let reservation = Reservation(reserve());
     let Some(slot) = reservation.0 else {
         return Err(io::Error::other("too many live provider processes").into());
@@ -730,12 +787,14 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     };
     let exec = Exec {
         program: nul_free(program)?,
-        argv: argv
+        argv: arguments
+            .argv
             .iter()
             .map(|argument| argument.as_ptr())
             .chain(Some(std::ptr::null()))
             .collect(),
-        env: env
+        env: arguments
+            .env
             .iter()
             .map(|entry| entry.as_ptr())
             .chain(Some(std::ptr::null()))
@@ -1176,7 +1235,85 @@ impl Drop for Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::Stat;
+    use super::{Spec, Stat, launch_limit};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[test]
+    fn posix_guard_counts_native_argv_environment_and_pointers_at_arg_max() {
+        let mut spec = Spec {
+            argv: [
+                b"/provider/fake cli".as_slice(),
+                b"fixed\xff",
+                b"--json-schema",
+                br#"{"type":"object"}"#,
+                b"--",
+            ]
+            .map(|arg| OsString::from_vec(arg.to_vec()))
+            .into(),
+            cwd: ".".into(),
+            env: vec![("PROBE".into(), OsString::from_vec(b"caf\xe9".to_vec()))],
+            label: "run",
+        };
+        let pointer = size_of::<usize>();
+        let used = 4096
+            + (spec.argv.len() + spec.env.len() + 2) * pointer
+            + spec
+                .argv
+                .iter()
+                .map(|arg| arg.as_bytes().len() + 1)
+                .sum::<usize>()
+            + b"PROBE=caf\xe9\0".len();
+        let mut padding = launch_limit(libc::_SC_ARG_MAX).unwrap() - used;
+        // Leave room to vary the final environment entry without any one
+        // string approaching Linux's per-string cap.
+        while padding > 8192 {
+            spec.argv.push("x".repeat(8192 - pointer - 1).into());
+            padding -= 8192;
+        }
+        for (total, fits) in [(padding - 1, true), (padding, true), (padding + 1, false)] {
+            let mut value = b"caf\xe9".to_vec();
+            value.resize(value.len() + total, b'x');
+            spec.env[0].1 = OsString::from_vec(value);
+            if fits {
+                spec.check_argument_size().unwrap();
+            } else {
+                assert_eq!(
+                    spec.check_argument_size().unwrap_err().into_failure(),
+                    super::super::argument_size_failure(),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_guard_checks_each_native_string_including_its_nul() {
+        let string_max = 32 * launch_limit(libc::_SC_PAGESIZE).unwrap();
+        let mut spec = Spec {
+            argv: ["/provider/fake-cli", "fixed", "--json-schema", "{}", "--"]
+                .map(OsString::from)
+                .into(),
+            cwd: ".".into(),
+            env: vec![("PROBE".into(), "value".into())],
+            label: "run",
+        };
+        let original = spec.argv[1].clone();
+        // Ample aggregate space isolates each individual string limit.
+        let check = |spec: &Spec| {
+            super::ExecArguments::encode(spec)
+                .unwrap()
+                .check_size(2 * string_max)
+        };
+        for bytes in [string_max - 1, string_max, string_max + 1] {
+            spec.argv[1] = "x".repeat(bytes - 1).into();
+            assert_eq!(check(&spec).is_ok(), bytes <= string_max);
+            spec.argv[1] = original.clone();
+            spec.env[0].1 = "x".repeat(bytes - b"PROBE=\0".len()).into();
+            assert_eq!(check(&spec).is_ok(), bytes <= string_max);
+            spec.env[0].1 = "value".into();
+        }
+    }
 
     fn stat(state: u8, group: i32, threads: u32) -> Option<Stat> {
         Some(Stat {
