@@ -484,7 +484,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                             await self.check(case)
                 assert_exact_request(self, read_observations(root / "core.jsonl"))
 
-    @unittest.skipIf(EXPECT_CORE, "needs the confined debug fixture build")
+    @needs_debug_core
     async def test_structured_vectors_through_real_core(self):
         def node(value):
             if isinstance(value, dict):
@@ -670,7 +670,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control, on_terminal):
+    async def drive(self, client, request, control, on_terminal, *, setting_error=False):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
@@ -700,14 +700,16 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             # Leaving the scope settles the run, so the result counts as received here.
             terminal()
             events.extend([event async for event in stream])
-        try:
-            result = await session.wait()
-        except RunSettingError as error:
+        if setting_error:
+            with self.assertRaises(RunSettingError) as refusal:
+                await session.wait()
+            error = refusal.exception
             result = events[-1].result
-            self.assertIsNotNone(request.output_schema)
             self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
             self.assertIn("output_schema", error.message)
             self.assertNotIn("started", [event.kind for event in events])
+        else:
+            result = await session.wait()
         self.assert_stream(session, request, events, result)
         return events, result
 
@@ -734,9 +736,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
+        code = (expect["result"].get("error") or {}).get("code")
         with self.confined_discovery(setup):
             events, result = await self.drive(
-                client, request, case.get("control", {}), lambda: self.assert_released(locks)
+                client, request, case.get("control", {}), lambda: self.assert_released(locks),
+                setting_error=request.output_schema is not None and code == "unsupported_setting",
             )
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")

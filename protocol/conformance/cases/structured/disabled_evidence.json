@@ -1,14 +1,15 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A disabled schema route is refused before schema validation, workspace configuration checks or any CLI launch.",
+  "description": "An excluded schema route is refused before persistent-session evidence, schema validation or workspace policy.",
   "operation": "run",
-  "requires": ["output_schema"],
+  "requires": ["output_schema", "session"],
   "setup": {
     "codex_config_in_parent": true,
-    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:output_schema"}
+    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:session"}
   },
   "request": {
     "provider": "codex",
+    "session": "persistent",
     "prompt": {"text": "Return the synthetic count."},
     "output_schema_json": "{\"type\":\"string\"}"
   },

@@ -580,6 +580,12 @@ pub(crate) fn run_launch(
     cwd: &Path,
     (permissions, session): (Permission, Session<'_>),
 ) -> Result<Launch, Failure> {
+    if session != Session::Ephemeral && !evidence::supports(settings.provider, evidence::SESSION) {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "This provider does not support persistent sessions.",
+        ));
+    }
     let model = settings.model.filter(|model| !model.is_empty());
     let effort = settings.effort.filter(|effort| !effort.is_empty());
     match settings.provider {
@@ -602,8 +608,7 @@ pub(crate) fn run_launch(
     }
 }
 
-/// The run's session mode, refused before launch when the request or the
-/// provider's evidence does not allow it.
+/// Parse retention and resume selectors before checking provider evidence.
 fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
     let session = match (settings.persistent, settings.resume_session_id) {
         (false, None) => return Ok(Session::Ephemeral),
@@ -622,12 +627,6 @@ fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
             ));
         }
     };
-    if !evidence::supports(settings.provider, evidence::SESSION) {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "This provider does not support persistent sessions.",
-        ));
-    }
     Ok(session)
 }
 
