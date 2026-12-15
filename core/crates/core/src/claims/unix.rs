@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) struct Namespace(u32);
+pub(crate) struct Namespace(pub(crate) u32);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
@@ -17,12 +17,12 @@ impl Namespace {
         home.is_absolute().then(|| ("/".into(), home.join(state)))
     }
 
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: getuid takes no arguments and returns the current real UID.
         Ok(Self(unsafe { libc::getuid() }))
     }
 
-    pub(super) fn create_directory(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn create_directory(&self, path: &Path) -> io::Result<()> {
         platform::create_private_directory(path)
     }
 
@@ -68,7 +68,7 @@ impl Namespace {
 }
 
 #[cfg(target_os = "macos")]
-mod darwin_acl {
+pub(crate) mod darwin_acl {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io;
@@ -99,7 +99,7 @@ mod darwin_acl {
         check(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
     }
 
-    pub(super) fn check_file(file: &File) -> io::Result<()> {
+    pub(crate) fn check_file(file: &File) -> io::Result<()> {
         // SAFETY: file owns the descriptor for this call.
         check(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })
     }

@@ -5,6 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
+#[cfg(test)]
+pub(crate) mod schema_file;
+
 /// A platform the discovery rules know, named as in the reference package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -274,6 +277,13 @@ fn temp_bases() -> Vec<PathBuf> {
 }
 
 fn temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
+    raw_temp_bases_from(var, cwd)
+        .iter()
+        .filter_map(|base| absolute_normalized(base).ok())
+        .collect()
+}
+
+fn raw_temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
     let set = |name| var(name).filter(|value| !value.is_empty());
     let mut bases: Vec<PathBuf> = ["TMPDIR", "TEMP", "TMP"]
         .into_iter()
@@ -293,9 +303,6 @@ fn temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
     }
     bases.push(cwd.unwrap_or_else(|| ".".into()));
     bases
-        .iter()
-        .filter_map(|base| absolute_normalized(base).ok())
-        .collect()
 }
 
 /// An absolute path with `.` and `..` removed lexically, as Python's
@@ -480,14 +487,35 @@ impl Identity {
     }
 }
 
+struct DirectoryBinding<I> {
+    path: PathBuf,
+    identity: I,
+}
+
+impl<I: PartialEq> DirectoryBinding<I> {
+    fn matches(&self, identity: &I) -> bool {
+        &self.identity == identity
+    }
+}
+
 /// A private, uniquely named directory for probes. It is bound to the
 /// directory it created: whatever replaces that path is never used or
 /// removed. Like Python's `mkdtemp`, it trusts the parent: a principal that
 /// can replace entries there can still swap the directory between the
 /// identity checks.
-pub struct TemporaryDirectory {
-    path: PathBuf,
-    identity: Identity,
+pub struct TemporaryDirectory(DirectoryBinding<Identity>);
+
+fn create_unique_directory<T>(
+    prefix: &str,
+    mut attempt: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    for index in 0..100 {
+        match attempt(&unique_name(prefix, index)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+    }
+    Err(io::Error::other("no unique probe directory"))
 }
 
 impl TemporaryDirectory {
@@ -519,15 +547,12 @@ impl TemporaryDirectory {
         unicode: bool,
         resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
-        for attempt in 0u32..100 {
-            let path = base.join(unique_name("provider-cli-check", attempt));
-            match create_private_directory(&path) {
-                Ok(()) => return Self::bind(path, unicode, resolve),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other("no unique probe directory"))
+        let path = create_unique_directory("provider-cli-check", |name| {
+            let path = base.join(name);
+            create_private_directory(&path)?;
+            Ok(path)
+        })?;
+        Self::bind(path, unicode, resolve)
     }
 
     /// Own the new directory by identity before anything else can fail,
@@ -545,31 +570,31 @@ impl TemporaryDirectory {
                 return Err(error);
             }
         };
-        let mut directory = Self {
+        let mut directory = Self(DirectoryBinding {
             path: created,
             identity,
-        };
-        let resolved = resolve(&directory.path)?;
-        if Identity::of(&resolved)? != directory.identity {
+        });
+        let resolved = resolve(directory.path())?;
+        if !directory.0.matches(&Identity::of(&resolved)?) {
             return Err(io::Error::other("the probe directory changed"));
         }
         if unicode && resolved.to_str().is_none() {
             return Err(io::Error::other("the probe directory is not Unicode"));
         }
-        directory.path = resolved;
+        directory.0.path = resolved;
         Ok(directory)
     }
 
     /// The resolved directory. From `new_unicode`, its path is Unicode.
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.0.path
     }
 }
 
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        if Identity::of(&self.path).is_ok_and(|identity| identity == self.identity) {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if Identity::of(self.path()).is_ok_and(|identity| self.0.matches(&identity)) {
+            let _ = std::fs::remove_dir_all(self.path());
         }
     }
 }
