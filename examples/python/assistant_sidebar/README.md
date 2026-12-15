@@ -1,6 +1,6 @@
 # Interactive console chat
 
-[sidebar.py](sidebar.py) opens one Codex session and accepts multiple
+[sidebar.py](sidebar.py) opens one persistent Codex session and accepts multiple
 messages. It streams answers and shows tool calls, file diffs, plans and
 the session title. By default it uses a fake App Server in a temporary
 workspace and needs no provider account.
@@ -52,7 +52,9 @@ python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/w
 ```
 
 Use the [embedding guide](../../../docs/integration.md#embed-an-interactive-chat)
-to adapt the request and event loop to an app, including Claude Code.
+to adapt the request and event loop to an app, including Claude Code. The
+[session contract](../../../docs/session-contract.md#interactive-sessions)
+describes the other permission modes and ephemeral chat in the Python SDK.
 
 ## Tests
 
