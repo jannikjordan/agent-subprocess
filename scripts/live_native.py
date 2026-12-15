@@ -16,7 +16,7 @@ import time
 import tomllib
 import uuid
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -184,10 +184,11 @@ class IpcWindow:
         )
 
 
-def begin_ipc(*, deadline=None):
-    """Emit the first witness before the provider group may exec."""
+def begin_ipc(*, deadline=None, start_deadline=None):
+    """Keep the first witness inside admission time and the rest inside settlement."""
     audit = IpcWindow(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"l0-ipc-{uuid.uuid4()}", deadline)
-    audit.emit("start")
+    start = audit if start_deadline is None else replace(audit, deadline=start_deadline)
+    start.emit("start")
     return audit
 
 

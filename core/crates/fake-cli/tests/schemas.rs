@@ -882,9 +882,17 @@ fn project_field<'a>(
             let Some(items) = shape.lookup(|node| node.get("items")) else {
                 return Ok("[]".into());
             };
+            let objects = items.node["type"] == "object";
             let projected = raw_items(raw)
                 .into_iter()
-                .map(|entry| project_field(entry, items, path, budgeted, opaque))
+                .map(|entry| {
+                    if objects && !entry.get().starts_with('{') {
+                        // Python syntax-skips entries where it expected an object.
+                        Ok("null".into())
+                    } else {
+                        project_field(entry, items, path, budgeted, opaque)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(format!("[{}]", projected.join(",")).into())
         }

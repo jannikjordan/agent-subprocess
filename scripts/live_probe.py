@@ -377,8 +377,8 @@ def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
     return events
 
 
-def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadline=None):
-    """Read unified-log events in a separate process and emit a verdict only."""
+def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
+    """Select the witnesses, relevant IPC and auth evidence, and log loss."""
     helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
     subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
     predicate = (
@@ -393,6 +393,12 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadlin
     if authenticated and not provider_trace:
         # The PID channel must be covered within the same two witnesses.
         predicate += f" OR (processID == {pid})"
+    return predicate
+
+
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadline=None):
+    """Read unified-log events in a separate process and emit a verdict only."""
+    predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace)
     local_deadline = time.monotonic() + IPC_QUERY_SECONDS
     deadline = min(deadline, local_deadline) if deadline is not None else local_deadline
     seen = IpcEvidence()

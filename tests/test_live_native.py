@@ -9,7 +9,6 @@ import sys
 import threading
 import time
 import unittest
-import uuid
 from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -25,33 +24,27 @@ import live_probe as probe
 harness = base.live_run
 
 
-def require_unified_log(test):
-    """Check that the host can read a marker from a fresh unified log window."""
+def require_unified_log(test, *, authenticated=True):
+    """Check that the host can read the probe's window within its query budget."""
     if sys.platform != "darwin":
         test.skipTest("macOS unified log is unavailable on this platform")
-    marker = f"agent-subprocess-log-canary-{uuid.uuid4()}"
-    start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        subprocess.run(
-            ["/usr/bin/logger", "-t", "agent-subprocess-live", marker],
-            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=2,
-        )
+        window = native.begin_ipc()
     except (OSError, subprocess.SubprocessError):
         test.skipTest("macOS logger could not write the test marker")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    predicate = probe.ipc_predicate(window.marker, os.getpid(), authenticated)
+    deadline = time.monotonic() + probe.IPC_QUERY_SECONDS
     try:
         for _ in range(3):
-            query = subprocess.run(
-                ["/usr/bin/log", "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
-                 "--style", "ndjson", "--predicate", f'eventMessage == "{marker}"'],
-                env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                check=True, timeout=3,
+            events = probe.log_events(
+                window.start, end, "--predicate", predicate, deadline=deadline, query_timeout=None,
             )
-            events = map(json.loads, query.stdout.splitlines())
-            if any(isinstance(event, dict) and event.get("eventMessage") == marker for event in events):
+            if any(event.get("eventMessage") == f"{window.marker}:start" for event in events):
                 return
-            time.sleep(0.1)
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    except probe.LogQueryTimeout as error:
+        test.skipTest(str(error))
     except (OSError, ValueError, subprocess.SubprocessError):
         test.skipTest("macOS unified log query is unavailable")
     test.skipTest("macOS unified log did not deliver the test marker within its window")
@@ -829,7 +822,7 @@ assert sys.stdin.read() == ""
                          ["help", "ipc_probe", "tls_probe"])
 
     def test_native_ipc_window_observes_both_witnesses(self):
-        require_unified_log(self)
+        require_unified_log(self, authenticated=False)
         window = native.begin_ipc()
         services, issue = native.observe_ipc(window, os.getpid())
         self.assertEqual((services, issue), (frozenset(), False))
@@ -888,7 +881,7 @@ assert sys.stdin.read() == ""
         def audit(window, _pid, **_kwargs):
             advance(10)
             self.assertFalse(watch.stopped.is_set())
-            self.assertEqual(window.deadline, watch.deadline)
+            self.assertEqual(window.deadline, watch.campaign_deadline)
             return frozenset(), False
 
         proxy = Mock(port=12345, join=Mock(return_value=True), counts=Mock(return_value={"tunnels": 1, "rejected": 0}))
@@ -908,14 +901,78 @@ assert sys.stdin.read() == ""
         self.assertEqual(elapsed, 17)
         self.assertEqual([entry.deadline for entry in timers], [16])
 
+    def test_native_session_evidence_survives_the_work_cutoff(self):
+        campaign_deadline = 100
+        with patch.object(harness, "control_dir", return_value=self.root):
+            launch = harness.ElevatedLaunch(
+                Mock(path=self.run), "X-F", campaign_deadline, self.plan.inventory(()),
+                None, False, self.executable,
+            )
+            watch = harness.ElevatedWatchdog(launch.ticket, -1, launch._description())
+        now = watch.deadline - 1.5
+        watch.native = Mock(
+            provider="codex", argv=Mock(return_value=[]), environment=Mock(return_value={}),
+        )
+        watch._admitting = lambda: now < watch.deadline
+        watch._check_guard = Mock()
+        watch._reserve = Mock(return_value={"generation": 1})
+        watch._record = Mock()
+        watch._reconcile_rollouts = Mock(return_value=False)
+        proxy = Mock(join=Mock(return_value=True), counts=Mock(return_value={"rejected": 0}))
+        group = Mock(startup="acknowledged", provider_pid=456)
+
+        def result(*_args):
+            nonlocal now
+            now = watch.deadline - 1
+            return 0
+
+        def stop(*, deadline):
+            nonlocal now
+            now += 14
+            return True
+
+        def launch_trace(deadline):
+            def finish(**_kwargs):
+                return 0 if now < deadline else native.TRACE_NO_EOF
+            return Mock(finish=Mock(side_effect=finish))
+
+        def audit(window, _pid, **_kwargs):
+            nonlocal now
+            window.emit("end")
+            now += native.IPC_OBSERVATION_SECONDS
+            if now > window.deadline:
+                raise native.Unestablished("The audit ran out of settlement time.")
+            return frozenset(), False
+
+        group.result.side_effect = result
+        group.stop.side_effect = stop
+        clock = Mock(monotonic=lambda: now)
+        with (
+            patch.object(harness, "time", clock),
+            patch.object(native, "time", clock),
+            patch.object(native.subprocess, "run") as logger,
+            patch.object(native, "CodexTracePipe", side_effect=launch_trace) as trace,
+            patch.object(native, "observe_ipc", side_effect=audit),
+            patch.object(boundary, "ConnectProxy", return_value=proxy),
+            patch.object(boundary, "ProviderGroup", return_value=group),
+            patch.object(boundary, "WireFlow"),
+            patch.object(boundary, "wrapped_command"),
+        ):
+            self.assertEqual(watch._provider(-1, [], [0, 1, 2]), 0)
+        self.assertLessEqual(now, campaign_deadline)
+        trace.assert_called_once_with(campaign_deadline)
+        self.assertEqual([call.kwargs["timeout"] for call in logger.call_args_list], [1.5, 2])
+        self.assertEqual(watch._record.call_args.kwargs["auth_trace"], 0)
+        self.assertEqual(watch._record.call_args.kwargs["ipc"], [])
+
     def test_native_readiness_reserves_cleanup_within_the_campaign_deadline(self):
         help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
         ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
         real_read = os.read
-        for campaign_budget in (80, 50, 600):
-            with self.subTest(campaign_budget=campaign_budget):
+        for work_budget in (60, 30, 580):
+            with self.subTest(work_budget=work_budget):
                 now = 100
-                campaign_deadline = now + campaign_budget
+                campaign_deadline = now + work_budget + harness.WATCHDOG_SETTLE_SECONDS
                 with patch.object(harness, "control_dir", return_value=self.root):
                     launch = harness.ElevatedLaunch(
                         Mock(path=self.run), "C-F", campaign_deadline, self.plan.inventory(()),
@@ -926,7 +983,7 @@ assert sys.stdin.read() == ""
                 child_process = Mock(stdout=channel)
                 phases = []
                 child = ready_fd = None
-                timed_out = campaign_budget == 50
+                timed_out = work_budget == 30
 
                 def probe_call(_args, kind):
                     nonlocal now
@@ -963,7 +1020,7 @@ assert sys.stdin.read() == ""
                     channel.write(report.getvalue().encode())
                     channel.seek(0)
                     self.assertEqual(driver_cutoff, startup_cutoff)
-                    if campaign_budget == 600:
+                    if work_budget == 580:
                         self.assertLess(startup_cutoff, campaign_deadline)
                     if timed_out:
                         def settle(*, timeout):
@@ -1073,7 +1130,8 @@ assert sys.stdin.read() == ""
         self.assertEqual(now, deadline)
 
     def test_watchdog_keeps_the_lease_when_a_worker_outlasts_settlement(self):
-        now, deadline = 100, 130
+        now = 100
+        deadline = now + harness.WATCHDOG_SETTLE_SECONDS + 10
         listener = Mock(accept=Mock(return_value=(Mock(), None)))
         worker = Mock(is_alive=Mock(return_value=True))
         live_read, live_write = os.pipe()
@@ -1148,6 +1206,34 @@ assert sys.stdin.read() == ""
 
 
 class NativeIpcFixtureTest(unittest.TestCase):
+    def test_unified_log_preflight_uses_the_probe_query_budget(self):
+        marker = []
+
+        def command(argv, **_kwargs):
+            if argv[0] == "/usr/bin/logger":
+                marker.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"eventMessage": marker[-1]}).encode())
+
+        def fast_query(*_args, **_kwargs):
+            return [{"eventMessage": marker[-1]}]
+
+        for slow in (False, True):
+            with (
+                self.subTest(slow=slow),
+                patch.object(sys, "platform", "darwin"),
+                patch.object(time, "monotonic", return_value=100),
+                patch.object(subprocess, "run", side_effect=command),
+                patch.object(probe, "log_events", side_effect=probe.LogQueryTimeout() if slow else fast_query) as query,
+            ):
+                outcome = (self.assertRaisesRegex(unittest.SkipTest, "unified log query exceeded its deadline")
+                           if slow else nullcontext())
+                with outcome:
+                    require_unified_log(self)
+                query.assert_called_once()
+                self.assertEqual(query.call_args.kwargs, {"deadline": 100 + probe.IPC_QUERY_SECONDS, "query_timeout": None})
+                self.assertEqual(query.call_args.args[2], "--predicate")
+                self.assertIn(f"processID == {os.getpid()}", query.call_args.args[3])
+
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
         source = """

@@ -87,7 +87,8 @@ DEFAULT_LAUNCHES = 20
 DEFAULT_MINUTES = 20
 CLI_TIMEOUT = 60
 NATIVE_PROBE_SECONDS = 16
-WATCHDOG_SETTLE_SECONDS = 20
+# Provider teardown and post-exit evidence collection share the campaign reserve.
+WATCHDOG_SETTLE_SECONDS = 20 + live_native.IPC_OBSERVATION_SECONDS
 # Help, backend, optional security fallback, TLS and its retry, sentinel and auth.
 # Five probes can audit IPC. Each probe can spend 10 s settling its group, 3 s
 # joining its proxy and 1 s draining its reply.
@@ -1575,7 +1576,7 @@ class ElevatedWatchdog:
                     self.rollout_baseline = self.native.rollouts()
                 if audit_needed:
                     try:
-                        audit = live_native.begin_ipc(deadline=self.deadline)
+                        audit = live_native.begin_ipc(deadline=self.campaign_deadline, start_deadline=self.deadline)
                     except (OSError, subprocess.SubprocessError, live_native.Unestablished):
                         self._block(f"The native {kind} IPC audit could not be started.")
                         return 125
@@ -1594,7 +1595,7 @@ class ElevatedWatchdog:
                     env.update(live_native.CODEX_TRACE_ENV)
                 if codex_session:
                     try:
-                        trace = live_native.CodexTracePipe(self.deadline)
+                        trace = live_native.CodexTracePipe(self.campaign_deadline)
                     except (OSError, subprocess.SubprocessError):
                         self._block("The private Codex App Server trace reader could not be started.")
                         return 125

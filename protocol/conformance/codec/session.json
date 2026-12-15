@@ -348,6 +348,18 @@
       "expect": {"accept": true}
     },
     {
+      "name": "an overwritten plan array skips the contents of non-object entries",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[1e-999999999999999999999],\"entries\":[]}}",
+      "expect": {"accept": true}
+    },
+    {
+      "name": "a retained plan array still rejects non-object entries",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"plan\",\"turn_id\":\"t1\",\"data\":{\"entries\":[1e-999999999999999999999]}}",
+      "expect": {"accept": false, "code": "core_error"}
+    },
+    {
       "name": "usage at 2^64-1",
       "direction": "inbound",
       "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"usage\",\"turn_id\":\"t1\",\"data\":{\"usage\":{\"output_tokens\":18446744073709551615}}}",
