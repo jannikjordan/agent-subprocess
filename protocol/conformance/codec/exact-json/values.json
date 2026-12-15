@@ -1,0 +1,44 @@
+{
+  "description": "Literal payloads for the exact run fixture paths. Keep the payloads as JSON text so a fixture loader cannot change them.",
+  "accept": [
+    {
+      "name": "same number across token forms",
+      "input": "{\"n\":[1,1.0,1e0],\"zero\":-0.00e+999}",
+      "equal": "{\"zero\":0,\"n\":[1,1,1]}",
+      "unequal": "{\"zero\":0,\"n\":[true,1,1]}"
+    },
+    {
+      "name": "adjacent integers above binary float precision",
+      "input": "{\"n\":9007199254740993.0}",
+      "equal": "{\"n\":9007199254740993}",
+      "unequal": "{\"n\":9007199254740992}"
+    },
+    {
+      "name": "exact fractional digits",
+      "input": "{\"n\":0.1234567890123456789012345678901234}",
+      "equal": "{\"n\":1234567890123456789012345678901234e-34}",
+      "unequal": "{\"n\":0.1234567890123456789012345678901235}"
+    },
+    {
+      "name": "minimum adjusted exponent",
+      "input": "{\"n\":1.2e-308}",
+      "equal": "{\"n\":12e-309}",
+      "unequal": "{\"n\":0}"
+    },
+    {
+      "name": "signed endpoints",
+      "input": "{\"n\":[-9223372036854775808,9223372036854775807]}",
+      "equal": "{\"n\":[-9223372036854775808.0,9223372036854775807.0]}",
+      "unequal": "{\"n\":[-9223372036854775807,9223372036854775806]}"
+    }
+  ],
+  "reject": [
+    {"name": "nested escaped duplicate", "input": "{\"n\":[{\"x\":0,\"\\u0078\":1}]}"},
+    {"name": "escaped supplementary duplicate", "input": "{\"𝄞\":0,\"\\ud834\\udd1e\":1}"},
+    {"name": "lone surrogate", "input": "{\"n\":\"\\ud800\"}"},
+    {"name": "beyond positive endpoint", "input": "{\"n\":9223372036854775808}"},
+    {"name": "beyond negative endpoint", "input": "{\"n\":-9223372036854775809}"},
+    {"name": "large exponent", "input": "{\"n\":1e309}"},
+    {"name": "tiny exponent", "input": "{\"n\":1e-999}"}
+  ]
+}

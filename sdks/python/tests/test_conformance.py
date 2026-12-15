@@ -23,6 +23,7 @@ import tempfile
 import types
 import unittest
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,10 +32,11 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _process_fixture import lock_byte
-from _repository import CASES, CORE_FEATURES, RUNNER, SUPPORTED_FEATURES_FILE
+from _repository import CASES, CORE_FEATURES, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
+from agent_subprocess import _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
@@ -86,7 +88,38 @@ def excluded_tags(case: dict) -> list[str]:
 
 def opt_in_fields(spec: dict) -> dict:
     """The case request's opt-in fields, as RunRequest keywords."""
-    return {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+    fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+    return {**fields, **exact_schema_fields(spec)}
+
+
+def exact_schema_fields(spec: dict) -> dict:
+    """Build the public request from an exact JSON fixture."""
+    if "output_schema_json" not in spec:
+        return {}
+    if "output_schema" in spec:
+        raise ValueError("multiple schema fixture forms")
+    value = exact_fixture(spec["output_schema_json"], _wire.MAX_SCHEMA_BYTES)
+    if not isinstance(value, dict):
+        raise ValueError("output_schema_json must be a JSON object")
+    return {"output_schema": value}
+
+
+def exact_fixture(text: str, byte_limit: int):
+    """Decode one complete JSON fixture with the SDK's exact value rules."""
+    field = _wire.Field(lambda _: True, inner=_wire.ExactPayload(byte_limit))
+    try:
+        value, end = _wire._value(text, 0, field)
+        if _wire._skip_space(text, end) == len(text):
+            return value
+    except (_wire._Syntax, ValueError):
+        pass
+    raise ValueError("invalid exact JSON fixture")
+
+
+def exact_vectors() -> dict:
+    """Literal payloads shared with the Rust runner."""
+    path = REPOSITORY / "protocol/conformance/codec/exact-json/values.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def needs_hooks(case: dict, windows: bool = os.name == "nt") -> bool:
@@ -214,7 +247,7 @@ def json_equal(actual, expected) -> bool:
     but a boolean is never a number."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return type(actual) is type(expected) and actual == expected
-    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+    if isinstance(actual, (int, float, Decimal)) and isinstance(expected, (int, float, Decimal)):
         return actual == expected
     if isinstance(actual, dict) and isinstance(expected, dict):
         return actual.keys() == expected.keys() and all(json_equal(actual[k], expected[k]) for k in actual)
@@ -317,7 +350,9 @@ class _CaseMixin:
             self.assertIn(expected["message_contains"], actual["message"], context)
 
     def assert_redacted(self, public, redacted):
-        text = json.dumps(public, ensure_ascii=False)
+        # Decimal fields stay exact in comparisons. Redaction searches their
+        # string spelling alongside the other JSON values.
+        text = json.dumps(public, ensure_ascii=False, default=str)
         for secret in redacted:
             self.assertNotIn(secret, text)
 
@@ -360,6 +395,10 @@ class _CaseMixin:
         for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
+        if "structured_output_json" in expected:
+            literal = expected["structured_output_json"]
+            payload = None if literal is None else exact_fixture(literal, _wire.MAX_STRUCTURED_OUTPUT_BYTES)
+            self.assert_json(view["structured_output"], payload, "structured_output")
         if repeat := expected.get("text_repeat"):
             self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
 
@@ -373,6 +412,14 @@ class _CaseMixin:
         if "json" in expected:
             self.assertIsNotNone(records[0]["content"], f"{name}: the file was unreadable")
             self.assert_json(json.loads(records[0]["content"]), expected["json"], name)
+        if "json_text" in expected:
+            content = records[0]["content"]
+            self.assertIsNotNone(content, f"{name}: the file was unreadable")
+            self.assert_json(
+                exact_fixture(content, _wire.MAX_SCHEMA_BYTES),
+                exact_fixture(expected["json_text"], _wire.MAX_SCHEMA_BYTES),
+                name,
+            )
         if expected.get("absent_after"):
             # lstat: a dangling link is still an entry. Only "not found"
             # proves absence; any other error propagates.
@@ -736,6 +783,36 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
     def test_opt_in_request_fields_are_projected(self):
         spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}
         self.assertEqual(opt_in_fields(spec), {"session": "persistent", "output_schema": {}})
+
+    def test_exact_fixtures_detect_rounding_and_duplicates(self):
+        vectors = exact_vectors()
+        for vector in vectors["accept"]:
+            with self.subTest(vector=vector["name"]):
+                request = opt_in_fields({"output_schema_json": vector["input"]})
+                result = types.SimpleNamespace(
+                    status="succeeded", error=None, text="", native_session_id=None,
+                    actual_model=None, usage=None, structured_output=request["output_schema"],
+                )
+                self.assert_result(
+                    {"status": "succeeded", "structured_output_json": vector["equal"]}, result,
+                )
+                with self.assertRaises(AssertionError):
+                    self.assert_result(
+                        {"status": "succeeded", "structured_output_json": vector["unequal"]}, result,
+                    )
+        for vector in vectors["reject"]:
+            with self.subTest(vector=vector["name"]), self.assertRaisesRegex(ValueError, "exact JSON"):
+                opt_in_fields({"output_schema_json": vector["input"]})
+        with self.assertRaises(ValueError):
+            exact_schema_fields({"output_schema_json": '{},"executable":["outside"]'})
+
+    def test_exact_recorded_file_comparison_keeps_all_digits(self):
+        vector = next(v for v in exact_vectors()["accept"] if v["name"] == "exact fractional digits")
+        path = self.root / "schema.json"
+        entries = [{"file_arg": {"path": str(path), "content": vector["input"]}}]
+        self.assert_recorded_file("run", entries, {"json_text": vector["equal"], "absent_after": True})
+        with self.assertRaises(AssertionError):
+            self.assert_recorded_file("run", entries, {"json_text": vector["unequal"]})
 
     def test_json_comparison_keeps_value_types(self):
         self.assertTrue(json_equal({"a": [1, {"b": 2.0}]}, {"a": [1.0, {"b": 2}]}))

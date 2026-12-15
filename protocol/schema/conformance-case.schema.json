@@ -321,6 +321,11 @@
                 "required": [
                   "output_schema"
                 ]
+              },
+              {
+                "required": [
+                  "output_schema_json"
+                ]
               }
             ]
           }
@@ -592,6 +597,7 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
+      "not": {"required": ["output_schema", "output_schema_json"]},
       "required": [
         "provider",
         "prompt"
@@ -648,6 +654,9 @@
         "output_schema": {
           "description": "Opt-in output_schema: a JSON Schema for the final object.",
           "type": "object"
+        },
+        "output_schema_json": {
+          "$ref": "#/$defs/output_schema_json"
         },
         "session": {
           "description": "Opt-in session.",
@@ -835,9 +844,14 @@
           "type": "object",
           "additionalProperties": false,
           "minProperties": 1,
+          "not": {"required": ["json", "json_text"]},
           "properties": {
             "json": {
               "description": "The file's content, parsed as JSON, equals this value."
+            },
+            "json_text": {
+              "description": "The file's content, compared to this literal JSON as exact typed values.",
+              "type": "string"
             },
             "absent_after": {
               "description": "The recorded path no longer exists when the run has finished.",
@@ -846,6 +860,16 @@
           }
         }
       }
+    },
+    "output_schema_json": {
+      "description": "A literal JSON Schema object. The wire runner inserts the original token text and the SDK runners decode it with exact JSON numbers.",
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[^\\r\\n]+$"
+    },
+    "structured_output_json": {
+      "description": "The expected structured_output as literal JSON, compared as exact typed values. Null requires an absent wire member or None in a public result.",
+      "type": ["string", "null"]
     },
     "redacted": {
       "description": "Strings that must not appear in any public event, result or provider entry.",
@@ -898,6 +922,7 @@
         "result": {
           "type": "object",
           "additionalProperties": false,
+          "not": {"required": ["structured_output", "structured_output_json"]},
           "required": [
             "status"
           ],
@@ -926,6 +951,9 @@
                 "object",
                 "null"
               ]
+            },
+            "structured_output_json": {
+              "$ref": "#/$defs/structured_output_json"
             }
           }
         },
