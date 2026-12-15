@@ -129,27 +129,36 @@ fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Resul
 /// names, else the executable cargo reports after building it with the
 /// locked dependencies in the workspace that holds `directory`.
 pub fn fake_cli(directory: &Path) -> PathBuf {
-    if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
+    fixture_executable(directory, "fake-cli", "AGENT_SUBPROCESS_FAKE_CLI")
+}
+
+/// The fake core for a test suite. Its override is independent of the fake CLI.
+pub fn fake_core(directory: &Path) -> PathBuf {
+    fixture_executable(directory, "fake-core", "AGENT_SUBPROCESS_FAKE_CORE")
+}
+
+fn fixture_executable(directory: &Path, binary: &str, override_var: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os(override_var) {
         return PathBuf::from(path);
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--locked", "--quiet", "--package", "fake-cli"])
-        .args(["--message-format", "json"])
+        .args(["--bin", binary, "--message-format", "json"])
         .current_dir(directory)
         .stderr(Stdio::inherit())
         .output()
-        .expect("run cargo build for fake-cli");
-    assert!(output.status.success(), "building fake-cli failed");
+        .unwrap_or_else(|error| panic!("run cargo build for {binary}: {error}"));
+    assert!(output.status.success(), "building {binary} failed");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|message| {
             let built =
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli";
+                message["reason"] == "compiler-artifact" && message["target"]["name"] == binary;
             built.then(|| message["executable"].as_str().map(PathBuf::from))?
         })
-        .expect("cargo reports the fake-cli executable")
+        .unwrap_or_else(|| panic!("cargo did not report the {binary} executable"))
 }
 
 /// The regression for issue #30, made deterministic: a child is forked while

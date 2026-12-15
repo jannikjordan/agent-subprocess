@@ -485,10 +485,10 @@ impl Core {
 
     /// Exercise the reader and writer before a fixture feature is activated.
     pub fn start_fake(launch: Launch, scenario: &Path, capture_finished: bool) -> Self {
-        let binary = std::env::var_os("AGENT_SUBPROCESS_FAKE_CORE").map_or_else(
-            || fake_cli().with_file_name(format!("fake-core{}", std::env::consts::EXE_SUFFIX)),
-            PathBuf::from,
-        );
+        static FAKE_CORE: OnceLock<PathBuf> = OnceLock::new();
+        let binary = FAKE_CORE.get_or_init(|| {
+            canonical(&fake_cli::executable::fake_core(&repository().join("core")))
+        });
         let mut command = Command::new(binary);
         command.arg(scenario);
         Self::spawn_command(command, launch, None, capture_finished)

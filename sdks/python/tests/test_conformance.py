@@ -33,12 +33,16 @@ from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _exact_run_fixture import FixtureRequest, MUTATED, PAYLOAD, assert_exact_request, exact_run_case, exact_run_codec
 from _process_fixture import lock_byte
-from _repository import CASES, CORE_FEATURES, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
+from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
 from agent_subprocess import _client, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
+
+# The release smoke and this runner must classify the same wire-only cases.
+sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
+from package import is_rust_only_case  # noqa: E402
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
@@ -150,18 +154,13 @@ def exclusion(case: dict) -> str | None:
     a case that needs hooks before its features count, as the Rust harness
     does, so that case stays in the release skip set.
     """
-    if rust_only(case) or excluded_tags(case):
+    if is_rust_only_case(case, RUST_ONLY) or excluded_tags(case):
         return HOST_EXCLUDED
     if EXPECT_CORE and needs_hooks(case):
         return RELEASE_SKIPPED
     if unsupported_features(case):
         return FEATURE_SKIPPED
     return None
-
-
-def rust_only(case: dict) -> bool:
-    """Raw member lists have no equivalent in a Python mapping."""
-    return case["operation"] in RUST_ONLY or "output_schema_members" in case.get("request", {})
 
 
 def unsupported_features(case: dict) -> list[str]:
@@ -786,6 +785,15 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         with patch(f"{__name__}.EXPECT_CORE", True), patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
             self.assertEqual(exclusion(case), FEATURE_SKIPPED)
 
+    def test_only_the_raw_schema_case_is_excluded_before_feature_checks(self):
+        case = {"operation": "run", "requires": ["output_schema"]}
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
+            self.assertEqual(exclusion({**case, "request": {"output_schema_json": "{}"}}), FEATURE_SKIPPED)
+            self.assertEqual(
+                exclusion({**case, "request": {"output_schema_members": '{"output_schema":{}}'}}),
+                HOST_EXCLUDED,
+            )
+
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (
             ({CORE_PATH_VARIABLE: "/hook-free/core"}, False),
@@ -1045,7 +1053,7 @@ def _case_test(name: str, path: str, case: dict):
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.
     test.__name__, test.__qualname__ = name, f"ProcessConformanceTest.{name}"
-    if rust_only(case):
+    if is_rust_only_case(case, RUST_ONLY):
         return unittest.skip("this case needs a wire operation the Rust harness runs")(test)
     if skipped := excluded_tags(case):
         return unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
