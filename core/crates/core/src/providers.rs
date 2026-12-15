@@ -3,6 +3,8 @@
 
 use crate::evidence;
 use crate::failure::Failure;
+#[cfg(test)]
+use crate::operation::check_answer_bytes;
 use crate::platform::{self, Platform};
 #[cfg(test)]
 use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
@@ -1455,10 +1457,9 @@ impl ClaudeReports {
     }
 
     fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
-        self.source_bytes = self.source_bytes - replaced + added;
-        if self.source_bytes > crate::operation::MAX_ANSWER_BYTES {
-            return Err(Failure::protocol("Claude exceeded the 4 MiB answer limit."));
-        }
+        let next = self.source_bytes - replaced + added;
+        check_answer_bytes(next, crate::operation::MAX_ANSWER_BYTES)?;
+        self.source_bytes = next;
         Ok(())
     }
 
@@ -1537,7 +1538,6 @@ impl ClaudeReports {
         if text.is_empty() {
             return Ok(());
         }
-        edit.record.original_answer_bytes += text.len();
         self.charge_source(text.len(), 0)?;
         if let Some(open) = &mut self.open
             && let Some(slot) = open.slot
@@ -1601,6 +1601,7 @@ impl ClaudeReports {
         &mut self,
         event: &Map<String, Value>,
         record: &mut ReportRecord,
+        remaining: usize,
     ) -> Result<(), Failure> {
         let mut edit = ClaudeEdit::default();
         let index = event
@@ -1626,11 +1627,15 @@ impl ClaudeReports {
             }
             Some("content_block_start") => {
                 let block = event.get("content_block").unwrap_or(&Value::Null);
-                let text = block["type"] == "text";
-                self.start_block(index, text, &mut edit)?;
-                if text && let Some(text) = block["text"].as_str() {
+                let is_text = block["type"] == "text";
+                let initial = block["text"].as_str().filter(|_| is_text);
+                let bytes = initial.map_or(0, str::len);
+                check_answer_bytes(bytes, remaining)?;
+                self.start_block(index, is_text, &mut edit)?;
+                if let Some(text) = initial {
                     self.append(text, &mut edit)?;
                 }
+                edit.record.original_answer_bytes = bytes;
             }
             Some("content_block_delta")
                 if let Some(delta) = event.get("delta")
@@ -1642,6 +1647,7 @@ impl ClaudeReports {
                 }) {
                     return Ok(());
                 }
+                check_answer_bytes(text.len(), remaining)?;
                 if self
                     .open
                     .as_ref()
@@ -1658,6 +1664,7 @@ impl ClaudeReports {
                     });
                 }
                 self.append(text, &mut edit)?;
+                edit.record.original_answer_bytes = text.len();
             }
             Some("content_block_stop") if let Some(open) = &mut self.open => {
                 if index.is_some() && open.index == index {
@@ -1681,6 +1688,7 @@ impl ClaudeReports {
         &mut self,
         event: &Map<String, Value>,
         record: &mut ReportRecord,
+        remaining: usize,
     ) -> Result<(), Failure> {
         let mut edit = ClaudeEdit::default();
         let message = event.get("message").unwrap_or(&Value::Null);
@@ -1703,10 +1711,12 @@ impl ClaudeReports {
             .filter(|block| block["type"] == "text")
             .count()
             == text_count;
+        let bytes = text_blocks().map(|(_, text)| text.len()).sum();
+        check_answer_bytes(bytes, remaining)?;
+        edit.record.original_answer_bytes = bytes;
         if !complete_text {
             self.freeze(&mut edit);
         }
-        edit.record.original_answer_bytes = text_blocks().map(|(_, text)| text.len()).sum();
         let id = message_id(message);
         let uuid = event
             .get("uuid")
@@ -1830,8 +1840,7 @@ enum ReportAdapter {
     Codex(Box<ReportParser>),
 }
 
-/// Ordered answer updates from the report adapter. Charge the native text at
-/// the record boundary, before any stripping or display reconciliation.
+/// The ordered updates and source bytes accepted for one native record.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ReportRecord {
@@ -1987,6 +1996,28 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
+        self.decode_record(
+            record,
+            #[cfg(test)]
+            crate::operation::MAX_ANSWER_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    /// Check the native text against the run budget before editing report state.
+    pub(crate) fn decode_with_report_budget(
+        &mut self,
+        record: &[u8],
+        remaining: usize,
+    ) -> Result<Decoded, Failure> {
+        self.decode_record(record, remaining)
+    }
+
+    fn decode_record(
+        &mut self,
+        record: &[u8],
+        #[cfg(test)] remaining: usize,
+    ) -> Result<Decoded, Failure> {
         let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
         let shape = match self.provider {
             Provider::Codex => &CODEX_EVENT,
@@ -2029,7 +2060,7 @@ impl Decoder {
         }?;
         #[cfg(test)]
         if self.reports.is_some() {
-            return self.report_event(&kind, &event, decoded);
+            return self.report_event(&kind, &event, decoded, remaining);
         }
         Ok(decoded)
     }
@@ -2040,14 +2071,18 @@ impl Decoder {
         kind: &str,
         event: &Map<String, Value>,
         decoded: Decoded,
+        remaining: usize,
     ) -> Result<Decoded, Failure> {
         let record = &mut self.report_record;
         match self.reports.as_mut().expect("report route") {
             ReportAdapter::Claude(claude) => {
                 if kind == "result" {
+                    if let Some((EventKind::AnswerSnapshot, raw)) = &decoded {
+                        check_answer_bytes(raw.len(), remaining)?;
+                        record.original_answer_bytes += raw.len();
+                    }
                     record.events.extend(claude.interrupt());
                     if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
-                        record.original_answer_bytes += raw.len();
                         let text = if claude.frozen {
                             raw
                         } else {
@@ -2073,22 +2108,22 @@ impl Decoder {
                         "stream_event"
                             if let Some(stream) = event.get("event").and_then(Value::as_object) =>
                         {
-                            claude.stream(stream, record)?
+                            claude.stream(stream, record, remaining)?
                         }
-                        "assistant" => claude.assistant(event, record)?,
+                        "assistant" => claude.assistant(event, record, remaining)?,
                         _ => {}
                     }
                 }
                 Ok(decoded.filter(|(kind, _)| *kind != EventKind::AnswerDelta))
             }
             ReportAdapter::Codex(parser) => {
-                if kind == "item.completed"
-                    && event["item"]["type"] == "agent_message"
-                    && let Some(raw) = event["item"]["text"].as_str()
-                {
-                    record.original_answer_bytes += raw.len();
-                }
-                if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
+                let bytes = event
+                    .get("item")
+                    .filter(|item| kind == "item.completed" && item["type"] == "agent_message")
+                    .and_then(|item| item["text"].as_str())
+                    .map_or(0, str::len);
+                check_answer_bytes(bytes, remaining)?;
+                let decoded = if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
                     // CodexAuthority already checked the ID, scope and completion.
                     let id = event["item"]["id"]
                         .as_str()
@@ -2106,8 +2141,11 @@ impl Decoder {
                         }
                     }
                     record.events.extend(parts);
-                    return Ok(None);
-                }
+                    None
+                } else {
+                    decoded
+                };
+                record.original_answer_bytes += bytes;
                 Ok(decoded)
             }
         }
