@@ -255,14 +255,31 @@ It removes the schema file after process settlement and before the
 terminal result. A forced core exit or refused cleanup can leave private
 residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
 
+## Task reports
+
+No route has a live receipt yet, so every `reports` request returns
+`unsupported_setting` before any CLI starts. Each cell qualifies on its
+own with a local candidate build and the test-only timing observer
+(`sdks/python/tests/_report_timing.py`): a public report must arrive
+before the core receives the final answer's completion. Codex must also
+complete an intermediate message with a different item ID first.
+
+Claude Code receives the instruction through `--append-system-prompt` and
+keeps `--system-prompt-snapshot off` on persistent launches. Codex exec
+receives it as `--config developer_instructions=...` with strict config,
+only in fresh ephemeral runs. Both instructions can appear in the process
+list. Inventory never lists `reports` for Codex, because no probe can show
+that Codex applies the key without inference.
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
 CLI is compatible, sign-in status, and the plan when available.
 
-`features` includes `output_schema` when the displayed executable has
-the required help for the verified fresh ephemeral `prompt_only` route.
+`features` includes `output_schema`, and for Claude `reports`, when the
+displayed executable has the required help for the verified fresh
+ephemeral `prompt_only` route.
 Interactive discovery can select another compatible installation.
 A direct run checks the installation it selects.
 

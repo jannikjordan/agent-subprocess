@@ -108,7 +108,8 @@ rows guard against SDK defects and protect the provider processes.
   [Verification](verification.md#interactive-release-evidence)
 - Version 0.5.1 adds `interactive_ephemeral` to `hello.features`. See
   [opening](#opening) for retention checks. The release does not implement
-  `reports` or `output_schema`.
+  `reports` or `output_schema`. Later cores list both; see
+  [structured output](#structured-output) and [task reports](#task-reports).
 
 ## Handshake
 
@@ -142,10 +143,10 @@ operation as `failed` with `core_error`.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema` |
+| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
-| core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
+| core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
 
 The frames of an [interactive session](#interactive-sessions) are listed
@@ -255,6 +256,34 @@ gives `output_invalid`. Native framing defects retain `protocol_error`.
 A malformed or unsolicited structured result from the core gives
 `core_error`. [Provider handling](providers.md#structured-output)
 
+#### Task reports
+
+The SDK may send `reports` after a hello that lists that feature. It
+declares 1-16 milestone types, each with 1-16 required fields typed
+`string`, `number`, `integer` or `boolean`. Names match
+`[A-Za-z][A-Za-z0-9_]{0,63}`. A run carries `output_schema` or `reports`,
+never both: the pair is `unsupported_setting` before either payload is
+read. Codex reports need a fresh ephemeral run. Then the core checks
+the route's live evidence and returns `unsupported_setting` with the
+remedy before validating the spec, the workspace or the CLI. On an
+eligible route an invalid spec is `invalid_request`, and a CLI whose
+help lacks the instruction option is `unsupported_setting` naming it.
+No route has live evidence yet, so release cores refuse every reports
+request before any CLI starts.
+
+The core adds one fixed instruction built from the declared names and
+types. The model may then put a line `@@report {"name":...,"fields":{...}}`
+in its primary answer. The core turns each accepted line into a `report`
+event and strips it from answer text and the result. Malformed, quoted,
+undeclared or nested lines stay text. A `report` event carries `report`
+with `name` and exactly the declared `fields`, and `text` and `activity`
+are null. Strings hold at most 1024 UTF-8 bytes and numbers keep their
+exact decimal value. Reports are provisional display data: a model can
+omit, repeat or invent them, and the writer drops them like activity under
+pressure. An SDK rejects a report of an undeclared type, a wrong field type,
+a `report` member on another kind and any report without the opt-in as a
+frame error. [Provider handling](providers.md#task-reports)
+
 #### Session writer claims
 
 The core claims a native session before launching a persistent resume.
@@ -332,7 +361,8 @@ override the core runs discovery on its own trusted environment.
 
 The SDK turns frames into the public session contract:
 
-- Each `event` frame becomes one public event of the same kind.
+- Each `event` frame becomes one public event of the same kind, a
+  `report` event with its typed report.
   `finished` becomes the public `finished` event carrying the result, and
   settles the result at once. The SDK reaps the core process separately
   and never makes the caller wait for its exit.
@@ -340,8 +370,8 @@ The SDK turns frames into the public session contract:
   stay contiguous, whatever either side dropped.
 - The SDK queue holds 128 pending public events. When it first overflows,
   the SDK drops further live updates. The core's own writer queue holds at
-  most 256 frames. When it is full, the core drops further `activity` and
-  `answer_delta` frames, keeps the latest `answer_snapshot` and a reserved
+  most 256 frames. When it is full, the core drops further `activity`,
+  `report` and `answer_delta` frames, keeps the latest `answer_snapshot` and a reserved
   slot for `finished`, and sets `truncated: true` on `finished`. It never
   reports truncation as an event: `stream_truncated` is reserved for the
   SDK, and the event schema rejects it from the core.

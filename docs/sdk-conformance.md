@@ -10,7 +10,7 @@ triggers, size limits, API differences and prompt files.
 
 - The [case schema](../protocol/schema/conformance-case.schema.json)
   allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
-  the planned `reports`, and the test-only interactive features
+  `reports`, and the test-only interactive features
   below in `requires`. The 0.5.1 core advertises
   `interactive_permission_modes` in `hello.features`. The case schema
   excludes it from `requires`.
@@ -41,6 +41,10 @@ triggers, size limits, API differences and prompt files.
 - A missing feature defers only the obligations it gates for the case's
   scope and operation: the runner still checks every other member of the
   case and refuses one it cannot exercise.
+
+The `reports` bit covers the `report` event and its request field. Cases
+that request it declare `requires: ["reports"]`, including refusals, and
+runners adapt the case's `reports.reports` array to the SDK's public types.
 
 The `output_schema` bit covers the wire vocabulary. Cases that request
 it declare `requires: ["output_schema"]`, including refusals. Use

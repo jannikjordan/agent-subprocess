@@ -15,6 +15,7 @@ Import the public types from `agent_subprocess`. See the
 | `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
 | `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
 | `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
+| `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
@@ -41,6 +42,20 @@ For schema requests, `Client.run()` and `Session.wait()` raise
 `code` and `message`. An unverified route is refused before any provider
 CLI starts. A streaming caller can inspect the same refusal in the
 terminal event. [Provider availability](providers.md#structured-output)
+
+## Task reports
+
+Set `RunRequest.reports=ReportSpec((ReportType("checks_finished",
+{"passed": "boolean"}),))` to receive `report` events whose `report` is a
+`TaskReport(name, fields)`. Field values are `str`, `bool`, `int` for
+integral numbers or `decimal.Decimal` for fractions. The types snapshot
+their input when constructed. Request, event and report reprs omit the
+payloads. Each report is a claim by the model, so display it as
+unverified and never act on it without your own check. Reports drop with
+other live events when a queue overflows; the result stays
+authoritative. `Client.run()` and `Session.wait()` raise
+`RunSettingError` on an `unsupported_setting` refusal, which every route
+returns until one is verified. [Wire rules](protocol.md#task-reports)
 
 ## Sessions
 
