@@ -86,7 +86,7 @@ const FLOOD_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_FLOOD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_HOLD_MS: u64 = 600_000;
 /// Step keys that write to stdout; each is announced by a `write` record.
-const STDOUT_STEPS: [&str; 4] = ["emit", "stdout", "stdout_hex", "flood"];
+const STDOUT_STEPS: [&str; 5] = ["emit", "emit_raw", "stdout", "stdout_hex", "flood"];
 /// Step keys that need the stdin reader to exist.
 const STDIN_STEPS: [&str; 1] = ["read_stdin"];
 fn main() {

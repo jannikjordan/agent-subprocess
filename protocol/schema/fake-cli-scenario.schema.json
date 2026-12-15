@@ -345,8 +345,19 @@
         }
       }
     },
+    "step_emit_raw": {
+      "description": "Write the literal JSON line and a newline, preserving member and number spellings.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["emit_raw"],
+      "properties": {
+        "emit_raw": {"type": "string", "pattern": "^[^\\r\\n]+$"},
+        "repeat": {"$ref": "#/$defs/repeat"},
+        "chunk_bytes": {"$ref": "#/$defs/chunk_bytes"}
+      }
+    },
     "step_stdout": {
-      "description": "Write raw text to stdout, repeated as one write. Use this step for native records with exact numeric spellings or deliberately duplicated members.",
+      "description": "Write raw text to stdout, repeated as one write.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -451,6 +462,9 @@
       "oneOf": [
         {
           "$ref": "#/$defs/step_emit"
+        },
+        {
+          "$ref": "#/$defs/step_emit_raw"
         },
         {
           "$ref": "#/$defs/step_stdout"
@@ -733,6 +747,9 @@
         },
         {
           "$ref": "#/$defs/step_emit"
+        },
+        {
+          "$ref": "#/$defs/step_emit_raw"
         },
         {
           "$ref": "#/$defs/step_stdout"

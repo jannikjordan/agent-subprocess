@@ -42,6 +42,7 @@ from unittest.mock import PropertyMock, patch
 import _case_outcomes
 import _public_worker
 from _binaries import FixtureMissing, fake_core
+from _exact_run_fixture import FixtureRequest, MUTATED, PAYLOAD, assert_exact_request, exact_run_case, exact_run_codec
 from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
@@ -228,6 +229,12 @@ def unknown_obligations(case: dict) -> list[str]:
     """
     if case.get("scope") not in SUPPORTED:
         return [f"scope={case.get('scope')!r}"]
+    expect = case.get("expect")
+    frame = expect.get("sdk_frame") if isinstance(expect, dict) else None
+    if isinstance(frame, dict) and "output_schema_json" in frame and (
+        case.get("operation") != "run" or frame.get("type") != "run"
+    ):
+        return ["expect.sdk_frame.output_schema_json requires a run frame"]
     if case["scope"] == "public" and case.get("operation") == "session":
         return _unsupported(case, PUBLIC_SESSION, "")
     return _unsupported(case, SUPPORTED[case["scope"]], "")
@@ -518,7 +525,7 @@ class OptInRunOperation(_core.RunOperation):
         return self.fields
 
 
-class TransportConformanceTest(_CoreCase):
+class _TransportCase(_CoreCase):
     """Every transport case through `_core.CoreTransport` and fake-core."""
 
     async def check(self, case: dict) -> None:
@@ -744,24 +751,41 @@ class TransportConformanceTest(_CoreCase):
         tables = {"run": {"output_schema": field}}
         frame = _wire.parse_frame(line, tables=tables)
         self.assertIn("output_schema", frame)
-        self.assert_json(frame["output_schema"], expected, "output_schema")
+        self.assert_json(frame["output_schema"].value(), expected, "output_schema")
 
 
-class ExactSdkFixtureTest(_CaseMixin, unittest.TestCase):
+class TransportConformanceTest(_TransportCase):
+    """JSON fixtures are routed here by scope."""
+
+
+class ExactSdkFixtureTest(_TransportCase):
+    """Exercise exact fixture support independently of feature activation."""
+
+    async def test_exact_run_preserves_wire_and_result(self):
+        for result, schema in ((PAYLOAD, PAYLOAD), (MUTATED, PAYLOAD), (PAYLOAD, MUTATED)):
+            with self.subTest(result=result, schema=schema), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                case = exact_run_case(result)
+                case["expect"]["sdk_frame"] = {"type": "run", "fields": {}, "output_schema_json": schema}
+                with patch.object(self, "root", root), patch(f"{__name__}.RunRequest", FixtureRequest), exact_run_codec():
+                    if result == schema == PAYLOAD:
+                        await self.check(case)
+                    else:
+                        message = "structured_output exact values" if result == MUTATED else "output_schema"
+                        with self.assertRaisesRegex(AssertionError, message):
+                            await self.check(case)
+                    assert_exact_request(self, self.observed())
+
     def test_exact_sdk_frame_assertion_checks_bytes(self):
         for vector in exact_vectors()["accept"]:
             with self.subTest(vector=vector["name"]):
                 line = ('{"type":"run","output_schema":' + vector["input"] + "}").encode("utf-8")
-                TransportConformanceTest.assert_schema_frame(
-                    self, line, {"output_schema_json": vector["equal"]},
-                )
+                self.assert_schema_frame(line, {"output_schema_json": vector["equal"]})
                 with self.assertRaises(AssertionError):
-                    TransportConformanceTest.assert_schema_frame(
-                        self, line, {"output_schema_json": vector["unequal"]},
-                    )
+                    self.assert_schema_frame(line, {"output_schema_json": vector["unequal"]})
         line = br'{"type":"run","output_schema":{},"\u006futput_schema":{"n":1}}'
         with self.assertRaises(_wire.WireError):
-            TransportConformanceTest.assert_schema_frame(self, line, {"output_schema_json": '{"n":1}'})
+            self.assert_schema_frame(line, {"output_schema_json": '{"n":1}'})
 
 
 class PublicWorker:
@@ -1072,10 +1096,10 @@ class _PublicCase(_CoreCase):
         await self.wait_for_holders()
 
 
-class PublicConformanceTest(_PublicCase):
+class _PublicRunCase(_PublicCase):
     """Every public case through `Client`, with fake-core as the deployment's core."""
 
-    async def check(self, case: dict) -> None:
+    async def check(self, case: dict, **worker_options) -> None:
         control, expect, spec = case.get("control", {}), case["expect"], case["request"]
         if case["operation"] == "session":
             await self.check_session_handshake(case)
@@ -1089,7 +1113,9 @@ class PublicConformanceTest(_PublicCase):
             **exact_schema_fields(spec),
         )
         bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
-        session, events, result = await self.run_public(request, case["core"]["scenario"], control, bound)
+        session, events, result = await self.run_public(
+            request, case["core"]["scenario"], control, bound, **worker_options,
+        )
         self.observed()
         self.assert_stream(session, request, events, result)
         self.assert_result(expect["result"], result)
@@ -1105,8 +1131,27 @@ class PublicConformanceTest(_PublicCase):
 
 
 
-class PublicFixtureTest(_PublicCase):
+class PublicConformanceTest(_PublicRunCase):
+    """JSON fixtures are routed here by scope."""
+
+
+class PublicFixtureTest(_PublicRunCase):
     """The public runner's own bounds and teardown."""
+
+    async def test_exact_run_preserves_wire_and_result(self):
+        for expected in (PAYLOAD, MUTATED):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                case = exact_run_case(expected)
+                case["expect"]["events"] = {"kinds": ["finished"]}
+                with patch.object(self, "root", root), patch(f"{__name__}.RunRequest", FixtureRequest):
+                    if expected == PAYLOAD:
+                        await self.check(case, case_context=exact_run_codec)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
+                            await self.check(case, case_context=exact_run_codec)
+                    assert_exact_request(self, self.observed())
+                    await self.abandon(self.worker)
 
     SCENARIO = {
         "stdin": "on_demand",
@@ -2441,6 +2486,16 @@ RUNNERS = {"transport": TransportConformanceTest, "public": PublicConformanceTes
 
 
 class CaseCoverageTest(unittest.TestCase):
+    def test_inventory_cannot_expect_a_run_schema(self):
+        _, _, original = next(entry for entry in CASES["transport"] if entry[2]["operation"] == "list_providers")
+        for frame_type in ("list_providers", "run"):
+            with self.subTest(frame_type=frame_type):
+                frame = {"type": frame_type, "fields": {}, "output_schema_json": "{}"}
+                case = {**original, "expect": {**original["expect"], "sdk_frame": frame}}
+                [errors] = schema_problems([case])
+                self.assertTrue(errors)
+                self.assertTrue(admission_problems(case, []))
+
     def test_exact_schema_fixture_obligations_require_feature(self):
         _, _, original = CASES["transport"][0]
         case = json.loads(json.dumps(original))
@@ -2452,6 +2507,9 @@ class CaseCoverageTest(unittest.TestCase):
         case["requires"] = ["output_schema"]
         [errors] = schema_problems([case])
         self.assertEqual(admission_problems(case, errors), [])
+        case["expect"]["result"]["structured_output_json"] = "null"
+        [errors] = schema_problems([case])
+        self.assertTrue(errors)
 
     def rejected(self, cases: dict[str, dict]) -> set[str]:
         """Run the module's loader on `cases`, written as case files; return the paths it rejected."""

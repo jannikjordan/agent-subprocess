@@ -326,6 +326,9 @@
                 "required": [
                   "output_schema_json"
                 ]
+              },
+              {
+                "required": ["output_schema_members"]
               }
             ]
           }
@@ -597,7 +600,13 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
-      "not": {"required": ["output_schema", "output_schema_json"]},
+      "not": {
+        "anyOf": [
+          {"required": ["output_schema", "output_schema_json"]},
+          {"required": ["output_schema", "output_schema_members"]},
+          {"required": ["output_schema_json", "output_schema_members"]}
+        ]
+      },
       "required": [
         "provider",
         "prompt"
@@ -657,6 +666,11 @@
         },
         "output_schema_json": {
           "$ref": "#/$defs/output_schema_json"
+        },
+        "output_schema_members": {
+          "description": "Rust wire runner only. A literal JSON object containing only output_schema members, including repetitions and escaped spellings. The runner inserts those members into its own attributable run frame.",
+          "type": "string",
+          "pattern": "^[^\\r\\n]+$"
         },
         "session": {
           "description": "Opt-in session.",
@@ -868,8 +882,11 @@
       "pattern": "^[^\\r\\n]+$"
     },
     "structured_output_json": {
-      "description": "The expected structured_output as literal JSON, compared as exact typed values. Null requires an absent wire member or None in a public result.",
-      "type": ["string", "null"]
+      "description": "The expected structured_output as a literal JSON object, compared as exact typed values. Fixture null requires an absent wire member or None in a public result.",
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "pattern": "^[ \\t\\r\\n]*\\{"}
+      ]
     },
     "redacted": {
       "description": "Strings that must not appear in any public event, result or provider entry.",

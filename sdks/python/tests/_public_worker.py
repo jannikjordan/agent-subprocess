@@ -39,6 +39,7 @@ import subprocess
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 from _scenarios import wait_for_path, with_run_id, write_scenario
@@ -237,13 +238,15 @@ async def _case(spec: dict):
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request.provider}")
     client = Client(executables={request.provider: executable})
-    async with client.start(request) as session:
-        # The core starts once the loop runs the session's task, so the
-        # scenario can still take the run ID the SDK just chose.
-        scenario = with_run_id(spec["scenario"], session.run_id)
-        write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
-        events = await _consume(session, spec)
-    return session.run_id, events, await session.wait()
+    # Runner self-tests can supply a codec context while testing an inactive field.
+    with spec.get("case_context", nullcontext)():
+        async with client.start(request) as session:
+            # The core starts once the loop runs the session's task, so the
+            # scenario can still take the run ID the SDK just chose.
+            scenario = with_run_id(spec["scenario"], session.run_id)
+            write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
+            events = await _consume(session, spec)
+        return session.run_id, events, await session.wait()
 
 
 async def _consume(session, spec: dict) -> list:

@@ -76,6 +76,11 @@ pub fn common_step(base: &Path, step: &Map<String, Value>) -> Option<StepResult>
 fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i32>>, String> {
     let done = if let Some(value) = step.get("emit") {
         emit(step, value)?
+    } else if let Some(line) = step.get("emit_raw").and_then(Value::as_str) {
+        if line.is_empty() || line.contains(['\n', '\r']) {
+            return Err("emit_raw needs one nonempty line".to_owned());
+        }
+        write_json_line(step, || Ok(line.to_owned()))?
     } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
         write_text(&mut stdout(), step, text)?
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
@@ -125,12 +130,21 @@ fn chunk_of(step: &Map<String, Value>) -> Result<Option<usize>, String> {
 
 /// Write one compact JSON line, `repeat` times.
 fn emit(step: &Map<String, Value>, value: &Value) -> StepResult {
+    write_json_line(step, || {
+        let mut budget = MAX_EXPANSION_BYTES;
+        Ok(expand(value, &mut budget)?.to_string())
+    })
+}
+
+fn write_json_line(
+    step: &Map<String, Value>,
+    build: impl FnOnce() -> Result<String, String>,
+) -> StepResult {
     let repeat = repeat_of(step)?;
     if repeat as u64 > MAX_REPEAT {
         return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} lines"));
     }
-    let mut budget = MAX_EXPANSION_BYTES;
-    let mut line = expand(value, &mut budget)?.to_string();
+    let mut line = build()?;
     line.push('\n');
     let chunk = chunk_of(step)?;
     let mut output = stdout();

@@ -420,6 +420,9 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "fields"],
+      "dependentSchemas": {
+        "output_schema_json": {"properties": {"type": {"const": "run"}}}
+      },
       "properties": {
         "type": {"enum": ["run", "list_providers"]},
         "fields": {"type": "object", "not": {"required": ["output_schema"]}},

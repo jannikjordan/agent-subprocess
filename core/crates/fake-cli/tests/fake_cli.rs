@@ -76,6 +76,15 @@ fn lines(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn raw_json_step_preserves_one_line_and_its_tokens() {
+    let raw = r#"{"n":0.1234567890123456789012345678901234,"\u006e":2}"#;
+    let scenario = Scenario::new(json!({"run":{"steps":[{"emit_raw":raw,"chunk_bytes":3}]}}));
+    let output = scenario.invoke(&["--print"], "");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{raw}\n").as_bytes());
+}
+
+#[test]
 fn version_probe_prints_the_configured_line() {
     let scenario = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
     let output = scenario.invoke(&["--version"], "");
