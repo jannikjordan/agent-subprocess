@@ -205,6 +205,19 @@ fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
+#[cfg(test)]
+struct ReportLaunch(ReportSpec);
+
+#[cfg(test)]
+impl ReportLaunch {
+    async fn guarded<T>(self, launch: impl std::future::Future<Output = T>) -> (ReportSpec, T) {
+        (
+            self.0,
+            crate::process::CHECK_RUN_ARGUMENTS.scope((), launch).await,
+        )
+    }
+}
+
 /// Prepare the report option after the base settings and before discovery.
 #[cfg(test)]
 fn prepare_report_launch(
@@ -213,7 +226,7 @@ fn prepare_report_launch(
     session: Session<'_>,
     reports: Option<&RawValue>,
     other_run_opt_in: bool,
-) -> std::result::Result<Option<ReportSpec>, Failure> {
+) -> std::result::Result<Option<ReportLaunch>, Failure> {
     let Some(reports) = reports else {
         return Ok(None);
     };
@@ -231,7 +244,7 @@ fn prepare_report_launch(
     }
     let spec = ReportSpec::read(reports.get().as_bytes())?;
     launch.add_reports(provider, &spec);
-    Ok(Some(spec))
+    Ok(Some(ReportLaunch(spec)))
 }
 
 /// State shared by a run's record handler.
@@ -2146,6 +2159,25 @@ mod report_tests {
         }})
     }
 
+    fn completed(id: Option<&str>, blocks: &[&str]) -> Value {
+        let mut event = assistant(id, "");
+        let mut content: Vec<_> = blocks
+            .iter()
+            .map(|text| json!({"type":"text","text":text}))
+            .collect();
+        if content.len() == 1 {
+            content.push(json!({"type":"thinking"}));
+        }
+        event["message"]["content"] = json!(content);
+        event
+    }
+
+    fn completion(id: &str, text: &str) -> Value {
+        let mut event = assistant(Some(id), text);
+        event["uuid"] = json!(ID);
+        event
+    }
+
     fn result(text: &str) -> Value {
         json!({"type":"result","subtype":"success","is_error":false,"result":text})
     }
@@ -2168,10 +2200,10 @@ mod report_tests {
             block_start(1, "text"),
             delta(1, "Préface\n@@rep"),
             delta(1, MARKER.strip_prefix("@@rep").unwrap()),
-            assistant(Some("primary"), &body),
+            completion("primary", &body),
             block_end(1),
             stream(json!({"type":"message_stop"})),
-            assistant(Some("primary"), &body),
+            completion("primary", &body),
             result(&format!("{body}\nFinal prose")),
         ];
         let steps: Vec<_> = records
@@ -2292,8 +2324,8 @@ mod report_tests {
                 message_start(Some("primary")),
                 block_start(0, "text"),
                 delta(0, &first),
-                assistant(Some("primary"), &corrected),
-                assistant(Some("primary"), &corrected),
+                completion("primary", &corrected),
+                completion("primary", &corrected),
                 block_end(0),
             ],
         );
@@ -2303,13 +2335,10 @@ mod report_tests {
         let repeated = format!("{MARKER}\n{MARKER}\nMore");
         seen.feed(
             &mut decoder,
-            [
-                block_start(1, "text"),
-                delta(1, MARKER),
-                block_end(1),
-                assistant(Some("primary"), &repeated),
-            ],
+            [block_start(1, "text"), delta(1, MARKER), block_end(1)],
         );
+        assert_eq!(seen.reports, vec![milestone("café"); 3]);
+        seen.feed(&mut decoder, [assistant(Some("primary"), &repeated)]);
         assert_eq!(seen.text, "Corrected prose\nMore");
         assert_eq!(seen.reports, vec![milestone("café"); 4]);
     }
@@ -2318,75 +2347,169 @@ mod report_tests {
     fn claude_full_snapshot_orders_blocks_by_native_index() {
         let mut decoder = decoder(Provider::Claude);
         let mut seen = Observed::default();
-        let mut completed = assistant(Some("primary"), "");
-        completed["message"]["content"] = json!([
-            {"type":"text","text":"First\n"},
-            {"type":"text","text":format!("Second\n{MARKER}")},
-        ]);
         seen.feed(
             &mut decoder,
             [
                 init(),
                 message_start(Some("primary")),
                 block_start(1, "text"),
-                delta(1, "Second\n"),
-                completed,
-                block_end(1),
+                delta(1, MARKER),
             ],
         );
-        assert_eq!(seen.text, "First\nSecond\n");
+        assert!(seen.text.is_empty());
+        decoder
+            .decode(
+                completed(Some("primary"), &["First", MARKER])
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let events = decoder.take_report_record().events;
+        assert!(
+            matches!(events.as_slice(), [Output::Report(_), Output::Snapshot(text)] if text == "First")
+        );
+        seen.output(events);
         assert_eq!(seen.reports, vec![milestone("café")]);
     }
 
     #[test]
+    fn claude_unresolved_singletons_and_duplicate_ids_preserve_prose() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                assistant(Some("m"), &format!("One\n{MARKER}")),
+                assistant(Some("m"), &format!("Two\n{MARKER}")),
+                completed(None, &["Three ", "Four "]),
+                message_start(None),
+                block_start(0, "text"),
+                delta(0, "Five "),
+                block_end(0),
+                stream(json!({"type":"message_stop"})),
+                assistant(Some("late"), MARKER),
+            ],
+        );
+        assert_eq!(
+            seen.text,
+            format!("One\n{MARKER}Two\n{MARKER}Three Four Five {MARKER}")
+        );
+        let duplicated = |event: Value| {
+            event
+                .to_string()
+                .replace(r#""id":"m""#, r#""id":"m","id":"m""#)
+        };
+        for event in [
+            duplicated(message_start(Some("m"))),
+            block_start(0, "text").to_string(),
+            delta(0, &format!("{MARKER}\n")).to_string(),
+            duplicated(completed(Some("m"), &["Six ", MARKER])),
+        ] {
+            seen.read(&mut decoder, event.as_bytes()).unwrap();
+        }
+        assert!(seen.text.ends_with(&format!("{MARKER}\nSix {MARKER}")));
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_non_tail_replay_publishes_one_snapshot_per_record() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                delta(0, "Old"),
+                block_end(0),
+                block_start(1, "text"),
+            ],
+        );
+        let chunk = "z".repeat(768 * 1024);
+        let later = chunk.repeat(3);
+        seen.feed(&mut decoder, std::iter::repeat_n(delta(1, &chunk), 3));
+        seen.feed(
+            &mut decoder,
+            [
+                block_end(1),
+                message_start(Some("m")),
+                block_start(0, "text"),
+            ],
+        );
+        seen.feed(&mut decoder, [block_end(0)]);
+        assert_eq!(seen.text, format!("Old{later}"));
+
+        let body: String = (0..1024)
+            .map(|index| format!("Prose\n{}\n", MARKER.replace("café", &index.to_string())))
+            .collect();
+        let record = delta(0, &body);
+        seen.feed(&mut decoder, [block_start(0, "text")]);
+        decoder.decode(record.to_string().as_bytes()).unwrap();
+        let mut events = decoder.take_report_record().events;
+        let prose = "Prose\n".repeat(1024);
+        assert!(
+            matches!(events.pop(), Some(Output::Snapshot(text)) if text == format!("{prose}{later}"))
+        );
+        assert_eq!(events.len(), 1024);
+        for (index, event) in events.into_iter().enumerate() {
+            assert!(matches!(event, Output::Report(report)
+                if serde_json::to_value(&report).unwrap() == milestone(&index.to_string())));
+        }
+        seen.feed(&mut decoder, [delta(0, "@@rep")]);
+        assert!(matches!(decoder.interrupt_reports().as_slice(),
+            [Output::Snapshot(text)] if text == &format!("{prose}@@rep{later}")));
+        assert!(decoder.interrupt_reports().is_empty());
+    }
+
+    #[test]
     fn claude_aggregate_reconciles_only_unambiguous_surviving_markers() {
+        let single = completed(Some("one"), &[MARKER]);
         let ordinary = format!("Different final prose\r\n{MARKER}\r\n");
+        let duplicates = format!("{MARKER}\n{MARKER}");
+        let repeated = format!("{duplicates}\nAnswer");
+        let fenced = format!("```\n{MARKER}\n```\n");
+        let joined = vec![
+            completed(Some("one"), &[&format!("{MARKER}\n")]),
+            assistant(None, "@@rep"),
+            assistant(None, MARKER.strip_prefix("@@rep").unwrap()),
+        ];
+        let mut separate_copy = joined.clone();
+        separate_copy[1] = assistant(None, MARKER);
         for (history, aggregate, expected, count) in [
             (
-                vec![assistant(Some("one"), MARKER)],
-                ordinary.clone(),
-                "Different final prose\r\n".to_owned(),
+                vec![single.clone()],
+                ordinary.as_str(),
+                "Different final prose\r\n",
+                1,
+            ),
+            (vec![single.clone()], &duplicates, &duplicates, 1),
+            (
+                vec![single.clone(), completed(Some("one"), &["Corrected"])],
+                &ordinary,
+                &ordinary,
                 1,
             ),
             (
-                vec![assistant(Some("one"), MARKER)],
-                format!("{MARKER}\n{MARKER}"),
-                format!("{MARKER}\n{MARKER}"),
-                1,
-            ),
-            (
-                vec![
-                    assistant(Some("one"), MARKER),
-                    assistant(Some("two"), MARKER),
-                ],
-                ordinary.clone(),
-                ordinary.clone(),
+                vec![completed(Some("one"), &[&repeated])],
+                &repeated,
+                "Answer",
                 2,
             ),
-            (
-                vec![
-                    assistant(Some("one"), MARKER),
-                    assistant(Some("one"), "Corrected"),
-                ],
-                ordinary.clone(),
-                ordinary.clone(),
-                1,
-            ),
-            (
-                vec![assistant(Some("one"), MARKER), assistant(None, MARKER)],
-                ordinary.clone(),
-                ordinary.clone(),
-                1,
-            ),
-            (vec![], ordinary.clone(), ordinary.clone(), 0),
+            (joined, MARKER, MARKER, 1),
+            (separate_copy, &ordinary, &ordinary, 1),
+            (vec![single], &fenced, &fenced, 1),
+            (vec![], &ordinary, &ordinary, 0),
         ] {
             let mut decoder = decoder(Provider::Claude);
             let mut seen = Observed::default();
             seen.feed(&mut decoder, [init()]);
             seen.feed(&mut decoder, history);
-            seen.feed(&mut decoder, [result(&aggregate)]);
+            assert_eq!(seen.reports.len(), count);
+            seen.feed(&mut decoder, [result(aggregate)]);
             assert_eq!(seen.text, expected);
-            assert_eq!(decoder.text.as_deref(), Some(expected.as_str()));
+            assert_eq!(decoder.text.as_deref(), Some(expected));
             assert_eq!(seen.reports.len(), count);
         }
     }
@@ -2421,6 +2544,18 @@ mod report_tests {
         assert!(seen.reports.is_empty());
         assert!(seen.text.is_empty());
         assert!(!decoder.terminal);
+        seen.feed(
+            &mut decoder,
+            [
+                message_start(Some("primary")),
+                block_start(0, "thinking"),
+                delta(0, "Hidden"),
+                delta(1, MARKER),
+                block_end(1),
+            ],
+        );
+        assert_eq!(seen.text, MARKER);
+        assert!(seen.reports.is_empty());
         assert!(seen.activity.contains(&"tool_completed".to_owned()));
         nested["message"]["content"] = json!([{"type":"tool_use","name":"Bash","text":MARKER}]);
         let error = decoder.decode(nested.to_string().as_bytes()).err().unwrap();
@@ -2507,7 +2642,7 @@ mod report_tests {
         let mut seen = Observed::default();
         seen.feed(
             &mut decoder,
-            [init(), assistant(Some("only"), MARKER), result(MARKER)],
+            [init(), completed(Some("only"), &[MARKER]), result(MARKER)],
         );
         assert!(seen.text.is_empty());
         assert_eq!(seen.reports, vec![milestone("café")]);
@@ -2610,70 +2745,85 @@ mod report_tests {
     async fn report_arguments_use_guarded_native_launch_with_strict_codex_config() {
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
         let cwd = root.path();
-        let launch =
-            report_argv(Provider::Codex, Session::Ephemeral, cwd, Some(SPEC), false).unwrap();
-        let unchanged = report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
+        let mut launch =
+            report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
+        let prepared = |launch: &mut Launch| {
+            prepare_report_launch(
+                launch,
+                Provider::Codex,
+                Session::Ephemeral,
+                Some(serde_json::from_str(SPEC).unwrap()),
+                false,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = prepared(&mut launch);
         let argv: Vec<_> = launch.argv().map(String::as_str).collect();
+        let key = "developer_instructions=";
         let instruction = argv
             .windows(2)
-            .find_map(|pair| {
-                (pair[0] == "--config")
-                    .then(|| pair[1].strip_prefix("developer_instructions="))
-                    .flatten()
-            })
+            .filter(|pair| pair[0] == "--config")
+            .find_map(|pair| pair[1].strip_prefix(key))
             .expect("one encoded instruction");
         assert_eq!(
             serde_json::from_str::<String>(instruction).unwrap(),
             ReportSpec::read(SPEC.as_bytes()).unwrap().instruction()
         );
-        assert!(
-            unchanged
-                .argv()
-                .all(|arg| !arg.starts_with("developer_instructions="))
-        );
-        let prefix = fake_reports_command(
-            cwd,
-            json!({"run":{
-                "expect_argv":{
-                    "prefix":["exec"],"suffix":["-"],
-                    "contains":["--strict-config","features.shell_tool=false",format!("developer_instructions={instruction}")]
-                },
-                "steps":[{"read_stdin":{"expect":"Synthetic prompt"}}]
-            }}),
-        );
+        assert!(argv.contains(&"--strict-config") && argv.contains(&"features.shell_tool=false"));
+        let fixture = json!({"run":{"steps":[{"read_stdin":{"expect":"Synthetic prompt"}}]}});
+        let prefix = fake_reports_command(cwd, fixture);
         let argv = command(&prefix, launch.argv());
-        let mut oversized = argv.clone();
-        oversized[2..]
-            .iter_mut()
-            .find(|arg| arg.to_string_lossy().starts_with("developer_instructions="))
-            .unwrap()
-            .push("\"".repeat(3_000_000));
         crate::process::start_test_spawner();
         let (_handle, stop) = crate::process::stop_channel();
         let run = async |argv: &[std::ffi::OsString]| {
-            crate::process::CHECK_RUN_ARGUMENTS
-                .scope(
-                    (),
-                    run_child(
-                        Invocation {
-                            argv,
-                            cwd,
-                            input: b"Synthetic prompt".to_vec(),
-                            interactive: false,
-                            blank_records: false,
-                            label: "run",
-                        },
-                        &mut |_| Ok(Reply::Nothing),
-                        &stop,
-                        Instant::now() + Duration::from_secs(10),
-                        None,
-                    ),
-                )
-                .await
+            run_child(
+                Invocation {
+                    argv,
+                    cwd,
+                    input: b"Synthetic prompt".to_vec(),
+                    interactive: false,
+                    blank_records: false,
+                    label: "run",
+                },
+                &mut |_| Ok(Reply::Nothing),
+                &stop,
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .await
         };
-        assert_eq!(run(&argv).await.unwrap().code, 0);
+        assert_eq!(first.guarded(run(&argv)).await.1.unwrap().code, 0);
+
+        let padding = "x".repeat(256);
+        let padded = |count| command(&prefix, std::iter::repeat_n(&padding, count));
+        let mut unchanged =
+            report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
+        assert!(!unchanged.argv().any(|arg| arg.starts_with(key)));
+        let fits = |count| {
+            crate::process::Spec {
+                argv: command(&padded(count), unchanged.argv()),
+                cwd: cwd.to_owned(),
+                env: restricted_environment(),
+                label: "run",
+            }
+            .check_argument_size()
+            .is_ok()
+        };
+        let mut low = 0;
+        for bit in (0..15).rev() {
+            let count = low + (1 << bit);
+            if fits(count) {
+                low = count;
+            }
+        }
+        assert!(low > 0 && !fits(low + 1));
+        let near_limit = padded(low);
+        let prepared = prepared(&mut unchanged);
+        let oversized = command(&near_limit, unchanged.argv());
+        let (_, refused) = prepared.guarded(run(&oversized)).await;
         assert_eq!(
-            run(&oversized).await.err().unwrap().into_failure().code,
+            refused.err().unwrap().into_failure().code,
             "invalid_request"
         );
     }

@@ -891,6 +891,32 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[tokio::test]
+    async fn read_records_reassembles_a_split_utf8_scalar_before_decoding() {
+        use crate::providers::{Decoder, EventKind, Permission, Provider};
+        use tokio::io::AsyncReadExt;
+
+        let native = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"café\"}}\n";
+        let (first, last) = native.as_bytes().split_at(native.find('é').unwrap() + 1);
+        assert!(std::str::from_utf8(first).is_err());
+        let mut decoder = Decoder::new(Provider::Codex, Permission::PromptOnly);
+        let mut events = Vec::new();
+        // The chain fills a read from its first slice before touching its second.
+        super::read_records(
+            Some(Box::new(first.chain(last))),
+            &mut |record| {
+                events.extend(decoder.decode(record)?);
+                Ok(Reply::Nothing)
+            },
+            None,
+            false,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events, vec![(EventKind::AnswerSnapshot, "café".into())]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn session_exit_uses_the_drivers_remaining_grace() {
         use super::{GRACE, POLL, poll_until, wait_for_session_exit};

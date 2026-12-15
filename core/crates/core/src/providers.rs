@@ -740,6 +740,8 @@ pub enum Shape {
     /// Keep a payload as raw JSON text and reject repeated occurrences.
     #[cfg(test)]
     Raw,
+    #[cfg(test)]
+    Identity,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
     #[cfg(test)]
@@ -832,13 +834,14 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
         ("error", Shape::Leaf),
+        ("uuid", Shape::Identity),
         (
             "event",
             Shape::Extended(
                 &CLAUDE_PARTIAL,
                 &[
                     ("index", Shape::Leaf),
-                    ("message", Shape::Object(&[("id", Shape::Leaf)])),
+                    ("message", Shape::Object(&[("id", Shape::Identity)])),
                     ("content_block", REPORT_CLAUDE_BLOCK),
                 ],
             ),
@@ -846,7 +849,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
         (
             "message",
             Shape::Object(&[
-                ("id", Shape::Leaf),
+                ("id", Shape::Identity),
                 ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
             ]),
         ),
@@ -976,6 +979,12 @@ impl<'de> Visitor<'de> for &'static Shape {
         while let Some(name) = members.next_key::<String>()? {
             match self.member(&name) {
                 Some(shape) => {
+                    #[cfg(test)]
+                    if matches!(shape, Shape::Identity) && kept.contains_key(&name) {
+                        members.next_value::<IgnoredAny>()?;
+                        kept.insert(name, Value::Null);
+                        continue;
+                    }
                     let unique = matches!(self, Shape::Unique);
                     #[cfg(test)]
                     let unique = unique
@@ -1339,19 +1348,39 @@ pub(crate) fn output_invalid() -> Failure {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct ClaudeText {
+    id: Option<BlockId>,
+    source: String,
+    shown: String,
+    completion: Option<[u8; 36]>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ClaudeOpen {
+    index: Option<usize>,
+    non_text: bool,
+    slot: Option<usize>,
+    ended: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ClaudeEdit {
+    tail: String,
+    replace: bool,
+    record: ReportRecord,
+}
+
+#[cfg(test)]
 struct ClaudeReports {
     parser: ReportParser,
     message: Option<String>,
-    in_message: bool,
-    saw_block: bool,
-    open: Option<(Option<usize>, bool)>,
-    closed: bool,
-    active: Option<BlockId>,
-    slot: Option<usize>,
-    slots: HashMap<String, std::collections::BTreeMap<usize, usize>>,
-    blocks: Vec<String>,
-    order: Vec<usize>,
-    identity_bytes: usize,
+    open: Option<ClaudeOpen>,
+    blocks: Vec<ClaudeText>,
+    metadata_bytes: usize,
+    source_bytes: usize,
 }
 
 #[cfg(test)]
@@ -1360,118 +1389,136 @@ impl ClaudeReports {
         Self {
             parser,
             message: None,
-            in_message: false,
-            saw_block: false,
             open: None,
-            closed: false,
-            active: None,
-            slot: None,
-            slots: HashMap::new(),
             blocks: Vec::new(),
-            order: Vec::new(),
-            identity_bytes: 0,
+            metadata_bytes: 0,
+            source_bytes: 0,
         }
     }
 
-    fn block(&self, index: usize) -> Option<BlockId> {
-        Some(BlockId {
-            message: self.message.clone()?,
-            index,
-        })
-    }
-
-    fn slot(&mut self, id: Option<&BlockId>) -> Result<usize, Failure> {
-        let slot = self.blocks.len();
-        let mut position = self.order.len();
-        if let Some(id) = id {
-            if let Some(slot) = self.known_slot(id) {
-                return Ok(slot);
-            }
-            self.identity_bytes += id.message.len() + std::mem::size_of::<(BlockId, usize)>();
-            if self.identity_bytes > crate::operation::MAX_ANSWER_BYTES {
-                return Err(Failure::protocol(
-                    "Claude exceeded the answer block metadata limit.",
-                ));
-            }
-            let blocks = self.slots.entry(id.message.clone()).or_default();
-            if let Some(anchor) = blocks.range(id.index..).next().map(|(_, slot)| slot) {
-                position = self
-                    .order
-                    .iter()
-                    .position(|slot| slot == anchor)
-                    .expect("known block");
-            } else if let Some((_, anchor)) = blocks.last_key_value()
-                && self.order.last() != Some(anchor)
-            {
-                position = self
-                    .order
-                    .iter()
-                    .position(|slot| slot == anchor)
-                    .expect("known block")
-                    + 1;
-            }
-            blocks.insert(id.index, slot);
-        }
-        self.blocks.push(String::new());
-        self.order.insert(position, slot);
-        Ok(slot)
-    }
-
-    fn snapshot(&self) -> ReportOutput {
-        ReportOutput::Snapshot(
-            self.order
-                .iter()
-                .map(|slot| self.blocks[*slot].as_str())
-                .collect(),
-        )
-    }
-
-    fn known_slot(&self, id: &BlockId) -> Option<usize> {
-        self.slots.get(&id.message)?.get(&id.index).copied()
-    }
-
-    fn forward(
-        &mut self,
-        parts: impl IntoIterator<Item = ReportOutput>,
-        out: &mut Vec<ReportOutput>,
-    ) -> Result<(), Failure> {
-        for part in parts {
-            if let ReportOutput::Delta(text) = &part {
-                let slot = match self.slot {
-                    Some(slot) => slot,
-                    None => {
-                        let id = self.active.take();
-                        let slot = self.slot(id.as_ref())?;
-                        self.active = id;
-                        self.slot = Some(slot);
-                        slot
+    fn slot(&mut self, id: Option<BlockId>) -> Result<usize, Failure> {
+        let mut position = self.blocks.len();
+        if let Some(id) = &id {
+            for (index, block) in self.blocks.iter().enumerate().rev() {
+                if let Some(known) = &block.id
+                    && known.message == id.message
+                {
+                    if known.index == id.index {
+                        return Ok(index);
                     }
-                };
-                self.blocks[slot].push_str(text);
-                if self.order.last() != Some(&slot) {
-                    out.push(self.snapshot());
-                    continue;
+                    if known.index < id.index {
+                        position = index + 1;
+                        break;
+                    }
+                    position = index;
                 }
             }
-            out.push(part);
+        }
+        self.metadata_bytes +=
+            std::mem::size_of::<ClaudeText>() + id.as_ref().map_or(0, |id| id.message.len());
+        if self.metadata_bytes > crate::operation::MAX_ANSWER_BYTES {
+            return Err(Failure::protocol(
+                "Claude exceeded the answer block metadata limit.",
+            ));
+        }
+        if let Some(slot) = self.open.as_mut().and_then(|open| open.slot.as_mut())
+            && *slot >= position
+        {
+            *slot += 1;
+        }
+        self.blocks.insert(
+            position,
+            ClaudeText {
+                id,
+                ..ClaudeText::default()
+            },
+        );
+        Ok(position)
+    }
+
+    fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
+        self.source_bytes = self.source_bytes - replaced + added;
+        if self.source_bytes > crate::operation::MAX_ANSWER_BYTES {
+            return Err(Failure::protocol("Claude exceeded the 4 MiB answer limit."));
         }
         Ok(())
     }
 
-    fn interrupt(&mut self, out: &mut Vec<ReportOutput>) -> Result<(), Failure> {
-        let parts = self.parser.interrupt();
-        self.forward(parts, out)?;
-        self.open = None;
-        self.closed = false;
-        self.active = None;
-        self.slot = None;
-        Ok(())
+    fn publish(&self, mut edit: ClaudeEdit, record: &mut ReportRecord) {
+        record.original_answer_bytes += edit.record.original_answer_bytes;
+        record.events.append(&mut edit.record.events);
+        if edit.replace {
+            record.events.push(ReportOutput::Snapshot(
+                self.blocks
+                    .iter()
+                    .map(|block| block.shown.as_str())
+                    .collect(),
+            ));
+        } else if !edit.tail.is_empty() {
+            record.events.push(ReportOutput::Delta(edit.tail));
+        }
     }
 
-    fn append(&mut self, text: &str, record: &mut ReportRecord) -> Result<(), Failure> {
-        record.original_answer_bytes += text.len();
+    fn apply(&mut self, slot: usize, parts: Vec<ReportOutput>, edit: &mut ClaudeEdit) {
+        let tail = slot + 1 == self.blocks.len();
+        let shown = &mut self.blocks[slot].shown;
+        for part in parts {
+            match part {
+                ReportOutput::Delta(text) => {
+                    shown.push_str(&text);
+                    if !tail {
+                        edit.replace = true;
+                    } else if !edit.replace {
+                        edit.tail.push_str(&text);
+                    }
+                }
+                ReportOutput::Snapshot(text) if *shown != text => {
+                    *shown = text;
+                    edit.replace = true;
+                }
+                ReportOutput::Snapshot(_) => {}
+                report => edit.record.events.push(report),
+            }
+        }
+    }
+
+    fn close(&mut self, edit: &mut ClaudeEdit) {
+        let parts = self.parser.interrupt();
+        if let Some(slot) = self.open.take().and_then(|open| open.slot) {
+            self.apply(slot, parts, edit);
+        }
+    }
+
+    fn append(&mut self, text: &str, edit: &mut ClaudeEdit) -> Result<(), Failure> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        edit.record.original_answer_bytes += text.len();
+        let open = self.open.get_or_insert_with(ClaudeOpen::default);
+        let slot = if let Some(slot) = open.slot {
+            self.charge_source(text.len(), 0)?;
+            slot
+        } else {
+            let id = self
+                .message
+                .clone()
+                .zip(open.index)
+                .map(|(message, index)| BlockId { message, index });
+            let slot = self.slot(id.clone())?;
+            self.charge_source(text.len(), self.blocks[slot].source.len())?;
+            let block = &mut self.blocks[slot];
+            edit.replace |= !block.shown.is_empty();
+            block.source.clear();
+            block.shown.clear();
+            block.completion = None;
+            self.parser.begin(id);
+            self.open.as_mut().expect("open text block").slot = Some(slot);
+            slot
+        };
+        self.blocks[slot].source.push_str(text);
         let parts = self.parser.append(text)?;
-        self.forward(parts, &mut record.events)
+        self.apply(slot, parts, edit);
+        Ok(())
     }
 
     fn stream(
@@ -1479,42 +1526,31 @@ impl ClaudeReports {
         event: &Map<String, Value>,
         record: &mut ReportRecord,
     ) -> Result<(), Failure> {
+        let mut edit = ClaudeEdit::default();
         let index = event
             .get("index")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok());
         match event.get("type").and_then(Value::as_str) {
             Some("message_start" | "message_stop") => {
-                self.interrupt(&mut record.events)?;
-                self.in_message = event["type"] == "message_start";
-                self.saw_block = false;
-                self.message = if self.in_message {
-                    event.get("message").and_then(message_id).map(str::to_owned)
-                } else {
-                    None
-                };
+                self.close(&mut edit);
+                self.message = event
+                    .get("message")
+                    .filter(|_| event["type"] == "message_start")
+                    .and_then(message_id)
+                    .map(str::to_owned);
             }
             Some("content_block_start") => {
-                self.interrupt(&mut record.events)?;
-                self.saw_block = true;
-                if let Some(block) = event.get("content_block") {
-                    let is_text = block["type"] == "text";
-                    self.open = Some((index, is_text));
-                    if is_text {
-                        self.active = index.and_then(|index| self.block(index));
-                        if let Some(slot) = self.active.as_ref().and_then(|id| self.known_slot(id))
-                        {
-                            self.slot = Some(slot);
-                            if !self.blocks[slot].is_empty() {
-                                self.blocks[slot].clear();
-                                record.events.push(self.snapshot());
-                            }
-                        }
-                        record.events.extend(self.parser.begin(self.active.clone()));
-                        if let Some(text) = block["text"].as_str() {
-                            self.append(text, record)?;
-                        }
-                    }
+                self.close(&mut edit);
+                let block = event.get("content_block").unwrap_or(&Value::Null);
+                let text = block["type"] == "text";
+                self.open = Some(ClaudeOpen {
+                    index,
+                    non_text: !text,
+                    ..ClaudeOpen::default()
+                });
+                if text && let Some(text) = block["text"].as_str() {
+                    self.append(text, &mut edit)?;
                 }
             }
             Some("content_block_delta")
@@ -1522,104 +1558,113 @@ impl ClaudeReports {
                     && delta["type"] == "text_delta"
                     && let Some(text) = delta["text"].as_str() =>
             {
-                self.saw_block = true;
-                if self.open.is_some_and(|(_, is_text)| !is_text) {
-                    return Ok(());
+                if let Some(open) = &self.open {
+                    if open.non_text && index.is_some() && open.index == index {
+                        return Ok(());
+                    }
+                    if open.ended
+                        || open.non_text
+                        || open.index.is_some_and(|open| Some(open) != index)
+                    {
+                        self.close(&mut edit);
+                    }
                 }
-                if self.closed || self.open.is_some_and(|(open, _)| open != index) {
-                    self.interrupt(&mut record.events)?;
-                }
-                self.append(text, record)?;
+                self.append(text, &mut edit)?;
             }
             Some("content_block_stop") => {
-                if index.is_some() && self.open.is_some_and(|(open, _)| open == index) {
-                    let parts = self.parser.complete()?;
-                    self.forward(parts, &mut record.events)?;
-                    // Keep the index for a matching completion until the next boundary.
-                    self.closed = true;
+                if let Some(open) = &mut self.open
+                    && index.is_some()
+                    && open.index == index
+                {
+                    open.ended = true;
+                    if let Some(slot) = open.slot {
+                        let parts = self.parser.complete()?;
+                        self.apply(slot, parts, &mut edit);
+                    }
                 } else {
-                    self.interrupt(&mut record.events)?;
+                    self.close(&mut edit);
                 }
             }
             _ => {}
         }
+        self.publish(edit, record);
         Ok(())
     }
 
-    fn assistant(&mut self, message: &Value, record: &mut ReportRecord) -> Result<(), Failure> {
-        let Some(blocks) = message["content"].as_array() else {
-            return self.interrupt(&mut record.events);
-        };
-        let id = message_id(message).filter(|id| {
-            !(self.in_message || self.saw_block) || self.message.as_deref() == Some(id)
-        });
-        let mut changed = false;
-        for (index, block) in blocks.iter().enumerate() {
-            if block["type"] != "text" {
-                continue;
-            }
-            let Some(text) = block["text"].as_str() else {
-                continue;
-            };
-            record.original_answer_bytes += text.len();
-            // Claude usually sends one completed block at a time. Its array index
-            // is then zero regardless of the native index on the open stream block.
-            let index = if blocks.len() == 1 {
-                self.completed_index(id)
-            } else {
-                Some(index)
-            };
-            let id = id.zip(index).map(|(id, index)| BlockId {
-                message: id.to_owned(),
-                index,
-            });
-            let same_block = id.is_some() && self.active == id;
-            let unassociated = id.is_none() && self.active.is_none();
-            if !same_block && !unassociated {
-                self.interrupt(&mut record.events)?;
-            }
-            // A raw isolated completion can replace deltas at the same stream
-            // boundary for display, even if neither carries trustworthy identity.
-            let current = (same_block || unassociated).then_some(self.slot).flatten();
-            let parts = self.parser.replace(id.clone(), text)?;
-            for part in parts {
-                match part {
-                    ReportOutput::Snapshot(text) => {
-                        let existing = id.as_ref().and_then(|id| self.known_slot(id)).or(current);
-                        if id.is_some() || existing.is_some() || !text.is_empty() {
-                            let slot = existing.map_or_else(|| self.slot(id.as_ref()), Ok)?;
-                            if self.blocks[slot] != text {
-                                self.blocks[slot] = text;
-                                changed = true;
-                            }
-                            if same_block || unassociated {
-                                self.slot = Some(slot);
-                            }
-                        }
+    fn assistant(
+        &mut self,
+        event: &Map<String, Value>,
+        record: &mut ReportRecord,
+    ) -> Result<(), Failure> {
+        let mut edit = ClaudeEdit::default();
+        let message = event.get("message").unwrap_or(&Value::Null);
+        let id = message_id(message);
+        let uuid = event
+            .get("uuid")
+            .and_then(Value::as_str)
+            .and_then(|uuid| uuid.as_bytes().try_into().ok());
+        let mut observed_text = false;
+        if let Some(blocks) = message["content"].as_array() {
+            for (index, block) in blocks.iter().enumerate() {
+                let Some(text) = block["text"].as_str().filter(|_| block["type"] == "text") else {
+                    continue;
+                };
+                edit.record.original_answer_bytes += text.len();
+                observed_text = true;
+                // Singleton completions carry no index. Only the matching native
+                // block or an exact replay of its completion supplies identity.
+                let index = if blocks.len() != 1 {
+                    Some(index)
+                } else {
+                    let open = self
+                        .open
+                        .as_ref()
+                        .filter(|open| !open.non_text && self.message.as_deref() == id)
+                        .and_then(|open| open.index);
+                    if open.is_none()
+                        && uuid.is_some()
+                        && self.blocks.iter().any(|block| {
+                            block.completion == uuid
+                                && block.source == text
+                                && block.id.as_ref().map(|block| block.message.as_str()) == id
+                        })
+                    {
+                        self.publish(edit, record);
+                        return Ok(());
                     }
-                    part => self.forward([part], &mut record.events)?,
-                }
-            }
-            if id.is_none() {
-                self.open = None;
+                    open
+                };
+                let block_id = id.zip(index).map(|(message, index)| BlockId {
+                    message: message.to_owned(),
+                    index,
+                });
+                let slot = self.slot(block_id.clone())?;
+                self.charge_source(text.len(), self.blocks[slot].source.len())?;
+                let parts = if let Some(block_id) = block_id {
+                    self.blocks[slot].completion = if blocks.len() == 1 { uuid } else { None };
+                    self.parser.replace(Some(block_id), text)?
+                } else {
+                    vec![ReportOutput::Snapshot(text.to_owned())]
+                };
+                self.blocks[slot].source = text.to_owned();
+                self.apply(slot, parts, &mut edit);
             }
         }
-        if changed {
-            record.events.push(self.snapshot());
+        // A full snapshot can replace the active block after earlier blocks in
+        // the array. Only flush if it left that block unresolved.
+        if observed_text {
+            self.close(&mut edit);
         }
+        self.publish(edit, record);
         Ok(())
     }
 
-    fn completed_index(&self, id: Option<&str>) -> Option<usize> {
-        if self.in_message && self.saw_block {
-            return self
-                .open
-                .and_then(|(index, is_text)| is_text.then_some(index).flatten());
-        }
-        if let Some(slots) = id.and_then(|id| self.slots.get(id)) {
-            return (slots.len() == 1).then(|| *slots.keys().next().expect("singleton block"));
-        }
-        Some(0)
+    fn interrupt(&mut self) -> Vec<ReportOutput> {
+        let mut record = ReportRecord::default();
+        let mut edit = ClaudeEdit::default();
+        self.close(&mut edit);
+        self.publish(edit, &mut record);
+        record.events
     }
 }
 
@@ -1755,7 +1800,7 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn interrupt_reports(&mut self) -> Vec<ReportOutput> {
         match &mut self.reports {
-            Some(ReportAdapter::Claude(claude)) => claude.parser.interrupt(),
+            Some(ReportAdapter::Claude(claude)) => claude.interrupt(),
             _ => Vec::new(),
         }
     }
@@ -1856,14 +1901,21 @@ impl Decoder {
         match self.reports.as_mut().expect("report route") {
             ReportAdapter::Claude(claude) => {
                 if kind == "result" {
-                    claude.interrupt(&mut record.events)?;
+                    let mut edit = ClaudeEdit::default();
+                    claude.close(&mut edit);
                     if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
                         record.original_answer_bytes += raw.len();
-                        let text = claude
-                            .parser
-                            .strip_aggregate(&raw, claude.blocks.iter().map(String::as_str));
+                        let text = claude.parser.strip_aggregate(
+                            &raw,
+                            claude
+                                .blocks
+                                .iter()
+                                .map(|block| (block.id.as_ref(), block.source.as_str())),
+                        );
                         self.text = Some(text.clone());
                         record.events.push(ReportOutput::Snapshot(text));
+                    } else {
+                        claude.publish(edit, record);
                     }
                     return Ok(None);
                 }
@@ -1878,9 +1930,7 @@ impl Decoder {
                         {
                             claude.stream(stream, record)?
                         }
-                        "assistant" if let Some(message) = event.get("message") => {
-                            claude.assistant(message, record)?
-                        }
+                        "assistant" => claude.assistant(event, record)?,
                         _ => {}
                     }
                 }
@@ -2303,6 +2353,16 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unidentified_claude_slots_charge_metadata() {
+        let mut claude = ClaudeReports::new(ReportParser::new(None, 0));
+        claude.metadata_bytes =
+            crate::operation::MAX_ANSWER_BYTES - std::mem::size_of::<ClaudeText>();
+        assert_eq!(claude.slot(None), Ok(0));
+        assert_eq!(claude.slot(None).unwrap_err().code, "protocol_error");
+        assert_eq!(claude.blocks.len(), 1);
+    }
 
     #[test]
     fn codex_selection_and_replay_share_exec_and_acknowledged_scope() {

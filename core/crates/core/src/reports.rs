@@ -288,6 +288,9 @@ impl Parser {
     pub(crate) fn begin(&mut self, id: Option<BlockId>) -> Vec<Output> {
         let output = self.interrupt();
         if self.spec.is_some() {
+            if let Some(history) = id.as_ref().and_then(|id| self.replay.blocks.get_mut(id)) {
+                history.values_mut().for_each(|present| *present = false);
+            }
             self.active = id.map(|id| (id, Block::new()));
         }
         output
@@ -376,63 +379,85 @@ impl Parser {
         Ok(parts)
     }
 
-    /// A terminal aggregate carries no block identity. Reconcile only a
-    /// one-to-one match with a surviving occurrence and never emit a claim here.
+    /// Reconcile terminal ranges against original block bytes without issuing reports.
     pub(crate) fn strip_aggregate<'a>(
         &self,
         text: &str,
-        displayed_blocks: impl IntoIterator<Item = &'a str>,
+        blocks: impl Iterator<Item = (Option<&'a BlockId>, &'a str)> + Clone,
     ) -> String {
         let Some(spec) = &self.spec else {
             return text.to_owned();
         };
+        let mut source = String::new();
         let mut accepted = BTreeMap::new();
-        for ((_, report), _) in self
-            .replay
-            .blocks
-            .values()
-            .flatten()
-            .filter(|(_, present)| **present)
-        {
-            *accepted.entry(report).or_insert(0usize) += 1;
-        }
-        // A matching marker still visible in another block makes the origin
-        // ambiguous, for example when a delta had no usable message ID.
-        for shown in displayed_blocks {
-            if accepted.is_empty() {
-                break;
+        for (id, raw) in blocks.clone() {
+            let start = source.len();
+            if let Some(history) = id.and_then(|id| self.replay.blocks.get(id)) {
+                scan_markers(spec, raw, |offset, bytes, report| {
+                    if history.get(&(offset, report)) == Some(&true) {
+                        accepted.insert(start + offset, bytes);
+                    }
+                    Ok(None)
+                });
             }
-            scan_markers(spec, shown, |_, _, report| {
-                accepted.remove(&report);
-                Ok(None)
-            });
+            source.push_str(raw);
         }
-        if accepted.is_empty() {
+        if accepted.is_empty() || text.is_empty() {
             return text.to_owned();
         }
-        let mut ranges = BTreeMap::new();
-        scan_markers(spec, text, |offset, bytes, report| {
-            if accepted.get(&report) == Some(&1) {
+        // A unique byte alignment distinguishes repeated lines by position.
+        // Fall back to unique verbatim lines only when the aggregate rewrites prose.
+        let aligned = source
+            .find(text)
+            .filter(|start| source.rfind(text) == Some(*start));
+        let source_lines = aligned.is_none().then(|| {
+            let origins = blocks.scan(0, |offset, (_, block)| {
+                let start = *offset;
+                *offset += block.len();
+                Some((start, block))
+            });
+            unique_lines(origins.chain([(0, source.as_str())]))
+        });
+        let target_lines = aligned.is_none().then(|| unique_lines([(0, text)]));
+        let mut snapshot = String::new();
+        let mut tail = 0;
+        scan_markers(spec, text, |offset, bytes, _| {
+            let origin = if let Some(start) = aligned {
+                Some(start + offset)
+            } else {
+                let line = &text[offset..offset + bytes];
+                target_lines
+                    .as_ref()
+                    .and_then(|lines| lines.get(line).copied().flatten())
+                    .and_then(|_| source_lines.as_ref()?.get(line).copied().flatten())
+            };
+            if origin.and_then(|start| accepted.get(&start)) == Some(&bytes) {
+                snapshot.push_str(&text[tail..offset]);
                 let end = offset + bytes;
-                let end = text[end..].find('\n').map_or(text.len(), |lf| end + lf + 1);
-                ranges
-                    .entry(report)
-                    .and_modify(|range| *range = None)
-                    .or_insert(Some(offset..end));
+                tail = text[end..].find('\n').map_or(text.len(), |lf| end + lf + 1);
             }
             Ok(None)
         });
-        let mut ranges: Vec<_> = ranges.into_values().flatten().collect();
-        ranges.sort_unstable_by_key(|range| range.start);
-        let mut snapshot = String::new();
-        let mut start = 0;
-        for range in ranges {
-            snapshot.push_str(&text[start..range.start]);
-            start = range.end;
-        }
-        snapshot.push_str(&text[start..]);
+        snapshot.push_str(&text[tail..]);
         snapshot
     }
+}
+
+fn unique_lines<'a>(
+    sources: impl IntoIterator<Item = (usize, &'a str)>,
+) -> HashMap<&'a str, Option<usize>> {
+    let mut lines = HashMap::new();
+    for (mut offset, text) in sources {
+        for piece in text.split_inclusive('\n') {
+            let line = piece.lines().next().unwrap_or("");
+            let position = lines.entry(line).or_insert(Some(offset));
+            if *position != Some(offset) {
+                *position = None;
+            }
+            offset += piece.len();
+        }
+    }
+    lines
 }
 
 type RecordOccurrence<'a> =
