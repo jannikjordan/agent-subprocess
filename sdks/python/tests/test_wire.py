@@ -6,9 +6,11 @@ import time
 import traceback
 import tracemalloc
 import unittest
-from unittest import mock
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from enum import IntEnum
 from pathlib import Path
+from unittest import mock
 
 from _repository import REPOSITORY
 
@@ -366,6 +368,358 @@ class ParseFrameTest(unittest.TestCase):
     def test_returns_the_known_members_and_the_bare_type_of_other_frames(self):
         self.assertEqual(parse_frame(dump({**HELLO, "extra": [1]})), HELLO)
         self.assertEqual(parse_frame(b'{"type":"run","prompt":"x"}'), {"type": "run"})
+
+
+class ExactPayloadTest(unittest.TestCase):
+    """Exercise the opt-in projection without enabling any wire feature."""
+
+    @staticmethod
+    def decode(payload, limit=1024 * 1024):
+        return ExactPayloadTest.parse(b'{"payload":' + payload + b'}', limit)["payload"].value()
+
+    @staticmethod
+    def parse(members, limit=1024 * 1024):
+        field = wire.Field(lambda value: True, inner=wire.ExactPayload(limit))
+        tables = {"fixture": {"payload": field, "nested": wire.Field(dict, inner={"payload": field})}}
+        return parse_frame(members[:-1] + b',"type":"fixture"}', tables=tables)
+
+    def test_exact_numbers_and_types_survive_without_rounding(self):
+        raw = (
+            b'[true, 1, 1.0, 1e0, 9007199254740992, 9007199254740993,'
+            b'9223372036854775807.0, -9223372036854775808,'
+            b'0.1234567890123456789012345678901234, 1.2e-308, -0.00e+999]'
+        )
+        with decimal.localcontext(prec=1, Emin=-1, Emax=1):
+            values = self.decode(raw)
+        self.assertIs(values[0], True)
+        self.assertEqual(values[1:8], [
+            1, 1, 1, 9007199254740992, 9007199254740993, 9223372036854775807, -9223372036854775808,
+        ])
+        self.assertTrue(all(type(value) is int for value in values[1:8]))
+        self.assertEqual(values[8:], [
+            decimal.Decimal("0.1234567890123456789012345678901234"),
+            decimal.Decimal("1.2e-308"),
+            0,
+        ])
+        self.assertIs(type(values[-1]), int)
+
+    def test_compact_bytes_match_rust_round_trip(self):
+        # exact_json.rs::raw_numbers_survive_serialization_without_binary_floats,
+        # plus an uppercase exponent with trailing zeros and a padded exponent.
+        raw = (
+            br' { "b": [9007199254740993, 0.1234567890123456789012345678901234,'
+            br' 1e-308, -0.00e+999, -9223372036854775808, 1.0, 1e+0, 1.20E-002],'
+            br' "a": "\uD834\uDD1E", "s": "\"-0 1E2 \\ 9" } '
+        )
+        expected = (
+            r'{"b":[9007199254740993,0.1234567890123456789012345678901234,1e-308,'
+            r'0,-9223372036854775808,1.0,1e+0,1.20E-002],"a":"𝄞","s":"\"-0 1E2 \\ 9"}'
+        ).encode("utf-8")
+        payload = self.parse(b'{"payload":' + raw + b'}', len(expected))["payload"]
+        self.assertEqual(payload.compact(), expected)
+        self.assertEqual(payload.value()["b"][-3:], [1, 1, decimal.Decimal("0.0120")])
+        with self.assertRaises(WireError):
+            self.decode(raw, len(expected) - 1)
+
+    def test_bad_nested_json_is_core_error(self):
+        for raw in (
+            b'{"a":1,"a":2}',
+            br'{"a":[{"x":0,"\u0078":1}]}',
+            '{"a":[{"𝄞":0,"\\uD834\\uDD1E":1}]}'.encode("utf-8"),
+            br'{"a":"\ud800"}', br'{"\uDEAD":1}', b'{"a":"\xff"}',
+            b'[1e309]', b'[1e-999]', b'[0e1000]', b'[9223372036854775808]', b'[-9223372036854775809]',
+            b'[9223372036854775807.000000000000001]', b'[-9223372036854775808.0001]',
+            b'[0.12345678901234567890123456789012345]',
+            b'[1.' + b'0' * 63 + b']',
+            b'[1,]', b'[01]', b'[NaN]', b'[Infinity]',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(WireError) as caught:
+                self.decode(raw)
+            self.assertEqual(caught.exception.code, "core_error")
+        self.assertEqual(self.decode(b'[1.' + b'0' * 62 + b']'), [1])
+
+    def test_repeated_exact_fields_are_rejected_before_assignment(self):
+        for line in (
+            br'{"payload":0,"\u0070ayload":1}',
+            br'{"nested":{"payload":0,"\u0070ayload":1}}',
+        ):
+            with self.subTest(line=line), self.assertRaises(WireError) as caught:
+                self.parse(line)
+            self.assertEqual(caught.exception.code, "core_error")
+        field = wire.Field(lambda value: True, inner=wire.ExactPayload(16))
+        with self.assertRaises(WireError):
+            parse_frame(
+                br'{"payload":0,"type":"fixture","\u0070ayload":1}',
+                tables={"fixture": {"payload": field}},
+            )
+        self.assertEqual(
+            self.parse(br'{"payload":1,"unknown":{"a":1e999,"a":"\ud800"}}')["payload"].value(),
+            1,
+        )
+
+    def test_deferred_exact_duplicates_are_rejected_across_type(self):
+        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
+        ordinary = wire.Field(wire._is_object, inner={"a": wire.Field(wire._is_str)})
+        shaped = wire.Field(wire._is_object, inner={"a": strict})
+        tables = {"fixture": {
+            "shape": wire.Field(wire._is_str),
+            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+                "shape", {"exact": strict, "ordinary": ordinary, "shaped": shaped},
+            )),
+        }}
+        raw = br'{"data":{"a":%s},"type":"fixture","\u0064ata":{"a":"ok"},"shape":"%s"}'
+        for first, shape in ((b'"first"', b'exact'), (b'{"n":0,"n":1}', b'shaped')):
+            with self.subTest(shape=shape):
+                with self.assertRaises(WireError) as caught:
+                    parse_frame(raw % (first, shape), tables=tables)
+                self.assertEqual(caught.exception.code, "core_error")
+        frame = parse_frame(raw % (br'"\ud800"', b'ordinary'), tables=tables)
+        self.assertEqual(frame["data"], {"a": "ok"})
+
+    def test_dynamic_deferred_shape_rejects_escaped_exact_duplicates(self):
+        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
+        tables = {"fixture": {
+            "shape": wire.Field(wire._is_str),
+            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+                "shape", wire._EveryMember(strict),
+            )),
+        }}
+        line = br'{"data":{"a":1},"type":"fixture","\u0064ata":{"a":2},"shape":"dynamic"}'
+        with self.assertRaises(WireError) as caught:
+            parse_frame(line, tables=tables)
+        self.assertEqual(caught.exception.code, "core_error")
+
+    def test_repeated_ordinary_deferred_members_use_bounded_memory(self):
+        strict = wire.Field(wire._is_object, inner={"a": wire.Field(
+            wire._is_object, inner=wire.ExactPayload(16),
+        )})
+        ordinary = wire.Field(wire._is_object, inner={"a": wire.Field(wire._is_str)})
+        tables = {"fixture": {
+            "shape": wire.Field(wire._is_str),
+            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+                "shape", {"ordinary": ordinary, "strict": strict},
+            )),
+        }}
+        earlier = b'"data":{},' * 65_536
+        kind = b'"type":"fixture",'
+        for prefix in (kind + earlier, earlier + kind):
+            with self.subTest(type_first=prefix.startswith(kind)):
+                line = b'{' + prefix + b'"data":{"a":"last"},"shape":"ordinary"}'
+                tracemalloc.start()
+                try:
+                    frame = parse_frame(line, tables=tables)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(frame["data"], {"a": "last"})
+                # The decoded ASCII frame dominates memory. Deferred offsets do not grow.
+                self.assertLess(peak, len(line) + 64 * 1024)
+
+    def test_overwritten_capped_projections_validate_strict_descendants(self):
+        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
+        leaf = wire.Field(wire._is_object, inner={"payload": strict})
+        parent = wire.Field(wire._is_object, inner={
+            "plain": wire.Field(wire._is_str, counts_as_content=True), "child": leaf,
+            "array": wire.Field(wire._is_list, inner=({"child": leaf},)),
+        })
+        capped = wire.Field(wire._is_object, inner={"parent": parent}, content_limit=4)
+        tables = {"fixture": {"data": capped}}
+        for invalid in (
+            br'{"child":{"payload":{"a":0,"\u0061":1}}}',
+            br'{"array":[{"child":{"payload":0,"payload":1}}]}',
+        ):
+            line = br'{"type":"fixture","data":{"parent":%s,"\u0070arent":{}}}' % invalid
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(WireError) as caught:
+                    parse_frame(line, tables=tables)
+                self.assertEqual(caught.exception.code, "core_error")
+        line = (
+            br'{"data":{"parent":{"plain":"\ud800","child":"\ud800"},"parent":{}},'
+            br'"type":"fixture"}'
+        )
+        self.assertEqual(parse_frame(line, tables=tables)["data"], {"parent": {}})
+
+    def test_compact_utf8_depth_and_value_caps_are_inclusive(self):
+        raw = br'    { "x" : "\uD834\uDD1E", "n" : 1.0, "z" : -0.0 }    '
+        compact_size = len('{"x":"𝄞","n":1.0,"z":0}'.encode("utf-8"))
+        self.assertEqual(self.decode(raw, compact_size), {"x": "𝄞", "n": 1, "z": 0})
+        with self.assertRaises(WireError):
+            self.decode(raw, compact_size - 1)
+
+        for n in (32, 33):
+            for opening, closing in ((b"[", b"]"), (b'{"x":', b"}")):
+                nested = opening * n + b"0" + closing * n
+                if n == 32:
+                    self.decode(nested)
+                else:
+                    with self.assertRaises(WireError):
+                        self.decode(nested)
+        self.assertEqual(len(self.decode(b"[" + b"0," * 65_534 + b"0]")), 65_535)
+        with self.assertRaises(WireError):
+            self.decode(b"[" + b"0," * 65_535 + b"0]")
+
+    def test_structured_output_compact_cap_is_one_mib(self):
+        blob = b"x" * (1024 * 1024 - len(b'{"x":""}'))
+        self.assertEqual(len(self.decode(b'{"x":"' + blob + b'"}')["x"]), len(blob))
+        with self.assertRaises(WireError):
+            self.decode(b'{"x":"' + blob + b'x"}')
+
+    def test_exact_field_keeps_the_frame_cap(self):
+        prefix = b'{"payload":{"n":1.0},"type":"fixture","answer":"'
+        at_cap = prefix + b'a' * (CAP - 1 - len(prefix) - 2) + b'"}'
+        tables = {"fixture": {"payload": wire.Field(wire._is_object, inner=wire.ExactPayload(16))}}
+        frame = parse_frame(at_cap, tables=tables)
+        self.assertIs(type(frame["payload"].value()["n"]), int)
+        wire._validate(frame, "fixture", tables["fixture"])
+        with self.assertRaisesRegex(WireError, "over the 32 MiB limit"):
+            parse_frame(at_cap + b" ", tables=tables)
+
+
+class ExactSnapshotTest(unittest.TestCase):
+    class CustomMapping(dict):
+        def __init__(self, pairs):
+            self.pairs = iter(pairs)
+            self.iterations = 0
+
+        def items(self):
+            self.iterations += 1
+            return self.pairs
+
+    def test_snapshots_mutable_mappings_once_with_exact_decimal_tokens(self):
+        inner = self.CustomMapping([("truth", True), ("n", 9007199254740993)])
+        data = {"nested": (inner, decimal.Decimal("1.2e-308"), 1.25, -0.0, -(2**63))}
+        snapshot = wire._snapshot_exact_object(data, 16 * 1024)
+        data.clear()
+        self.assertEqual(inner.iterations, 1)
+        self.assertEqual(snapshot.compact(), b'{"nested":[{"truth":true,"n":9007199254740993},1.2E-308,1.25,0,-9223372036854775808]}')
+        numbers = ExactPayloadTest.decode(snapshot.compact())["nested"]
+        self.assertEqual(numbers[1:3], [decimal.Decimal("1.2e-308"), decimal.Decimal("1.25")])
+
+    def test_aliased_containers_are_read_once_and_each_occurrence_counts(self):
+        expected = b'{"a":[{"n":1}],"b":[{"n":1}]}'
+
+        class SingleReadList(list):
+            def __iter__(self):
+                self.reads = getattr(self, "reads", 0) + 1
+                if self.reads != 1:
+                    raise AssertionError("list read more than once")
+                return super().__iter__()
+
+        for limit in (None, "bytes", "values", "depth"):
+            inner = self.CustomMapping([("n", 1)])
+            shared = SingleReadList([inner])
+            source = {"a": shared, "b": shared}
+            byte_limit = len(expected) - (limit == "bytes")
+            # The root and two copies of the shared subtree take seven values.
+            values = mock.patch.object(wire, "_MAX_EXACT_VALUES", 6) if limit == "values" else nullcontext()
+            if limit == "depth":
+                for _ in range(30):
+                    source["b"] = [source["b"]]
+                byte_limit = 1024
+            with self.subTest(limit=limit), values:
+                if limit is None:
+                    snapshot = wire._snapshot_exact_object(source, byte_limit)
+                    self.assertEqual(snapshot.compact(), expected)
+                else:
+                    with self.assertRaises(WireError) as caught:
+                        wire._snapshot_exact_object(source, byte_limit)
+                    self.assertEqual(caught.exception.code, "invalid_request")
+                self.assertEqual(inner.iterations, 1)
+                self.assertEqual(shared.reads, 1)
+
+    def test_numeric_subclasses_use_base_values(self):
+        def fake_token(self):
+            return "99"
+
+        class Choice(IntEnum):
+            TWO = 2
+            TOO_LARGE = 2**63
+            __str__ = __repr__ = fake_token
+
+            def __int__(self):
+                return 99
+
+        class Float(float):
+            __str__ = __repr__ = fake_token
+
+            def __float__(self):
+                return 99.0
+
+        class Decimal(decimal.Decimal):
+            __str__ = __repr__ = fake_token
+
+            def __format__(self, _spec):
+                return fake_token(self)
+
+        values = [Choice.TWO, Float(1.25), Decimal("1.20E-7"), True, False]
+        snapshot = wire._snapshot_exact_object({"numbers": values}, 128)
+        self.assertEqual(snapshot.compact(), b'{"numbers":[2,1.25,1.20E-7,true,false]}')
+        numbers = snapshot.value()["numbers"]
+        self.assertIs(type(numbers[0]), int)
+        self.assertIs(type(numbers[2]), decimal.Decimal)
+        self.assertIs(numbers[3], True)
+        self.assertIs(numbers[4], False)
+        for value in (
+            Choice.TOO_LARGE, Float("inf"), Float("nan"), Float(1e19),
+            Decimal("NaN"), Decimal("1e-999"),
+        ):
+            with self.assertRaises(WireError) as caught:
+                wire._snapshot_exact_object({"n": value}, 128)
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_payload_records_and_errors_redact_the_payload(self):
+        marker = "FIXTURE-PAYLOAD-f5ad"
+        snapshot = wire._snapshot_exact_object({"data": marker}, 128)
+        frame = ExactPayloadTest.parse(b'{"payload":' + snapshot.compact() + b'}')
+        decoded = frame["payload"]
+        self.assertEqual(decoded.value()["data"], marker)
+        with self.assertRaises(WireError) as caught:
+            ExactPayloadTest.parse(b'{"payload":' + snapshot.compact() + b'}', 3)
+        for value in (snapshot, decoded, frame, caught.exception):
+            self.assertNotIn(marker, repr(value))
+
+    def test_unrepresentable_requests_are_invalid_without_leaking_values(self):
+        cycle = {"secret": []}
+        cycle["secret"].append(cycle)
+        for value in (
+            [], cycle, {"secret": {1: "secret"}},
+            {"secret": self.CustomMapping([("x", 1), ("x", 2)])},
+            {"secret": {"secret"}}, {"secret": object()}, {"secret": "\ud800"},
+            {"\ud800": "secret"}, {"secret": 2**63}, {"secret": -(2**63) - 1},
+            {"secret": decimal.Decimal("1e-999")}, {"secret": float("inf")}, {"secret": float("nan")},
+        ):
+            with self.assertRaises(WireError) as caught:
+                wire._snapshot_exact_object(value, 16 * 1024)
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertIsNone(caught.exception.__context__)
+
+    def test_schema_budget_counts_compact_utf8_and_repeated_values(self):
+        shared = {"k": "𝄞\n"}
+        source = {"x": [shared, shared]}
+        expected = '{"x":[{"k":"𝄞\\n"},{"k":"𝄞\\n"}]}'.encode("utf-8")
+        self.assertEqual(wire._snapshot_exact_object(source, len(expected)).compact(), expected)
+        with self.assertRaises(WireError):
+            wire._snapshot_exact_object(source, len(expected) - 1)
+        schema = {"x": "x" * (16 * 1024 - len(b'{"x":""}'))}
+        self.assertEqual(len(wire._snapshot_exact_object(schema, 16 * 1024).compact()), 16 * 1024)
+        schema["x"] += "x"
+        with self.assertRaises(WireError):
+            wire._snapshot_exact_object(schema, 16 * 1024)
+
+    def test_depth_and_value_caps_allow_the_boundary_only(self):
+        source = {"x": 0}
+        for _ in range(31):
+            source = {"x": source}
+        wire._snapshot_exact_object(source, 16 * 1024)
+        with self.assertRaises(WireError):
+            wire._snapshot_exact_object({"x": source}, 16 * 1024)
+
+        source = {"x": [0] * 65_534}
+        wire._snapshot_exact_object(source, 1024 * 1024)
+        source["x"].append(0)
+        with self.assertRaises(WireError):
+            wire._snapshot_exact_object(source, 1024 * 1024)
 
 
 class HandshakeTest(unittest.TestCase):
