@@ -681,6 +681,9 @@ pub enum Shape {
     /// to 2^64-1, with `-0` as 0. Anything else becomes null, so only this
     /// count is lost.
     Count,
+    /// Keep a payload as raw JSON text and reject repeated occurrences.
+    #[cfg(test)]
+    Raw,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
 }
@@ -757,6 +760,8 @@ impl<'de> DeserializeSeed<'de> for &'static Shape {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         match self {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
+            #[cfg(test)]
+            Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
             _ => deserializer.deserialize_any(self),
         }
     }
@@ -819,7 +824,10 @@ impl<'de> Visitor<'de> for &'static Shape {
         while let Some(name) = members.next_key::<String>()? {
             match self.member(&name) {
                 Some(shape) => {
-                    if matches!(self, Shape::Unique) && kept.contains_key(&name) {
+                    let unique = matches!(self, Shape::Unique);
+                    #[cfg(test)]
+                    let unique = unique || matches!(shape, Shape::Raw);
+                    if unique && kept.contains_key(&name) {
                         return Err(serde::de::Error::custom("duplicate JSON field"));
                     }
                     kept.insert(name, members.next_value_seed(shape)?);
@@ -1230,6 +1238,42 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exact_json::{MAX_OUTPUT_BYTES, Payload, ReadError};
+
+    #[test]
+    fn raw_provider_projection_keeps_exact_payload_and_rejects_repetition() {
+        const RESULT: &Shape =
+            &Shape::Object(&[("type", Shape::Leaf), ("structured_output", Shape::Raw)]);
+        let line = r#"{"type":"result","ignored":1e999,"ignored":[true],"structured_output":{"x":1e-308}}"#;
+        let projected = parse_object(line, RESULT).unwrap();
+        assert_eq!(projected["type"], "result");
+        assert!(!projected.contains_key("ignored"));
+        let raw = projected["structured_output"].as_str().unwrap();
+        assert_eq!(
+            Payload::read(raw.as_bytes(), MAX_OUTPUT_BYTES)
+                .unwrap()
+                .compact(),
+            r#"{"x":1e-308}"#
+        );
+
+        let duplicate = r#"{"structured_output":{},"structured_\u006futput":{}}"#;
+        assert!(parse_object(duplicate, RESULT).is_none());
+        let nested = r#"{"structured_output":{"entries":[{"x":1,"\u0078":2}]}}"#;
+        let projected = parse_object(nested, RESULT).unwrap();
+        let raw = projected["structured_output"].as_str().unwrap();
+        assert_eq!(
+            Payload::read(raw.as_bytes(), MAX_OUTPUT_BYTES).err(),
+            Some(ReadError::DuplicateMember)
+        );
+
+        let huge = r#"{"structured_output":{"x":1e309}}"#;
+        let projected = parse_object(huge, RESULT).unwrap();
+        let raw = projected["structured_output"].as_str().unwrap();
+        assert_eq!(
+            Payload::read(raw.as_bytes(), MAX_OUTPUT_BYTES).err(),
+            Some(ReadError::Number)
+        );
+    }
 
     #[test]
     fn tokens_follow_the_reference_pattern() {
