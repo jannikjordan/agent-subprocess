@@ -1967,8 +1967,10 @@ class CoreTransportTest(_CoreCase):
             ]
         )
         trace = RunnerTrace(self.root, {})
+        # The owner thread starts the process on a real clock. Give it the
+        # same budget as the readiness check before advancing transport time.
         transport = self.start(
-            core, self.run_operation(run_id, deadline=3), releases=["release"], watchdog_seconds=1, trace=trace
+            core, self.run_operation(run_id, deadline=CLOSE_BOUND), releases=["release"], watchdog_seconds=1, trace=trace
         )
         clock = TransportClock(transport)
         with patch.object(transport, "_loop", clock):
