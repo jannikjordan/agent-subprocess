@@ -184,6 +184,42 @@ pub(crate) enum Scalar {
     String(String),
 }
 
+/// Exact scalar types supported by schemas and report specifications.
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarKind {
+    Null,
+    Boolean,
+    Number,
+    Integer,
+    String,
+}
+
+impl ScalarKind {
+    /// Resolve a declared scalar type name.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "null" => Some(Self::Null),
+            "boolean" => Some(Self::Boolean),
+            "number" => Some(Self::Number),
+            "integer" => Some(Self::Integer),
+            "string" => Some(Self::String),
+            _ => None,
+        }
+    }
+
+    /// Match the exact JSON value, including integral decimal spellings.
+    pub(crate) fn matches(self, value: &Scalar) -> bool {
+        match (self, value) {
+            (Self::Integer, Scalar::Number(number)) => number.as_i64().is_some(),
+            (Self::Null, Scalar::Null)
+            | (Self::Boolean, Scalar::Boolean(_))
+            | (Self::Number, Scalar::Number(_))
+            | (Self::String, Scalar::String(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum ExactValue {
@@ -607,6 +643,32 @@ mod tests {
         }
         assert_eq!(read(&format!("1.{}", "0".repeat(62))), read("1"));
         assert!(Decimal::read(&format!("1.{}", "0".repeat(63))).is_none());
+    }
+
+    #[test]
+    fn shared_scalar_kinds_match_exact_json_values() {
+        let names = ["null", "boolean", "number", "integer", "string"];
+        assert!(ScalarKind::from_name("object").is_none());
+        for (text, expected) in [
+            ("null", [true, false, false, false, false]),
+            ("true", [false, true, false, false, false]),
+            ("9223372036854775807.0", [false, false, true, true, false]),
+            ("1e0", [false, false, true, true, false]),
+            (
+                "1.000000000000000000001",
+                [false, false, true, false, false],
+            ),
+            ("\"1\"", [false, false, false, false, true]),
+        ] {
+            let ExactValue::Scalar(value) = Payload::read_output(text.as_bytes()).unwrap().value
+            else {
+                panic!("{text} must decode as a scalar");
+            };
+            for (name, matches) in names.into_iter().zip(expected) {
+                let kind = ScalarKind::from_name(name).unwrap();
+                assert_eq!(kind.matches(&value), matches, "{text} as {name}");
+            }
+        }
     }
 
     #[test]
