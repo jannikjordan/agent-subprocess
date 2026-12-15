@@ -2,7 +2,9 @@ use crate::evidence::{self, Retention, RunRoute};
 use crate::platform::{self, Platform, TemporaryDirectory};
 use crate::process::{self, Spec};
 use crate::protocol::{Inbound, ModelSelection, RunFrame, Writer};
-use crate::providers::{Permission, Provider, Session, claude_launch, codex_run_launch};
+use crate::providers::{
+    Permission, Provider, Session, Settings, claude_launch, codex_run_launch, run_launch,
+};
 use crate::run_test_hooks::{BEFORE_FINISHED, BEFORE_SPAWN, SETTLEMENT, SettlementGate};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -21,6 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer","enum":[9223372036854775807]}},"required":["n"],"additionalProperties":false}"#;
 const PROMPT: &str = "Synthetic prompt on stdin";
 const RESUME_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const EXEC_HELP: &str = include_str!("../../../../../protocol/conformance/help/codex-exec.txt");
+const APP_HELP: &str =
+    include_str!("../../../../../protocol/conformance/help/codex-app-server.txt");
 
 fn schema_flag(provider: Provider) -> &'static str {
     match provider {
@@ -31,10 +36,7 @@ fn schema_flag(provider: Provider) -> &'static str {
 
 fn help(provider: Provider, schema: bool) -> String {
     let (built_in, account) = match provider {
-        Provider::Codex => (
-            include_str!("../../../../../protocol/conformance/help/codex-exec.txt"),
-            include_str!("../../../../../protocol/conformance/help/codex-app-server.txt"),
-        ),
+        Provider::Codex => (EXEC_HELP, APP_HELP),
         Provider::Claude => (
             include_str!("../../../../../protocol/conformance/help/claude.txt"),
             include_str!("../../../../../protocol/conformance/help/claude-auth-status.txt"),
@@ -406,18 +408,33 @@ async fn schema_flags_keep_existing_permissions_and_are_absent_on_plain_runs() {
 
 #[test]
 fn persistent_schema_arguments_keep_resume_restrictions_and_scope() {
+    let workspace = TemporaryDirectory::new_unicode().unwrap();
     for provider in Provider::ALL {
-        for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
-            for session in [Session::Persistent, Session::Resume(RESUME_ID)] {
-                let mut launch = match provider {
-                    Provider::Claude => claude_launch(permission, None, None, "text", session),
-                    Provider::Codex => codex_run_launch(permission, None, None, "/w", session),
+        for permissions in ["prompt_only", "workspace_read"] {
+            if permissions == "workspace_read" && platform::current() != Some(Platform::Darwin) {
+                continue;
+            }
+            for expected in [Session::Persistent, Session::Resume(RESUME_ID)] {
+                let mut settings = Settings {
+                    provider,
+                    model: None,
+                    effort: None,
+                    permissions,
+                    persistent: true,
+                    resume_session_id: matches!(expected, Session::Resume(_)).then_some(RESUME_ID),
                 };
+                let (_, session, mut launch) = run_launch(&settings, workspace.path()).unwrap();
+                assert_eq!(session, expected);
+                if matches!(expected, Session::Resume(_)) {
+                    settings.persistent = false;
+                    assert_eq!(
+                        run_launch(&settings, workspace.path()).err().unwrap().code,
+                        "invalid_request"
+                    );
+                }
                 let baseline = process::command(&[], launch.argv());
                 let operand = launch.add_output_schema(provider);
                 let flag = schema_flag(provider);
-                let requirements: Vec<_> = launch.required().collect();
-                assert!(requirements[0].options.contains(&flag));
                 let mut argv = process::command(&[], launch.argv());
                 operand.bind(&mut argv, OsStr::new("schema"));
                 let at = argv.iter().position(|arg| arg == flag).unwrap();
@@ -425,9 +442,6 @@ fn persistent_schema_arguments_keep_resume_restrictions_and_scope() {
                 if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
                     assert_eq!(argv[argv.len() - 3..], ["resume", RESUME_ID, "-"]);
                     assert!(at < argv.len() - 3);
-                    assert_eq!(requirements[0].scope, ["exec"]);
-                    assert_eq!(requirements[1].scope, ["exec", "resume"]);
-                    assert!(!requirements[1].options.contains(&flag));
                 }
                 if provider == Provider::Claude {
                     assert_eq!(
@@ -513,6 +527,125 @@ async fn schema_does_not_weaken_native_tool_checks() {
     assert_eq!(result["error"]["code"], "permission_denied", "{result}");
 }
 
+#[tokio::test]
+async fn schema_rejects_both_tool_record_forms_before_attestation() {
+    let provider = Provider::Claude;
+    for (stream, schema) in [
+        (true, None),
+        (false, None),
+        (true, Some(SCHEMA)),
+        (false, Some(SCHEMA)),
+    ] {
+        let fake = Fake::new(
+            provider,
+            true,
+            vec![tool("Bash", "tool_use", stream), init(&[], json!([]))],
+            terminal(provider),
+        );
+        let result = drive(
+            fake.request(schema, Permission::PromptOnly),
+            only_route(provider),
+            |_, _| ready(()),
+        )
+        .await;
+        if schema.is_some() {
+            assert_eq!(result["error"]["code"], "permission_denied", "{result}");
+        } else {
+            assert_eq!(result["status"], "succeeded", "{result}");
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
+    const CHILD: &str = "S2A_RESUME_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The native writer claim must use the confined root, including on Windows.
+        let root = TemporaryDirectory::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run_schema_tests::codex_schema_resume_checks_parent_and_nested_help_separately",
+            ])
+            .env(CHILD, "1")
+            .env(crate::hooks::CONFINE, root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let provider = Provider::Codex;
+    let nested_help =
+        include_str!("../../../../../protocol/conformance/help/codex-exec-resume.txt");
+    let schema_declaration = "\n      --output-schema <FILE>\n";
+    for (parent_schema, nested_positionals) in [(true, true), (false, true), (true, false)] {
+        let fake = Fake::new(provider, false, vec![], terminal(provider));
+        let scenario_path = fake.root.path().join("scenario.json");
+        let store = fake.root.path().join("store");
+        platform::create_private_directory(&store).unwrap();
+        let mut env = crate::providers::child_environment();
+        env.push(("CODEX_HOME".into(), store.into_os_string()));
+        let hook = Box::new(move |spec: &Spec| {
+            let help = match spec.argv[2..]
+                .iter()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["exec", "--help"] if parent_schema => format!("{EXEC_HELP}{schema_declaration}"),
+                ["exec", "--help"] => EXEC_HELP.to_owned(),
+                ["exec", "resume", "--help"] if !nested_positionals => {
+                    nested_help.replace("[SESSION_ID]", "")
+                }
+                ["exec", "resume", "--help"] if !parent_schema => {
+                    format!("{nested_help}{schema_declaration}")
+                }
+                ["exec", "resume", "--help"] => nested_help.to_owned(),
+                ["app-server", "--help"] => APP_HELP.to_owned(),
+                _ => return Ok(()),
+            };
+            // Each probe starts after the preceding probe exited.
+            let mut scenario: Value = serde_json::from_slice(&fs::read(&scenario_path)?).unwrap();
+            scenario["help"]["raw"] = json!(help);
+            fs::write(&scenario_path, scenario.to_string())
+        });
+        let mut request = fake.request(Some(SCHEMA), Permission::PromptOnly);
+        request.persistent = true;
+        request.resume_session_id = Some(RESUME_ID.to_owned());
+        let routes = vec![route(provider, Permission::PromptOnly, Retention::Resume)];
+        let run = drive(request, routes, |_, _| ready(()));
+        let result = BEFORE_SPAWN
+            .scope(hook, process::TEST_CHILD_ENVIRONMENT.scope(env, run))
+            .await;
+        if parent_schema && nested_positionals {
+            assert_eq!(result["status"], "succeeded", "{result}");
+            let argv = fake.inference_argv();
+            let index = |arg| argv.iter().position(|word| word == arg).unwrap();
+            assert!(index("--output-schema") < index("resume"));
+        } else {
+            assert_eq!(result["error"]["code"], "unsupported_setting", "{result}");
+            let missing = if parent_schema {
+                "subcommand"
+            } else {
+                "--output-schema"
+            };
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(missing),
+                "{result}"
+            );
+            assert!(fake.observations().iter().all(|row| row["kind"] == "help"));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Completion {
     Success,
@@ -569,8 +702,11 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
             }
             Ok(())
         });
+        let observed = Rc::new(Cell::new(false));
+        let observed_at_writer = Rc::clone(&observed);
         let captured = Rc::clone(&owned_path);
         let before_finished = Box::new(move || {
+            assert!(!observed_at_writer.replace(true));
             let captured = captured.borrow();
             let path = captured.as_ref().unwrap();
             if matches!(completion, Completion::Replacement) {
@@ -603,16 +739,13 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
                 .expect("inference spawn was not attempted");
             assert!(path.is_absolute() && !path.starts_with(&fixture.workspace));
             assert_eq!(fs::read_to_string(&path).unwrap(), SCHEMA);
-            if matches!(completion, Completion::SpawnFailure) {
-                assert!(
-                    fixture
-                        .observations()
-                        .iter()
-                        .all(|row| row["kind"] != "run")
-                );
-            } else {
-                let records = fixture.observations();
-                let file = records.iter().find_map(|row| row.get("file_arg")).unwrap();
+            let records = fixture.observations();
+            let file = records.iter().find_map(|row| row.get("file_arg"));
+            assert_eq!(
+                file.is_none(),
+                matches!(completion, Completion::SpawnFailure)
+            );
+            if let Some(file) = file {
                 assert_eq!(file["content"], SCHEMA);
             }
             if matches!(completion, Completion::Timeout) {
@@ -631,6 +764,7 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
                 BEFORE_FINISHED.scope(before_finished, SETTLEMENT.scope(gate, run)),
             )
             .await;
+        assert!(observed.get(), "the writer did not observe cleanup");
         assert_eq!(result["status"], status, "{result}");
         assert_eq!(result["error"]["code"], code, "{result}");
         let path = owned_path.borrow_mut().take().unwrap();
@@ -712,10 +846,123 @@ async fn injected_e2big_stops_help_account_and_inference_without_retry() {
 }
 
 #[cfg(unix)]
+fn padded_environment(bytes: usize) -> Vec<(OsString, OsString)> {
+    let mut env = crate::providers::child_environment();
+    env.extend((0..bytes.div_ceil(32768)).map(|index| {
+        let count = (bytes - index * 32768).min(32768);
+        (
+            format!("SYNTHETIC_{index}").into(),
+            "x".repeat(count).into(),
+        )
+    }));
+    env
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2big_is_terminal_for_discovery_but_an_ordinary_spawn_error_falls_back() {
+    process::start_test_spawner();
+    let provider = Provider::Claude;
+    for (errno, terminal) in [(libc::E2BIG, true), (libc::EACCES, false)] {
+        let fake = Fake::new(provider, true, vec![], vec![]);
+        let first = evidence::schema_fake_cli().to_owned();
+        let second = fake.root.path().join("claude");
+        fake_cli::executable::copy(&first, &second).unwrap();
+        fs::copy(
+            fake.root.path().join("scenario.json"),
+            second.with_extension("scenario.json"),
+        )
+        .unwrap();
+        let hook = Box::new({
+            let first = first.clone();
+            move |spec: &Spec| {
+                if spec.argv[0] == first {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(())
+            }
+        });
+        let (_handle, stop) = process::stop_channel();
+        let launch = crate::providers::claude_status_launch();
+        let launches = [&launch];
+        let selection = crate::operation::find_installation(
+            provider,
+            platform::current().unwrap(),
+            None,
+            &launches,
+            fake.root.path(),
+            &stop,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        );
+        let result = crate::operation::TEST_DISCOVERY_CANDIDATES
+            .scope(
+                vec![first, second.clone()],
+                BEFORE_SPAWN.scope(hook, process::CHECK_RUN_ARGUMENTS.scope((), selection)),
+            )
+            .await;
+        if terminal {
+            assert_eq!(result.err().unwrap().code(), Some("invalid_request"));
+            assert!(fake.observations().is_empty());
+        } else {
+            let installation = result.unwrap();
+            assert!(installation.compatible());
+            assert_eq!(installation.argv[0], second);
+            assert!(!fake.observations().is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oversized_account_argv_refuses_after_help_and_before_spawn() {
+    let provider = Provider::Codex;
+    let fake = Fake::new(provider, true, vec![], terminal(provider));
+    let request = fake.request(Some(SCHEMA), Permission::PromptOnly);
+    let mut help = Spec {
+        argv: request
+            .executable
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(OsString::from)
+            .chain(["app-server".into(), "--help".into()])
+            .collect(),
+        cwd: fake.workspace.clone(),
+        env: padded_environment(process::argument_limit().unwrap() - 32768),
+        label: "help",
+    };
+    // Pad up to the exact boundary using the same encoder as the real launch.
+    help.env.push(("PADDING".into(), OsString::new()));
+    let last = help.env.len() - 1;
+    let (mut fits, mut exceeds) = (0, 32768);
+    while exceeds - fits > 1 {
+        let padding = (fits + exceeds) / 2;
+        help.env[last].1 = "x".repeat(padding).into();
+        if help.check_argument_size().is_ok() {
+            fits = padding;
+        } else {
+            exceeds = padding;
+        }
+    }
+    help.env[last].1 = "x".repeat(fits).into();
+    help.check_argument_size().unwrap();
+    let run = drive(request, only_route(provider), |_, _| ready(()));
+    let (result, attempts) = count_spawn_attempts(
+        |spec| spec.argv.last().is_none_or(|arg| arg != "--help"),
+        process::TEST_CHILD_ENVIRONMENT.scope(help.env, run),
+    )
+    .await;
+    assert_eq!(result["error"]["code"], "invalid_request", "{result}");
+    assert_eq!(attempts, 0);
+    let records = fake.observations();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|row| row["kind"] == "help"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn posix_guard_counts_the_actual_child_environment_before_help() {
-    // SAFETY: sysconf accepts this constant without an input buffer.
-    let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+    let arg_max = process::argument_limit().unwrap();
     let provider = Provider::Claude;
     for fits in [true, false] {
         let fake = Fake::new(
@@ -725,14 +972,7 @@ async fn posix_guard_counts_the_actual_child_environment_before_help() {
             terminal(provider),
         );
         let bytes = if fits { arg_max / 2 } else { arg_max };
-        let mut env = crate::providers::child_environment();
-        env.extend((0..bytes.div_ceil(32768)).map(|index| {
-            let count = (bytes - index * 32768).min(32768);
-            (
-                format!("SYNTHETIC_{index}").into(),
-                "x".repeat(count).into(),
-            )
-        }));
+        let env = padded_environment(bytes);
         let run = drive(
             fake.request(Some(SCHEMA), Permission::PromptOnly),
             only_route(provider),
@@ -754,14 +994,9 @@ async fn posix_guard_counts_the_actual_child_environment_before_help() {
 #[tokio::test]
 async fn linux_oversized_fixed_argument_refuses_before_running_help() {
     // SAFETY: sysconf accepts these constants without an input buffer.
-    let (page, total) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PAGESIZE),
-            libc::sysconf(libc::_SC_ARG_MAX),
-        )
-    };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let limit = (32 * page) as usize;
-    assert!(limit + 8192 < total as usize);
+    assert!(limit + 8192 < process::argument_limit().unwrap());
     for (bytes, expected, launched) in [
         (limit - 1, "unsupported_setting", true),
         (limit, "invalid_request", false),

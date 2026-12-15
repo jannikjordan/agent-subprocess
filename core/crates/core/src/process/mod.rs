@@ -26,6 +26,8 @@ use tokio::time::{Instant, sleep_until, timeout};
 mod unix;
 #[cfg(unix)]
 use unix as sys;
+#[cfg(all(test, unix))]
+pub(crate) use unix::argument_limit;
 #[cfg(unix)]
 pub use unix::{install_panic_cleanup, lead_own_group};
 
@@ -372,10 +374,19 @@ pub async fn run_child(
         stop,
         deadline,
         on_started,
-        crate::providers::child_environment(),
+        restricted_environment(),
         std::convert::identity,
     )
     .await
+}
+
+/// Snapshot used by both the restricted process and its native store lookup.
+pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
+    #[cfg(test)]
+    if let Ok(env) = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone) {
+        return env;
+    }
+    crate::providers::child_environment()
 }
 
 /// Run a probe in the same environment as a managed provider session.
@@ -389,8 +400,6 @@ pub(crate) async fn run_child_in<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
 ) -> T {
-    #[cfg(test)]
-    let env = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone).unwrap_or(env);
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),

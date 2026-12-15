@@ -325,17 +325,45 @@ fn launch_limit(name: libc::c_int) -> Result<usize, Failure> {
     usize::try_from(value)
         .ok()
         .filter(|&value| value > 0)
-        .ok_or_else(|| {
-            Failure::new(
-                "provider_error",
-                "The core could not read a host launch limit.",
-            )
-        })
+        .ok_or_else(launch_limit_failure)
+}
+
+#[cfg(test)]
+fn launch_limit_failure() -> Failure {
+    Failure::new(
+        "provider_error",
+        "The core could not read a host launch limit.",
+    )
+}
+
+#[cfg(test)]
+fn linux_argument_limit(stack: u128) -> usize {
+    // Linux execve uses a fixed 128 KiB floor even on hosts with larger pages.
+    // Its separate per-string limit is 32 native pages.
+    (stack / 4).clamp(128 * 1024, 6 * 1024 * 1024) as usize
+}
+
+#[cfg(test)]
+pub(crate) fn argument_limit() -> Result<usize, Failure> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut stack = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit initializes the structure when it succeeds.
+        if unsafe { libc::getrlimit(libc::RLIMIT_STACK, stack.as_mut_ptr()) } != 0 {
+            return Err(launch_limit_failure());
+        }
+        // SAFETY: the successful call initialized both fields.
+        Ok(linux_argument_limit(u128::from(
+            unsafe { stack.assume_init() }.rlim_cur,
+        )))
+    }
+    #[cfg(not(target_os = "linux"))]
+    launch_limit(libc::_SC_ARG_MAX)
 }
 
 #[cfg(test)]
 pub(super) fn check_argument_size(spec: &Spec) -> crate::failure::Result<()> {
-    let arg_max = launch_limit(libc::_SC_ARG_MAX)?;
+    let arg_max = argument_limit()?;
     Ok(ExecArguments::encode(spec)?.check_size(arg_max)?)
 }
 
@@ -1235,7 +1263,7 @@ impl Drop for Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Spec, Stat, launch_limit};
+    use super::{Spec, Stat, argument_limit};
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -1264,7 +1292,7 @@ mod tests {
                 .map(|arg| arg.as_bytes().len() + 1)
                 .sum::<usize>()
             + b"PROBE=caf\xe9\0".len();
-        let mut padding = launch_limit(libc::_SC_ARG_MAX).unwrap() - used;
+        let mut padding = argument_limit().unwrap() - used;
         // Leave room to vary the final environment entry without any one
         // string approaching Linux's per-string cap.
         while padding > 8192 {
@@ -1286,10 +1314,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn linux_argument_limit_uses_kernel_floor_quarter_stack_and_cap() {
+        for (stack, expected) in [
+            (16 * 1024, 128 * 1024),
+            (8 * 1024 * 1024, 2 * 1024 * 1024),
+            (u128::MAX, 6 * 1024 * 1024),
+        ] {
+            assert_eq!(super::linux_argument_limit(stack), expected);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_guard_checks_each_native_string_including_its_nul() {
-        let string_max = 32 * launch_limit(libc::_SC_PAGESIZE).unwrap();
+        let string_max = 32 * super::launch_limit(libc::_SC_PAGESIZE).unwrap();
         let mut spec = Spec {
             argv: ["/provider/fake-cli", "fixed", "--json-schema", "{}", "--"]
                 .map(OsString::from)

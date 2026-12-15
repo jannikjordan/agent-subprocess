@@ -10,11 +10,13 @@ use crate::failure::{Error, Failure, Result, os_failure};
 #[cfg(test)]
 use crate::platform::schema_file::SchemaFile;
 use crate::platform::{self, Platform};
-use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
+use crate::process::{
+    Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
+};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
 use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
-    claude_launch, claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
+    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
+    claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 #[cfg(test)]
 use crate::schema_subset::Schema;
@@ -29,6 +31,7 @@ const MAX_ANSWER_BYTES: usize = 4_194_304;
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_RUN_DELAY: Duration;
+    pub(crate) static TEST_DISCOVERY_CANDIDATES: Vec<std::path::PathBuf>;
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -102,7 +105,14 @@ async fn select_installation<'a>(
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
-    for binary in discovery::host_candidates(provider, platform) {
+    let candidates = || discovery::host_candidates(provider, platform);
+    #[cfg(test)]
+    let candidates = || {
+        TEST_DISCOVERY_CANDIDATES
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| candidates())
+    };
+    for binary in candidates() {
         let mut installation = candidate(vec![binary.into_os_string()]);
         match installation.check(launches).await {
             Ok(()) => {}
@@ -259,23 +269,20 @@ async fn execute(
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),
     };
-    let launch = run_launch(&settings, &cwd)?;
-    #[cfg(test)]
-    let permissions = launch.0;
-    let run = launch.1;
+    let (_permissions, session, run) = run_launch(&settings, &cwd)?;
     #[cfg(test)]
     let (run, schema_operand) = {
         let mut run = run;
         let operand = if let Some(schema) = schema {
-            let retention = match (settings.persistent, settings.resume_session_id) {
-                (_, Some(_)) => Retention::Resume,
-                (true, None) => Retention::Persistent,
-                (false, None) => Retention::Ephemeral,
+            let retention = match session {
+                Session::Resume(_) => Retention::Resume,
+                Session::Persistent => Retention::Persistent,
+                Session::Ephemeral => Retention::Ephemeral,
             };
             let route = RunRoute {
                 provider: request.provider,
                 platform,
-                permission: permissions,
+                permission: _permissions,
                 retention,
             };
             if !evidence::supports_output_schema(route, request.executable.as_deref()) {
@@ -320,10 +327,10 @@ async fn execute(
         .await?;
         installation.argv
     };
-    if let Some(id) = request.resume_session_id.as_deref() {
+    if let Session::Resume(id) = session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
-        let store = Store::new(provider, provider.store(&child_environment(), &cwd));
+        let store = Store::new(provider, provider.store(&restricted_environment(), &cwd));
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());

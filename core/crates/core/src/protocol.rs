@@ -834,6 +834,8 @@ impl Writer {
 
     /// Queue the run's `finished` frame. `truncated` is added on write.
     pub fn finish_run(&self, result: Value) {
+        #[cfg(test)]
+        let _ = crate::run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
         self.with_queue(|queue| {
             queue.finished = Some(json!({ "type": "finished", "result": result }))
         });

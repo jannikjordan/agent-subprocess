@@ -521,7 +521,10 @@ pub(crate) fn validate_model_effort(
 }
 
 /// Validate the settings and build the provider arguments for a run.
-pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
+pub fn run_launch<'a>(
+    settings: &Settings<'a>,
+    cwd: &Path,
+) -> Result<(Permission, Session<'a>, Launch), Failure> {
     validate_model_effort(settings.model, settings.effort)?;
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
@@ -553,11 +556,13 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             let cwd = config_path(cwd)?;
             Ok((
                 permissions,
+                session,
                 codex_run_launch(permissions, model, effort, cwd, session),
             ))
         }
         Provider::Claude => Ok((
             permissions,
+            session,
             claude_launch(permissions, model, effort, "text", session),
         )),
     }
@@ -1131,10 +1136,15 @@ impl Decoder {
         if kind == "result" {
             return self.claude_result(event);
         }
-        if !self.claude_initialized {
+        #[cfg(test)]
+        let check_tools = self.claude_initialized || self.output_schema;
+        #[cfg(not(test))]
+        let check_tools = self.claude_initialized;
+        if !check_tools {
             return Ok(None);
         }
-        let primary = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let primary =
+            self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
         if kind == "stream_event"
             && let Some(stream) = event.get("event").and_then(Value::as_object)
         {
@@ -1268,7 +1278,9 @@ impl Decoder {
             return Ok(false);
         }
         let name = block.get("name").and_then(Value::as_str);
-        if block_type != Some("tool_use") || !name.is_some_and(|name| self.allows_claude_tool(name))
+        if !self.claude_initialized
+            || block_type != Some("tool_use")
+            || !name.is_some_and(|name| self.allows_claude_tool(name))
         {
             return Err(Failure::new(
                 "permission_denied",

@@ -158,10 +158,7 @@ async fn dispatch(
             let outcome = operation::run(request, writer, &stop, deadline).await;
             // The run still owns resources the provider may be reading.
             process::settle_orphans().await;
-            let result = outcome.finish(&stop);
-            #[cfg(test)]
-            let _ = run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
-            writer.finish_run(result);
+            writer.finish_run(outcome.finish(&stop));
         }
         Inbound::Inventory(request) => {
             let entries = operation::inventory(request, &stop, start).await;
