@@ -54,6 +54,27 @@ jobs:
         run: >-
           cargo test --release --locked --target "$TARGET" --test conformance
           --no-run --message-format json > "$RUNNER_TEMP/messages.json"
+      - name: Build PRoot for the Linux argument gate
+        if: runner.os == 'Linux'
+        env:
+          PROOT_VERSION: v5.5.0
+          PROOT_COMMIT: 25dc6a3134891f98a79f57ce1c2c1b23ff15cad1
+          PROOT_SOURCE_SHA256: 6adb0d808dad47d66f503d6d5a699b455ac1a0a519b905378be4ffc0af92f40e
+        run: |
+          proot_dir=$(mktemp -d "$RUNNER_TEMP/proot.XXXXXXXX")
+          archive="$proot_dir/proot-$PROOT_VERSION.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://codeload.github.com/proot-me/proot/tar.gz/$PROOT_COMMIT" -o "$archive"
+          printf '%s  %s\n' "$PROOT_SOURCE_SHA256" "$archive" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libtalloc-dev pkg-config
+          mkdir -p "$proot_dir/source" "$proot_dir/bin"
+          tar -xzf "$archive" --strip-components=1 -C "$proot_dir/source"
+          # Keep the optional Python extension out of the static build.
+          LDFLAGS=-static make -C "$proot_dir/source/src" proot WITHOUT_PYTHON=1
+          install -m 755 "$proot_dir/source/src/proot" "$proot_dir/bin/proot"
+          "$proot_dir/bin/proot" --version
+          printf '%s\n' "$proot_dir/bin" >> "$GITHUB_PATH"
       # Also starts the release core with a command line, which it must refuse.
       - name: Check and stage the binaries
         run: >-
@@ -61,6 +82,13 @@ jobs:
           --release-dir "core/target/$TARGET/release"
           --cargo-messages "$RUNNER_TEMP/messages.json"
           --out "$RUNNER_TEMP/core-$TARGET"
+      - name: Check that the Linux gate refuses an unreadable provider fixture
+        if: runner.os == 'Linux'
+        env:
+          AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR: core/target/${{ matrix.target }}/release
+          PYTHONPATH: tests
+        run: >-
+          python -m unittest -v test_package.PackageTest.test_linux_stage_rejects_an_unreadable_provider_sidecar
       # The release core skips exactly the cases that need the debug core's
       # hooks; the smoke job must skip the same recorded set.
       - name: Run the conformance cases against the release core

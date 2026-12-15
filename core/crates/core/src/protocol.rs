@@ -240,8 +240,14 @@ struct Field {
 enum Projection {
     Value,
     Object(&'static [Field]),
-    Payload { unique: bool },
+    Payload { unique: bool, format: PayloadFormat },
     Presence,
+}
+
+enum PayloadFormat {
+    Decoded,
+    #[cfg(test)]
+    Raw,
 }
 
 const fn plain(name: &'static str) -> Field {
@@ -254,14 +260,20 @@ const fn plain(name: &'static str) -> Field {
 const fn payload(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: false },
+        projection: Projection::Payload {
+            unique: false,
+            format: PayloadFormat::Decoded,
+        },
     }
 }
 
 const fn consent(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: true },
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Decoded,
+        },
     }
 }
 
@@ -300,14 +312,20 @@ impl<'de> Visitor<'de> for Members<'_> {
                     fields: inner,
                     repeated: None,
                 })?),
-                Projection::Payload { unique } => {
+                Projection::Payload { unique, ref format } => {
                     // Keep the command attributable when a value cannot be decoded. Null
                     // also prevents ambiguous permission or consent fields from being applied.
                     let raw: &RawValue = access.next_value()?;
                     if unique && members.contains_key(&key) {
                         Value::Null
                     } else {
-                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                        match format {
+                            PayloadFormat::Decoded => {
+                                serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                            }
+                            #[cfg(test)]
+                            PayloadFormat::Raw => crate::exact_json::raw_text(raw),
+                        }
                     }
                 }
                 Projection::Presence => {
@@ -1051,6 +1069,50 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exact_json::{Payload, ReadError};
+
+    #[test]
+    fn raw_request_projection_retains_attribution_and_rejects_repeated_payloads() {
+        const FIELDS: &[Field] = &[
+            plain("type"),
+            plain("run_id"),
+            plain("provider"),
+            Field {
+                name: "output_schema",
+                projection: Projection::Payload {
+                    unique: true,
+                    format: PayloadFormat::Raw,
+                },
+            },
+        ];
+        let project = |body: &str| {
+            members(
+                &format!(r#"{{"type":"run","run_id":"job","provider":"claude",{body}}}"#),
+                FIELDS,
+            )
+            .unwrap()
+        };
+        let captured =
+            project(r#""output_schema":{"value":9007199254740993.0},"ignored":1e999,"ignored":2"#);
+        assert_eq!(captured["output_schema"], r#"{"value":9007199254740993.0}"#);
+        assert!(!captured.contains_key("ignored"));
+        let nullable = project(r#""output_schema":null"#);
+        assert_eq!(nullable["output_schema"], "null");
+        let missing = project(r#""ignored":null"#);
+        assert!(!missing.contains_key("output_schema"));
+
+        let repeated = project(r#""output_schema":{},"\u006futput_schema":{}"#);
+        assert_eq!(repeated["run_id"], "job");
+        assert_eq!(repeated["provider"], "claude");
+        assert!(repeated["output_schema"].is_null());
+
+        let nested = project(r#""output_schema":{"x":1,"\u0078":2}"#);
+        let raw = nested["output_schema"].as_str().unwrap();
+        assert_eq!(
+            Payload::read(raw.as_bytes(), 1024).err(),
+            Some(ReadError::DuplicateMember)
+        );
+    }
 
     fn kinds(writer: &Writer) -> (Vec<&'static str>, bool) {
         let (lock, _) = &*writer.shared;
