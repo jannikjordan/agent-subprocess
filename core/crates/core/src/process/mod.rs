@@ -415,12 +415,14 @@ pub(crate) async fn with_session_child<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
+    is_closing: impl FnOnce(&T) -> bool,
 ) -> Result<T>
 where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_session_child_diagnostics(spec, stop, startup, exchange, |error, _| error).await
+    with_session_child_diagnostics(spec, stop, startup, exchange, is_closing, |error, _| error)
+        .await
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
@@ -429,6 +431,7 @@ pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     stop: &Stop,
     startup: Instant,
     exchange: F,
+    is_closing: impl FnOnce(&T) -> bool,
     classify: impl FnOnce(Error, &str) -> Error,
 ) -> Result<T>
 where
@@ -449,8 +452,18 @@ where
         () = stop.wait() => Err(Failure::cancelled().into()),
         result = exchange(input, output) => result,
     };
-    // EOF gives a native session a chance to release its writer cleanly.
-    child.tree.wait_settled(GRACE).await;
+    if outcome.as_ref().is_ok_and(is_closing) {
+        // The session driver requests shutdown when its close grace runs
+        // out. Let the provider finish saving its session after stdin EOF.
+        tokio::select! {
+            biased;
+            () = stop.wait() => {},
+            _ = child.tree.wait_settled(crate::session::CLOSE_GRACE) => {},
+        }
+    } else {
+        // Give the old process a brief chance to exit on errors and mode changes.
+        child.tree.wait_settled(GRACE).await;
+    }
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),

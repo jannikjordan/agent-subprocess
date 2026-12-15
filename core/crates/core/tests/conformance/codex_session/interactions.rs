@@ -1259,6 +1259,8 @@ fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
                 json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}}),
             ),
             json!({"expect_eof":true,"timeout_ms":2000}),
+            // Saving after EOF can take longer than the 250 ms process-stop grace.
+            json!({"sleep_ms":350}),
         ],
     );
     event(&core, "approval_request");
@@ -1267,11 +1269,38 @@ fn codex_close_retries_the_cutoff_after_the_last_refusal_is_written() {
     work.touch("resume");
     result(&core, "close", None);
     finished(core, "closed", None, None);
+    let records = work.records();
     assert!(
-        work.records()
-            .iter()
-            .any(|record| record["completed"] == true)
+        records.iter().any(|record| record["completed"] == true),
+        "last observations: {:?}",
+        &records[records.len().saturating_sub(12)..],
     );
+}
+
+#[test]
+fn codex_close_reaps_a_provider_that_does_not_exit_after_eof() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let mut steps = open_trusted(&work, attested(&work, false));
+    steps.extend([
+        json!({"expect_eof":true}),
+        json!({"touch":"provider-saw-eof"}),
+        // A natural exit would take longer than the harness waits for finished.
+        json!({"wait_for_file":"unreleased","timeout_ms":20000}),
+    ]);
+    let mut scenario = script(steps);
+    scenario["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
+    let mut core = work.start(&scenario, json!({}));
+    await_mode(&core, "ask");
+    let lock = work.root.path.join("provider-live");
+    assert!(super::super::common::lock_held(&lock));
+    command(&mut core, json!({"type":"close","command_id":"close"}));
+    work.wait("provider-saw-eof");
+    result(&core, "close", None);
+    finished(core, "closed", None, None);
+    assert!(!super::super::common::lock_held(&lock));
 }
 
 #[test]

@@ -11,6 +11,8 @@
   cleans up a late launch even after startup exceeds the watchdog.
 - Fix intermittent rejection of interactive follow-up messages sent
   immediately after `turn_finished`.
+- Give interactive providers the remaining session close grace period to
+  finish after stdin closes before starting process-tree cleanup.
 
 ## 0.5.1
 

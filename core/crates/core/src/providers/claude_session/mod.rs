@@ -375,6 +375,7 @@ impl Claude {
                         &initialized,
                     )
                 },
+                |next| matches!(next, Next::Close),
                 |error, diagnostic| {
                     if initialized.load(Ordering::Relaxed)
                         || !matches!(error.code(), None | Some("provider_error"))
