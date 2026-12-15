@@ -14,11 +14,33 @@ Import the public types from `agent_subprocess`. See the
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
 | `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
 | `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
+| `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
 workspace and the requested permission profile independently of prompt text.
+
+## Structured output
+
+Set `RunRequest.output_schema` on a verified route. The SDK snapshots
+the mapping once when preparing the operation. Successful runs return
+`RunResult.structured_output` as a dict. Numbers are Python `int` for
+integral values and `decimal.Decimal` for fractions. Schemas accept finite
+`float` values via their shortest decimal spelling, as well as `int`
+and `Decimal` within the wire limits. Request and result reprs omit both
+payloads. [Schema subset and numeric limits](protocol.md#structured-output)
+
+The result has `structured_output=None` when the run fails or the caller
+omits the schema. A supported request that lacks a conforming final
+object fails with `output_invalid`. A core that lacks the wire feature
+fails with `core_error` before the SDK sends the request.
+
+For schema requests, `Client.run()` and `Session.wait()` raise
+`RunSettingError` on an `unsupported_setting` refusal. The exception has
+`code` and `message`. An unverified route is refused before any provider
+CLI starts. A streaming caller can inspect the same refusal in the
+terminal event. [Provider availability](providers.md#structured-output)
 
 ## Sessions
 
@@ -408,7 +430,9 @@ Use `await client.list_providers(include_usage=False, deadline_seconds=15)` to
 inspect availability without a prompt. The result contains `ProviderInfo`
 entries for both providers, including missing or incompatible CLIs. Inspect
 `auth_status` and `error` to decide what the user should do next. Ask for
-usage explicitly to get `RateLimitWindow` entries where reported. See
+usage explicitly to get `RateLimitWindow` entries where reported. The
+`output_schema` feature describes the selected executable's verified
+fresh ephemeral `prompt_only` run. See
 [provider inventory](providers.md#list-providers-and-usage).
 
 ## Events and results

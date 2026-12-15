@@ -5,11 +5,10 @@ use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 #[cfg(test)]
-use crate::evidence::{self, Retention, RunRoute};
-#[cfg(test)]
+use crate::evidence::Retention;
+use crate::evidence::{self, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
-#[cfg(test)]
 use crate::platform::schema_file::SchemaFile;
 use crate::platform::{self, Platform};
 use crate::process::{
@@ -18,20 +17,16 @@ use crate::process::{
 use crate::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
-    claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
+    claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
 };
 #[cfg(test)]
 use crate::reports::{Output as ReportOutput, ReportSpec};
-#[cfg(test)]
 use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
-#[cfg(test)]
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::path::Path;
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(test)]
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -263,15 +258,11 @@ struct RunState<'a> {
     answer_bytes: usize,
     writer: &'a Writer,
     claim: Option<Claim>,
-    #[cfg(test)]
     schema: Option<SchemaRun>,
-    #[cfg(test)]
     schema_file: Option<SchemaFile>,
-    #[cfg(test)]
     structured_output: Option<Box<RawValue>>,
 }
 
-#[cfg(test)]
 struct SchemaRun {
     schema: Arc<Schema>,
     saw_record: bool,
@@ -280,7 +271,6 @@ struct SchemaRun {
     validation: Option<JoinHandle<std::result::Result<Box<RawValue>, Failure>>>,
 }
 
-#[cfg(test)]
 impl SchemaRun {
     fn new(schema: Schema) -> Self {
         Self {
@@ -297,10 +287,12 @@ impl SchemaRun {
         if let Some(payload) = payload {
             let schema = Arc::clone(&self.schema);
             let stop = stop.clone();
+            #[cfg(test)]
             let gate = BEFORE_OUTPUT_VALIDATION
                 .try_with(|gate| gate.borrow_mut().take())
                 .ok()
                 .flatten();
+            #[cfg(test)]
             let observation = OBSERVE_VALIDATION.try_with(Arc::clone).ok();
             // Stdin dispatch and CLI exit observation share this runtime.
             self.validation = Some(tokio::task::spawn_blocking(move || {
@@ -309,13 +301,16 @@ impl SchemaRun {
                     &schema,
                     &stop,
                     deadline,
+                    #[cfg(test)]
                     gate,
+                    #[cfg(test)]
                     observation.as_deref(),
                 );
                 if stop.is_set() {
                     return Err(Failure::cancelled());
                 }
                 check_deadline(deadline)?;
+                #[cfg(test)]
                 if let Some(observation) = observation {
                     observation.finished.notify_one();
                 }
@@ -352,7 +347,9 @@ impl SchemaRun {
         stop: &Stop,
         deadline: Instant,
     ) -> std::result::Result<Box<RawValue>, Failure> {
+        #[cfg(test)]
         let _ = OBSERVE_SCHEMA_EXIT.try_with(|observed| observed.notify_one());
+        #[cfg(test)]
         let _ = OBSERVE_VALIDATION.try_with(|observed| {
             observed.drain_cut_off.store(
                 matches!(exit.output, crate::process::Output::CutOff),
@@ -382,7 +379,7 @@ impl SchemaRun {
         {
             return Err(Failure::new(
                 "unsupported_setting",
-                "Claude rejected the requested output schema.",
+                "Claude rejected output_schema. Use a schema accepted by --json-schema.",
             ));
         }
         let terminal_problem = self.malformed.take().or_else(|| {
@@ -401,15 +398,15 @@ impl SchemaRun {
     }
 }
 
-#[cfg(test)]
 fn validate_output(
     payload: &str,
     schema: &Schema,
     stop: &Stop,
     deadline: Instant,
-    gate: Option<ValidationHook>,
-    observation: Option<&ValidationObservation>,
+    #[cfg(test)] gate: Option<ValidationHook>,
+    #[cfg(test)] observation: Option<&ValidationObservation>,
 ) -> std::result::Result<Box<RawValue>, Failure> {
+    #[cfg(test)]
     if let Some(observation) = observation {
         observation
             .calls
@@ -417,6 +414,7 @@ fn validate_output(
     }
     let payload =
         Payload::read_output(payload.as_bytes()).map_err(|_| crate::providers::output_invalid())?;
+    #[cfg(test)]
     if let Some(gate) = gate {
         gate(stop, deadline);
     }
@@ -466,7 +464,6 @@ impl RunState<'_> {
         }
     }
 
-    #[cfg(test)]
     fn record_schema(
         &mut self,
         record: &[u8],
@@ -543,6 +540,46 @@ async fn execute(
             .map_err(Into::into);
     }
     let platform = check_platform()?;
+    let settings = Settings {
+        provider: request.provider,
+        model: request.selection.model.as_deref(),
+        effort: request.selection.effort.as_deref(),
+        permissions: &request.permissions,
+        persistent: request.persistent,
+        resume_session_id: request.resume_session_id.as_deref(),
+    };
+    let schema = if let Some(raw) = &request.output_schema {
+        let selection = select_run(&settings, true)?;
+        let (permission, session) = selection;
+        let route = RunRoute::new(request.provider, platform, permission, session);
+        if !evidence::supports_output_schema(route, request.executable.as_deref()) {
+            let fresh = RunRoute::new(
+                request.provider,
+                platform,
+                Permission::PromptOnly,
+                Session::Ephemeral,
+            );
+            let remedy = if evidence::supports_output_schema(fresh, request.executable.as_deref()) {
+                "Set permissions=\"prompt_only\", session=\"ephemeral\" and omit resume_session_id."
+            } else {
+                "This provider has no verified fresh prompt_only route on this platform. Omit output_schema."
+            };
+            return Err(Failure::new(
+                "unsupported_setting",
+                format!("output_schema is unavailable for the selected run route. {remedy}"),
+            )
+            .into());
+        }
+        let schema = Schema::compile(raw.get().as_bytes()).map_err(|_| {
+            Failure::new(
+                "invalid_request",
+                "The output schema is outside the supported subset.",
+            )
+        })?;
+        Some((selection, schema))
+    } else {
+        None
+    };
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
         .filter(|path| path.is_dir())
@@ -559,79 +596,42 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
-    #[cfg(test)]
-    let schema = request
-        .output_schema
-        .as_ref()
-        .map(|raw| {
-            Schema::compile(raw.get().as_bytes()).map_err(|_| {
-                Failure::new(
-                    "invalid_request",
-                    "The output schema is outside the supported subset.",
-                )
-            })
-        })
-        .transpose()?;
-    let settings = Settings {
-        provider: request.provider,
-        model: request.selection.model.as_deref(),
-        effort: request.selection.effort.as_deref(),
-        permissions: &request.permissions,
-        persistent: request.persistent,
-        resume_session_id: request.resume_session_id.as_deref(),
+    let selection = match &schema {
+        Some((selection, _)) => *selection,
+        None => select_run(&settings, false)?,
     };
-    let (_permissions, session, run) = run_launch(&settings, &cwd)?;
+    let (_, session) = selection;
+    let mut run = run_launch(&settings, &cwd, selection)?;
+
+    // The wire cannot select this route before feature activation.
     #[cfg(test)]
-    let (run, schema_operand) = {
-        let mut run = run;
-        let route = RunRoute {
-            provider: request.provider,
-            platform,
-            permission: _permissions,
-            retention: match session {
-                Session::Resume(_) => Retention::Resume,
-                Session::Persistent => Retention::Persistent,
-                Session::Ephemeral => Retention::Ephemeral,
-            },
-        };
-        // The wire cannot select this route before feature activation.
-        if let Ok(reports) = TEST_REPORT_REQUEST.try_with(|test| {
-            let executable = request.executable.as_deref().and_then(|argv| argv.first());
-            if test.route != route
-                || !executable.is_some_and(|path| Path::new(path) == evidence::schema_fake_cli())
-            {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "This run route does not support task reports.",
-                ));
-            }
-            prepare_report_launch(
-                &mut run,
-                request.provider,
-                session,
-                Some(&test.spec),
-                schema.is_some(),
-            )
-        }) && let Some(spec) = reports?
+    if let Ok(reports) = TEST_REPORT_REQUEST.try_with(|test| {
+        let route = RunRoute::new(request.provider, platform, selection.0, session);
+        let executable = request.executable.as_deref().and_then(|argv| argv.first());
+        if test.route != route
+            || !executable.is_some_and(|path| Path::new(path) == evidence::schema_fake_cli())
         {
-            state.decoder.enable_reports(spec);
+            return Err(Failure::new(
+                "unsupported_setting",
+                "This run route does not support task reports.",
+            ));
         }
-        let operand = if let Some(schema) = schema {
-            if !evidence::supports_output_schema(route, request.executable.as_deref()) {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "This run route does not support output schemas.",
-                )
-                .into());
-            }
-            state.schema = Some(SchemaRun::new(schema));
-            state.decoder.enable_output_schema();
-            Some(run.add_output_schema(request.provider))
-        } else {
-            None
-        };
-        (run, operand)
-    };
+        prepare_report_launch(
+            &mut run,
+            request.provider,
+            session,
+            Some(&test.spec),
+            schema.is_some(),
+        )
+    }) && let Some(spec) = reports?
+    {
+        state.decoder.enable_reports(spec);
+    }
+    let schema_operand = schema.map(|(_, schema)| {
+        state.schema = Some(SchemaRun::new(schema));
+        state.decoder.enable_output_schema();
+        run.add_output_schema(request.provider)
+    });
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
@@ -646,6 +646,14 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
+            if schema_operand.is_some() {
+                let flag = crate::providers::output_schema_flag(request.provider);
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    format!("output_schema is unavailable on the selected CLI. {problem} Install a compatible CLI with {flag}."),
+                )
+                .into());
+            }
             return Err(Failure::new("unsupported_setting", problem).into());
         }
         check_subscription(
@@ -666,7 +674,6 @@ async fn execute(
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());
-    #[cfg(test)]
     let run_command = {
         let mut command = run_command;
         if let (Some(schema), Some(operand)) = (&state.schema, schema_operand) {
@@ -685,7 +692,6 @@ async fn execute(
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let mut on_record = |record: &[u8]| {
-        #[cfg(test)]
         if state.schema.is_some() {
             return state.record_schema(record, stop, deadline);
         }
@@ -708,7 +714,6 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
-    #[cfg(test)]
     if let Some(schema) = &mut state.schema {
         state.structured_output = Some(
             schema
@@ -750,7 +755,6 @@ fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FailureOrder {
     Plain,
-    #[cfg(test)]
     Schema,
 }
 
@@ -809,9 +813,7 @@ pub struct RunOutcome {
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
-    #[cfg(test)]
     schema_file: Option<SchemaFile>,
-    #[cfg(test)]
     structured_output: Option<Box<RawValue>>,
 }
 
@@ -820,7 +822,6 @@ impl RunOutcome {
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
     pub fn finish(self, stop: &Stop) -> RunResult {
-        #[cfg(test)]
         drop(self.schema_file);
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
@@ -844,7 +845,6 @@ impl RunOutcome {
             native_session_id: decoder.native_session_id,
             actual_model: decoder.actual_model,
             usage: decoder.usage,
-            #[cfg(test)]
             structured_output: self.structured_output.filter(|_| error.is_none()),
         }
     }
@@ -863,17 +863,14 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         answer_bytes: 0,
         writer,
         claim: None,
-        #[cfg(test)]
         schema: None,
-        #[cfg(test)]
         schema_file: None,
-        #[cfg(test)]
         structured_output: None,
     };
+    let guarded = request.output_schema.is_some();
     #[cfg(test)]
-    let guarded = request.output_schema.is_some() || TEST_REPORT_REQUEST.try_with(|_| ()).is_ok();
+    let guarded = guarded || TEST_REPORT_REQUEST.try_with(|_| ()).is_ok();
     let execution = execute(&request, &mut state, stop, deadline);
-    #[cfg(test)]
     let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
             .scope((), execution)
@@ -881,8 +878,6 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     } else {
         execution.await
     };
-    #[cfg(not(test))]
-    let outcome = execution.await;
     #[cfg(test)]
     if outcome.is_err() {
         let pending = state.decoder.interrupt_reports();
@@ -894,9 +889,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
-        #[cfg(test)]
         schema_file: state.schema_file,
-        #[cfg(test)]
         structured_output: state.structured_output,
     }
 }
@@ -907,6 +900,7 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
+    output_schema: bool,
     interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
@@ -928,14 +922,20 @@ impl ProviderInfo {
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
+        let mut features = Vec::new();
+        if self.output_schema {
+            features.push(evidence::OUTPUT_SCHEMA);
+        }
         if self.interactive {
-            let mut features = vec![crate::evidence::INTERACTIVE];
+            features.push(evidence::INTERACTIVE);
             features.extend(
-                crate::evidence::PERMISSION_MODES
+                evidence::PERMISSION_MODES
                     .iter()
                     .map(|&(_, feature)| feature)
-                    .filter(|feature| crate::evidence::supports(self.provider, feature)),
+                    .filter(|feature| evidence::supports(self.provider, feature)),
             );
+        }
+        if !features.is_empty() {
             entry["features"] = json!(features);
         }
         entry
@@ -954,7 +954,7 @@ async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
-    let run = match info.provider {
+    let mut run = match info.provider {
         Provider::Codex => codex_run_launch(
             Permission::PromptOnly,
             None,
@@ -990,6 +990,19 @@ async fn probe_provider(
                 .first()
                 .map(|path| platform::display_path(path));
             info.compatible = installation.compatible();
+            let route = RunRoute::new(
+                provider,
+                platform,
+                Permission::PromptOnly,
+                Session::Ephemeral,
+            );
+            if info.compatible && evidence::supports_output_schema(route, executable) {
+                run.add_output_schema(provider);
+                info.output_schema = installation
+                    .missing(&[&run])
+                    .await
+                    .is_ok_and(|problem| problem.is_none());
+            }
             let outcome = account_info(
                 info,
                 &mut installation,
@@ -1078,6 +1091,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
+        output_schema: false,
         interactive: false,
         auth_status: "unknown",
         plan: None,
@@ -1164,6 +1178,123 @@ pub fn invalid_inventory() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn inventory_candidate(root: &Path, slot: &str, version: &str, omit: &[&str]) -> PathBuf {
+        let directory = root.join(slot);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("claude.exe");
+        fake_cli::executable::copy(evidence::schema_fake_cli(), &path).unwrap();
+        std::fs::write(
+            directory.join("claude.exe.scenario.json"),
+            json!({
+                "help": {"omit": omit},
+                "version": version,
+                "account": {"result": {
+                    "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                    "subscriptionType": "pro",
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn inventory_schema_belongs_to_the_base_candidate() {
+        crate::process::start_test_spawner();
+        let provider = Provider::Claude;
+        let platform = platform::current().unwrap();
+        let a_version = "2.1.350 (Claude Code)";
+        let b_version = "2.1.351 (Claude Code)";
+        let flag = crate::providers::output_schema_flag(provider);
+        let route = RunRoute::new(
+            provider,
+            platform,
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        for (a_options, b_options, a_base, a_schema, b_schema) in [
+            (vec!["--resume", flag], vec![], true, false, true),
+            (vec!["--resume"], vec![flag], true, true, false),
+            (vec!["--resume", "--safe-mode"], vec![], false, false, true),
+        ] {
+            let root = platform::TemporaryDirectory::new_unicode().unwrap();
+            let a = inventory_candidate(root.path(), "a", a_version, &a_options);
+            let b = inventory_candidate(root.path(), "b", b_version, &b_options);
+            let (_handle, stop) = crate::process::stop_channel();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            TEST_DISCOVERY_CANDIDATES
+                .scope(
+                    vec![a.clone(), b.clone()],
+                    evidence::TEST_SCHEMA_ROUTES.scope(vec![route], async {
+                        let info = provider_info(provider, None, false, &stop, deadline).await;
+                        let (base, version, has_schema) = if a_base {
+                            (&a, a_version, a_schema)
+                        } else {
+                            (&b, b_version, b_schema)
+                        };
+                        assert_eq!(info.executable.as_deref(), base.to_str());
+                        assert_eq!(info.version.as_deref(), Some(version));
+                        assert!(info.compatible);
+                        assert_eq!(info.output_schema, has_schema);
+                        assert!(info.interactive);
+
+                        for (binary, version, base, schema, interactive) in [
+                            (&a, a_version, a_base, a_schema, false),
+                            (&b, b_version, true, b_schema, true),
+                        ] {
+                            let argv = [binary.to_str().unwrap().to_owned()];
+                            let info =
+                                provider_info(provider, Some(&argv), false, &stop, deadline).await;
+                            assert_eq!(info.executable.as_deref(), binary.to_str());
+                            assert_eq!(info.version.as_deref(), Some(version));
+                            assert_eq!(info.compatible, base);
+                            assert_eq!(info.interactive, interactive);
+                            let entry = info.to_json();
+                            assert_eq!(
+                                entry["features"].as_array().is_some_and(|names| {
+                                    names.iter().any(|name| name == evidence::OUTPUT_SCHEMA)
+                                }),
+                                schema
+                            );
+                        }
+
+                        let mut run = claude_launch(
+                            Permission::PromptOnly,
+                            None,
+                            None,
+                            "text",
+                            Session::Ephemeral,
+                        );
+                        run.add_output_schema(provider);
+                        let account = account_launch(provider, root.path()).unwrap();
+                        let direct = find_installation(
+                            provider,
+                            platform,
+                            None,
+                            &[&account, &run],
+                            root.path(),
+                            &stop,
+                            deadline,
+                        )
+                        .await
+                        .unwrap();
+                        assert!(direct.compatible());
+                        assert_eq!(
+                            direct.argv[0],
+                            if a_schema {
+                                a.as_os_str()
+                            } else {
+                                b.as_os_str()
+                            }
+                        );
+                    }),
+                )
+                .await;
+        }
+    }
 
     #[test]
     fn a_denied_candidate_is_not_reported_as_missing() {
@@ -1250,28 +1381,26 @@ mod schema_tests {
         let cwd = root.path().join("workspace");
         std::fs::create_dir(&cwd).unwrap();
         let scenario_path = root.path().join("scenario.json");
-        let (help, flag, account) = match provider {
+        let (help, account) = match provider {
             Provider::Codex => (
                 concat!(
                     include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
                     "\n",
                     include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
                 ),
-                "      --output-schema",
                 json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}),
             ),
             Provider::Claude => (
                 concat!(
                     include_str!("../../../../protocol/conformance/help/claude.txt"),
-                    "\n",
+                    "\n  --append-system-prompt <value>\n\n",
                     include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
                 ),
-                "  --json-schema <value>\n  --append-system-prompt",
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
         };
         let scenario = json!({
-            "help": {"raw": format!("{help}\nOptions:\n{flag} <value>\n")},
+            "help": {"raw": help},
             "account": {"result": account},
             "run": {"steps": steps},
         });

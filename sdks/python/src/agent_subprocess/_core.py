@@ -52,8 +52,7 @@ from ._wire import (
     LineReader,
     WireError,
     encode_list_providers,
-    encode_run,
-    run_opt_ins,
+    prepare_run,
 )
 from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
 
@@ -165,17 +164,14 @@ class RunOperation:
     def budget(self) -> object:
         return self.request.deadline_seconds
 
-    def frame(self, seconds: float, host_cwd: str | OSError | None = None) -> bytes:
+    def prepare(
+        self, seconds: float, host_cwd: str | OSError | None = None,
+    ) -> tuple[bytes, frozenset[str]]:
         request = replace(self.request, deadline_seconds=seconds)
-        return encode_run(self.run_id, request, _host_relative(self.executable, host_cwd))
+        return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
-    @property
-    def opt_ins(self) -> frozenset[str]:
-        """The opt-in request fields the request carries; `hello` must list their features."""
-        return frozenset(run_opt_ins(self.request))
-
-    def inbound(self) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider, self.opt_ins)
+    def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
+        return InboundFrames(self.run_id, self.request.provider, opt_ins)
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
@@ -292,9 +288,10 @@ class RequestFrame:
     runs between the last clock check and the write.
     """
 
-    __slots__ = ("data", "_slot")
+    __slots__ = ("data", "_slot", "opt_ins")
 
-    def __init__(self, frame: bytes):
+    def __init__(self, frame: bytes, opt_ins: frozenset[str] = frozenset()):
+        self.opt_ins = opt_ins
         if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
             raise AssertionError("The request frame does not hold one deadline.")
         start = frame.index(_TOKEN_TEXT) + len(_DEADLINE_KEY)
@@ -323,7 +320,7 @@ def _request_frame(
     operation: RunOperation | InventoryOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
-        return RequestFrame(operation.frame(_DEADLINE_TOKEN, host_cwd))
+        return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
     return RequestFrame(operation.frame(_DEADLINE_TOKEN))
 
 
@@ -824,7 +821,8 @@ class _CoreProcess:
                 operation.frame() if isinstance(operation, SessionOperation)
                 else _request_frame(operation, host_cwd)
             )
-            inbound = operation.inbound()
+            inbound = (operation.inbound(request.opt_ins) if isinstance(operation, RunOperation)
+                       else operation.inbound())
         except WireError as error:
             return self._failure(RunError(error.code, error.message), rejected=True)
 

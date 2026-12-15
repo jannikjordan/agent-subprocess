@@ -1288,11 +1288,14 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
         assert_eq!(codex["compatible"], true, "{codex}");
         assert_eq!(
             codex["features"],
-            if disabled {
-                Value::Null
-            } else {
-                json!(super::INTERACTIVE_FEATURES)
-            }
+            super::expected_inventory_features(
+                true,
+                if disabled {
+                    &[]
+                } else {
+                    super::INTERACTIVE_FEATURES
+                },
+            )
         );
         assert!(core.wait_exit(GIVE_UP).unwrap().success());
         for mode in ["ask", "auto_review", "full_access"] {

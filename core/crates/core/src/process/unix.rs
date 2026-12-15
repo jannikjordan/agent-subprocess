@@ -293,7 +293,6 @@ impl ExecArguments {
         Ok(Self { argv, env })
     }
 
-    #[cfg(test)]
     fn check_size(&self, arg_max: usize) -> Result<(), Failure> {
         const HEADROOM: usize = 4 * 1024;
         const POINTER: usize = size_of::<*const libc::c_char>();
@@ -318,7 +317,6 @@ impl ExecArguments {
     }
 }
 
-#[cfg(test)]
 fn launch_limit(name: libc::c_int) -> Result<usize, Failure> {
     // SAFETY: the selector is constant and sysconf takes no pointers.
     let value = unsafe { libc::sysconf(name) };
@@ -328,7 +326,6 @@ fn launch_limit(name: libc::c_int) -> Result<usize, Failure> {
         .ok_or_else(launch_limit_failure)
 }
 
-#[cfg(test)]
 fn launch_limit_failure() -> Failure {
     Failure::new(
         "provider_error",
@@ -336,14 +333,13 @@ fn launch_limit_failure() -> Failure {
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 fn linux_argument_limit(stack: u128) -> usize {
     // Linux execve uses a fixed 128 KiB floor even on hosts with larger pages.
     // Its separate per-string limit is 32 native pages.
     (stack / 4).clamp(128 * 1024, 6 * 1024 * 1024) as usize
 }
 
-#[cfg(test)]
 pub(crate) fn argument_limit() -> Result<usize, Failure> {
     #[cfg(target_os = "linux")]
     {
@@ -361,7 +357,6 @@ pub(crate) fn argument_limit() -> Result<usize, Failure> {
     launch_limit(libc::_SC_ARG_MAX)
 }
 
-#[cfg(test)]
 pub(super) fn check_argument_size(spec: &Spec) -> crate::failure::Result<()> {
     let arg_max = argument_limit()?;
     Ok(ExecArguments::encode(spec)?.check_size(arg_max)?)

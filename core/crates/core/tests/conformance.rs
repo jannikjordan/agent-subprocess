@@ -56,7 +56,7 @@ mod exact_json;
 const SHELL_RAN: &str = "shell-ran";
 
 const PROVIDERS: [&str; 2] = ["codex", "claude"];
-const INTERACTIVE_FEATURES: [&str; 3] = [
+const INTERACTIVE_FEATURES: &[&str] = &[
     "interactive",
     "interactive_auto_review",
     "interactive_full_access",
@@ -224,6 +224,15 @@ fn host_allows(tag: &str) -> bool {
         "non_macos" => !cfg!(target_os = "macos"),
         other => panic!("unknown tag {other}"),
     }
+}
+
+fn expected_inventory_features(schema_capable: bool, interactive: &[&str]) -> Value {
+    let features: Vec<_> = (schema_capable && host_allows("macos_only"))
+        .then_some("output_schema")
+        .into_iter()
+        .chain(interactive.iter().copied())
+        .collect();
+    json!((!features.is_empty()).then_some(features))
 }
 
 /// The wire and discovery cases. The `sdk` area next to them belongs to the
@@ -3243,7 +3252,7 @@ fn release_core_ignores_test_hooks() {
         inherit: None,
     });
     assert!(
-        !core.hello()["features"]
+        core.hello()["features"]
             .as_array()
             .unwrap()
             .contains(&json!("output_schema"))
@@ -3252,7 +3261,6 @@ fn release_core_ignores_test_hooks() {
         include_str!("../../../../protocol/conformance/help/claude.txt"),
         "\n",
         include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
-        "\nOptions:\n  --json-schema <JSON>\n",
     );
     let scenario = json!({
         "help": { "raw": help },
@@ -3273,7 +3281,6 @@ fn release_core_ignores_test_hooks() {
         "prompt": "Follow the synthetic instructions.",
         "permissions": "prompt_only",
         "session": "persistent",
-        "output_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false},
         "deadline_seconds": run_deadline(),
         "executable": fake_override(&root.path, "claude", &scenario),
     }));
@@ -3639,6 +3646,51 @@ fn exact_recorded_file_expectation_checks_the_native_bytes() {
         check_recorded_file("run", &entries, &json!({"json_text": oversized})).unwrap_err(),
         "invalid actual exact JSON: Limit"
     );
+}
+
+#[test]
+fn output_invalid_is_only_admitted_in_run_expectations() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    for (schema, file, pointer, valid) in [
+        (
+            "conformance-case",
+            "cases/structured/disabled_evidence",
+            "/expect/result/error",
+            true,
+        ),
+        (
+            "sdk-case",
+            "sdk/handshake/output_schema_not_advertised",
+            "/expect/result/error",
+            true,
+        ),
+        (
+            "conformance-case",
+            "cases/inventory/incompatible_and_missing",
+            "/expect/providers/0/error",
+            false,
+        ),
+        (
+            "sdk-case",
+            "sdk/frames/inventory_valid_distinct_entries",
+            "/expect/providers/0/error",
+            false,
+        ),
+        (
+            "sdk-case",
+            "sdk/handshake/session_needs_interactive",
+            "/expect/result/error",
+            false,
+        ),
+    ] {
+        let path = repository().join(format!("protocol/conformance/{file}.json"));
+        let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let validator =
+            fake_cli::schemas::validator(&registry, &format!("{schema}.schema.json")).unwrap();
+        assert!(validator.is_valid(&case), "{file} before mutation");
+        *case.pointer_mut(pointer).unwrap() = json!({"code": "output_invalid"});
+        assert_eq!(validator.is_valid(&case), valid, "{file}");
+    }
 }
 
 #[test]

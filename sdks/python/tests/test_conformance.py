@@ -31,12 +31,12 @@ import _binaries
 import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
-from _exact_run_fixture import FixtureRequest, MUTATED, PAYLOAD, assert_exact_request, exact_run_case, exact_run_codec
+from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
-from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
+from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunSettingError, SessionError, SessionFailure
 from agent_subprocess import _client, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
@@ -474,10 +474,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 with (
                     patch.object(self, "root", root),
                     patch(f"{__name__}.real_core", return_value=binary.resolve()),
-                    patch(f"{__name__}.RunRequest", FixtureRequest),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
-                    exact_run_codec(),
                 ):
                     if expected == PAYLOAD:
                         await self.check(case)
@@ -485,6 +483,64 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
                             await self.check(case)
                 assert_exact_request(self, read_observations(root / "core.jsonl"))
+
+    @needs_debug_core
+    async def test_structured_vectors_through_real_core(self):
+        def node(value):
+            if isinstance(value, dict):
+                return {"type": "object", "properties": {k: node(v) for k, v in value.items()},
+                        "required": list(value), "additionalProperties": False}
+            if isinstance(value, list):
+                return {"type": "array", "items": node(value[0]) | {"enum": list(dict.fromkeys(value))}}
+            return {"type": "integer" if int(value) == value else "number", "enum": [value]}
+
+        vectors = exact_vectors()
+        proof = [(v["input"], v[key], v["equal"] if key == "input" else None)
+                 for v in vectors["accept"] for key in ("input", "unequal")]
+        proof += [('{"n":1}', v["input"], None) for v in vectors["reject"]]
+        for provider in PROVIDERS:
+            for source, raw, expected in proof:
+                with self.subTest(provider=provider, raw=raw):
+                    schema = node(exact_object(source, _wire.MAX_SCHEMA_BYTES))
+                    await self.structured_case(provider, schema, raw, expected)
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', '{"n":1}')
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', None, disabled=True)
+
+    async def structured_case(self, provider, schema, raw, expected, *, disabled=False):
+        if provider == "codex":
+            account = {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True}
+            run = {"record_file_arg": "--output-schema", "steps": [
+                {"emit": {"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": raw}}},
+                {"emit": {"type": "turn.completed"}},
+            ]}
+        else:
+            account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
+            run = {"steps": [
+                {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
+                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":' + raw + '}'},
+            ]}
+        run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
+        literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
+        hooks = {HOOK_PREFIX + "SCHEMA_CLI": str(fake_cli())}
+        result = {"status": "succeeded", "error": None, "structured_output_json": expected}
+        observed = {}
+        if expected is None:
+            code = "unsupported_setting" if disabled else "output_invalid"
+            result.update(status="failed", error={"code": code})
+        if disabled:
+            hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":output_schema"
+            observed["invocations"] = []
+        elif provider == "codex":
+            observed["recorded_file"] = {"json_text": literal, "absent_after": True}
+        case = {
+            "operation": "run", "requires": ["output_schema"], "setup": {"host_env": hooks},
+            "request": {"provider": provider, "prompt": {"text": "Return the synthetic value."},
+                        "output_schema_json": literal},
+            "fake": {provider: {"account": {"result": account}, "run": run}},
+            "expect": {"result": result, "observed": {provider: observed}},
+        }
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+            await self.check(case)
 
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
@@ -521,6 +577,9 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         the same cases and asserts that report is absent.
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
+        # Codex must recognize the real home boundary for fake workspaces under this checkout.
+        if HOOK_PREFIX + "SCHEMA_CLI" in environment and os.name != "nt":
+            environment["HOME"] = os.environ.get("HOME", "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.
             started = resolve_core().resolve()
@@ -611,7 +670,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control, on_terminal):
+    async def drive(self, client, request, control, on_terminal, *, setting_error=False):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
@@ -641,7 +700,16 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             # Leaving the scope settles the run, so the result counts as received here.
             terminal()
             events.extend([event async for event in stream])
-        result = await session.wait()
+        if setting_error:
+            with self.assertRaises(RunSettingError) as refusal:
+                await session.wait()
+            error = refusal.exception
+            result = events[-1].result
+            self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
+            self.assertIn("output_schema", error.message)
+            self.assertNotIn("started", [event.kind for event in events])
+        else:
+            result = await session.wait()
         self.assert_stream(session, request, events, result)
         return events, result
 
@@ -668,9 +736,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
+        code = (expect["result"].get("error") or {}).get("code")
         with self.confined_discovery(setup):
             events, result = await self.drive(
-                client, request, case.get("control", {}), lambda: self.assert_released(locks)
+                client, request, case.get("control", {}), lambda: self.assert_released(locks),
+                setting_error=request.output_schema is not None and code == "unsupported_setting",
             )
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
@@ -721,7 +791,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}
-        self.assertEqual(missing_features(case), sorted(case["requires"]))
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"output_schema"})):
+            self.assertEqual(missing_features(case), ["reports"])
         self.assertEqual(exclusion(case), FEATURE_SKIPPED)
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])

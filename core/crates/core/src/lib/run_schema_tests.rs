@@ -4,6 +4,7 @@ use crate::process::{self, Spec};
 use crate::protocol::{Inbound, ModelSelection, RunFrame, Writer};
 use crate::providers::{
     Permission, Provider, Session, Settings, claude_launch, codex_run_launch, run_launch,
+    select_run,
 };
 use crate::run_test_hooks::{BEFORE_FINISHED, BEFORE_SPAWN, SETTLEMENT, SettlementGate};
 use serde_json::value::RawValue;
@@ -34,6 +35,22 @@ fn schema_flag(provider: Provider) -> &'static str {
     }
 }
 
+fn with_schema_help(help: &str, provider: Provider, present: bool) -> String {
+    // Checkout line endings vary, so match declarations by their option name.
+    let flag = schema_flag(provider);
+    let declares_schema = |line: &str| line.split_whitespace().next() == Some(flag);
+    let mut lines: Vec<_> = help.lines().collect();
+    if !present {
+        lines.retain(|line| !declares_schema(line));
+    } else if !lines.iter().copied().any(declares_schema) {
+        lines.push(match provider {
+            Provider::Claude => "  --json-schema <schema>",
+            Provider::Codex => "      --output-schema <FILE>",
+        });
+    }
+    lines.join("\n")
+}
+
 fn help(provider: Provider, schema: bool) -> String {
     let (built_in, account) = match provider {
         Provider::Codex => (EXEC_HELP, APP_HELP),
@@ -43,19 +60,9 @@ fn help(provider: Provider, schema: bool) -> String {
         ),
     };
     // The fake's custom help is shared by the root and account scopes.
-    let declaration = if schema {
-        schema_flag(provider)
-    } else {
-        "--decoy"
-    };
     format!(
-        "{built_in}\n{account}\nOptions:\n{}{} <value>\n",
-        if provider == Provider::Codex {
-            "      "
-        } else {
-            "  "
-        },
-        declaration
+        "{}\n{account}",
+        with_schema_help(built_in, provider, schema)
     )
 }
 
@@ -226,13 +233,51 @@ fn arg_value<'a, T: AsRef<OsStr>>(argv: &'a [T], flag: &str) -> Option<&'a OsStr
 }
 
 #[tokio::test]
+async fn schema_wire_request_reaches_the_provider_and_settles() {
+    for provider in Provider::ALL {
+        let fake = Fake::new(
+            provider,
+            true,
+            (provider == Provider::Claude)
+                .then(|| init(&["StructuredOutput"], json!([])))
+                .into_iter()
+                .collect(),
+            terminal(provider),
+        );
+        let request = fake.request(None, Permission::PromptOnly);
+        let frame = json!({
+            "type": "run", "run_id": request.run_id, "provider": provider.name(),
+            "cwd": request.cwd, "prompt": request.prompt, "permissions": request.permissions,
+            "deadline_seconds": request.deadline_seconds, "executable": request.executable,
+        })
+        .to_string();
+        let line = format!(
+            r#"{}, "output_schema":{SCHEMA}}}"#,
+            &frame[..frame.len() - 1]
+        );
+        let Inbound::Run(parsed) = super::protocol::parse_frame(line.as_bytes(), true) else {
+            panic!("the core did not accept the wire form of the run");
+        };
+        let result = drive(parsed, only_route(provider), |_, _| ready(())).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["structured_output"]["n"], 9223372036854775807_i64);
+        if provider == Provider::Claude {
+            assert_eq!(
+                arg_value(&fake.inference_argv(), schema_flag(provider)),
+                Some(OsStr::new(SCHEMA))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn route_requires_valid_schema_retention_evidence_and_the_fake_executable() {
     let provider = Provider::Claude;
     let fake = Fake::new(provider, true, vec![], terminal(provider));
     for (schema, routes, resume, override_argv, expected) in [
         (
             r#"{"type":"string"}"#,
-            vec![],
+            only_route(provider),
             None,
             None,
             "invalid_request",
@@ -423,12 +468,14 @@ fn persistent_schema_arguments_keep_resume_restrictions_and_scope() {
                     persistent: true,
                     resume_session_id: matches!(expected, Session::Resume(_)).then_some(RESUME_ID),
                 };
-                let (_, session, mut launch) = run_launch(&settings, workspace.path()).unwrap();
+                let selection = select_run(&settings, false).unwrap();
+                let (_, session) = selection;
+                let mut launch = run_launch(&settings, workspace.path(), selection).unwrap();
                 assert_eq!(session, expected);
                 if matches!(expected, Session::Resume(_)) {
                     settings.persistent = false;
                     assert_eq!(
-                        run_launch(&settings, workspace.path()).err().unwrap().code,
+                        select_run(&settings, false).err().unwrap().code,
                         "invalid_request"
                     );
                 }
@@ -582,7 +629,8 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     let provider = Provider::Codex;
     let nested_help =
         include_str!("../../../../../protocol/conformance/help/codex-exec-resume.txt");
-    let schema_declaration = "\n      --output-schema <FILE>\n";
+    // Exercise Windows checkout line endings on every host.
+    let as_crlf = |help: &str| help.lines().collect::<Vec<_>>().join("\r\n");
     for (parent_schema, nested_positionals) in [(true, true), (false, true), (true, false)] {
         let fake = Fake::new(provider, false, vec![], terminal(provider));
         let scenario_path = fake.root.path().join("scenario.json");
@@ -590,6 +638,8 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
         platform::create_private_directory(&store).unwrap();
         let mut env = crate::providers::child_environment();
         env.push(("CODEX_HOME".into(), store.into_os_string()));
+        let parent_help = as_crlf(EXEC_HELP);
+        let nested_help = as_crlf(nested_help);
         let hook = Box::new(move |spec: &Spec| {
             let help = match spec.argv[2..]
                 .iter()
@@ -597,15 +647,13 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                ["exec", "--help"] if parent_schema => format!("{EXEC_HELP}{schema_declaration}"),
-                ["exec", "--help"] => EXEC_HELP.to_owned(),
+                ["exec", "--help"] => with_schema_help(&parent_help, provider, parent_schema),
                 ["exec", "resume", "--help"] if !nested_positionals => {
                     nested_help.replace("[SESSION_ID]", "")
                 }
-                ["exec", "resume", "--help"] if !parent_schema => {
-                    format!("{nested_help}{schema_declaration}")
+                ["exec", "resume", "--help"] => {
+                    with_schema_help(&nested_help, provider, !parent_schema)
                 }
-                ["exec", "resume", "--help"] => nested_help.to_owned(),
                 ["app-server", "--help"] => APP_HELP.to_owned(),
                 _ => return Ok(()),
             };

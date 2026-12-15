@@ -287,7 +287,6 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
     line
 }
 
-#[cfg(test)]
 pub(super) fn check_argument_size(spec: &Spec) -> Result<()> {
     // CreateProcessW counts the trailing NUL. The Unicode environment is
     // a separate parameter with a separate encoding.

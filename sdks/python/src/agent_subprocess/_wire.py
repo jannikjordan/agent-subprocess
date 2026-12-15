@@ -188,26 +188,32 @@ def _encode(frame: dict[str, Any]) -> bytes:
         data = None
     if data is None:
         raise _bad_request("The request cannot be encoded as UTF-8 JSON.")
+    return _outbound_line(data)
+
+
+def _outbound_line(data: bytes) -> bytes:
     if len(data) + 1 > MAX_OUTBOUND_FRAME_BYTES:
         raise _bad_request("The request exceeds the 8 MiB frame limit.")
     return data + b"\n"
 
 
 def encode_run(run_id: str, request: RunRequest, executable: object = None) -> bytes:
-    """Encode the `run` frame, with its trailing newline.
+    """Encode one complete run frame."""
+    return prepare_run(run_id, request, executable)[0]
 
-    `executable` is a path or a path with launcher arguments. Prompt
-    semantics, the workspace and provider settings are the core's to judge.
-    """
+
+def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[bytes, frozenset[str]]:
+    """Encode a run and record the opt-ins carried by those exact bytes."""
+    schema = request.output_schema
     prompt = request.prompt
     if not isinstance(prompt, Prompt) or not isinstance(prompt.content, str):
         raise _bad_request("Supply a Prompt with text for the provider.")
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise _bad_request("The run ID must be 1 to 128 safe characters.")
-    # The wire carries only codex, claude and text profiles; any other value
-    # is a setting the SDK does not support, as before the core existed.
     if not isinstance(request.permissions, str):
-        raise WireError("unsupported_setting", "Unknown permission profile.")
+        code = "invalid_request" if schema is not None else "unsupported_setting"
+        raise WireError(code, "Unknown permission profile.")
+    opt_ins = run_opt_ins(request)
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
@@ -217,11 +223,16 @@ def encode_run(run_id: str, request: RunRequest, executable: object = None) -> b
         **_model_fields(request),
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
-        **run_opt_ins(request),
+        **opt_ins,
     }
     if executable is not None:
         frame["executable"] = _argv(executable)
-    return _encode(frame)
+    line = _encode(frame)
+    if schema is not None:
+        snapshot = _snapshot_exact_object(schema, MAX_SCHEMA_BYTES)
+        line = _outbound_line(line[:-2] + b',"output_schema":' + snapshot.compact() + b"}")
+        opt_ins["output_schema"] = None
+    return line, frozenset(opt_ins)
 
 
 def encode_list_providers(
@@ -1013,11 +1024,15 @@ _SCALAR = Field(lambda value: True)  # an array item, checked by its array
 _FEATURE_LIST = Field(_is_feature_list, required=False, inner=(None,))
 
 _ERROR = {
-    "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _OPT_IN_ERROR_CODES.keys()))),
+    "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _protocol_tables.RUN_ONLY_ERROR_CODES))),
     "message": Field(_is_nonempty_str),
     "reason": _FORBIDDEN,
 }
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
+_INVENTORY_ERROR = Field(
+    _is_optional_object,
+    inner={**_ERROR, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
+)
 _RESULT = {
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
@@ -1029,8 +1044,9 @@ _RESULT = {
     "usage": Field(
         _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
     ),
-    # Known so an unsolicited one is refused; its feature decodes it.
-    "structured_output": Field(lambda value: True, required=False),
+    "structured_output": Field(
+        _is_object, required=False, inner=ExactPayload(MAX_STRUCTURED_OUTPUT_BYTES)
+    ),
 }
 _WINDOW = {
     "kind": Field(_one_of(*_LIMIT_KINDS)),
@@ -1047,7 +1063,7 @@ _PROVIDER_INFO = {
     "plan": Field(_is_optional_str),
     "limits": Field(_is_list, inner=(_WINDOW,)),
     "usage_status": Field(_one_of(*_USAGE_STATUSES)),
-    "error": _OPTIONAL_ERROR,
+    "error": _INVENTORY_ERROR,
     "features": _FEATURE_LIST,
 }
 _HELLO = {
@@ -1171,6 +1187,7 @@ class Finished:
 
     result: RunResult | tuple[ProviderInfo, ...] | SessionResult
     truncated: bool = False
+    opt_ins: frozenset[str] = frozenset()
 
 
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
@@ -1204,6 +1221,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
     usage = raw.get("usage")
+    output = raw.get("structured_output")
     return RunResult(
         run_id=run_id,
         provider=provider,
@@ -1213,6 +1231,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         native_session_id=raw.get("native_session_id"),
         actual_model=raw.get("actual_model"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
+        structured_output=None if output is None else output.value(),
     )
 
 
@@ -1331,12 +1350,13 @@ class InboundFrames:
             for name in result.keys() & _OPT_IN_RESULT_FIELDS.keys():
                 self._solicited(_OPT_IN_RESULT_FIELDS[name])
             self._solicited_error(result["error"])
+            expects_output = "output_schema" in self._opt_ins and result["status"] == "succeeded"
+            if expects_output != ("structured_output" in result):
+                raise _bad_frame("The core sent a result with an invalid structured output presence.")
             finished = Finished(
-                _run_result(frame["result"], *self._run), frame.get("truncated") is True
+                _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
             )
         else:
-            for entry in frame["providers"]:
-                self._solicited_error(entry["error"])
             finished = Finished(_inventory(frame["providers"]))
         self._finished = True
         return finished

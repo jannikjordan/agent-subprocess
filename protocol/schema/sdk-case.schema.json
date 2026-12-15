@@ -277,7 +277,7 @@
         }
       }
     },
-    "error": {"$ref": "conformance-case.schema.json#/$defs/error_match"},
+    "error": {"$ref": "conformance-case.schema.json#/$defs/run_error_match"},
     "core_expect": {
       "description": "What fake-core recorded.",
       "type": "object",

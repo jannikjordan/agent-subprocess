@@ -595,6 +595,22 @@ class ExactSnapshotTest(unittest.TestCase):
         numbers = ExactPayloadTest.decode(snapshot.compact())["nested"]
         self.assertEqual(numbers[1:3], [decimal.Decimal("1.2e-308"), decimal.Decimal("1.25")])
 
+    def test_run_frame_snapshots_the_schema_once(self):
+        source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
+        run = request(output_schema={"private_schema": source})
+        operation = _core.RunOperation("r1", run)
+        frame, opt_ins = operation.prepare(100)
+        self.assertEqual(opt_ins, frozenset({"output_schema"}))
+        self.assertEqual(source.iterations, 1)
+        self.assertIn(b'"private_schema":{"precision":0.1234567890123456789}', frame)
+        self.assertNotIn("private_schema", repr(run))
+
+        fixed = request(output_schema={"private_schema": {"precision": decimal.Decimal("0.1234567890123456789")}})
+        with mock.patch.object(wire, "MAX_OUTBOUND_FRAME_BYTES", len(frame) - 1):
+            with self.assertRaises(WireError) as error:
+                encode_run("r1", fixed)
+            self.assertEqual(error.exception.code, "invalid_request")
+
     def test_aliased_containers_are_read_once_and_each_occurrence_counts(self):
         expected = b'{"a":[{"n":1}],"b":[{"n":1}]}'
 
@@ -689,7 +705,7 @@ class ExactSnapshotTest(unittest.TestCase):
             {"secret": decimal.Decimal("1e-999")}, {"secret": float("inf")}, {"secret": float("nan")},
         ):
             with self.assertRaises(WireError) as caught:
-                wire._snapshot_exact_object(value, 16 * 1024)
+                encode_run("r1", request(output_schema=value))
             self.assertEqual(caught.exception.code, "invalid_request")
             self.assertNotIn("secret", str(caught.exception))
             self.assertIsNone(caught.exception.__context__)
@@ -795,7 +811,7 @@ class FeatureTest(unittest.TestCase):
         )
         for fields, expected in cases:
             with self.subTest(**fields):
-                self.assertEqual(_core.RunOperation("r1", request(**fields)).opt_ins, expected)
+                self.assertEqual(_core.RunOperation("r1", request(**fields)).prepare(100)[1], expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):
@@ -832,16 +848,46 @@ class FeatureTest(unittest.TestCase):
                 self.assert_core_error(run_stream(), frame)
 
     def test_an_inventory_never_carries_an_opt_in_code(self):
-        stream = InboundFrames()
-        stream.accept(dump(HELLO))
-        error = {"code": "session_not_found", "message": "x"}
-        self.assert_core_error(stream, inventory(info("codex", error=error), info("claude")))
+        for code in ("session_not_found", "output_invalid"):
+            stream = InboundFrames()
+            stream.accept(dump(HELLO))
+            error = {"code": code, "message": "x"}
+            self.assert_core_error(stream, inventory(info("codex", error=error), info("claude")))
 
     def test_an_opted_in_value_is_not_refused(self):
         stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
         stream.accept(dump({**HELLO, "features": ["output_schema"]}))
         frame = {"type": "finished", "result": {**RESULT, "structured_output": {}}}
-        self.assertEqual(stream.accept(dump(frame)).result.text, "Ready.")
+        self.assertEqual(stream.accept(dump(frame)).result.structured_output, {})
+
+    def test_schema_result_presence_follows_status(self):
+        failed = {**RESULT, "status": "failed", "text": None,
+                  "error": {"code": "output_invalid", "message": "No final object."}}
+        for raw in (RESULT, {**RESULT, "structured_output": None},
+                    {**RESULT, "structured_output": []}, {**failed, "structured_output": {}}):
+            with self.subTest(raw=raw):
+                stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+                stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+                self.assert_core_error(stream, {"type": "finished", "result": raw})
+
+        stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+        stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+        result = stream.accept(dump({"type": "finished", "result": failed})).result
+        self.assertEqual(result.error.code, "output_invalid")
+        self.assertIsNone(result.structured_output)
+
+    def test_schema_result_compact_cap_and_repr(self):
+        for extra in (0, 1):
+            payload = {"private_output": "x" * (1024 * 1024 - len(dump({"private_output": ""})) + extra)}
+            stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
+            stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+            frame = {"type": "finished", "result": {**RESULT, "structured_output": payload}}
+            if extra:
+                self.assert_core_error(stream, frame)
+            else:
+                result = stream.accept(dump(frame)).result
+                self.assertEqual(result.structured_output, payload)
+                self.assertNotIn("private_output", repr(result))
 
     def test_opt_in_fields_need_their_feature_in_hello(self):
         stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))

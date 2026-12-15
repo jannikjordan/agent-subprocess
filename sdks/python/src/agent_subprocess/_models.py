@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,13 @@ RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "finished"
 ]
+
+
+def _restore_slots(instance: object, state: list[object]) -> None:
+    """Use current defaults for trailing slots missing from an older pickle."""
+    for index, definition in enumerate(fields(instance)):
+        value = state[index] if index < len(state) else definition.default
+        object.__setattr__(instance, definition.name, value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +77,17 @@ class RunRequest(_ModelSelection, _RunInput):
     `native_session_id` names it. `resume_session_id` continues such a
     session and needs `persistent`. Resume only an ID your application
     stored for the same provider, account and workspace.
+    Pass `output_schema` to request a final object validated against a
+    supported JSON Schema.
     """
 
     permissions: Permission = "prompt_only"
     deadline_seconds: float = 120
     session: SessionMode = "ephemeral"
     resume_session_id: str | None = field(default=None, repr=False)
+    output_schema: Mapping[str, object] | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,12 +108,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
 
-    def __setstate__(self, state: list[object]) -> None:
-        """Restore the persistent retention used by requests pickled in 0.5.0."""
-        for request_field, value in zip(fields(self), state):
-            object.__setattr__(self, request_field.name, value)
-        if not hasattr(self, "session"):
-            object.__setattr__(self, "session", "persistent")
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +117,28 @@ class RunError:
 
     code: str
     message: str
+
+
+class RunSettingError(ValueError):
+    """A requested run setting is unavailable."""
+
+    def __init__(self, code: str, message: str):
+        """Store the code and safe explanation supplied by the core."""
+        super().__init__(message)
+        self._code = code
+
+    def __reduce__(self):
+        return type(self), (self.code, self.message)
+
+    @property
+    def code(self) -> str:
+        """Return the stable run error code."""
+        return self._code
+
+    @property
+    def message(self) -> str:
+        """Return the same explanation used by the run error."""
+        return str(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +169,7 @@ class ProviderInfo:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """The authoritative terminal outcome of a run."""
+    """The terminal outcome, with a structured object after opted-in success."""
 
     run_id: str
     provider: Provider
@@ -149,6 +179,9 @@ class RunResult:
     native_session_id: str | None = field(default=None, repr=False)
     actual_model: str | None = None
     usage: dict[str, int] | None = None
+    structured_output: dict[str, object] | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)

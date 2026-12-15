@@ -343,4 +343,5 @@ fn cleanup_diagnostic() {
     );
 }
 
+#[cfg(test)]
 mod tests;

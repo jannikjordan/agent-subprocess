@@ -9,8 +9,8 @@ triggers, size limits, API differences and prompt files.
 ## Feature vocabulary
 
 - The [case schema](../protocol/schema/conformance-case.schema.json)
-  allows `session`, `interactive`, `interactive_ephemeral`, the planned
-  `output_schema` and `reports`, and the test-only interactive features
+  allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
+  the planned `reports`, and the test-only interactive features
   below in `requires`. The 0.5.1 core advertises
   `interactive_permission_modes` in `hello.features`. The case schema
   excludes it from `requires`.
@@ -41,6 +41,14 @@ triggers, size limits, API differences and prompt files.
 - A missing feature defers only the obligations it gates for the case's
   scope and operation: the runner still checks every other member of the
   case and refuses one it cannot exercise.
+
+The `output_schema` bit covers the wire vocabulary. Cases that request
+it declare `requires: ["output_schema"]`, including refusals. Use
+`output_schema_json` and `structured_output_json` for exact numeric
+comparisons, and `output_schema_members` for Rust wire cases with repeated
+field names. Inventory checks use explicit overrides in shared cases.
+The confined Rust two-binary test checks run capability and interactive
+fallback on separate installations.
 
 ## Runner constants
 

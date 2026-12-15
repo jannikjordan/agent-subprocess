@@ -15,7 +15,10 @@ from pathlib import Path
 
 from . import _protocol_tables
 from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
-from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
+from ._models import (
+    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionRequest,
+)
 from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
@@ -43,7 +46,7 @@ class Session:
         self._overflow = False
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
-        self._result: asyncio.Future[RunResult] = asyncio.get_running_loop().create_future()
+        self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
         self._transport = CoreTransport(
             core,
             RunOperation(self.run_id, request, executable),
@@ -63,13 +66,20 @@ class Session:
                 return
 
     async def wait(self) -> RunResult:
-        """Return the same result whether or not a stream is being consumed."""
-        return await asyncio.shield(self._result)
+        """Return the terminal result, or raise on a refused schema setting."""
+        finished = await asyncio.shield(self._result)
+        result = finished.result
+        assert isinstance(result, RunResult)
+        if "output_schema" in finished.opt_ins and result.error and result.error.code == "unsupported_setting":
+            raise RunSettingError(result.error.code, result.error.message)
+        return result
 
     async def cancel(self) -> RunResult:
         """Request cancellation of an active run and wait for cleanup."""
         self._transport.cancel()
-        return await self.wait()
+        result = (await asyncio.shield(self._result)).result
+        assert isinstance(result, RunResult)
+        return result
 
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.
@@ -101,7 +111,7 @@ class Session:
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
-        self._result.set_result(result)
+        self._result.set_result(finished)
 
 
 class Client:

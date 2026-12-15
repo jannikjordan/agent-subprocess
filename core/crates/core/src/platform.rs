@@ -5,7 +5,6 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-#[cfg(test)]
 pub(crate) mod schema_file;
 
 /// A platform the discovery rules know, named as in the reference package.
