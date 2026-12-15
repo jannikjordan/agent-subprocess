@@ -287,6 +287,17 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
     line
 }
 
+#[cfg(test)]
+pub(super) fn check_argument_size(spec: &Spec) -> Result<()> {
+    // CreateProcessW counts the trailing NUL. The Unicode environment is
+    // a separate parameter with a separate encoding.
+    const COMMAND_LINE_LIMIT: usize = 32_767;
+    if command_line(&spec.argv).len() > COMMAND_LINE_LIMIT {
+        return Err(super::argument_size_failure().into());
+    }
+    Ok(())
+}
+
 fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
     let mut pairs: Vec<&(OsString, OsString)> = env.iter().collect();
     // CreateProcess wants the names sorted by UTF-16 unit, ignoring case.
@@ -936,8 +947,51 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{descends_from, environment_block, refuses_a_descendant};
+    use super::{Spec, command_line, descends_from, environment_block, refuses_a_descendant};
     use std::collections::HashMap;
+
+    #[test]
+    fn windows_guard_counts_the_quoted_command_line_in_utf16_including_its_nul() {
+        let mut spec = Spec {
+            argv: [
+                r"C:\Program Files\provider.exe",
+                r"C:\fixed launcher\",
+                "--json-schema",
+                "",
+                "--",
+            ]
+            .map(std::ffi::OsString::from)
+            .into(),
+            cwd: ".".into(),
+            env: vec![("PROBE".into(), "字".repeat(40_000).into())],
+            label: "run",
+        };
+        assert!(environment_block(&spec.env).len() > 32_767);
+
+        let json_prefix = r#"{"type":"object","description":"🧪"#;
+        let json_quotes = r#"\""#.repeat(1000);
+        let prefix = r#""C:\Program Files\provider.exe" "C:\fixed launcher\\" --json-schema "{\"type\":\"object\",\"description\":\"🧪"#;
+        let quotes = r#"\\\""#.repeat(1000);
+        let suffix = r#"\"}" --"#;
+        let fixed = prefix.encode_utf16().count() + quotes.len() + suffix.len() + 1;
+        for (size, fits) in [(32_766, true), (32_767, true), (32_768, false)] {
+            let padding = "x".repeat(size - fixed);
+            spec.argv[3] = format!(r#"{json_prefix}{json_quotes}{padding}"}}"#).into();
+            let expected: Vec<u16> = format!("{prefix}{quotes}{padding}{suffix}\0")
+                .encode_utf16()
+                .collect();
+            assert_eq!(expected.len(), size);
+            assert_eq!(command_line(&spec.argv), expected);
+            if fits {
+                spec.check_argument_size().unwrap();
+            } else {
+                assert_eq!(
+                    spec.check_argument_size().unwrap_err().into_failure(),
+                    super::super::argument_size_failure(),
+                );
+            }
+        }
+    }
 
     /// Values keep every UTF-16 unit, names sort without case, and the
     /// block ends with two NULs.
