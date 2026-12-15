@@ -182,6 +182,37 @@ impl Launch {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct SchemaOperand(usize);
+
+#[cfg(test)]
+impl Launch {
+    /// Include the flag in the same scoped requirements as the other options.
+    /// Fill the operand at launch so a Codex schema path stays native.
+    ///
+    /// Process listings can expose inline Claude schemas and both providers'
+    /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
+    pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
+        let flag = match provider {
+            Provider::Claude => "--json-schema",
+            Provider::Codex => "--output-schema",
+        };
+        // Codex exec options stay before the prompt positional or nested resume.
+        let insertion =
+            self.args.len() - usize::from(self.args.last().is_some_and(|arg| arg == "-"));
+        self.args
+            .splice(insertion..insertion, [flag.to_owned(), String::new()]);
+        SchemaOperand(self.globals.len() + self.scope.len() + insertion + 1)
+    }
+}
+
+#[cfg(test)]
+impl SchemaOperand {
+    pub(crate) fn bind(self, launch_args: &mut [OsString], value: &OsStr) {
+        launch_args[self.0] = value.to_owned();
+    }
+}
+
 /// Request settings that select the provider command line.
 pub struct Settings<'a> {
     pub provider: Provider,
@@ -490,7 +521,10 @@ pub(crate) fn validate_model_effort(
 }
 
 /// Validate the settings and build the provider arguments for a run.
-pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch), Failure> {
+pub fn run_launch<'a>(
+    settings: &Settings<'a>,
+    cwd: &Path,
+) -> Result<(Permission, Session<'a>, Launch), Failure> {
     validate_model_effort(settings.model, settings.effort)?;
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
@@ -522,11 +556,13 @@ pub fn run_launch(settings: &Settings, cwd: &Path) -> Result<(Permission, Launch
             let cwd = config_path(cwd)?;
             Ok((
                 permissions,
+                session,
                 codex_run_launch(permissions, model, effort, cwd, session),
             ))
         }
         Provider::Claude => Ok((
             permissions,
+            session,
             claude_launch(permissions, model, effort, "text", session),
         )),
     }
@@ -900,6 +936,8 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    #[cfg(test)]
+    output_schema: bool,
     /// The provider reported that the session started.
     started: bool,
     persistent: bool,
@@ -923,6 +961,8 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            #[cfg(test)]
+            output_schema: false,
             started: false,
             persistent: false,
             resume: None,
@@ -937,6 +977,12 @@ impl Decoder {
             resume: resume.map(str::to_owned),
             ..self
         }
+    }
+
+    /// Accept Claude's synthetic result tool only on a schema launch.
+    #[cfg(test)]
+    pub(crate) fn enable_output_schema(&mut self) {
+        self.output_schema = true;
     }
 
     /// Classify a provider diagnostic for this run, if recognized. Only the
@@ -959,11 +1005,16 @@ impl Decoder {
         }
     }
 
-    fn claude_tools(&self) -> &'static [&'static str] {
-        match self.permissions {
+    fn allows_claude_tool(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if self.output_schema && name == "StructuredOutput" {
+            return true;
+        }
+        let tools: &[&str] = match self.permissions {
             Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
             Permission::PromptOnly => &[],
-        }
+        };
+        tools.contains(&name)
     }
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
@@ -1085,10 +1136,15 @@ impl Decoder {
         if kind == "result" {
             return self.claude_result(event);
         }
-        if !self.claude_initialized {
+        #[cfg(test)]
+        let check_tools = self.claude_initialized || self.output_schema;
+        #[cfg(not(test))]
+        let check_tools = self.claude_initialized;
+        if !check_tools {
             return Ok(None);
         }
-        let primary = event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let primary =
+            self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
         if kind == "stream_event"
             && let Some(stream) = event.get("event").and_then(Value::as_object)
         {
@@ -1143,11 +1199,10 @@ impl Decoder {
         if self.claude_initialized || !tools.iter().all(Value::is_string) {
             return Err(Self::invalid_capabilities());
         }
-        let allowed = self.claude_tools();
         if tools
             .iter()
             .filter_map(Value::as_str)
-            .any(|tool| !allowed.contains(&tool))
+            .any(|tool| !self.allows_claude_tool(tool))
         {
             return Err(Failure::new(
                 "permission_denied",
@@ -1223,8 +1278,9 @@ impl Decoder {
             return Ok(false);
         }
         let name = block.get("name").and_then(Value::as_str);
-        if block_type != Some("tool_use")
-            || !name.is_some_and(|name| self.claude_tools().contains(&name))
+        if !self.claude_initialized
+            || block_type != Some("tool_use")
+            || !name.is_some_and(|name| self.allows_claude_tool(name))
         {
             return Err(Failure::new(
                 "permission_denied",
