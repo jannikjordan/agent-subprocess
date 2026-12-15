@@ -21,6 +21,8 @@ use crate::providers::{
     claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 #[cfg(test)]
+use crate::reports::ReportSpec;
+#[cfg(test)]
 use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
 #[cfg(test)]
 use serde_json::value::RawValue;
@@ -201,6 +203,35 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
 /// Python's `str.isspace`, which also counts the ASCII separators.
 fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+}
+
+/// Prepare the report option after the base settings and before discovery.
+#[cfg(test)]
+fn prepare_report_launch(
+    launch: &mut Launch,
+    provider: Provider,
+    session: Session<'_>,
+    reports: Option<&RawValue>,
+    other_run_opt_in: bool,
+) -> std::result::Result<Option<ReportSpec>, Failure> {
+    let Some(reports) = reports else {
+        return Ok(None);
+    };
+    if other_run_opt_in {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "Request task reports without an output schema or answer deltas.",
+        ));
+    }
+    if provider == Provider::Codex && session != Session::Ephemeral {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "Codex task reports require a fresh ephemeral run. Disable persistence and omit the resume session ID.",
+        ));
+    }
+    let spec = ReportSpec::read(reports.get().as_bytes())?;
+    launch.add_reports(provider, &spec);
+    Ok(Some(spec))
 }
 
 /// State shared by a run's record handler.
@@ -621,17 +652,26 @@ async fn execute(
     {
         return Err(failure.into());
     }
+    settle_provider(
+        decoder,
+        &exit,
+        None,
+        usable_run_answer(decoder),
+        FailureOrder::Plain,
+    )?;
+    Ok(())
+}
+
+fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
     let answered = decoder
         .text
         .as_deref()
         .is_some_and(|text| !text.chars().all(is_python_space));
-    let answer = if decoder.terminal && answered {
+    if decoder.terminal && answered {
         Ok(())
     } else {
         Err(missing_terminal())
-    };
-    settle_provider(decoder, &exit, None, answer, FailureOrder::Plain)?;
-    Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2009,5 +2049,658 @@ mod schema_tests {
                 assert_error(&result, "protocol_error");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use crate::reports::Output;
+
+    const SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#;
+    const MARKER: &str = r#"@@report {"name":"checked","fields":{"name":"café"}}"#;
+    const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    #[derive(Default)]
+    struct Observed {
+        text: String,
+        reports: Vec<Value>,
+        activity: Vec<String>,
+        source_bytes: usize,
+    }
+
+    impl Observed {
+        fn output(&mut self, parts: Vec<Output>) {
+            for part in parts {
+                match part {
+                    Output::Delta(text) => self.text.push_str(&text),
+                    Output::Snapshot(text) => self.text = text,
+                    Output::Report(report) => {
+                        self.reports.push(serde_json::to_value(report).unwrap())
+                    }
+                }
+            }
+        }
+
+        fn read(
+            &mut self,
+            decoder: &mut Decoder,
+            bytes: &[u8],
+        ) -> std::result::Result<Reply, Failure> {
+            if let Some((kind, text)) = decoder.decode(bytes)? {
+                match kind {
+                    EventKind::Activity => self.activity.push(text),
+                    EventKind::AnswerDelta => self.text.push_str(&text),
+                    EventKind::AnswerSnapshot => self.text = text,
+                    EventKind::Started => unreachable!("not a native record"),
+                }
+            }
+            let record = decoder.take_report_record();
+            self.source_bytes += record.original_answer_bytes;
+            self.output(record.events);
+            Ok(Reply::Nothing)
+        }
+
+        fn feed(&mut self, decoder: &mut Decoder, records: impl IntoIterator<Item = Value>) {
+            for record in records {
+                self.read(decoder, record.to_string().as_bytes()).unwrap();
+            }
+        }
+    }
+
+    fn decoder(provider: Provider) -> Decoder {
+        let mut decoder = Decoder::new(provider, Permission::PromptOnly);
+        decoder.enable_reports(ReportSpec::read(SPEC.as_bytes()).unwrap());
+        decoder
+    }
+
+    fn init() -> Value {
+        json!({"type":"system","subtype":"init","tools":[],"mcp_servers":[]})
+    }
+
+    fn stream(event: Value) -> Value {
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":event})
+    }
+
+    fn message_start(id: Option<&str>) -> Value {
+        stream(json!({"type":"message_start","message":{"id":id}}))
+    }
+
+    fn block_start(index: usize, kind: &str) -> Value {
+        stream(json!({"type":"content_block_start","index":index,"content_block":{"type":kind}}))
+    }
+
+    fn delta(index: usize, text: &str) -> Value {
+        stream(
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
+        )
+    }
+
+    fn block_end(index: usize) -> Value {
+        stream(json!({"type":"content_block_stop","index":index}))
+    }
+
+    fn assistant(id: Option<&str>, text: &str) -> Value {
+        json!({"type":"assistant","parent_tool_use_id":null,"message":{
+            "id":id,"content":[{"type":"text","text":text}]
+        }})
+    }
+
+    fn result(text: &str) -> Value {
+        json!({"type":"result","subtype":"success","is_error":false,"result":text})
+    }
+
+    fn milestone(name: &str) -> Value {
+        json!({"name":"checked","fields":{"name":name}})
+    }
+
+    #[tokio::test]
+    async fn claude_native_byte_chunks_and_authoritative_block_index() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let body = format!("Préface\n{MARKER}");
+        let records = [
+            init(),
+            message_start(Some("primary")),
+            block_start(0, "thinking"),
+            delta(0, &format!("{MARKER}\n")),
+            block_end(0),
+            block_start(1, "text"),
+            delta(1, "Préface\n@@rep"),
+            delta(1, MARKER.strip_prefix("@@rep").unwrap()),
+            assistant(Some("primary"), &body),
+            block_end(1),
+            stream(json!({"type":"message_stop"})),
+            assistant(Some("primary"), &body),
+            result(&format!("{body}\nFinal prose")),
+        ];
+        let steps: Vec<_> = records
+            .iter()
+            .map(|record| json!({"emit":record,"chunk_bytes":1}))
+            .collect();
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let argv = fake_reports_command(root.path(), json!({"run":{"steps":steps}}));
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let exit = run_child(
+            Invocation {
+                argv: &argv,
+                cwd: root.path(),
+                input: Vec::new(),
+                interactive: false,
+                blank_records: false,
+                label: "run",
+            },
+            &mut |record: &[u8]| seen.read(&mut decoder, record),
+            &stop,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        settle_provider(
+            &decoder,
+            &exit,
+            None,
+            usable_run_answer(&decoder),
+            FailureOrder::Plain,
+        )
+        .unwrap();
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        assert_eq!(seen.text, "Préface\nFinal prose");
+        assert_eq!(decoder.text.as_deref(), Some(seen.text.as_str()));
+        assert_eq!(seen.source_bytes, body.len() * 4 + "\nFinal prose".len());
+    }
+
+    #[test]
+    fn claude_missing_or_mismatched_identity_can_only_display_text() {
+        for (start, completed, index) in [
+            (Some(message_start(None)), None, 0),
+            (None, Some("late"), 0),
+            (Some(message_start(Some("primary"))), Some("other"), 0),
+            (Some(message_start(Some("primary"))), Some("primary"), 7),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(&mut decoder, [init()]);
+            seen.feed(&mut decoder, start);
+            seen.feed(
+                &mut decoder,
+                [
+                    block_start(0, "text"),
+                    delta(index, MARKER),
+                    assistant(completed, MARKER),
+                    block_end(0),
+                ],
+            );
+            assert!(seen.text.contains(MARKER));
+            assert!(seen.reports.is_empty());
+            seen.feed(&mut decoder, [result(MARKER)]);
+            assert_eq!(seen.text, MARKER);
+            assert_eq!(decoder.text.as_deref(), Some(MARKER));
+            assert!(seen.reports.is_empty());
+        }
+    }
+
+    #[test]
+    fn claude_message_boundary_and_interruption_flush_as_prose() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("one")),
+                block_start(0, "text"),
+                delta(0, "@@rep"),
+            ],
+        );
+        assert!(seen.text.is_empty());
+        seen.feed(&mut decoder, [stream(json!({"type":"message_stop"}))]);
+        assert_eq!(seen.text, "@@rep");
+        seen.feed(
+            &mut decoder,
+            [
+                message_start(Some("two")),
+                block_start(0, "text"),
+                delta(0, MARKER.strip_prefix("@@rep").unwrap()),
+                block_end(0),
+                stream(json!({"type":"message_stop"})),
+                message_start(Some("three")),
+                block_start(0, "text"),
+                delta(0, MARKER),
+            ],
+        );
+        assert_eq!(seen.text, MARKER);
+        seen.output(decoder.interrupt_reports());
+        assert_eq!(seen.text, format!("{MARKER}{MARKER}"));
+        assert!(seen.reports.is_empty());
+        assert!(!decoder.terminal);
+        assert!(decoder.text.is_none());
+    }
+
+    #[test]
+    fn claude_confirmed_block_end_and_replacement_use_the_same_occurrence() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let first = format!("{MARKER}\nOriginal prose");
+        let corrected = format!("Corrected prose\n{MARKER}");
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("primary")),
+                block_start(0, "text"),
+                delta(0, &first),
+                assistant(Some("primary"), &corrected),
+                assistant(Some("primary"), &corrected),
+                block_end(0),
+            ],
+        );
+        assert_eq!(seen.text, "Corrected prose\n");
+        assert_eq!(seen.reports, vec![milestone("café"), milestone("café")]);
+
+        let repeated = format!("{MARKER}\n{MARKER}\nMore");
+        seen.feed(
+            &mut decoder,
+            [
+                block_start(1, "text"),
+                delta(1, MARKER),
+                block_end(1),
+                assistant(Some("primary"), &repeated),
+            ],
+        );
+        assert_eq!(seen.text, "Corrected prose\nMore");
+        assert_eq!(seen.reports, vec![milestone("café"); 4]);
+    }
+
+    #[test]
+    fn claude_full_snapshot_orders_blocks_by_native_index() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let mut completed = assistant(Some("primary"), "");
+        completed["message"]["content"] = json!([
+            {"type":"text","text":"First\n"},
+            {"type":"text","text":format!("Second\n{MARKER}")},
+        ]);
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("primary")),
+                block_start(1, "text"),
+                delta(1, "Second\n"),
+                completed,
+                block_end(1),
+            ],
+        );
+        assert_eq!(seen.text, "First\nSecond\n");
+        assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[test]
+    fn claude_aggregate_reconciles_only_unambiguous_surviving_markers() {
+        let ordinary = format!("Different final prose\r\n{MARKER}\r\n");
+        for (history, aggregate, expected, count) in [
+            (
+                vec![assistant(Some("one"), MARKER)],
+                ordinary.clone(),
+                "Different final prose\r\n".to_owned(),
+                1,
+            ),
+            (
+                vec![assistant(Some("one"), MARKER)],
+                format!("{MARKER}\n{MARKER}"),
+                format!("{MARKER}\n{MARKER}"),
+                1,
+            ),
+            (
+                vec![
+                    assistant(Some("one"), MARKER),
+                    assistant(Some("two"), MARKER),
+                ],
+                ordinary.clone(),
+                ordinary.clone(),
+                2,
+            ),
+            (
+                vec![
+                    assistant(Some("one"), MARKER),
+                    assistant(Some("one"), "Corrected"),
+                ],
+                ordinary.clone(),
+                ordinary.clone(),
+                1,
+            ),
+            (
+                vec![assistant(Some("one"), MARKER), assistant(None, MARKER)],
+                ordinary.clone(),
+                ordinary.clone(),
+                1,
+            ),
+            (vec![], ordinary.clone(), ordinary.clone(), 0),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(&mut decoder, [init()]);
+            seen.feed(&mut decoder, history);
+            seen.feed(&mut decoder, [result(&aggregate)]);
+            assert_eq!(seen.text, expected);
+            assert_eq!(decoder.text.as_deref(), Some(expected.as_str()));
+            assert_eq!(seen.reports.len(), count);
+        }
+    }
+
+    #[test]
+    fn claude_nested_reasoning_tools_and_diagnostics_do_not_report() {
+        let mut decoder = decoder(Provider::Claude).persistent(false, None);
+        let mut seen = Observed::default();
+        let mut nested = assistant(Some("nested"), MARKER);
+        nested["parent_tool_use_id"] = json!("tool");
+        let mut diagnostic = assistant(Some("failure"), MARKER);
+        diagnostic["error"] = json!("unknown");
+        let mut nested_result = result(MARKER);
+        nested_result["parent_tool_use_id"] = json!("tool");
+        let reasoning = json!({"type":"assistant","message":{"id":"primary","content":[
+            {"type":"thinking","text":MARKER}
+        ]}});
+        let tool_result = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","text":MARKER}
+        ]}});
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                nested.clone(),
+                reasoning,
+                tool_result,
+                diagnostic,
+                nested_result,
+            ],
+        );
+        assert!(seen.reports.is_empty());
+        assert!(seen.text.is_empty());
+        assert!(!decoder.terminal);
+        assert!(seen.activity.contains(&"tool_completed".to_owned()));
+        nested["message"]["content"] = json!([{"type":"tool_use","name":"Bash","text":MARKER}]);
+        let error = decoder.decode(nested.to_string().as_bytes()).err().unwrap();
+        assert_eq!(error.code, "permission_denied");
+    }
+
+    fn codex_item(id: &str, phase: &str, text: &str) -> Value {
+        json!({"type":"item.completed","item":{"type":"agent_message","id":id,"phase":phase,"text":text}})
+    }
+
+    #[test]
+    fn codex_reports_share_completed_item_authority_and_preserve_todos() {
+        let plan =
+            |kind| json!({"type":kind,"item":{"id":"plan","type":"todo_list","text":MARKER}});
+        let earlier = codex_item("earlier", "commentary", MARKER);
+        let final_item = codex_item("final", "final_answer", &format!("{MARKER}\nAnswer"));
+        let tail = codex_item("later", "partial_answer", "Partial prose");
+        for enabled in [false, true] {
+            let mut decoder = if enabled {
+                decoder(Provider::Codex)
+            } else {
+                Decoder::new(Provider::Codex, Permission::PromptOnly)
+            };
+            let mut seen = Observed::default();
+            seen.feed(
+                &mut decoder,
+                [
+                    plan("item.started"),
+                    plan("item.completed"),
+                    earlier.clone(),
+                    earlier.clone(),
+                ],
+            );
+            assert_eq!(seen.activity, ["plan_started", "plan_completed"]);
+            assert_eq!(seen.reports.len(), usize::from(enabled));
+            seen.feed(&mut decoder, [final_item.clone(), final_item.clone()]);
+            assert_eq!(
+                seen.text,
+                if enabled {
+                    "Answer".to_owned()
+                } else {
+                    format!("{MARKER}\nAnswer")
+                }
+            );
+            seen.feed(
+                &mut decoder,
+                [tail.clone(), json!({"type":"turn.completed"})],
+            );
+            assert_eq!(
+                decoder.text.as_deref(),
+                Some(if enabled { "Answer" } else { "Partial prose" })
+            );
+            assert_eq!(decoder.text.as_deref(), Some(seen.text.as_str()));
+            assert_eq!(seen.reports.len(), usize::from(enabled) * 2);
+            assert_eq!(
+                seen.source_bytes,
+                if enabled {
+                    MARKER.len() * 4 + "\nAnswer".len() * 2 + "Partial prose".len()
+                } else {
+                    0
+                },
+            );
+        }
+
+        let mut decoder = decoder(Provider::Codex);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                earlier,
+                codex_item("final", "final_answer", MARKER),
+                json!({"type":"turn.completed"}),
+            ],
+        );
+        assert_eq!(
+            usable_run_answer(&decoder).unwrap_err().code,
+            "protocol_error"
+        );
+    }
+
+    #[test]
+    fn report_only_claude_answer_is_a_protocol_failure() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [init(), assistant(Some("only"), MARKER), result(MARKER)],
+        );
+        assert!(seen.text.is_empty());
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        assert_eq!(
+            usable_run_answer(&decoder).unwrap_err().code,
+            "protocol_error"
+        );
+    }
+
+    fn fake_reports_command(cwd: &Path, scenario: Value) -> Vec<std::ffi::OsString> {
+        let path = cwd.join("report-scenario.json");
+        std::fs::write(&path, scenario.to_string()).unwrap();
+        vec![
+            evidence::schema_fake_cli().as_os_str().to_owned(),
+            path.into_os_string(),
+        ]
+    }
+
+    fn report_argv(
+        provider: Provider,
+        session: Session<'_>,
+        cwd: &Path,
+        raw: Option<&str>,
+        other_run_opt_in: bool,
+    ) -> std::result::Result<Launch, Failure> {
+        let mut launch = match provider {
+            Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text", session),
+            Provider::Codex => codex_run_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                config_path(cwd)?,
+                session,
+            ),
+        };
+        let spec = raw
+            .map(serde_json::from_str::<&RawValue>)
+            .transpose()
+            .unwrap();
+        prepare_report_launch(&mut launch, provider, session, spec, other_run_opt_in)?;
+        Ok(launch)
+    }
+
+    #[test]
+    fn report_instruction_rebuilds_on_claude_resume_and_is_absent_on_opt_out() {
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let changed = SPEC.replace("checked", "reviewed");
+        for (session, spec, expected) in [
+            (Session::Persistent, Some(SPEC), "checked"),
+            (Session::Resume(ID), Some(changed.as_str()), "reviewed"),
+            (Session::Resume(ID), None, ""),
+        ] {
+            let launch = report_argv(Provider::Claude, session, root.path(), spec, false).unwrap();
+            let argv: Vec<_> = launch.argv().map(String::as_str).collect();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--system-prompt-snapshot", "off"])
+            );
+            let instructions: Vec<_> = argv
+                .windows(2)
+                .filter(|pair| pair[0] == "--append-system-prompt")
+                .collect();
+            assert_eq!(instructions.len(), usize::from(spec.is_some()));
+            if let Some(pair) = instructions.first() {
+                assert!(pair[1].contains(&format!(r#""{expected}":{{"name":"string"}}"#)));
+                assert_eq!(pair[1].contains("\"checked\""), expected == "checked");
+                assert!(
+                    launch
+                        .required()
+                        .any(|scope| scope.options.contains(&"--append-system-prompt"))
+                );
+                assert!(!argv.contains(&"--allowedTools"));
+            }
+        }
+    }
+
+    #[test]
+    fn report_static_refusals_precede_spec_validation() {
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        for session in [Session::Persistent, Session::Resume(ID)] {
+            let error = report_argv(Provider::Codex, session, root.path(), Some("{}"), false)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "unsupported_setting");
+            assert!(error.message.contains("fresh ephemeral run"));
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            let error = report_argv(provider, Session::Ephemeral, root.path(), Some("{}"), true)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "unsupported_setting");
+            let error = report_argv(provider, Session::Ephemeral, root.path(), Some("{}"), false)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn report_arguments_use_guarded_native_launch_with_strict_codex_config() {
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let cwd = root.path();
+        let launch =
+            report_argv(Provider::Codex, Session::Ephemeral, cwd, Some(SPEC), false).unwrap();
+        let unchanged = report_argv(Provider::Codex, Session::Ephemeral, cwd, None, false).unwrap();
+        let argv: Vec<_> = launch.argv().map(String::as_str).collect();
+        let instruction = argv
+            .windows(2)
+            .find_map(|pair| {
+                (pair[0] == "--config")
+                    .then(|| pair[1].strip_prefix("developer_instructions="))
+                    .flatten()
+            })
+            .expect("one encoded instruction");
+        assert_eq!(
+            serde_json::from_str::<String>(instruction).unwrap(),
+            ReportSpec::read(SPEC.as_bytes()).unwrap().instruction()
+        );
+        assert!(
+            unchanged
+                .argv()
+                .all(|arg| !arg.starts_with("developer_instructions="))
+        );
+        let prefix = fake_reports_command(
+            cwd,
+            json!({"run":{
+                "expect_argv":{
+                    "prefix":["exec"],"suffix":["-"],
+                    "contains":["--strict-config","features.shell_tool=false",format!("developer_instructions={instruction}")]
+                },
+                "steps":[{"read_stdin":{"expect":"Synthetic prompt"}}]
+            }}),
+        );
+        let argv = command(&prefix, launch.argv());
+        let mut oversized = argv.clone();
+        oversized[2..]
+            .iter_mut()
+            .find(|arg| arg.to_string_lossy().starts_with("developer_instructions="))
+            .unwrap()
+            .push("\"".repeat(3_000_000));
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let run = async |argv: &[std::ffi::OsString]| {
+            crate::process::CHECK_RUN_ARGUMENTS
+                .scope(
+                    (),
+                    run_child(
+                        Invocation {
+                            argv,
+                            cwd,
+                            input: b"Synthetic prompt".to_vec(),
+                            interactive: false,
+                            blank_records: false,
+                            label: "run",
+                        },
+                        &mut |_| Ok(Reply::Nothing),
+                        &stop,
+                        Instant::now() + Duration::from_secs(10),
+                        None,
+                    ),
+                )
+                .await
+        };
+        assert_eq!(run(&argv).await.unwrap().code, 0);
+        assert_eq!(
+            run(&oversized).await.err().unwrap().into_failure().code,
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_report_launch_requires_instruction_flag_in_native_help() {
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let cwd = root.path();
+        let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None, false).unwrap();
+        let opted_in =
+            report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC), false).unwrap();
+        let argv = fake_reports_command(cwd, json!({"help":{"omit":["--append-system-prompt"]}}));
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let mut installation = Installation::new(
+            Provider::Claude,
+            argv,
+            cwd,
+            &stop,
+            Instant::now() + Duration::from_secs(10),
+            HelpCache::default(),
+        );
+        assert!(installation.missing(&[&baseline]).await.unwrap().is_none());
+        let problem = installation.missing(&[&opted_in]).await.unwrap().unwrap();
+        assert_eq!(
+            problem,
+            "The CLI lacks required options: --append-system-prompt."
+        );
     }
 }
