@@ -172,7 +172,10 @@ class RunOperation:
     @property
     def opt_ins(self) -> frozenset[str]:
         """The opt-in request fields the request carries; `hello` must list their features."""
-        return frozenset(run_opt_ins(self.request))
+        fields = set(run_opt_ins(self.request))
+        if self.request.output_schema is not None:
+            fields.add("output_schema")
+        return frozenset(fields)
 
     def inbound(self) -> InboundFrames:
         return InboundFrames(self.run_id, self.request.provider, self.opt_ins)

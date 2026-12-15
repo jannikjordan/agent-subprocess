@@ -6,10 +6,12 @@
 //! `unsupported_setting` before anything launches.
 
 use crate::hooks;
-use crate::providers::Provider;
+use crate::platform::Platform;
+use crate::providers::{Permission, Provider, Session};
 
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
+pub(crate) const OUTPUT_SCHEMA: &str = "output_schema";
 const AUTO_REVIEW: &str = "interactive_auto_review";
 const FULL_ACCESS: &str = "interactive_full_access";
 pub(crate) const PERMISSION_MODES: [(&str, &str); 2] =
@@ -94,16 +96,14 @@ pub fn supports(provider: Provider, feature: &str) -> bool {
         && rows.all(|row| row.passed && !row.evidence.is_empty())
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RunRoute {
     pub provider: Provider,
-    pub platform: crate::platform::Platform,
-    pub permission: crate::providers::Permission,
+    pub platform: Platform,
+    pub permission: Permission,
     pub retention: Retention,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retention {
     Ephemeral,
@@ -111,22 +111,60 @@ pub(crate) enum Retention {
     Resume,
 }
 
+impl RunRoute {
+    pub(crate) fn new(
+        provider: Provider,
+        platform: Platform,
+        permission: Permission,
+        session: Session<'_>,
+    ) -> Self {
+        let retention = match session {
+            Session::Ephemeral => Retention::Ephemeral,
+            Session::Persistent => Retention::Persistent,
+            Session::Resume(_) => Retention::Resume,
+        };
+        Self {
+            provider,
+            platform,
+            permission,
+            retention,
+        }
+    }
+}
+
+// Each enabled row needs a passing receipt from the reviewed core and SDK.
+const SCHEMA_ROUTES: &[(RunRoute, &str)] = &[];
+
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_SCHEMA_ROUTES: Vec<RunRoute>;
 }
 
-/// One evidence lookup for the run route and future inventory entry. Until
-/// activation, only an exact fixture row on the fake CLI can pass.
-#[cfg(test)]
-pub(crate) fn supports_output_schema(route: RunRoute, executable: Option<&[String]>) -> bool {
-    TEST_SCHEMA_ROUTES
-        .try_with(|rows| rows.contains(&route))
-        .unwrap_or(false)
-        && !hooks::evidence_off(route.provider.name(), "output_schema")
-        && executable
-            .and_then(|argv| argv.first())
-            .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
+/// Use the same evidence for inventory and inference.
+pub(crate) fn supports_output_schema(route: RunRoute, _executable: Option<&[String]>) -> bool {
+    if hooks::evidence_off(route.provider.name(), OUTPUT_SCHEMA) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Ok(allowed) = TEST_SCHEMA_ROUTES.try_with(|rows| rows.contains(&route)) {
+        return allowed
+            && crate::operation::TEST_DISCOVERY_CANDIDATES
+                .try_with(|candidates| {
+                    _executable.is_none_or(|argv| {
+                        candidates
+                            .iter()
+                            .any(|path| path == std::path::Path::new(&argv[0]))
+                    })
+                })
+                .unwrap_or_else(|_| {
+                    _executable
+                        .and_then(|argv| argv.first())
+                        .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
+                });
+    }
+    SCHEMA_ROUTES
+        .iter()
+        .any(|&(candidate, receipt)| candidate == route && !receipt.is_empty())
 }
 
 #[cfg(test)]

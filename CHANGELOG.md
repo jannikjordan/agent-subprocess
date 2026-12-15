@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Add `RunRequest.output_schema` and `RunResult.structured_output` to
+  the Python SDK and negotiate structured output in protocol 1. Provider
+  routes require separate live qualification.
+
 ### Fixed
 
 - Accept newer stable CLI releases for ephemeral interactive sessions.

@@ -159,7 +159,6 @@ pub struct Spec {
     pub label: &'static str,
 }
 
-#[cfg(test)]
 impl Spec {
     /// Check the native limits against the exact argv and environment to be launched.
     pub(crate) fn check_argument_size(&self) -> Result<()> {
@@ -167,7 +166,6 @@ impl Spec {
     }
 }
 
-#[cfg(test)]
 fn argument_size_failure() -> Failure {
     Failure::new(
         "invalid_request",
@@ -176,7 +174,6 @@ fn argument_size_failure() -> Failure {
 }
 
 /// Keep an argument-size refusal from looking like a retryable discovery error.
-#[cfg(test)]
 pub(crate) fn map_argument_size_error(error: Error) -> Error {
     #[cfg(unix)]
     if matches!(&error, Error::Os(os) if os.raw_os_error() == Some(libc::E2BIG)) {
@@ -187,10 +184,10 @@ pub(crate) fn map_argument_size_error(error: Error) -> Error {
     error
 }
 
-#[cfg(test)]
 tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
+    #[cfg(test)]
     pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
 }
 
@@ -411,7 +408,6 @@ pub(crate) async fn run_child_in<T>(
         Err(error) => {
             // Unix can report execve failures after a contained child was
             // created. Map both spawn and exec errors before probes see them.
-            #[cfg(test)]
             let error = if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
                 map_argument_size_error(error)
             } else {
@@ -439,13 +435,11 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
         return Err(Failure::cancelled().into());
     }
     check_deadline(deadline)?;
-    #[cfg(test)]
-    {
-        if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
-            spec.check_argument_size()?;
-        }
-        crate::run_test_hooks::before_spawn(&spec)?;
+    if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
+        spec.check_argument_size()?;
     }
+    #[cfg(test)]
+    crate::run_test_hooks::before_spawn(&spec)?;
     let mut child = spawn_contained(spec, stop, deadline).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await

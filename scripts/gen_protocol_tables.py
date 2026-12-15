@@ -21,6 +21,7 @@ TARGETS = {"python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.p
 ENUMS = (
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
+    ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
     ("SESSION_ERROR_CODES", "common", "/$defs/session_error_code/anyOf/1"),
     ("SDK_ERROR_CODES", "common", "/$defs/sdk_error_code"),
     ("ERROR_REASONS", "common", "/$defs/error_reason"),

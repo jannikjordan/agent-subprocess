@@ -176,13 +176,23 @@ impl Serialize for Number {
 }
 
 /// The scalar types shared by schema enums and report fields.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Scalar {
     Null,
     Boolean(bool),
     Number(Number),
     String(String),
+}
+
+impl Serialize for Scalar {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Boolean(value) => value.serialize(serializer),
+            Self::Number(value) => value.serialize(serializer),
+            Self::String(value) => value.serialize(serializer),
+        }
+    }
 }
 
 /// Exact scalar types supported by schemas and report specifications.
@@ -221,12 +231,21 @@ impl ScalarKind {
     }
 }
 
-#[derive(Eq, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Eq, PartialEq)]
 pub(crate) enum ExactValue {
     Scalar(Scalar),
     Object(Object),
     Array(Vec<ExactValue>),
+}
+
+impl Serialize for ExactValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Scalar(value) => value.serialize(serializer),
+            Self::Object(value) => value.serialize(serializer),
+            Self::Array(value) => value.serialize(serializer),
+        }
+    }
 }
 
 impl ExactValue {
@@ -298,6 +317,7 @@ impl Payload {
         Ok(Self { value, json })
     }
 
+    #[cfg(test)]
     pub(crate) fn compact(&self) -> &str {
         &self.json
     }

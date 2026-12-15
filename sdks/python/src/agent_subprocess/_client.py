@@ -15,7 +15,10 @@ from pathlib import Path
 
 from . import _protocol_tables
 from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
-from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
+from ._models import (
+    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionRequest,
+)
 from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
@@ -37,6 +40,7 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
+        self._schema_requested = request.output_schema is not None
         self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
         self._sequence = 0
         self._consumer = False
@@ -63,13 +67,16 @@ class Session:
                 return
 
     async def wait(self) -> RunResult:
-        """Return the same result whether or not a stream is being consumed."""
-        return await asyncio.shield(self._result)
+        """Return the terminal result, or raise on a refused schema setting."""
+        result = await asyncio.shield(self._result)
+        if self._schema_requested and result.error and result.error.code == "unsupported_setting":
+            raise RunSettingError(result.error.code, result.error.message)
+        return result
 
     async def cancel(self) -> RunResult:
         """Request cancellation of an active run and wait for cleanup."""
         self._transport.cancel()
-        return await self.wait()
+        return await asyncio.shield(self._result)
 
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.

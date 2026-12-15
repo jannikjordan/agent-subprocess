@@ -15,6 +15,7 @@ Options:
       --ignore-rules
           Mentions --restricted in a description
       --strict-config
+      --output-schema <FILE>
           Mentions --restricted in a description
       --skip-git-repo-check
           Mentions --restricted in a description

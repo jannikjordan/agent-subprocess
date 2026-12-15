@@ -1,0 +1,20 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Disabling schema evidence refuses the request before any provider process.",
+  "operation": "run",
+  "requires": ["output_schema"],
+  "setup": {
+    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "claude:output_schema"}
+  },
+  "request": {
+    "provider": "claude",
+    "prompt": {"text": "Return the synthetic count."},
+    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"
+  },
+  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}, "structured_output_json": null},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

@@ -12,7 +12,8 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 #[cfg(test)]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -186,10 +187,8 @@ impl Launch {
     }
 }
 
-#[cfg(test)]
 pub(crate) struct SchemaOperand(usize);
 
-#[cfg(test)]
 impl Launch {
     /// Include the flag in the same scoped requirements as the other options.
     /// Fill the operand at launch so a Codex schema path stays native.
@@ -197,11 +196,7 @@ impl Launch {
     /// Process listings can expose inline Claude schemas and both providers'
     /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
     pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
-        let flag = match provider {
-            Provider::Claude => "--json-schema",
-            Provider::Codex => "--output-schema",
-        };
-        self.add_run_option(flag, String::new())
+        self.add_run_option(output_schema_flag(provider), String::new())
     }
 
     fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
@@ -214,6 +209,7 @@ impl Launch {
     }
 
     /// Add the instruction to the already restricted launch without changing its tools.
+    #[cfg(test)]
     pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::reports::ReportSpec) {
         let instruction = spec.instruction();
         match provider {
@@ -226,7 +222,13 @@ impl Launch {
     }
 }
 
-#[cfg(test)]
+pub(crate) fn output_schema_flag(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "--json-schema",
+        Provider::Codex => "--output-schema",
+    }
+}
+
 impl SchemaOperand {
     pub(crate) fn bind(self, launch_args: &mut [OsString], value: &OsStr) {
         launch_args[self.0] = value.to_owned();
@@ -738,13 +740,11 @@ pub enum Shape {
     /// count is lost.
     Count,
     /// Keep a payload as raw JSON text and reject repeated occurrences.
-    #[cfg(test)]
     Raw,
     #[cfg(test)]
     Identity,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
-    #[cfg(test)]
     Extended(&'static Shape, &'static [(&'static str, Shape)]),
 }
 
@@ -768,7 +768,6 @@ const CODEX_EVENT: Shape = Shape::Object(&[
     ("item", CODEX_ITEM),
 ]);
 
-#[cfg(test)]
 const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
     &CODEX_EVENT,
     &[
@@ -817,7 +816,6 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ),
 ]);
 
-#[cfg(test)]
 const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
@@ -856,10 +854,8 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-#[cfg(test)]
 const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
-#[cfg(test)]
 fn claude_api_status(status: u64) -> Option<Failure> {
     match status {
         401 => recognized_error("authentication required"),
@@ -868,7 +864,6 @@ fn claude_api_status(status: u64) -> Option<Failure> {
     }
 }
 
-#[cfg(test)]
 fn claude_api_diagnostic(text: &str) -> Option<Failure> {
     let text = text.trim().to_ascii_lowercase();
     let diagnostic = text.strip_prefix("api error: ").unwrap_or(&text);
@@ -898,7 +893,6 @@ impl Shape {
                 .iter()
                 .find(|(member, _)| *member == name)
                 .map(|(_, shape)| shape),
-            #[cfg(test)]
             Self::Extended(base, members) => members
                 .iter()
                 .find(|(member, _)| *member == name)
@@ -915,7 +909,6 @@ impl<'de> DeserializeSeed<'de> for &'static Shape {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         match self {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
-            #[cfg(test)]
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
             _ => deserializer.deserialize_any(self),
         }
@@ -986,7 +979,6 @@ impl<'de> Visitor<'de> for &'static Shape {
                         continue;
                     }
                     let unique = matches!(self, Shape::Unique);
-                    #[cfg(test)]
                     let unique = unique
                         || matches!(shape, Shape::Raw)
                         || matches!(self, Shape::Extended(..));
@@ -1051,14 +1043,12 @@ impl EventKind {
 
 pub type Decoded = Option<(EventKind, String)>;
 
-#[cfg(test)]
 #[derive(Default)]
 struct CodexScope<'a> {
     thread: Option<&'a str>,
     turn: Option<&'a str>,
 }
 
-#[cfg(test)]
 impl<'a> CodexScope<'a> {
     fn read(event: &'a Map<String, Value>) -> Result<Self, Failure> {
         Ok(Self {
@@ -1086,7 +1076,6 @@ impl<'a> CodexScope<'a> {
     }
 }
 
-#[cfg(test)]
 enum CodexObservation<'a> {
     Other,
     TurnStarted,
@@ -1096,20 +1085,18 @@ enum CodexObservation<'a> {
     },
 }
 
-#[cfg(test)]
 struct AssistantItem<'a> {
     phase: Option<&'a str>,
     completed_text: Option<&'a str>,
 }
 
-#[cfg(test)]
 struct AssistantCompletion {
     reported_phase: Option<String>,
     text: String,
+    #[cfg(test)]
     display: Option<String>,
 }
 
-#[cfg(test)]
 enum CodexItem {
     Other,
     Assistant {
@@ -1120,7 +1107,6 @@ enum CodexItem {
 
 /// Both transports use the same item lifecycle. Exec learns IDs from records,
 /// while App Server must supply both IDs from the acknowledged turn.
-#[cfg(test)]
 #[derive(Default)]
 struct CodexAuthority {
     thread: Option<String>,
@@ -1132,8 +1118,8 @@ struct CodexAuthority {
     item_bytes: usize,
 }
 
-#[cfg(test)]
 impl CodexAuthority {
+    #[cfg(test)]
     fn acknowledged(thread: &str, turn: &str) -> Result<Self, Failure> {
         if thread.is_empty() || turn.is_empty() {
             return Err(Failure::protocol(
@@ -1244,6 +1230,7 @@ impl CodexAuthority {
                 completion: item.completed_text.map(|text| AssistantCompletion {
                     reported_phase: reported_phase.map(str::to_owned),
                     text: text.to_owned(),
+                    #[cfg(test)]
                     display: None,
                 }),
             },
@@ -1271,6 +1258,7 @@ impl CodexAuthority {
             .map(|completion| completion.text.as_str())
     }
 
+    #[cfg(test)]
     fn set_display(&mut self, id: &str, display: String) {
         let Some(CodexItem::Assistant {
             completion: Some(completion),
@@ -1285,7 +1273,6 @@ impl CodexAuthority {
     }
 }
 
-#[cfg(test)]
 fn observe_codex_exec(
     authority: &mut CodexAuthority,
     kind: &str,
@@ -1331,7 +1318,6 @@ fn observe_codex_exec(
     authority.observe(scope, observation, terminal)
 }
 
-#[cfg(test)]
 fn nonempty_text(value: &Value) -> Result<&str, Failure> {
     value
         .as_str()
@@ -1339,7 +1325,6 @@ fn nonempty_text(value: &Value) -> Result<&str, Failure> {
         .ok_or_else(invalid_record)
 }
 
-#[cfg(test)]
 pub(crate) fn output_invalid() -> Failure {
     Failure::new(
         "output_invalid",
@@ -1855,15 +1840,12 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
-    #[cfg(test)]
     output_schema: bool,
-    #[cfg(test)]
     codex_authority: Option<CodexAuthority>,
     #[cfg(test)]
     reports: Option<ReportAdapter>,
     #[cfg(test)]
     report_record: ReportRecord,
-    #[cfg(test)]
     pub(crate) schema_payload: Option<String>,
     /// The provider reported that the session started.
     started: bool,
@@ -1892,15 +1874,12 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
-            #[cfg(test)]
             output_schema: false,
-            #[cfg(test)]
             codex_authority: None,
             #[cfg(test)]
             reports: None,
             #[cfg(test)]
             report_record: ReportRecord::default(),
-            #[cfg(test)]
             schema_payload: None,
             started: false,
             persistent: false,
@@ -1919,13 +1898,11 @@ impl Decoder {
     }
 
     /// Accept Claude's synthetic result tool only on a schema launch.
-    #[cfg(test)]
     pub(crate) fn enable_output_schema(&mut self) {
         self.output_schema = true;
         self.enable_codex_authority();
     }
 
-    #[cfg(test)]
     fn enable_codex_authority(&mut self) {
         if self.provider == Provider::Codex {
             self.codex_authority = Some(CodexAuthority {
@@ -1972,7 +1949,6 @@ impl Decoder {
     }
 
     pub(crate) fn recognize_run_stderr(&self, diagnostic: &str) -> Option<Failure> {
-        #[cfg(test)]
         if self.provider == Provider::Claude && self.output_schema {
             return claude_api_diagnostic(diagnostic);
         }
@@ -1989,7 +1965,6 @@ impl Decoder {
     }
 
     fn allows_claude_tool(&self, name: &str) -> bool {
-        #[cfg(test)]
         if self.output_schema && name == "StructuredOutput" {
             return true;
         }
@@ -2006,13 +1981,16 @@ impl Decoder {
             Provider::Codex => &CODEX_EVENT,
             Provider::Claude => &CLAUDE_EVENT,
         };
-        #[cfg(test)]
         let shape = if self.output_schema {
             match self.provider {
                 Provider::Codex => &IDENTIFIED_CODEX_EVENT,
                 Provider::Claude => &SCHEMA_CLAUDE_EVENT,
             }
-        } else if self.reports.is_some() {
+        } else {
+            shape
+        };
+        #[cfg(test)]
+        let shape = if self.reports.is_some() {
             match self.provider {
                 Provider::Codex => &IDENTIFIED_CODEX_EVENT,
                 Provider::Claude => &REPORT_CLAUDE_EVENT,
@@ -2141,7 +2119,6 @@ impl Decoder {
             .and_then(Value::as_str);
         let activity = match kind {
             "item.started" | "item.completed" => self.codex_tool_activity(item_type)?,
-            #[cfg(test)]
             "item.updated" if self.codex_authority.is_some() => {
                 self.codex_tool_activity(item_type)?;
                 None
@@ -2149,7 +2126,6 @@ impl Decoder {
             _ => None,
         };
         // A scope or replay defect must not defer an enforceable tool refusal.
-        #[cfg(test)]
         if let Some(authority) = &mut self.codex_authority
             && observe_codex_exec(authority, kind, event, self.terminal)?
         {
@@ -2167,12 +2143,13 @@ impl Decoder {
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
-                #[cfg(test)]
                 if let Some(authority) = &self.codex_authority {
                     if self.output_schema {
                         self.text = authority.final_text().map(str::to_owned);
                         self.schema_payload = self.text.clone();
-                    } else {
+                    }
+                    #[cfg(test)]
+                    if !self.output_schema {
                         let final_text = authority.final_completion().map(|completion| {
                             completion
                                 .display
@@ -2197,7 +2174,6 @@ impl Decoder {
                     .and_then(Value::as_object)
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str);
-                #[cfg(test)]
                 if self.output_schema && message.is_none() {
                     return Err(invalid_record());
                 }
@@ -2282,7 +2258,7 @@ impl Decoder {
         #[cfg(test)]
         let check_tools = self.claude_initialized || self.output_schema || self.reports.is_some();
         #[cfg(not(test))]
-        let check_tools = self.claude_initialized;
+        let check_tools = self.claude_initialized || self.output_schema;
         if !check_tools {
             return Ok(None);
         }
@@ -2369,7 +2345,6 @@ impl Decoder {
     }
 
     fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
-        #[cfg(test)]
         let schema_failure = if self.output_schema {
             self.claude_schema_failure(event)?
         } else {
@@ -2378,7 +2353,6 @@ impl Decoder {
         self.complete()?;
         self.native_session_id = token(event.get("session_id")).or(self.native_session_id.take());
         self.usage = usage(event.get("usage"));
-        #[cfg(test)]
         if let Some(failure) = schema_failure {
             self.error = Some(failure);
             return Ok(None);
@@ -2417,7 +2391,6 @@ impl Decoder {
                 "Claude did not report its tool capabilities.",
             ));
         }
-        #[cfg(test)]
         if self.output_schema {
             self.schema_payload = event
                 .get("structured_output")
@@ -2428,7 +2401,6 @@ impl Decoder {
         Ok(Some((EventKind::AnswerSnapshot, text.to_owned())))
     }
 
-    #[cfg(test)]
     fn claude_schema_failure(
         &self,
         event: &Map<String, Value>,

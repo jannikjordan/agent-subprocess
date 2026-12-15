@@ -31,12 +31,12 @@ import _binaries
 import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
-from _exact_run_fixture import FixtureRequest, MUTATED, PAYLOAD, assert_exact_request, exact_run_case, exact_run_codec
+from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
-from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
+from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunSettingError, SessionError, SessionFailure
 from agent_subprocess import _client, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
@@ -474,10 +474,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 with (
                     patch.object(self, "root", root),
                     patch(f"{__name__}.real_core", return_value=binary.resolve()),
-                    patch(f"{__name__}.RunRequest", FixtureRequest),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
-                    exact_run_codec(),
                 ):
                     if expected == PAYLOAD:
                         await self.check(case)
@@ -641,7 +639,14 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             # Leaving the scope settles the run, so the result counts as received here.
             terminal()
             events.extend([event async for event in stream])
-        result = await session.wait()
+        try:
+            result = await session.wait()
+        except RunSettingError as error:
+            result = events[-1].result
+            self.assertIsNotNone(request.output_schema)
+            self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
+            self.assertIn("output_schema", error.message)
+            self.assertNotIn("started", [event.kind for event in events])
         self.assert_stream(session, request, events, result)
         return events, result
 
@@ -721,7 +726,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}
-        self.assertEqual(missing_features(case), sorted(case["requires"]))
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"output_schema"})):
+            self.assertEqual(missing_features(case), ["reports"])
         self.assertEqual(exclusion(case), FEATURE_SKIPPED)
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])

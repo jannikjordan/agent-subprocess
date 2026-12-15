@@ -24,6 +24,7 @@ pub const FEATURES: &[&str] = &[
     "interactive",
     "interactive_permission_modes",
     "interactive_ephemeral",
+    crate::evidence::OUTPUT_SCHEMA,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -50,9 +51,8 @@ pub struct RunFrame {
     /// `session` is `persistent`; the default `ephemeral` is false.
     pub persistent: bool,
     pub resume_session_id: Option<String>,
-    /// Internal until wire negotiation is activated. Keep the exact JSON for
-    /// the schema compiler, including duplicate names and numeric spelling.
-    #[cfg(test)]
+    /// Keep the exact JSON for the schema compiler, including duplicate
+    /// names and numeric spelling.
     pub(crate) output_schema: Option<Box<RawValue>>,
 }
 
@@ -186,8 +186,16 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             executable: executable(frame.get("executable"))?,
             persistent: persistent(frame)?,
             resume_session_id: string_if_present(frame, "resume_session_id")?,
-            #[cfg(test)]
-            output_schema: None,
+            output_schema: frame
+                .get("output_schema")
+                .map(|value| {
+                    let raw = value.as_str().ok_or(())?;
+                    if !raw.starts_with('{') {
+                        return Err(());
+                    }
+                    RawValue::from_string(raw.to_owned()).map_err(|_| ())
+                })
+                .transpose()?,
         })
     })();
     match parsed {
@@ -253,7 +261,6 @@ enum Projection {
 
 enum PayloadFormat {
     Decoded,
-    #[cfg(test)]
     Raw,
 }
 
@@ -330,7 +337,6 @@ impl<'de> Visitor<'de> for Members<'_> {
                             PayloadFormat::Decoded => {
                                 serde_json::from_str(raw.get()).unwrap_or(Value::Null)
                             }
-                            #[cfg(test)]
                             PayloadFormat::Raw => crate::exact_json::raw_text(raw),
                         }
                     }
@@ -462,6 +468,13 @@ const RUN: &[Field] = &[
     plain("executable"),
     plain("session"),
     plain("resume_session_id"),
+    Field {
+        name: "output_schema",
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Raw,
+        },
+    },
 ];
 const INVENTORY: &[Field] = &[
     plain("type"),
@@ -624,7 +637,6 @@ pub(crate) struct RunResult {
     pub(crate) actual_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     // Keep exact decimals out of serde_json::Value through the final write.
-    #[cfg(test)]
     pub(crate) structured_output: Option<Box<RawValue>>,
 }
 
@@ -637,7 +649,6 @@ impl Serialize for RunResult {
         result.serialize_entry("provider", self.provider)?;
         result.serialize_entry("run_id", &self.run_id)?;
         result.serialize_entry("status", self.status)?;
-        #[cfg(test)]
         if let Some(output) = &self.structured_output {
             result.serialize_entry("structured_output", output)?;
         }
@@ -1149,7 +1160,6 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         native_session_id: None,
         actual_model: None,
         usage: None,
-        #[cfg(test)]
         structured_output: None,
     }
 }

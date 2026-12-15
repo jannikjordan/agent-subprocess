@@ -42,7 +42,7 @@ from unittest.mock import PropertyMock, patch
 import _case_outcomes
 import _public_worker
 from _binaries import FixtureMissing, fake_core
-from _exact_run_fixture import FixtureRequest, MUTATED, PAYLOAD, assert_exact_request, exact_run_case, exact_run_codec
+from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
@@ -778,7 +778,7 @@ class ExactSdkFixtureTest(_TransportCase):
                 root = Path(directory)
                 case = exact_run_case(result)
                 case["expect"]["sdk_frame"] = {"type": "run", "fields": {}, "output_schema_json": schema}
-                with patch.object(self, "root", root), patch(f"{__name__}.RunRequest", FixtureRequest), exact_run_codec():
+                with patch.object(self, "root", root):
                     if result == schema == PAYLOAD:
                         await self.check(case)
                     else:
@@ -1155,14 +1155,48 @@ class PublicFixtureTest(_PublicRunCase):
                 root = Path(directory)
                 case = exact_run_case(expected)
                 case["expect"]["events"] = {"kinds": ["finished"]}
-                with patch.object(self, "root", root), patch(f"{__name__}.RunRequest", FixtureRequest):
+                with patch.object(self, "root", root):
                     if expected == PAYLOAD:
-                        await self.check(case, case_context=exact_run_codec)
+                        await self.check(case)
                     else:
                         with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
-                            await self.check(case, case_context=exact_run_codec)
+                            await self.check(case)
                     assert_exact_request(self, self.observed())
                     await self.abandon(self.worker)
+
+    async def test_exact_vectors_on_the_public_terminal_path(self):
+        vectors = exact_vectors()
+        for accepted in ("accept", "reject"):
+            entries = vectors[accepted]
+            for vector in entries:
+                with self.subTest(vector=vector["name"]), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    case = exact_run_case(vector.get("equal"))
+                    step = case["core"]["scenario"]["steps"][-1]
+                    step["emit_raw"] = step["emit_raw"].replace(PAYLOAD, vector["input"])
+                    case["expect"]["events"] = {"kinds": ["finished"]}
+                    if accepted == "reject":
+                        case["expect"]["result"].update(status="failed", error={"code": "core_error"})
+                    else:
+                        case["request"]["output_schema_json"] = vector["input"]
+                    with patch.object(self, "root", Path(directory)):
+                        await self.check(case)
+                        await self.abandon(self.worker)
+
+    async def test_structured_output_survives_queue_overflow(self):
+        case = exact_run_case(PAYLOAD)
+        core = case["core"]["scenario"]["steps"]
+        core[-1:-1] = [
+            {"emit": {"type": "event", "run_id": "{run_id}", "provider": "codex",
+                      "sequence": sequence, "kind": "activity", "activity": "working"}}
+            for sequence in range(1, 150)
+        ]
+        core[-1]["emit_raw"] = core[-1]["emit_raw"][:-1] + ',"truncated":true}'
+        case["control"] = {"consume": "after_result"}
+        case["expect"]["events"] = {"tail": [
+            {"kind": "activity", "activity": "stream_truncated"}, {"kind": "finished"}
+        ]}
+        case["expect"]["truncation"] = {"live_events": 128}
+        await self.check(case)
 
     SCENARIO = {
         "stdin": "on_demand",

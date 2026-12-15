@@ -85,7 +85,7 @@ rows guard against SDK defects and protect the provider processes.
   the `session_not_found` and `session_busy` codes (`resume_session_id`).
   An SDK treats an unsolicited opt-in value as a frame error. The core
   always sends `hello.features`. Inventory `features` needs no request
-  opt-in. The core omits it when the provider lacks interactive support.
+  opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
 - The interactive session is opt-in as a whole (feature `interactive`):
@@ -93,8 +93,8 @@ rows guard against SDK defects and protect the provider processes.
   result of `finished`, the codes `turn_active`,
   `session_closing` and `unsupported_operation`, and the error `reason`
   member appear only in a session the SDK opened. The schemas keep them
-  apart: a run or an inventory error uses `error_code` without `reason`,
-  and a session uses `session_error`. See
+  apart. A run uses `run_error_code`, an inventory uses the shared codes
+  except resume errors, and a session uses `session_error`. See
   [interactive sessions](#interactive-sessions).
 - An SDK requires `interactive_permission_modes` in `hello.features` before
   requesting `auto_review` or `full_access`. Without it, the SDK returns
@@ -142,7 +142,7 @@ operation as `failed` with `core_error`.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id` |
+| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
@@ -215,6 +215,43 @@ A cancelled run whose core writer queue overflowed:
 {"type":"cancel"}
 {"type":"finished","result":{"run_id":"6f1c2a9e","provider":"codex","status":"cancelled","text":null,"error":{"code":"cancelled","message":"The run was cancelled."},"native_session_id":null,"actual_model":null,"usage":null},"truncated":true}
 ```
+
+#### Structured output
+
+The SDK may send `output_schema` after a hello that lists that feature.
+Without the bit, the SDK reports `core_error` before its first write.
+An unverified provider, platform, permission profile and session mode
+combination returns `unsupported_setting` before discovery. A compatible
+CLI must also declare the schema option in its help.
+
+The schema root is a closed object. Each object has 1-100 properties,
+lists each property exactly once in `required`, and sets
+`additionalProperties` to false. Arrays have one item schema. Typed
+scalars are `string`, `boolean`, `integer`, `number` and `null`.
+Scalar enums have 1-100 distinct values of the specified type. A non-root
+`anyOf` has 2-8 branches without a direct union branch. Typed nodes allow
+`title` and `description`. Unions allow `description`. Other keywords,
+references and formats are outside the subset. The compact UTF-8 schema
+limit is 16 KiB, with up to 10 schema nodes on a path.
+
+Both schema and output use strict UTF-8 JSON with Unicode scalar strings.
+Duplicate decoded names fail at every level, including repeated schema or
+output fields. Each payload has at most 32 containers along a path and
+65,536 values including the root. Numbers use exact decimal comparison.
+Tokens have up to 64 bytes, explicit exponent magnitude up to 999, up to 34
+significant digits and adjusted exponent from -308 through 18 for nonzero
+values. Values are within the signed 64-bit endpoints. Signed zero
+normalizes to zero, integral decimals satisfy `integer`, and booleans are
+distinct from numbers. Equivalent number spellings count as one enum value.
+
+On opted-in success `result.structured_output` is a validated object of
+up to 1 MiB compact UTF-8 JSON. Validation has a 1,000,000-step budget and
+counts toward the deadline. The field is absent on failure and on
+ordinary runs. An invalid schema gives `invalid_request`. An invalid,
+missing or ambiguous final object after otherwise successful completion
+gives `output_invalid`. Native framing defects retain `protocol_error`.
+A malformed or unsolicited structured result from the core gives
+`core_error`. [Provider handling](providers.md#structured-output)
 
 #### Session writer claims
 
@@ -896,6 +933,7 @@ rejected `command_result`.
 | `quota_exceeded` | The provider reported a usage or rate limit. |
 | `provider_error` | The provider reported a failure, or the host could not run or contain the CLI. |
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
+| `output_invalid` | Opt-in (`output_schema`). The output was missing or invalid, or the run exhausted structured output retries or the local validation step budget. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |

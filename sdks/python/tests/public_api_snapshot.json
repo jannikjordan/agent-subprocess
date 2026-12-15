@@ -13,6 +13,7 @@
     "RunEvent",
     "RunRequest",
     "RunResult",
+    "RunSettingError",
     "RunStatus",
     "Session",
     "SessionMode",
@@ -353,12 +354,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -422,18 +423,25 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "output_schema",
+            "type": "collections.abc.Mapping[str, object] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
     },
     "RunResult": {
       "kind": "class",
-      "doc": "The authoritative terminal outcome of a run.",
+      "doc": "The terminal outcome, with a structured object after opted-in success.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -490,8 +498,36 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "structured_output",
+            "type": "dict[str, object] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
+      }
+    },
+    "RunSettingError": {
+      "kind": "class",
+      "doc": "A requested run setting is unavailable.",
+      "methods": {
+        "code": {
+          "kind": "property",
+          "doc": "Return the stable run error code.",
+          "signature": "(self) -> str"
+        },
+        "message": {
+          "kind": "property",
+          "doc": "Return the same explanation used by the run error.",
+          "signature": "(self) -> str"
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, code: str, message: str)",
+          "doc": "Store the code and safe explanation supplied by the core."
+        }
       }
     },
     "RunStatus": {
@@ -520,7 +556,7 @@
         "wait": {
           "kind": "coroutine",
           "signature": "(self) -> agent_subprocess.RunResult",
-          "doc": "Return the same result whether or not a stream is being consumed."
+          "doc": "Return the terminal result, or raise on a refused schema setting."
         }
       }
     },

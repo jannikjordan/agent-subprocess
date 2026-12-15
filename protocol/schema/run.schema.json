@@ -56,6 +56,10 @@
     "resume_session_id": {
       "description": "Opt-in feature session. The native_session_id of an earlier persistent run to continue; needs session persistent. The core accepts only a lowercase canonical UUID.",
       "type": "string"
+    },
+    "output_schema": {
+      "description": "Opt-in feature output_schema. A closed object schema in the common subset, limited to 16 KiB of compact UTF-8 JSON.",
+      "type": "object"
     }
   }
 }

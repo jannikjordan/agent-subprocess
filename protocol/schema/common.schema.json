@@ -40,7 +40,7 @@
       }
     },
     "error_code": {
-      "description": "Codes of a run or an inventory. session_busy and session_not_found apply to runs that request a resume.",
+      "description": "Shared codes. session_busy and session_not_found apply to resumable operations.",
       "enum": [
         "cli_missing",
         "invalid_request",
@@ -59,6 +59,12 @@
         "session_busy"
       ]
     },
+    "run_error_code": {
+      "anyOf": [
+        {"$ref": "#/$defs/error_code"},
+        {"enum": ["output_invalid"]}
+      ]
+    },
     "error": {
       "description": "A stable code and a summary free of raw provider diagnostics. A run or an inventory error never carries reason, which belongs to session errors.",
       "type": "object",
@@ -68,7 +74,7 @@
       ],
       "properties": {
         "code": {
-          "$ref": "#/$defs/error_code"
+          "$ref": "#/$defs/run_error_code"
         },
         "message": {
           "type": "string",
@@ -229,6 +235,10 @@
         },
         "usage": {
           "$ref": "#/$defs/usage"
+        },
+        "structured_output": {
+          "description": "Required only for successful runs that requested output_schema. Absent for every other result.",
+          "type": "object"
         }
       },
       "allOf": [
@@ -251,6 +261,7 @@
             }
           },
           "else": {
+            "not": {"required": ["structured_output"]},
             "properties": {
               "text": {
                 "type": "null"
@@ -326,7 +337,7 @@
           "type": "boolean"
         },
         "features": {
-          "description": "Provider capabilities include interactive, interactive_auto_review and interactive_full_access when verified.",
+          "description": "Provider capabilities include output_schema for the local fresh ephemeral prompt_only run, and interactive, interactive_auto_review and interactive_full_access when verified.",
           "type": "array",
           "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
@@ -360,7 +371,7 @@
           "not": {
             "type": "object",
             "properties": {
-              "code": {"enum": ["session_busy", "session_not_found"]}
+              "code": {"enum": ["output_invalid", "session_busy", "session_not_found"]}
             }
           }
         }

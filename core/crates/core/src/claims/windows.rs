@@ -84,7 +84,6 @@ fn mapped_drive(path: &Path, buffer: &mut [u16]) -> Option<u8> {
     Some(drive)
 }
 
-#[cfg(test)]
 pub(crate) fn verified_drive(path: &Path) -> Option<u8> {
     mapped_drive(path, &mut vec![0; 32_768])
 }

@@ -237,11 +237,33 @@ changes still affect what the provider accepts when a job starts.
 [Codex account status](https://learn.chatgpt.com/docs/app-server#1-check-auth-state)
 [Claude CLI authentication](https://code.claude.com/docs/en/cli-reference)
 
+## Structured output
+
+Availability requires live evidence for the exact provider, host OS,
+permission profile and session mode. The Python API and protocol support
+the request. Live qualification of the first routes is pending.
+
+Claude Code print mode accepts an inline `--json-schema` argument. The
+schema can appear in the process list. Use schemas without secrets. The
+core reads the terminal `structured_output` and validates it locally.
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+Codex exec takes `--output-schema` with a private file outside the
+workspace. The core validates the final assistant item's complete object.
+It removes the schema file after process settlement and before the
+terminal result. A forced core exit or refused cleanup can leave private
+residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
 CLI is compatible, sign-in status, and the plan when available.
+
+`features` includes `output_schema` when the displayed executable has
+the required help for the verified fresh ephemeral `prompt_only` route.
+Interactive discovery can select another compatible installation.
+A direct run checks the installation it selects.
 
 ```python
 async def show_providers(client):

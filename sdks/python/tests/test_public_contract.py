@@ -31,7 +31,7 @@ from _scenarios import (
     observations,
     with_run_id,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, SessionRequest, _client, _core
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, RunResult, SessionRequest, _client, _core
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -60,6 +60,21 @@ class SessionRequestPickleTest(unittest.TestCase):
     def test_preserves_an_explicit_ephemeral_request(self):
         request = SessionRequest("codex", ".", workspace_trusted=True, session="ephemeral")
         self.assertEqual(pickle.loads(pickle.dumps(request)), request)
+
+
+class RunPickleTest(unittest.TestCase):
+    def test_pre_schema_state_gets_a_none_default(self):
+        for original, name in (
+            (RunRequest("claude", ".", Prompt.text("Synthetic.")), "output_schema"),
+            (RunResult("r1", "claude", "succeeded", "Ready."), "structured_output"),
+        ):
+            with self.subTest(name=name):
+                cls = type(original)
+                restored = cls.__new__(cls)
+                restored.__setstate__(original.__getstate__()[:-1])
+                self.assertIsNone(getattr(restored, name))
+                self.assertEqual(restored, original)
+                self.assertEqual(pickle.loads(pickle.dumps(original)), original)
 
 
 class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):

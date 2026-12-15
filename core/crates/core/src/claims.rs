@@ -8,11 +8,11 @@ mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) use unix::darwin_acl::check_file as check_schema_acl;
 #[cfg(windows)]
 pub(crate) use windows::Namespace;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 pub(crate) use windows::{drive_letter, verified_drive};
 
 use crate::failure::Failure;

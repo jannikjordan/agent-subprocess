@@ -29,6 +29,17 @@ def provider_literals(source: str) -> list[tuple[int, str]]:
 
 
 class SessionWireTest(unittest.TestCase):
+    def test_run_output_error_is_invalid_in_a_session(self):
+        decoder = SessionFrames("s1", "claude")
+        decoder.accept(_HELLO)
+        with self.assertRaises(WireError) as error:
+            decoder.accept(
+                b'{"type":"finished","session":{"session_ref":"s1","provider":"claude",'
+                b'"status":"failed","error":{"code":"output_invalid","message":"Synthetic."},'
+                b'"native_session_id":null}}'
+            )
+        self.assertEqual(error.exception.code, "core_error")
+
     def test_session_modules_have_no_provider_literals(self):
         names = "|".join(sorted(_protocol_tables.PROVIDERS))
         modules = sorted(_MODULES.glob("_session*.py"))
