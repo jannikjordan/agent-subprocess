@@ -1333,6 +1333,39 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn codex_schema_replay_preserves_reported_phase_presence() {
+        let final_phase = Some("final_answer");
+        for (phase, replay_phase) in [
+            (final_phase, final_phase),
+            (None, None),
+            (final_phase, None),
+            (None, final_phase),
+        ] {
+            let mut start = codex_item("answer", final_phase, PRECISE);
+            start["type"] = json!("item.started");
+            let steps = vec![
+                emit(start),
+                emit(codex_item("answer", phase, PRECISE)),
+                emit(codex_item("answer", replay_phase, PRECISE)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            let bytes = wire(Provider::Codex, Some(SCHEMA), steps).await;
+            let result = terminal(&bytes);
+            if phase == replay_phase {
+                assert_eq!(result["text"], PRECISE);
+                assert_eq!(
+                    String::from_utf8_lossy(&bytes)
+                        .matches(r#""kind":"answer_snapshot""#)
+                        .count(),
+                    1
+                );
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn codex_schema_stops_a_forbidden_tool_with_a_conflicting_id() {
         let steps = vec![
             emit(codex_item("reused", None, PRECISE)),
@@ -1569,6 +1602,50 @@ mod schema_tests {
             let wire = String::from_utf8_lossy(&bytes);
             assert!(!wire.contains(diagnostic));
             assert!(!wire.contains("API Error: 401 unauthorized"));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_non_retry_result_uses_narrow_diagnostics() {
+        let diagnostic = "synthetic validator diagnostic: invalid value";
+        for (field, value) in [
+            ("result", json!(diagnostic)),
+            ("errors", json!([diagnostic])),
+        ] {
+            let mut event =
+                json!({"type":"result","subtype":"error_during_execution","is_error":true});
+            event[field] = value;
+            for (schema, code) in [
+                (Some(SCHEMA), "provider_error"),
+                (None, "unsupported_setting"),
+            ] {
+                let bytes = wire(
+                    Provider::Claude,
+                    schema,
+                    vec![emit(event.clone()), json!({"exit":1})],
+                )
+                .await;
+                assert_error(&terminal(&bytes), code);
+                assert!(!String::from_utf8_lossy(&bytes).contains(diagnostic));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_malformed_retry_uses_narrow_stderr_diagnostics() {
+        let diagnostic = "synthetic validator diagnostic: invalid value";
+        let steps = vec![
+            emit(json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":null})),
+            json!({"stderr":diagnostic}),
+            json!({"exit":1}),
+        ];
+        for (schema, code) in [
+            (Some(SCHEMA), "protocol_error"),
+            (None, "unsupported_setting"),
+        ] {
+            let bytes = wire(Provider::Claude, schema, steps.clone()).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(!String::from_utf8_lossy(&bytes).contains(diagnostic));
         }
     }
 

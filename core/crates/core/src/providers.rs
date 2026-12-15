@@ -1049,11 +1049,17 @@ struct AssistantItem<'a> {
 }
 
 #[cfg(test)]
+struct AssistantCompletion {
+    reported_phase: Option<String>,
+    text: String,
+}
+
+#[cfg(test)]
 enum CodexItem {
     Other,
     Assistant {
         phase: Option<String>,
-        completed_text: Option<String>,
+        completion: Option<AssistantCompletion>,
     },
 }
 
@@ -1133,17 +1139,12 @@ impl CodexAuthority {
         let existing = self.items.get(id);
         let mut item_bytes = self.item_bytes;
         let phase = match (existing, &assistant) {
-            (
-                Some(CodexItem::Assistant {
-                    phase,
-                    completed_text,
-                }),
-                Some(item),
-            ) => {
-                let current = item.phase.or(phase.as_deref());
-                if completed_text.is_some() {
-                    if current == phase.as_deref()
-                        && item.completed_text == completed_text.as_deref()
+            (Some(CodexItem::Assistant { phase, completion }), Some(item)) => {
+                // A completion can inherit a phase for selection, but a
+                // replay has to preserve the phase the completion reported.
+                if let Some(completion) = completion {
+                    if item.phase == completion.reported_phase.as_deref()
+                        && item.completed_text == Some(completion.text.as_str())
                     {
                         return Ok(true);
                     }
@@ -1152,7 +1153,7 @@ impl CodexAuthority {
                     ));
                 }
                 item_bytes -= phase.as_ref().map_or(0, String::len);
-                current
+                item.phase.or(phase.as_deref())
             }
             (Some(CodexItem::Other), Some(_)) | (Some(CodexItem::Assistant { .. }), None) => {
                 return Err(Failure::protocol(
@@ -1171,7 +1172,11 @@ impl CodexAuthority {
         if existing.is_none() {
             item_bytes += id.len() + std::mem::size_of::<(String, CodexItem)>();
         }
-        item_bytes += phase.map_or(0, str::len);
+        let reported_phase = assistant
+            .as_ref()
+            .filter(|item| item.completed_text.is_some())
+            .and_then(|item| item.phase);
+        item_bytes += phase.map_or(0, str::len) + reported_phase.map_or(0, str::len);
         if item_bytes > crate::operation::MAX_ANSWER_BYTES {
             return Err(Failure::protocol(
                 "Codex exceeded the assistant item metadata limit.",
@@ -1181,7 +1186,10 @@ impl CodexAuthority {
         let item = match assistant {
             Some(item) => CodexItem::Assistant {
                 phase: phase.map(str::to_owned),
-                completed_text: item.completed_text.map(str::to_owned),
+                completion: item.completed_text.map(|text| AssistantCompletion {
+                    reported_phase: reported_phase.map(str::to_owned),
+                    text: text.to_owned(),
+                }),
             },
             None => CodexItem::Other,
         };
@@ -1194,9 +1202,9 @@ impl CodexAuthority {
         let mut candidates = self.items.values().filter_map(|item| match item {
             CodexItem::Assistant {
                 phase,
-                completed_text,
+                completion: Some(completion),
             } if !self.has_phase || phase.as_deref() == Some("final_answer") => {
-                completed_text.as_deref()
+                Some(completion.text.as_str())
             }
             _ => None,
         });
@@ -1359,12 +1367,7 @@ impl Decoder {
 
     pub(crate) fn recognize_run_stderr(&self, diagnostic: &str) -> Option<Failure> {
         #[cfg(test)]
-        if self.provider == Provider::Claude
-            && self
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == "output_invalid")
-        {
+        if self.provider == Provider::Claude && self.output_schema {
             return claude_api_diagnostic(diagnostic);
         }
         self.recognize(diagnostic)
@@ -1743,15 +1746,11 @@ impl Decoder {
             _ => return Err(invalid_record()),
         };
         let failure = status.and_then(claude_api_status).or_else(|| {
-            let mut diagnostics = errors.iter().filter_map(Value::as_str);
-            if retry {
-                diagnostics.find_map(claude_api_diagnostic)
-            } else {
-                text.and_then(Value::as_str)
-                    .into_iter()
-                    .chain(diagnostics)
-                    .find_map(|message| self.recognize(message))
-            }
+            text.filter(|_| !retry)
+                .and_then(Value::as_str)
+                .into_iter()
+                .chain(errors.iter().filter_map(Value::as_str))
+                .find_map(claude_api_diagnostic)
         });
         Ok(Some(failure.unwrap_or_else(|| {
             if retry {
