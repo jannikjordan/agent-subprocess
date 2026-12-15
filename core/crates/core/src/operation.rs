@@ -6,6 +6,8 @@ use crate::compat::{HelpCache, Installation};
 use crate::discovery;
 #[cfg(test)]
 use crate::evidence::{self, Retention, RunRoute};
+#[cfg(test)]
+use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 #[cfg(test)]
 use crate::platform::schema_file::SchemaFile;
@@ -13,26 +15,37 @@ use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
 };
-use crate::protocol::{InventoryFrame, RunFrame, Writer};
+use crate::protocol::{InventoryFrame, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
     claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 #[cfg(test)]
-use crate::schema_subset::Schema;
+use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
+#[cfg(test)]
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const MAX_PROMPT_BYTES: usize = 1_048_576;
-const MAX_ANSWER_BYTES: usize = 4_194_304;
+pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_RUN_DELAY: Duration;
     pub(crate) static TEST_DISCOVERY_CANDIDATES: Vec<std::path::PathBuf>;
+    static BEFORE_OUTPUT_VALIDATION: std::cell::RefCell<Option<ValidationHook>>;
+    static OBSERVE_SCHEMA_EXIT: Arc<tokio::sync::Notify>;
 }
+
+#[cfg(test)]
+type ValidationHook = Box<dyn FnOnce(&Stop, Instant) + Send>;
 
 /// The latest deadline the core schedules, far beyond any real budget.
 const LONGEST_DEADLINE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
@@ -188,14 +201,209 @@ struct RunState<'a> {
     writer: &'a Writer,
     claim: Option<Claim>,
     #[cfg(test)]
-    schema: Option<Schema>,
+    schema: Option<SchemaRun>,
     #[cfg(test)]
     schema_file: Option<SchemaFile>,
+    #[cfg(test)]
+    structured_output: Option<Box<RawValue>>,
+}
+
+#[cfg(test)]
+struct SchemaRun {
+    schema: Arc<Schema>,
+    saw_record: bool,
+    malformed: Option<Failure>,
+    terminal_at: Option<Instant>,
+    validation: Option<JoinHandle<std::result::Result<Box<RawValue>, Failure>>>,
+}
+
+#[cfg(test)]
+impl SchemaRun {
+    fn new(schema: Schema) -> Self {
+        Self {
+            schema: Arc::new(schema),
+            saw_record: false,
+            malformed: None,
+            terminal_at: None,
+            validation: None,
+        }
+    }
+
+    fn terminal(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
+        self.terminal_at = Some(Instant::now());
+        if let Some(payload) = payload {
+            let schema = Arc::clone(&self.schema);
+            let stop = stop.clone();
+            let gate = BEFORE_OUTPUT_VALIDATION
+                .try_with(|gate| gate.borrow_mut().take())
+                .ok()
+                .flatten();
+            // Stdin dispatch and CLI exit observation share this runtime.
+            self.validation = Some(tokio::task::spawn_blocking(move || {
+                let result = validate_output(&payload, &schema, &stop, deadline, gate);
+                if stop.is_set() {
+                    return Err(Failure::cancelled());
+                }
+                check_deadline(deadline)?;
+                result
+            }));
+        }
+    }
+
+    async fn validation(
+        &mut self,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Box<RawValue>, Failure> {
+        let Some(pending) = self.validation.take() else {
+            return Err(crate::providers::output_invalid());
+        };
+        // A ready worker already checked the clock at completion. Cleanup or
+        // a late poll of its result does not debit the budget a second time.
+        crate::process::before_stop(pending, stop, deadline)
+            .await?
+            .map_err(|_| {
+                Failure::new(
+                    "core_error",
+                    "Structured output validation did not complete.",
+                )
+            })?
+    }
+
+    async fn settle(
+        &mut self,
+        provider: Provider,
+        decoder: &Decoder,
+        exit: crate::process::Exit,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Box<RawValue>, Failure> {
+        let _ = OBSERVE_SCHEMA_EXIT.try_with(|observed| observed.notify_one());
+        let incomplete = exit.incomplete();
+        if self.terminal_at.is_some_and(|at| at >= deadline)
+            || (self.terminal_at.is_none()
+                && incomplete.as_ref().is_some_and(|f| f.code == "timeout"))
+        {
+            return Err(Failure::timeout());
+        }
+        let validation = self.validation(stop, deadline).await;
+        if let Err(failure) = &validation
+            && failure.code != "output_invalid"
+        {
+            return Err(failure.clone());
+        }
+        if !self.saw_record
+            && incomplete.is_none()
+            && exit.code == 1
+            && provider == Provider::Claude
+            && exit
+                .stderr
+                .starts_with("Error: --json-schema is not a valid JSON Schema")
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Claude rejected the requested output schema.",
+            ));
+        }
+        if exit.code != 0 || self.malformed.is_some() || validation.is_err() {
+            let recognized = decoder
+                .error
+                .as_ref()
+                .filter(|failure| !matches!(failure.code, "provider_error" | "output_invalid"))
+                .cloned()
+                .or_else(|| decoder.hint.clone())
+                .or_else(|| decoder.recognize(&exit.stderr));
+            if let Some(failure) = recognized {
+                return Err(failure);
+            }
+        }
+        if let Some(failure) = self.malformed.take() {
+            return Err(failure);
+        }
+        if self.terminal_at.is_none() {
+            return Err(incomplete.unwrap_or_else(|| {
+                Failure::protocol("The CLI exited without a usable terminal answer.")
+            }));
+        }
+        if let Some(failure) = &decoder.error {
+            return Err(failure.clone());
+        }
+        if exit.code != 0 {
+            return Err(unsuccessful_exit());
+        }
+        validation
+    }
+}
+
+#[cfg(test)]
+fn validate_output(
+    payload: &str,
+    schema: &Schema,
+    stop: &Stop,
+    deadline: Instant,
+    gate: Option<ValidationHook>,
+) -> std::result::Result<Box<RawValue>, Failure> {
+    let payload =
+        Payload::read_output(payload.as_bytes()).map_err(|_| crate::providers::output_invalid())?;
+    if let Some(gate) = gate {
+        gate(stop, deadline);
+    }
+    schema
+        .validate(&payload.value, &mut ValidationBudget::new(stop, deadline))
+        .map_err(|error| match error {
+            ValidationError::TimedOut => Failure::timeout(),
+            ValidationError::Stopped(_) => Failure::cancelled(),
+            ValidationError::Mismatch | ValidationError::StepLimit => {
+                crate::providers::output_invalid()
+            }
+        })?;
+    RawValue::from_string(payload.into_compact()).map_err(|_| crate::providers::output_invalid())
 }
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let Some((kind, value)) = self.decoder.decode(record)? else {
+        let event = self.decoder.decode(record)?;
+        self.publish(event, true)
+    }
+
+    #[cfg(test)]
+    fn record_schema(
+        &mut self,
+        record: &[u8],
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Reply, Failure> {
+        let schema = self.schema.as_mut().expect("schema route");
+        schema.saw_record = true;
+        let terminal = self.decoder.terminal;
+        match self.decoder.decode(record) {
+            Ok(event) => {
+                let visible = schema.malformed.is_none();
+                self.publish(event, visible)?;
+                if !terminal && self.decoder.terminal {
+                    self.schema.as_mut().expect("schema route").terminal(
+                        self.decoder.schema_payload.take(),
+                        stop,
+                        deadline,
+                    );
+                }
+            }
+            Err(error) if error.code == "protocol_error" => {
+                // Drain bounded stderr so a native failure can explain a
+                // malformed result. Permission failures still stop immediately.
+                schema.malformed.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Reply::Nothing)
+    }
+
+    fn publish(
+        &mut self,
+        event: crate::providers::Decoded,
+        visible: bool,
+    ) -> std::result::Result<Reply, Failure> {
+        let Some((kind, value)) = event else {
             return Ok(Reply::Nothing);
         };
         #[cfg(debug_assertions)]
@@ -210,7 +418,9 @@ impl RunState<'_> {
                 ));
             }
         }
-        self.writer.event(kind, Some(value));
+        if visible {
+            self.writer.event(kind, Some(value));
+        }
         Ok(Reply::Nothing)
     }
 }
@@ -292,7 +502,7 @@ async fn execute(
                 )
                 .into());
             }
-            state.schema = Some(schema);
+            state.schema = Some(SchemaRun::new(schema));
             state.decoder.enable_output_schema();
             Some(run.add_output_schema(request.provider))
         } else {
@@ -339,10 +549,10 @@ async fn execute(
         let mut command = run_command;
         if let (Some(schema), Some(operand)) = (&state.schema, schema_operand) {
             let value = match request.provider {
-                Provider::Claude => std::ffi::OsStr::new(schema.compact()),
+                Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
                 Provider::Codex => state
                     .schema_file
-                    .insert(SchemaFile::new(&cwd, schema.compact().as_bytes())?)
+                    .insert(SchemaFile::new(&cwd, schema.schema.compact().as_bytes())?)
                     .path_for_launch()?
                     .as_os_str(),
             };
@@ -352,7 +562,13 @@ async fn execute(
     };
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
-    let mut on_record = |record: &[u8]| state.record(record);
+    let mut on_record = |record: &[u8]| {
+        #[cfg(test)]
+        if state.schema.is_some() {
+            return state.record_schema(record, stop, deadline);
+        }
+        state.record(record)
+    };
     let invocation = Invocation {
         argv: &run_command,
         cwd: &cwd,
@@ -370,6 +586,15 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
+    #[cfg(test)]
+    if let Some(schema) = &mut state.schema {
+        state.structured_output = Some(
+            schema
+                .settle(request.provider, decoder, exit, stop, deadline)
+                .await?,
+        );
+        return Ok(());
+    }
     // A terminal result decoded within the budget stands, however the
     // drain after the exit ended; without one, the output missing at the
     // end could have decided the run.
@@ -396,15 +621,18 @@ async fn execute(
             return Err(error.into());
         }
         if code != 0 && decoder.terminal {
-            return Err(Failure::new(
-                "provider_error",
-                "The CLI exited unsuccessfully after its terminal event.",
-            )
-            .into());
+            return Err(unsuccessful_exit().into());
         }
         return Err(Failure::protocol("The CLI exited without a usable terminal answer.").into());
     }
     Ok(())
+}
+
+fn unsuccessful_exit() -> Failure {
+    Failure::new(
+        "provider_error",
+        "The CLI exited unsuccessfully after its terminal event.",
+    )
 }
 
 /// A run's outcome before the core settles its orphans.
@@ -416,13 +644,15 @@ pub struct RunOutcome {
     claim: Option<Claim>,
     #[cfg(test)]
     schema_file: Option<SchemaFile>,
+    #[cfg(test)]
+    structured_output: Option<Box<RawValue>>,
 }
 
 impl RunOutcome {
     /// The `finished` result. Call it only after the last process of the
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
-    pub fn finish(self, stop: &Stop) -> Value {
+    pub fn finish(self, stop: &Stop) -> RunResult {
         #[cfg(test)]
         drop(self.schema_file);
         let release_error = Claim::release(self.claim).err();
@@ -438,16 +668,18 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        json!({
-            "run_id": self.run_id,
-            "provider": self.provider.name(),
-            "status": status,
-            "text": if error.is_none() { decoder.text } else { None },
-            "error": error.as_ref().map(Failure::to_json),
-            "native_session_id": decoder.native_session_id,
-            "actual_model": decoder.actual_model,
-            "usage": decoder.usage,
-        })
+        RunResult {
+            run_id: self.run_id,
+            provider: self.provider.name(),
+            status,
+            text: decoder.text.filter(|_| error.is_none()),
+            error: error.as_ref().map(Failure::to_json),
+            native_session_id: decoder.native_session_id,
+            actual_model: decoder.actual_model,
+            usage: decoder.usage,
+            #[cfg(test)]
+            structured_output: self.structured_output.filter(|_| error.is_none()),
+        }
     }
 }
 
@@ -468,6 +700,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema: None,
         #[cfg(test)]
         schema_file: None,
+        #[cfg(test)]
+        structured_output: None,
     };
     #[cfg(test)]
     let schema_requested = request.output_schema.is_some();
@@ -490,6 +724,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         claim: state.claim,
         #[cfg(test)]
         schema_file: state.schema_file,
+        #[cfg(test)]
+        structured_output: state.structured_output,
     }
 }
 
@@ -777,5 +1013,633 @@ mod tests {
             deadline_after(1.5, start),
             start + Duration::from_millis(1500)
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::protocol::{Inbound, ModelSelection, parse_frame, read_line};
+    use crate::run_test_hooks::{SETTLEMENT, SettlementGate};
+    use std::cell::RefCell;
+    use std::future::{Future, ready};
+    use std::io::{self, BufReader, Read, Write};
+    use tokio::sync::{Notify, mpsc, oneshot};
+
+    const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"number"}},"required":["n"],"additionalProperties":false}"#;
+    const PRECISE: &str = r#"{"n":0.1234567890123456789012345678901234}"#;
+    const RETRIES: &str = "error_max_structured_output_retries";
+    const STARTUP_REJECTION: &str =
+        "Error: --json-schema is not a valid JSON Schema: synthetic diagnostic";
+
+    struct CloseWriter(Writer);
+
+    impl Drop for CloseWriter {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    async fn run_wire<F: Future<Output = ()>>(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+        budget: Duration,
+        control: impl FnOnce(mpsc::Sender<Inbound>) -> F,
+    ) -> Vec<u8> {
+        let platform = platform::current().unwrap();
+        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let scenario_path = root.path().join("scenario.json");
+        let (help, flag, account) = match provider {
+            Provider::Codex => (
+                concat!(
+                    include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+                    "\n",
+                    include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+                ),
+                "      --output-schema",
+                json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}),
+            ),
+            Provider::Claude => (
+                concat!(
+                    include_str!("../../../../protocol/conformance/help/claude.txt"),
+                    "\n",
+                    include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+                ),
+                "  --json-schema",
+                json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
+            ),
+        };
+        let scenario = json!({
+            "help": {"raw": format!("{help}\nOptions:\n{flag} <value>\n")},
+            "account": {"result": account},
+            "run": {"steps": steps},
+        });
+        std::fs::write(&scenario_path, scenario.to_string()).unwrap();
+        let request = RunFrame {
+            run_id: "schema-wire".to_owned(),
+            provider,
+            cwd: cwd.to_str().unwrap().to_owned(),
+            prompt: "Synthetic request".to_owned(),
+            selection: ModelSelection {
+                model: None,
+                effort: None,
+            },
+            permissions: "prompt_only".to_owned(),
+            deadline_seconds: budget.as_secs_f64(),
+            executable: Some(vec![
+                evidence::schema_fake_cli().to_str().unwrap().to_owned(),
+                scenario_path.to_str().unwrap().to_owned(),
+            ]),
+            persistent: false,
+            resume_session_id: None,
+            output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
+        };
+        let (mut output, sink) = io::pipe().unwrap();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        crate::process::start_test_spawner();
+        let (opened, input) = oneshot::channel();
+        let serve = crate::serve(|identity, sender, _, _| {
+            let (writer, thread) = Writer::start_sink(identity, || sink)?;
+            let close = CloseWriter(writer.clone());
+            sender.try_send(Inbound::Run(request)).expect("send run");
+            assert!(opened.send(sender).is_ok());
+            Ok((writer, move || {
+                drop(close);
+                thread.join().unwrap();
+            }))
+        });
+        let routes = vec![RunRoute {
+            provider,
+            platform,
+            permission: Permission::PromptOnly,
+            retention: Retention::Ephemeral,
+        }];
+        let control = async {
+            // Hold stdin open after the controller returns so EOF cannot decide the run.
+            let input = input.await.unwrap();
+            control(input.clone()).await;
+            input
+        };
+        // The slow probe and filesystem bounds on Windows run under CI too.
+        let (code, _input) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(evidence::TEST_SCHEMA_ROUTES.scope(routes, serve), control)
+        })
+        .await
+        .expect("run or controller stalled");
+        assert_eq!(code, 0);
+        bytes.await.unwrap()
+    }
+
+    fn terminal(wire: &[u8]) -> Value {
+        let body = wire.strip_suffix(b"\n").expect("newline terminated frames");
+        let mut frames = body.split(|byte| *byte == b'\n').map(|line| {
+            assert!(line.len() < crate::protocol::MAX_CORE_FRAME);
+            serde_json::from_slice::<Value>(line).unwrap()
+        });
+        assert_eq!(frames.next().unwrap()["type"], "hello");
+        let mut sequence = 0;
+        while let Some(frame) = frames.next() {
+            if frame["type"] == "finished" {
+                assert!(
+                    frames.next().is_none(),
+                    "multiple terminal or trailing frames"
+                );
+                return frame["result"].clone();
+            }
+            sequence += 1;
+            assert_eq!(frame["sequence"], sequence);
+        }
+        panic!("no terminal frame");
+    }
+
+    fn assert_error(result: &Value, code: &str) {
+        assert_eq!(result["error"]["code"], code, "{result}");
+        assert!(result["text"].is_null());
+        assert!(result.get("structured_output").is_none());
+    }
+
+    fn emit(event: Value) -> Value {
+        json!({"emit": event})
+    }
+
+    fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
+        let mut event = json!({"type":"item.completed","item":{
+            "type":"agent_message","id":id,"text":text
+        }});
+        if let Some(phase) = phase {
+            event["item"]["phase"] = json!(phase);
+        }
+        event
+    }
+
+    async fn wire(provider: Provider, schema: Option<&str>, steps: Vec<Value>) -> Vec<u8> {
+        run_wire(provider, schema, steps, Duration::from_secs(18), |_| {
+            ready(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn codex_schema_selects_one_completed_authority() {
+        let comment = codex_item("comment", Some("commentary"), PRECISE);
+        let partial = codex_item("partial", Some("partial_answer"), PRECISE);
+        let final_answer = codex_item("final", Some("final_answer"), PRECISE);
+        let first = codex_item("first", None, PRECISE);
+        let other = codex_item("other", None, r#"{"n":4}"#);
+        let cases = [
+            (
+                "phased",
+                vec![comment.clone(), partial.clone(), final_answer.clone()],
+                true,
+            ),
+            (
+                "phased replay",
+                vec![final_answer.clone(), final_answer.clone()],
+                true,
+            ),
+            ("commentary only", vec![comment.clone()], false),
+            (
+                "commentary then invalid final",
+                vec![
+                    comment.clone(),
+                    codex_item("final", Some("final_answer"), "invalid"),
+                ],
+                false,
+            ),
+            ("partial then unphased", vec![partial, first.clone()], false),
+            ("no assistant", vec![], false),
+            ("one unphased", vec![first.clone()], true),
+            ("unphased replay", vec![first.clone(), first.clone()], true),
+            ("two unphased", vec![first.clone(), other.clone()], false),
+            (
+                "two phased finals",
+                vec![
+                    final_answer,
+                    codex_item("other", Some("final_answer"), PRECISE),
+                ],
+                false,
+            ),
+        ];
+        let turn = json!({"type":"turn.completed","thread_id":"thread","turn_id":"turn"});
+        for (case, items, good) in cases {
+            let mut steps = vec![emit(
+                json!({"type":"turn.started","thread_id":"thread","turn_id":"turn"}),
+            )];
+            steps.extend(items.into_iter().map(emit));
+            steps.push(emit(turn.clone()));
+            let wire = wire(Provider::Codex, Some(SCHEMA), steps).await;
+            let result = terminal(&wire);
+            if good {
+                assert_eq!(result["text"], PRECISE, "{case}");
+                assert!(
+                    String::from_utf8_lossy(&wire)
+                        .contains(&format!(r#""structured_output":{PRECISE}"#)),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    result["error"]["code"], "output_invalid",
+                    "{case}: {result}"
+                );
+                assert!(result.get("structured_output").is_none());
+            }
+        }
+        let baseline = wire(
+            Provider::Codex,
+            None,
+            vec![emit(first), emit(other), emit(turn)],
+        )
+        .await;
+        let result = terminal(&baseline);
+        assert_eq!(result["text"], r#"{"n":4}"#);
+        assert!(result.get("structured_output").is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_schema_rejects_conflicting_identity_and_terminals() {
+        let item = codex_item("a", Some("final_answer"), PRECISE);
+        let done = json!({"type":"turn.completed","thread_id":"thread","turn_id":"turn"});
+        let events = [
+            vec![codex_item("", None, PRECISE), done.clone()],
+            vec![
+                item.clone(),
+                codex_item("a", Some("commentary"), PRECISE),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                codex_item("a", Some("final_answer"), r#"{"n":2}"#),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                json!({"type":"item.updated","item":{"id":"a","type":"agent_message","text":"late"}}),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                json!({"type":"thread.started","thread_id":"foreign"}),
+                done.clone(),
+            ],
+            vec![
+                json!({"type":"item.completed","item":{"id":"a","type":"agent_message","text":PRECISE,"turn_id":"foreign"}}),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                done.clone(),
+                json!({"type":"turn.failed","error":{"message":"failed"}}),
+            ],
+            vec![json!({"type":"turn.failed","error":false})],
+            vec![item.clone(), done.clone(), codex_item("b", None, PRECISE)],
+            vec![item, json!({"type":"turn.completed","turn_id":"foreign"})],
+        ];
+        for events in events {
+            let mut steps = vec![emit(
+                json!({"type":"turn.started","thread_id":"thread","turn_id":"turn"}),
+            )];
+            steps.extend(events.into_iter().map(emit));
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                "protocol_error",
+            );
+        }
+    }
+
+    fn claude_init() -> Value {
+        emit(
+            json!({"type":"system","subtype":"init","tools":["StructuredOutput"],"mcp_servers":[]}),
+        )
+    }
+
+    fn claude_output(text: &str, raw: &str) -> Value {
+        let text = json!(text);
+        json!({"stdout": format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{text}{raw}}}\n"
+        )})
+    }
+
+    #[tokio::test]
+    async fn claude_schema_requires_terminal_object_after_tool_retry() {
+        let tool = |n: Value| {
+            emit(json!({"type":"assistant","message":{"content":[{
+                "type":"tool_use","name":"StructuredOutput","input":{"n":n}
+            }]}}))
+        };
+        let mut steps = vec![claude_init(), tool(json!("wrong")), tool(json!(5))];
+        steps.push(claude_output(
+            "",
+            &format!(r#","structured_output":{PRECISE}"#),
+        ));
+        let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+        assert_eq!(terminal(&bytes)["text"], "");
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!(r#""structured_output":{PRECISE}"#))
+        );
+
+        for (raw, code) in [
+            ("", "output_invalid"),
+            (r#","structured_output":null"#, "output_invalid"),
+            (r#","structured_output":{"n":"wrong"}"#, "output_invalid"),
+            (
+                r#","structured_output":{"n":1,"\u006e":2}"#,
+                "output_invalid",
+            ),
+            (r#","structured_output":{"n":1e309}"#, "output_invalid"),
+            (
+                r#","structured_output":{"n":1},"structured_\u006futput":{"n":2}"#,
+                "protocol_error",
+            ),
+        ] {
+            let steps = vec![
+                claude_init(),
+                tool(json!(5)),
+                claude_output("ordinary text", raw),
+            ];
+            assert_error(
+                &terminal(&wire(Provider::Claude, Some(SCHEMA), steps).await),
+                code,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_failure_precedence_uses_only_native_diagnostics() {
+        let retry = || emit(json!({"type":"result","subtype":RETRIES,"is_error":true}));
+        let invalid = || claude_output("prose", r#","structured_output":{"n":false}"#);
+        let malformed = || emit(json!({"type":"result","subtype":RETRIES,"is_error":false}));
+        let startup = || json!({"stderr": STARTUP_REJECTION});
+        for (steps, code) in [
+            (vec![retry(), json!({"exit":1})], "output_invalid"),
+            (
+                vec![
+                    retry(),
+                    json!({"stderr":"Please log in"}),
+                    json!({"exit":1}),
+                ],
+                "auth_required",
+            ),
+            (
+                vec![
+                    emit(
+                        json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":["status 429"]}),
+                    ),
+                    json!({"exit":1}),
+                ],
+                "quota_exceeded",
+            ),
+            (
+                vec![claude_init(), invalid(), json!({"exit":7})],
+                "provider_error",
+            ),
+            (
+                vec![claude_init(), invalid(), json!({"stderr":"quota exceeded"})],
+                "quota_exceeded",
+            ),
+            (
+                vec![
+                    claude_init(),
+                    invalid(),
+                    emit(
+                        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}),
+                    ),
+                ],
+                "permission_denied",
+            ),
+            (vec![malformed(), json!({"exit":1})], "protocol_error"),
+            (
+                vec![
+                    malformed(),
+                    json!({"stderr":"Please log in"}),
+                    json!({"exit":1}),
+                ],
+                "auth_required",
+            ),
+            (vec![startup(), json!({"exit":1})], "unsupported_setting"),
+            (vec![startup(), json!({"exit":2})], "protocol_error"),
+            (
+                vec![claude_init(), startup(), json!({"exit":1})],
+                "protocol_error",
+            ),
+            (
+                vec![claude_init(), claude_output(STARTUP_REJECTION, "")],
+                "output_invalid",
+            ),
+        ] {
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(
+                !String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("synthetic diagnostic")
+            );
+        }
+        let plain = wire(Provider::Claude, None, vec![retry(), json!({"exit":1})]).await;
+        assert_error(&terminal(&plain), "provider_error");
+    }
+
+    fn valid_claude() -> Vec<Value> {
+        vec![
+            claude_init(),
+            claude_output("", &format!(r#","structured_output":{PRECISE}"#)),
+        ]
+    }
+
+    struct ValidationGate {
+        hook: RefCell<Option<ValidationHook>>,
+        entered: oneshot::Receiver<(Stop, Instant)>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn validation_gate() -> ValidationGate {
+        let (entered, observed) = oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let hook: ValidationHook = Box::new(move |stop, deadline| {
+            assert!(entered.send((stop.clone(), deadline)).is_ok());
+            // A regression that blocks stdin on this runtime must fail
+            // the test instead of holding the runtime indefinitely.
+            hold.recv_timeout(Duration::from_secs(8))
+                .expect("validation barrier");
+        });
+        ValidationGate {
+            hook: RefCell::new(Some(hook)),
+            entered: observed,
+            release,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_crosses_stdin_pipe_while_terminal_validation_is_held() {
+        let ValidationGate {
+            hook,
+            entered,
+            release,
+        } = validation_gate();
+        let bytes = BEFORE_OUTPUT_VALIDATION
+            .scope(
+                hook,
+                run_wire(
+                    Provider::Claude,
+                    Some(SCHEMA),
+                    valid_claude(),
+                    Duration::from_secs(18),
+                    |sender| async move {
+                        let (stop, _) = entered.await.unwrap();
+                        let (pipe, mut sdk) = io::pipe().unwrap();
+                        let reader = tokio::task::spawn_blocking(move || {
+                            let line = read_line(&mut BufReader::new(pipe)).unwrap().unwrap();
+                            sender.blocking_send(parse_frame(&line, false)).unwrap();
+                        });
+                        sdk.write_all(b"{\"type\":\"cancel\"}\n").unwrap();
+                        reader.await.unwrap();
+                        stop.wait().await;
+                        assert_eq!(stop.reason(), Some(StopReason::Cancel));
+                        release.send(()).unwrap();
+                    },
+                ),
+            )
+            .await;
+        assert_error(&terminal(&bytes), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn paired_exit_and_validation_must_finish_before_deadline() {
+        let budget = Duration::from_secs(18);
+        let late = |deadline| async move {
+            tokio::time::pause();
+            tokio::time::advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+        };
+        let ValidationGate {
+            hook,
+            entered,
+            release,
+        } = validation_gate();
+        let observed_exit = Arc::new(Notify::new());
+        let bytes = OBSERVE_SCHEMA_EXIT
+            .scope(
+                Arc::clone(&observed_exit),
+                BEFORE_OUTPUT_VALIDATION.scope(
+                    hook,
+                    run_wire(
+                        Provider::Claude,
+                        Some(SCHEMA),
+                        valid_claude(),
+                        budget,
+                        |_| async {
+                            let (_, deadline) = entered.await.unwrap();
+                            // This signal follows a successfully observed CLI exit.
+                            observed_exit.notified().await;
+                            late(deadline).await;
+                            release.send(()).unwrap();
+                        },
+                    ),
+                ),
+            )
+            .await;
+        assert_error(&terminal(&bytes), "timeout");
+        tokio::time::resume();
+
+        let ValidationGate {
+            hook,
+            entered,
+            release,
+        } = validation_gate();
+        let (settled, wait) = oneshot::channel();
+        let (resume, hold) = oneshot::channel();
+        let settlement = RefCell::new(Some(SettlementGate {
+            entered: settled,
+            resume: hold,
+        }));
+        let bytes = SETTLEMENT
+            .scope(
+                settlement,
+                BEFORE_OUTPUT_VALIDATION.scope(
+                    hook,
+                    run_wire(
+                        Provider::Claude,
+                        Some(SCHEMA),
+                        valid_claude(),
+                        budget,
+                        |_| async {
+                            let (_, deadline) = entered.await.unwrap();
+                            release.send(()).unwrap();
+                            wait.await.unwrap();
+                            late(deadline).await;
+                            resume.send(()).unwrap();
+                        },
+                    ),
+                ),
+            )
+            .await;
+        assert_eq!(terminal(&bytes)["status"], "succeeded");
+    }
+
+    #[tokio::test]
+    async fn schema_writer_keeps_escaped_prose_and_raw_object_at_native_record_cap() {
+        let schema = r#"{"type":"object","properties":{"n":{"type":"number"},"blob":{"type":"string"}},"required":["n","blob"],"additionalProperties":false}"#;
+        let prose = "\"\\\n\u{1}".repeat(8192);
+        let raw = |size| {
+            format!(
+                r#","structured_output":{{"n":9007199254740993.0,"blob":"{}"}}"#,
+                "x".repeat(size)
+            )
+        };
+        let overhead = claude_output(&prose, &raw(0))["stdout"]
+            .as_str()
+            .unwrap()
+            .len();
+        let blob_bytes = crate::process::MAX_RECORD - overhead;
+        for extra in [0, 1] {
+            let steps = vec![
+                claude_init(),
+                claude_output(&prose, &raw(blob_bytes + extra)),
+            ];
+            let bytes = wire(Provider::Claude, Some(schema), steps).await;
+            let result = terminal(&bytes);
+            if extra == 0 {
+                assert_eq!(result["text"], prose);
+                assert_eq!(
+                    result["structured_output"]["blob"].as_str().unwrap().len(),
+                    blob_bytes
+                );
+                assert!(
+                    String::from_utf8_lossy(&bytes)
+                        .contains(r#""structured_output":{"n":9007199254740993.0,"blob":"#)
+                );
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_run_enforces_existing_answer_budget() {
+        let delta = json!({
+            "type":"stream_event","event":{
+                "type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_ANSWER_BYTES / 8)}
+            }
+        });
+        for count in [8, 9] {
+            let steps = vec![
+                claude_init(),
+                json!({"emit":delta,"repeat":count}),
+                claude_output("", &format!(r#","structured_output":{PRECISE}"#)),
+            ];
+            let result = terminal(&wire(Provider::Claude, Some(SCHEMA), steps).await);
+            if count == 8 {
+                assert_eq!(result["status"], "succeeded");
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
     }
 }

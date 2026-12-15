@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+#[cfg(test)]
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -722,6 +724,8 @@ pub enum Shape {
     Raw,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
+    #[cfg(test)]
+    Extended(&'static Shape, &'static [(&'static str, Shape)]),
 }
 
 const USAGE_SHAPE: Shape = Shape::Object(&[
@@ -734,17 +738,35 @@ const USAGE_SHAPE: Shape = Shape::Object(&[
     ("reasoning_output_tokens", Shape::Count),
 ]);
 
+const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
 const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("thread_id", Shape::Leaf),
     ("message", Shape::Leaf),
     ("usage", USAGE_SHAPE),
     ("error", Shape::Object(&[("message", Shape::Leaf)])),
-    (
-        "item",
-        Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
-    ),
+    ("item", CODEX_ITEM),
 ]);
+
+#[cfg(test)]
+const SCHEMA_CODEX_EVENT: Shape = Shape::Extended(
+    &CODEX_EVENT,
+    &[
+        ("turn_id", Shape::Leaf),
+        (
+            "item",
+            Shape::Extended(
+                &CODEX_ITEM,
+                &[
+                    ("id", Shape::Leaf),
+                    ("phase", Shape::Leaf),
+                    ("thread_id", Shape::Leaf),
+                    ("turn_id", Shape::Leaf),
+                ],
+            ),
+        ),
+    ],
+);
 
 const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
 
@@ -777,6 +799,10 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ),
 ]);
 
+#[cfg(test)]
+const SCHEMA_CLAUDE_EVENT: Shape =
+    Shape::Extended(&CLAUDE_EVENT, &[("structured_output", Shape::Raw)]);
+
 impl Shape {
     fn member(&self, name: &str) -> Option<&'static Shape> {
         match self {
@@ -785,6 +811,12 @@ impl Shape {
                 .iter()
                 .find(|(member, _)| *member == name)
                 .map(|(_, shape)| shape),
+            #[cfg(test)]
+            Self::Extended(base, members) => members
+                .iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape)
+                .or_else(|| base.member(name)),
             _ => None,
         }
     }
@@ -862,7 +894,9 @@ impl<'de> Visitor<'de> for &'static Shape {
                 Some(shape) => {
                     let unique = matches!(self, Shape::Unique);
                     #[cfg(test)]
-                    let unique = unique || matches!(shape, Shape::Raw);
+                    let unique = unique
+                        || matches!(shape, Shape::Raw)
+                        || matches!(self, Shape::Extended(..));
                     if unique && kept.contains_key(&name) {
                         return Err(serde::de::Error::custom("duplicate JSON field"));
                     }
@@ -924,6 +958,172 @@ impl EventKind {
 
 pub type Decoded = Option<(EventKind, String)>;
 
+#[cfg(test)]
+#[derive(PartialEq, Eq)]
+struct CompletedAnswer {
+    phase: Option<String>,
+    text: String,
+}
+
+#[cfg(test)]
+enum CodexItem {
+    Other,
+    Assistant(Option<CompletedAnswer>),
+}
+
+/// One exec invocation delivers one turn. Bind IDs when exec includes them,
+/// and retain completed items so a replay cannot change the final selection.
+#[cfg(test)]
+#[derive(Default)]
+struct CodexAuthority {
+    thread: Option<String>,
+    turn: Option<String>,
+    turn_started: bool,
+    items: HashMap<String, CodexItem>,
+    item_bytes: usize,
+}
+
+#[cfg(test)]
+impl CodexAuthority {
+    fn bind(id: &mut Option<String>, member: Option<&Value>) -> Result<(), Failure> {
+        let Some(member) = member else { return Ok(()) };
+        let observed = nonempty_text(member)?;
+        match id {
+            Some(id) if id != observed => Err(Failure::protocol(
+                "Codex sent events for conflicting threads or turns.",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                *id = Some(observed.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    fn observe(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        terminal: bool,
+    ) -> Result<bool, Failure> {
+        Self::bind(&mut self.thread, event.get("thread_id"))?;
+        Self::bind(&mut self.turn, event.get("turn_id"))?;
+        if kind == "turn.started" {
+            if terminal
+                || self.turn_started
+                || self
+                    .items
+                    .values()
+                    .any(|item| matches!(item, CodexItem::Assistant(_)))
+            {
+                return Err(Failure::protocol("Codex started another turn."));
+            }
+            self.turn_started = true;
+        }
+        if !matches!(kind, "item.started" | "item.updated" | "item.completed") {
+            return Ok(false);
+        }
+        let item = event
+            .get("item")
+            .and_then(Value::as_object)
+            .ok_or_else(invalid_record)?;
+        Self::bind(&mut self.thread, item.get("thread_id"))?;
+        Self::bind(&mut self.turn, item.get("turn_id"))?;
+        let assistant = item.get("type").and_then(Value::as_str) == Some("agent_message");
+        let id = match item.get("id") {
+            Some(value) => nonempty_text(value)?,
+            None if assistant => return Err(invalid_record()),
+            None => return Ok(false),
+        };
+        let completed = if assistant && kind == "item.completed" {
+            let phase = item.get("phase").map(nonempty_text).transpose()?;
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid_record)?;
+            Some(CompletedAnswer {
+                phase: phase.map(str::to_owned),
+                text: text.to_owned(),
+            })
+        } else {
+            None
+        };
+        match (self.items.get(id), assistant) {
+            (Some(CodexItem::Assistant(Some(previous))), true)
+                if completed.as_ref() == Some(previous) =>
+            {
+                return Ok(true);
+            }
+            (Some(CodexItem::Assistant(Some(_))), true) => {
+                return Err(Failure::protocol(
+                    "Codex changed a completed assistant item.",
+                ));
+            }
+            (Some(CodexItem::Other), true) | (Some(CodexItem::Assistant(_)), false) => {
+                return Err(Failure::protocol(
+                    "Codex reused an item ID for another item type.",
+                ));
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                // Empty text and repeated updates must not make the identity ledger unbounded.
+                self.item_bytes += id.len() + std::mem::size_of::<(String, CodexItem)>();
+            }
+        }
+        if terminal && assistant {
+            return Err(Failure::protocol(
+                "Codex sent an assistant item after the turn ended.",
+            ));
+        }
+        self.item_bytes += completed
+            .as_ref()
+            .and_then(|item| item.phase.as_ref())
+            .map_or(0, String::len);
+        if self.item_bytes > crate::operation::MAX_ANSWER_BYTES {
+            return Err(Failure::protocol(
+                "Codex exceeded the assistant item metadata limit.",
+            ));
+        }
+        self.items.insert(
+            id.to_owned(),
+            if assistant {
+                CodexItem::Assistant(completed)
+            } else {
+                CodexItem::Other
+            },
+        );
+        Ok(false)
+    }
+
+    fn final_text(&self) -> Option<&str> {
+        let answers = self.items.values().filter_map(|item| match item {
+            CodexItem::Assistant(Some(answer)) => Some(answer),
+            _ => None,
+        });
+        let phased = answers.clone().any(|answer| answer.phase.is_some());
+        let mut candidates =
+            answers.filter(|answer| !phased || answer.phase.as_deref() == Some("final_answer"));
+        let answer = candidates.next()?;
+        candidates.next().is_none().then_some(answer.text.as_str())
+    }
+}
+
+#[cfg(test)]
+fn nonempty_text(value: &Value) -> Result<&str, Failure> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(invalid_record)
+}
+
+#[cfg(test)]
+pub(crate) fn output_invalid() -> Failure {
+    Failure::new(
+        "output_invalid",
+        "The CLI did not return valid structured output.",
+    )
+}
+
 /// Interprets native events without exporting raw diagnostics or reasoning.
 pub struct Decoder {
     provider: Provider,
@@ -938,6 +1138,10 @@ pub struct Decoder {
     claude_initialized: bool,
     #[cfg(test)]
     output_schema: bool,
+    #[cfg(test)]
+    codex_authority: Option<CodexAuthority>,
+    #[cfg(test)]
+    pub(crate) schema_payload: Option<String>,
     /// The provider reported that the session started.
     started: bool,
     persistent: bool,
@@ -963,6 +1167,10 @@ impl Decoder {
             claude_initialized: false,
             #[cfg(test)]
             output_schema: false,
+            #[cfg(test)]
+            codex_authority: None,
+            #[cfg(test)]
+            schema_payload: None,
             started: false,
             persistent: false,
             resume: None,
@@ -983,6 +1191,12 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn enable_output_schema(&mut self) {
         self.output_schema = true;
+        if self.provider == Provider::Codex {
+            self.codex_authority = Some(CodexAuthority {
+                thread: self.resume.clone(),
+                ..CodexAuthority::default()
+            });
+        }
     }
 
     /// Classify a provider diagnostic for this run, if recognized. Only the
@@ -1023,6 +1237,15 @@ impl Decoder {
             Provider::Codex => &CODEX_EVENT,
             Provider::Claude => &CLAUDE_EVENT,
         };
+        #[cfg(test)]
+        let shape = if self.output_schema {
+            match self.provider {
+                Provider::Codex => &SCHEMA_CODEX_EVENT,
+                Provider::Claude => &SCHEMA_CLAUDE_EVENT,
+            }
+        } else {
+            shape
+        };
         let event = parse_object(text, shape).ok_or_else(invalid_record)?;
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
@@ -1044,6 +1267,12 @@ impl Decoder {
     }
 
     fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        #[cfg(test)]
+        if let Some(authority) = &mut self.codex_authority
+            && authority.observe(kind, event, self.terminal)?
+        {
+            return Ok(None);
+        }
         match kind {
             "thread.started" => {
                 self.start();
@@ -1056,14 +1285,23 @@ impl Decoder {
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
+                #[cfg(test)]
+                if let Some(authority) = &self.codex_authority {
+                    self.text = authority.final_text().map(str::to_owned);
+                    self.schema_payload = self.text.clone();
+                }
             }
             "turn.failed" => {
-                self.complete()?;
                 let message = event
                     .get("error")
                     .and_then(Value::as_object)
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str);
+                #[cfg(test)]
+                if self.output_schema && event.contains_key("error") && message.is_none() {
+                    return Err(invalid_record());
+                }
+                self.complete()?;
                 if let Some(message) = message {
                     self.error = self.recognize(message);
                 }
@@ -1226,6 +1464,10 @@ impl Decoder {
     }
 
     fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        #[cfg(test)]
+        if self.output_schema {
+            self.check_claude_schema_envelope(event)?;
+        }
         self.complete()?;
         self.native_session_id = token(event.get("session_id")).or(self.native_session_id.take());
         self.usage = usage(event.get("usage"));
@@ -1247,9 +1489,19 @@ impl Decoder {
                     .filter_map(Value::as_str)
                     .find_map(|error| self.recognize(error));
             }
-            self.error = Some(hint.unwrap_or_else(|| {
-                Failure::new("provider_error", "Claude reported a failed turn.")
-            }));
+            let failed = || Failure::new("provider_error", "Claude reported a failed turn.");
+            #[cfg(test)]
+            let failed = || {
+                if self.output_schema
+                    && subtype.and_then(Value::as_str)
+                        == Some("error_max_structured_output_retries")
+                {
+                    output_invalid()
+                } else {
+                    failed()
+                }
+            };
+            self.error = Some(hint.unwrap_or_else(failed));
             return Ok(None);
         }
         let Some(text) = text.and_then(Value::as_str).filter(|_| {
@@ -1265,8 +1517,37 @@ impl Decoder {
                 "Claude did not report its tool capabilities.",
             ));
         }
+        #[cfg(test)]
+        if self.output_schema {
+            self.schema_payload = event
+                .get("structured_output")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         self.text = Some(text.to_owned());
         Ok(Some((EventKind::AnswerSnapshot, text.to_owned())))
+    }
+
+    #[cfg(test)]
+    fn check_claude_schema_envelope(&self, event: &Map<String, Value>) -> Result<(), Failure> {
+        let subtype = event.get("subtype").and_then(Value::as_str);
+        let is_error = event.get("is_error").and_then(Value::as_bool);
+        let text = event.get("result");
+        let valid = match (subtype, is_error) {
+            (Some("success"), Some(false)) => {
+                self.claude_initialized && text.is_some_and(Value::is_string)
+            }
+            (Some(subtype), Some(true)) if !subtype.is_empty() && subtype != "success" => {
+                text.is_none_or(Value::is_string)
+                    && event.get("errors").is_none_or(|value| {
+                        value
+                            .as_array()
+                            .is_some_and(|errors| errors.iter().all(Value::is_string))
+                    })
+            }
+            _ => false,
+        };
+        if valid { Ok(()) } else { Err(invalid_record()) }
     }
 
     fn claude_tool_use(&self, block: Option<&Value>) -> Result<bool, Failure> {

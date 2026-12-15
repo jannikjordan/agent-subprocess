@@ -7,6 +7,7 @@ use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -613,6 +614,64 @@ enum Pending {
     },
 }
 
+pub(crate) struct RunResult {
+    pub(crate) run_id: String,
+    pub(crate) provider: &'static str,
+    pub(crate) status: &'static str,
+    pub(crate) text: Option<String>,
+    pub(crate) error: Option<Value>,
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) actual_model: Option<String>,
+    pub(crate) usage: Option<Map<String, Value>>,
+    // Keep exact decimals out of serde_json::Value through the final write.
+    #[cfg(test)]
+    pub(crate) structured_output: Option<Box<RawValue>>,
+}
+
+impl Serialize for RunResult {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut result = serializer.serialize_map(None)?;
+        result.serialize_entry("actual_model", &self.actual_model)?;
+        result.serialize_entry("error", &self.error)?;
+        result.serialize_entry("native_session_id", &self.native_session_id)?;
+        result.serialize_entry("provider", self.provider)?;
+        result.serialize_entry("run_id", &self.run_id)?;
+        result.serialize_entry("status", self.status)?;
+        #[cfg(test)]
+        if let Some(output) = &self.structured_output {
+            result.serialize_entry("structured_output", output)?;
+        }
+        result.serialize_entry("text", &self.text)?;
+        result.serialize_entry("usage", &self.usage)?;
+        result.end()
+    }
+}
+
+enum Finished {
+    Run {
+        result: Box<RunResult>,
+        truncated: bool,
+    },
+    Other(Value),
+}
+
+impl Serialize for Finished {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Run { result, truncated } => {
+                let mut frame = serializer.serialize_map(None)?;
+                frame.serialize_entry("result", result)?;
+                if *truncated {
+                    frame.serialize_entry("truncated", truncated)?;
+                }
+                frame.serialize_entry("type", "finished")?;
+                frame.end()
+            }
+            Self::Other(frame) => frame.serialize(serializer),
+        }
+    }
+}
+
 pub(crate) enum SessionCapacity {
     Event,
     Report,
@@ -638,7 +697,7 @@ struct Queue {
     session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
-    finished: Option<Value>,
+    finished: Option<Finished>,
     #[cfg(debug_assertions)]
     session_cleanup_complete: Option<bool>,
     truncated: bool,
@@ -779,7 +838,10 @@ impl Writer {
 
     #[cfg(test)]
     pub(crate) fn take_finished_for_test(&self) -> Option<Value> {
-        self.shared.0.lock().unwrap().finished.take()
+        let frame = self.shared.0.lock().unwrap().finished.take()?;
+        // Only the queue-inspection tests use this view. The wire can carry
+        // exact numbers that this Value representation would round.
+        Some(serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap())
     }
 
     /// Start the writer thread. The returned handle finishes when
@@ -787,13 +849,21 @@ impl Writer {
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
+        Self::start_sink(identity, || io::stdout().lock())
+    }
+
+    /// Run the real writer against a sink created on its output thread.
+    pub(crate) fn start_sink<W: Write>(
+        identity: Arc<Mutex<Option<RunIdentity>>>,
+        sink: impl FnOnce() -> W + Send + 'static,
+    ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
         let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
         let command_slots = Arc::clone(&writer.command_slots);
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
             .spawn(move || {
-                write_frames(&mut io::stdout().lock(), &shared, &identity);
+                write_frames(&mut sink(), &shared, &identity);
                 command_slots.close();
             })?;
         writer.push_hello();
@@ -833,11 +903,14 @@ impl Writer {
     }
 
     /// Queue the run's `finished` frame. `truncated` is added on write.
-    pub fn finish_run(&self, result: Value) {
+    pub fn finish_run(&self, result: RunResult) {
         #[cfg(test)]
         let _ = crate::run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "result": result }))
+            queue.finished = Some(Finished::Run {
+                result: Box::new(result),
+                truncated: false,
+            });
         });
     }
 
@@ -921,7 +994,7 @@ impl Writer {
             } else {
                 frame
             };
-            queue.finished = Some(frame);
+            queue.finished = Some(Finished::Other(frame));
         });
     }
 
@@ -938,7 +1011,9 @@ impl Writer {
     /// Queue the inventory's `finished` frame.
     pub fn finish_inventory(&self, providers: Vec<Value>) {
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "providers": providers }));
+            queue.finished = Some(Finished::Other(
+                json!({ "type": "finished", "providers": providers }),
+            ));
         });
     }
 }
@@ -971,8 +1046,8 @@ fn write_frames(
                     break (Some(pending), None);
                 }
                 if let Some(mut finished) = queue.finished.take() {
-                    if queue.truncated && finished.get("result").is_some() {
-                        finished["truncated"] = Value::Bool(true);
+                    if let Finished::Run { truncated, .. } = &mut finished {
+                        *truncated = queue.truncated;
                     }
                     break (None, Some(finished));
                 }
@@ -1031,18 +1106,14 @@ fn write_frames(
                     "activity": activity,
                 })
             }
-            (None, Some(finished)) => finished,
+            (None, Some(finished)) => {
+                let _ = write_line(output, &finished);
+                return;
+            }
             (None, None) => continue,
         };
-        let mut line = value.to_string().into_bytes();
-        line.push(b'\n');
-        debug_assert!(line.len() <= MAX_CORE_FRAME, "core frame over the cap");
         // A closed or failed stdout ends the writer; cleanup never waits on it.
-        if output
-            .write_all(&line)
-            .and_then(|()| output.flush())
-            .is_err()
-        {
+        if write_line(output, &value).is_err() {
             return;
         }
         drop(reservation);
@@ -1054,24 +1125,33 @@ fn write_frames(
         {
             return;
         }
-        if value.get("type").and_then(Value::as_str) == Some("finished") {
-            return;
-        }
     }
 }
 
+fn write_line(output: &mut impl Write, frame: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(frame)?;
+    line.push(b'\n');
+    if line.len() > MAX_CORE_FRAME {
+        return Err(io::Error::other("core frame over the cap"));
+    }
+    output.write_all(&line)?;
+    output.flush()
+}
+
 /// A failed run result for a request the core rejected or stopped.
-pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Value {
-    json!({
-        "run_id": run_id,
-        "provider": provider.name(),
-        "status": "failed",
-        "text": null,
-        "error": failure.to_json(),
-        "native_session_id": null,
-        "actual_model": null,
-        "usage": null,
-    })
+pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> RunResult {
+    RunResult {
+        run_id: run_id.to_owned(),
+        provider: provider.name(),
+        status: "failed",
+        text: None,
+        error: Some(failure.to_json()),
+        native_session_id: None,
+        actual_model: None,
+        usage: None,
+        #[cfg(test)]
+        structured_output: None,
+    }
 }
 
 #[cfg(test)]
