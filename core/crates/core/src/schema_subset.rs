@@ -1,6 +1,6 @@
 //! Compilation and bounded validation for the common output schema subset.
 
-use crate::exact_json::{ExactValue, Payload, ReadError, Scalar};
+use crate::exact_json::{ExactValue, Payload, ReadError, Scalar, ScalarKind};
 use crate::process::{Stop, StopReason, check_deadline};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
@@ -113,7 +113,7 @@ type Object = HashMap<String, ExactValue>;
 enum Node {
     Object(BTreeMap<String, Node>),
     Array(Box<Node>),
-    Scalar(Kind, Vec<Scalar>),
+    Scalar(ScalarKind, Vec<Scalar>),
     Union(Vec<Node>),
 }
 
@@ -149,7 +149,7 @@ impl Node {
             }
             Some(name) => {
                 keywords(fields, &["type", "title", "enum"])?;
-                let kind = Kind::from_name(name).ok_or(SchemaError::Subset)?;
+                let kind = ScalarKind::from_name(name).ok_or(SchemaError::Subset)?;
                 Ok(Self::Scalar(kind, enum_values(fields.get("enum"), kind)?))
             }
             None => Err(SchemaError::Subset),
@@ -256,40 +256,7 @@ fn keywords(fields: &Object, allowed: &[&str]) -> Result<(), SchemaError> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Null,
-    Boolean,
-    Number,
-    Integer,
-    String,
-}
-
-impl Kind {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "null" => Some(Self::Null),
-            "boolean" => Some(Self::Boolean),
-            "number" => Some(Self::Number),
-            "integer" => Some(Self::Integer),
-            "string" => Some(Self::String),
-            _ => None,
-        }
-    }
-
-    fn matches(self, value: &Scalar) -> bool {
-        match (self, value) {
-            (Self::Integer, Scalar::Number(number)) => number.as_i64().is_some(),
-            (Self::Null, Scalar::Null)
-            | (Self::Boolean, Scalar::Boolean(_))
-            | (Self::Number, Scalar::Number(_))
-            | (Self::String, Scalar::String(_)) => true,
-            _ => false,
-        }
-    }
-}
-
-fn enum_values(value: Option<&ExactValue>, kind: Kind) -> Result<Vec<Scalar>, SchemaError> {
+fn enum_values(value: Option<&ExactValue>, kind: ScalarKind) -> Result<Vec<Scalar>, SchemaError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };

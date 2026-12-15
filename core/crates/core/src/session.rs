@@ -253,6 +253,7 @@ struct ProviderState {
     connected: bool,
     draining: bool,
     input_closed: bool,
+    graceful_close_deadline: Option<Instant>,
 }
 
 impl Default for ProviderState {
@@ -266,6 +267,7 @@ impl Default for ProviderState {
             connected: true,
             draining: false,
             input_closed: false,
+            graceful_close_deadline: None,
         }
     }
 }
@@ -754,6 +756,11 @@ impl ProviderEvents {
 
     pub(crate) fn approval_changes(&self) -> watch::Receiver<()> {
         self.gate.lock().unwrap().approvals_changed.subscribe()
+    }
+
+    /// Deadline for a clean provider exit after an explicit or idle close.
+    pub(crate) fn graceful_close_deadline(&self) -> Option<Instant> {
+        self.gate.lock().unwrap().graceful_close_deadline
     }
 
     // Keep input writable if a newly published instance still needs a refusal.
@@ -1670,6 +1677,10 @@ impl<'a> Session<'a> {
             self.writer.discard_session_events_after(until);
         }
         let mut accept_commands = self.closing && !stop.is_set();
+        // An error can use the same stdin cutoff as an explicit or idle close.
+        if accept_commands && outcome.is_ok() {
+            self.gate.lock().unwrap().graceful_close_deadline = Some(until);
+        }
         self.closing = true;
         self.reject_send(outcome.as_ref().err().unwrap_or(&session_closing()));
         if let Some((Some(command), _)) = self.pending_mode.take() {
@@ -3123,6 +3134,65 @@ mod tests {
                     );
                     assert!(session.writer.take_session_event().is_none());
                 })
+            });
+        }
+    }
+
+    #[test]
+    fn only_explicit_and_idle_close_share_the_drain_deadline() {
+        for cause in ["explicit", "idle", "overflow"] {
+            with_turn(|mut session, mut controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    session.turn = None;
+                    let (input, mut frames) = mpsc::channel(1);
+                    let (close_tx, mut close) = watch::channel(None);
+                    let (arm, _) = watch::channel(None);
+                    let (alarm, mut alarms) = mpsc::channel(1);
+                    match cause {
+                        "explicit" => {
+                            close_tx.send_replace(Some("close".into()));
+                        }
+                        "idle" => {
+                            let at = Instant::now();
+                            session.idle = Some(at);
+                            alarm.try_send(at).unwrap();
+                        }
+                        _ => {
+                            assert!(input.try_send(Inbound::SessionOverflow).is_ok());
+                        }
+                    }
+                    let stop = session.stop;
+                    let outcome = session
+                        .drive(
+                            &mut frames,
+                            &mut close,
+                            &mut events,
+                            &arm,
+                            &mut alarms,
+                            stop,
+                        )
+                        .await;
+                    let expected_error = (cause == "overflow").then_some("core_error");
+                    assert_eq!(
+                        outcome.as_ref().err().map(|error| error.code),
+                        expected_error
+                    );
+                    let deadline = Instant::now() + CLOSE_GRACE;
+                    let (result, ()) = tokio::join!(
+                        session.drain(outcome, &mut frames, &close, &mut events, stop, deadline),
+                        async {
+                            assert!(matches!(controls.recv().await, Some(Control::Close)));
+                            assert_eq!(
+                                provider.graceful_close_deadline(),
+                                expected_error.is_none().then_some(deadline),
+                                "{cause}"
+                            );
+                            assert!(provider.close_input(|| {}).await.unwrap());
+                            drop(provider);
+                        }
+                    );
+                    assert_eq!(result.err().map(|error| error.code), expected_error);
+                });
             });
         }
     }

@@ -177,7 +177,7 @@ impl AppServer {
             };
             let context = &mut request;
             let controls = &mut *controls;
-            match process::with_session_child(spec, stop, startup, |stdin, stdout| async move {
+            let exchange = |stdin, stdout| async move {
                 let opened = Connection::open(stdin, stdout, context, self, events, startup);
                 let connection = tokio::select! {
                     biased;
@@ -200,6 +200,10 @@ impl AppServer {
                     ))
                     .await?;
                 connection.drive(controls, &self.store).await
+            };
+            match process::with_session_child(spec, stop, startup, exchange, |next| match next {
+                Next::Close => events.graceful_close_deadline(),
+                Next::Reopen { .. } => None,
             })
             .await?
             {
