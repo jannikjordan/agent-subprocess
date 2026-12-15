@@ -2,7 +2,6 @@
 
 use crate::exact_json::{ExactValue, Payload, ReadError, Scalar};
 use crate::process::{Stop, StopReason, check_deadline};
-use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
 
@@ -29,7 +28,7 @@ pub(crate) enum ValidationError {
 
 pub(crate) struct Schema {
     root: Node,
-    json: Box<RawValue>,
+    json: String,
 }
 
 impl Schema {
@@ -42,12 +41,12 @@ impl Schema {
         }
         Ok(Self {
             root,
-            json: payload.into_raw(),
+            json: payload.into_compact(),
         })
     }
 
     pub(crate) fn compact(&self) -> &str {
-        self.json.get()
+        &self.json
     }
 
     /// Check a provisional result, including the stop state at completion.
@@ -71,6 +70,8 @@ pub(crate) struct ValidationBudget<'a> {
     steps_left: usize,
     stop: &'a Stop,
     deadline: Instant,
+    #[cfg(test)]
+    first_step: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<'a> ValidationBudget<'a> {
@@ -79,6 +80,8 @@ impl<'a> ValidationBudget<'a> {
             steps_left: MAX_STEPS,
             stop,
             deadline,
+            #[cfg(test)]
+            first_step: None,
         }
     }
 
@@ -94,6 +97,10 @@ impl<'a> ValidationBudget<'a> {
             .steps_left
             .checked_sub(1)
             .ok_or(ValidationError::StepLimit)?;
+        #[cfg(test)]
+        if let Some(first_step) = self.first_step.take() {
+            first_step();
+        }
         if self.steps_left.is_multiple_of(CHECK_INTERVAL) {
             self.checkpoint()?;
         }
@@ -115,6 +122,7 @@ impl Node {
         let ExactValue::Object(fields) = value else {
             return Err(SchemaError::Subset);
         };
+        let fields = &fields.fields;
         if depth > MAX_SCHEMA_DEPTH {
             return Err(SchemaError::Subset);
         }
@@ -171,6 +179,7 @@ impl Node {
         else {
             return Err(SchemaError::Subset);
         };
+        let properties = &properties.fields;
         if !(1..=MAX_MEMBERS).contains(&properties.len()) || required.len() != properties.len() {
             return Err(SchemaError::Subset);
         }
@@ -195,11 +204,13 @@ impl Node {
     ) -> Result<bool, ValidationError> {
         budget.step()?;
         match (self, value) {
-            (Self::Object(fields), ExactValue::Object(values)) if fields.len() == values.len() => {
+            (Self::Object(fields), ExactValue::Object(values))
+                if fields.len() == values.fields.len() =>
+            {
                 // A fixed traversal order keeps near-limit decisions deterministic.
                 for (key, node) in fields {
                     budget.step()?;
-                    let Some(value) = values.get(key) else {
+                    let Some(value) = values.fields.get(key) else {
                         return Ok(false);
                     };
                     if !node.matches(value, budget)? {
@@ -328,7 +339,7 @@ fn in_enum(
 mod tests {
     use super::*;
     use crate::exact_json::MAX_OUTPUT_BYTES;
-    use crate::process::stop_channel;
+    use crate::process::{StopHandle, stop_channel};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -401,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn subset_count_depth_and_compact_byte_caps_are_inclusive() {
+    fn subset_count_and_depth_caps_are_inclusive() {
         for n in [100, 101] {
             let properties: serde_json::Map<String, Value> = (0..n)
                 .map(|index| (format!("p{index}"), json!({"type": "null"})))
@@ -428,8 +439,12 @@ mod tests {
             );
             assert_eq!(compile(&wrapped(arrays)).is_ok(), n == 8);
         }
+    }
+
+    #[test]
+    fn schema_compact_cap_is_sixteen_kib() {
         let schema = wrapped(json!({"type": "null", "description": ""})).to_string();
-        let at_cap = "a".repeat(MAX_SCHEMA_BYTES - schema.len());
+        let at_cap = "a".repeat(16_384 - schema.len());
         let schema_with_description =
             |description: &str| schema.replace("\"\"", &format!("\"{description}\""));
         let compact = schema_with_description(&at_cap);
@@ -442,6 +457,28 @@ mod tests {
             Schema::compile(schema_with_description(&(at_cap + "a")).as_bytes()).err(),
             Some(SchemaError::Payload(ReadError::Limit))
         );
+    }
+
+    #[test]
+    fn union_accepts_a_string_description() {
+        let schema = wrapped(json!({
+            "description": "Value may be absent",
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }));
+        assert!(compile(&schema).is_ok());
+    }
+
+    #[test]
+    fn schema_depth_counts_both_the_union_and_its_branch() {
+        let union = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+        let schema = |count| {
+            wrapped((0..count).fold(
+                union.clone(),
+                |items, _| json!({"type": "array", "items": items}),
+            ))
+        };
+        assert!(compile(&schema(7)).is_ok());
+        assert_eq!(compile(&schema(8)).err(), Some(SchemaError::Subset));
     }
 
     #[test]
@@ -501,6 +538,14 @@ mod tests {
         }));
         let ours = compile(&schema).unwrap();
         let reference = jsonschema::validator_for(&schema).unwrap();
+        let compare = |value: &Value| {
+            let expected = if reference.is_valid(value) {
+                Ok(())
+            } else {
+                Err(ValidationError::Mismatch)
+            };
+            assert_eq!(validate(&ours, &value.to_string()), expected, "{value}");
+        };
         for first in [
             json!(2.0),
             json!(0.25),
@@ -516,11 +561,7 @@ mod tests {
         ] {
             for id in [json!(2), json!(-2.0), json!(2.5), json!(true)] {
                 let value = json!({"items": [first, "blue", null], "id": id});
-                assert_eq!(
-                    validate(&ours, &value.to_string()).is_ok(),
-                    reference.is_valid(&value),
-                    "{value}"
-                );
+                compare(&value);
             }
         }
         for value in [
@@ -531,10 +572,7 @@ mod tests {
             json!({"items": null, "id": 0}),
             json!([]),
         ] {
-            assert_eq!(
-                validate(&ours, &value.to_string()).is_ok(),
-                reference.is_valid(&value)
-            );
+            compare(&value);
         }
     }
 
@@ -549,13 +587,13 @@ mod tests {
         .unwrap();
         let payload = Payload::read(br#"{"x":2}"#, MAX_OUTPUT_BYTES).unwrap();
         let mut budget = ValidationBudget::new(&stop, deadline);
-        // Leave exactly the eight steps for this value. The next comparison
+        // Leave exactly the eight steps for this value. The next visit
         // belongs to the same run and cannot reset the counter.
-        for _ in 0..MAX_STEPS - 8 {
+        for _ in 0..1_000_000 - 8 {
             budget.step().unwrap();
         }
         assert_eq!(schema.validate(&payload.value, &mut budget), Ok(()));
-        assert_eq!(budget.steps_left, 0);
+        assert_eq!(budget.step(), Err(ValidationError::StepLimit));
         assert_eq!(
             schema.validate(&payload.value, &mut budget),
             Err(ValidationError::StepLimit)
@@ -580,7 +618,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn validation_observes_deadline_and_stop_at_batch_and_completion_checks() {
+    async fn validation_budget_checks_deadline_and_stop_between_batches() {
         let (handle, stop) = stop_channel();
         let mut budget = ValidationBudget::new(&stop, Instant::now() + Duration::from_secs(1));
         budget.steps_left = 2 * CHECK_INTERVAL + 1;
@@ -600,5 +638,46 @@ mod tests {
             budget.checkpoint(),
             Err(ValidationError::Stopped(StopReason::Cancel))
         );
+    }
+
+    async fn interrupt_short_validation(
+        interrupt: impl AsyncFnOnce(StopHandle),
+    ) -> Result<(), ValidationError> {
+        let (handle, stop) = stop_channel();
+        let (entered, walking) = tokio::sync::oneshot::channel();
+        let (resume, continue_walk) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let validation = tokio::task::spawn_blocking(move || {
+            let schema = compile(&wrapped(json!({"type": "boolean"}))).unwrap();
+            let payload = Payload::read_output(br#"{"x":true}"#).unwrap();
+            let mut budget = ValidationBudget::new(&stop, deadline);
+            budget.first_step = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                continue_walk.recv().unwrap();
+            }));
+            let result = schema.validate(&payload.value, &mut budget);
+            assert_eq!(budget.steps_left, 999_997);
+            result
+        });
+        walking.await.unwrap();
+        interrupt(handle).await;
+        resume.send(()).unwrap();
+        validation.await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validation_completion_catches_a_deadline_crossed_within_one_batch() {
+        let result = interrupt_short_validation(async |_| {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        })
+        .await;
+        assert_eq!(result, Err(ValidationError::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validation_completion_catches_a_stop_requested_within_one_batch() {
+        let result =
+            interrupt_short_validation(async |handle| handle.request(StopReason::Cancel)).await;
+        assert_eq!(result, Err(ValidationError::Stopped(StopReason::Cancel)));
     }
 }

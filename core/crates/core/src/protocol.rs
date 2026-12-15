@@ -240,10 +240,12 @@ struct Field {
 enum Projection {
     Value,
     Object(&'static [Field]),
-    Payload {
-        unique: bool,
-    },
+    Payload { unique: bool, format: PayloadFormat },
     Presence,
+}
+
+enum PayloadFormat {
+    Decoded,
     #[cfg(test)]
     Raw,
 }
@@ -258,14 +260,20 @@ const fn plain(name: &'static str) -> Field {
 const fn payload(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: false },
+        projection: Projection::Payload {
+            unique: false,
+            format: PayloadFormat::Decoded,
+        },
     }
 }
 
 const fn consent(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: true },
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Decoded,
+        },
     }
 }
 
@@ -304,29 +312,25 @@ impl<'de> Visitor<'de> for Members<'_> {
                     fields: inner,
                     repeated: None,
                 })?),
-                Projection::Payload { unique } => {
+                Projection::Payload { unique, ref format } => {
                     // Keep the command attributable when a value cannot be decoded. Null
                     // also prevents ambiguous permission or consent fields from being applied.
                     let raw: &RawValue = access.next_value()?;
                     if unique && members.contains_key(&key) {
                         Value::Null
                     } else {
-                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                        match format {
+                            PayloadFormat::Decoded => {
+                                serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                            }
+                            #[cfg(test)]
+                            PayloadFormat::Raw => crate::exact_json::raw_text(raw),
+                        }
                     }
                 }
                 Projection::Presence => {
                     access.next_value::<IgnoredAny>()?;
                     Value::Null
-                }
-                #[cfg(test)]
-                Projection::Raw => {
-                    let raw: &RawValue = access.next_value()?;
-                    // Null marks duplicate payloads while retaining the run identity.
-                    if members.contains_key(&key) {
-                        Value::Null
-                    } else {
-                        crate::exact_json::raw_text(raw)
-                    }
                 }
             };
             members.insert(key, value);
@@ -1068,7 +1072,10 @@ mod tests {
             plain("provider"),
             Field {
                 name: "output_schema",
-                projection: Projection::Raw,
+                projection: Projection::Payload {
+                    unique: true,
+                    format: PayloadFormat::Raw,
+                },
             },
         ];
         let project = |body: &str| {
