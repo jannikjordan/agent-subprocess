@@ -11,13 +11,14 @@
 //! descriptor, and once the writer has exited nobody does.
 
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::hash::{DefaultHasher, Hasher};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use crate::staging::Staging;
@@ -125,15 +126,29 @@ fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Resul
     opened.and(released)
 }
 
-/// Use the supplied fake CLI or build and retain one inside the Cargo workspace.
-pub fn fake_cli(workspace: &Path) -> PathBuf {
+struct Fixture {
+    path: PathBuf,
+    _lease: Option<File>,
+}
+
+/// Use the supplied fake CLI or build one private copy for this test process.
+pub fn fake_cli(workspace: &Path) -> &'static Path {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    &FIXTURE.get_or_init(|| prepare_fixture(workspace)).path
+}
+
+fn prepare_fixture(workspace: &Path) -> Fixture {
     if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-        return PathBuf::from(path);
+        return Fixture {
+            path: PathBuf::from(path),
+            _lease: None,
+        };
     }
     let target = std::path::absolute(workspace)
         .expect("an absolute Cargo workspace")
         .join("target/rust-fixtures");
-    fs::create_dir_all(&target).expect("create the fake CLI build directory");
+    let copies = target.join("copies");
+    fs::create_dir_all(&copies).expect("create the fake CLI build directory");
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -144,31 +159,85 @@ pub fn fake_cli(workspace: &Path) -> PathBuf {
     // Cargo republishes its named executable even on fresh builds. Keep other
     // builders out of this target until we have copied the executable.
     lock.lock().expect("lock the fake CLI build");
+    prune_copies(&copies).expect("prune unleased fake CLI copies");
     let built = build_fake_cli(workspace, &target);
-    let binary = fs::read(&built).expect("read the built fake CLI");
-    let mut hash = DefaultHasher::new();
-    hash.write(&binary);
+    let directory = new_copy_directory(&copies).expect("reserve a fake CLI copy directory");
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(directory.join("lease"))
+        .expect("create the fake CLI lease");
+    lease.lock().expect("lease the private fake CLI copy");
+
+    // An orphaned copy shell can only open the stage in its own directory.
+    // `copy` waits for the writer to close before a test can run this image.
+    let stage = directory.join("copying");
+    copy(&built, &stage).expect("copy the built fake CLI");
     let suffix = std::env::consts::EXE_SUFFIX;
-    let fixture = target.join(format!("fake-cli-{:016x}{suffix}", hash.finish()));
-    match fs::read(&fixture) {
-        Ok(existing) => assert!(
-            existing == binary,
-            "a different fake CLI uses the same fixture path"
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let staging = target.join("fixture.staging");
-            // A killed builder can leave a partial copy here.
-            if let Err(error) = fs::remove_file(&staging)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                panic!("clear the partial fake CLI: {error}");
-            }
-            copy(&built, &staging).expect("copy the built fake CLI");
-            fs::rename(staging, &fixture).expect("publish the retained fake CLI");
-        }
-        Err(error) => panic!("read the retained fake CLI: {error}"),
+    let path = directory.join(format!("fake-cli{suffix}"));
+    fs::rename(stage, &path).expect("publish the retained fake CLI");
+    Fixture {
+        path,
+        _lease: Some(lease),
     }
-    fixture
+}
+
+fn new_copy_directory(copies: &Path) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for serial in 0..100 {
+        let directory = copies.join(format!("{pid}-{stamp}-{serial}"));
+        match builder.create(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("no unique fake CLI copy directory"))
+}
+
+fn prune_copies(copies: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(copies)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lease"))
+        {
+            Ok(lease) => match lease.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(error)) => return Err(error),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // The build lock excludes new owners. An orphaned writer or a Windows
+        // child still using the image can delay removal until the next build.
+        if let Err(error) = fs::remove_dir_all(path)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::DirectoryNotEmpty
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::ResourceBusy
+            )
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn build_fake_cli(workspace: &Path, target: &Path) -> PathBuf {

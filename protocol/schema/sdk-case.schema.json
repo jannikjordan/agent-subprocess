@@ -69,6 +69,15 @@
       }
     },
     {
+      "if": {
+        "required": ["control"],
+        "properties": {"control": {"required": ["deadline_after_file"]}}
+      },
+      "then": {
+        "properties": {"scope": {"const": "transport"}, "core": {"required": ["scenario"]}}
+      }
+    },
+    {
       "if": {"properties": {"operation": {"const": "run"}, "scope": {"const": "public"}}},
       "then": {"properties": {"expect": {"required": ["events"]}}}
     },
@@ -187,7 +196,7 @@
           }
         },
         "deadline_after_file": {
-          "description": "The transport runner sets a new deadline once the SDK attached the core and the core created this file beside its scenario.",
+          "description": "The transport runner keeps the launch budget until the SDK attaches the core and the runner observes the named file relative to the scenario, then replaces the operation deadline. Mutually exclusive with deadline_after_started.",
           "type": "object",
           "additionalProperties": false,
           "required": ["file", "seconds"],

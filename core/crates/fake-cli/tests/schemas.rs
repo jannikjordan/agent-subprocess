@@ -1626,10 +1626,18 @@ fn invalid_sdk_cases_are_rejected() {
     let cases = sdk_cases();
     let plain = sdk_case(&cases, "settle/eof_exit_without_finished");
     let deadline = sdk_case(&cases, "settle/eof_exit_after_deadline");
+    let file_deadline = sdk_case(&cases, "handshake/hello_only_after_an_early_write");
     let public = sdk_case(&cases, "public/partial_text_then_eof_exit");
     let buffered = sdk_case(&cases, "frames/finished_buffered_before_exit");
     let launch = sdk_case(&cases, "handshake/hello_wrong_type");
-    for valid in [&plain, &deadline, &public, &buffered, &launch] {
+    for valid in [
+        &plain,
+        &deadline,
+        &file_deadline,
+        &public,
+        &buffered,
+        &launch,
+    ] {
         assert!(validator.is_valid(valid));
     }
 
@@ -1718,6 +1726,20 @@ fn invalid_sdk_cases_are_rejected() {
             "/expect",
             "sdk_frame",
             json!({ "type": "list_providers", "fields": {} }),
+        ),
+        // Only a transport scenario can attach a core that creates the deadline file.
+        set(public, "", "control", file_deadline["control"].clone()),
+        set(
+            file_deadline.clone(),
+            "",
+            "core",
+            json!({ "missing": true }),
+        ),
+        set(
+            file_deadline,
+            "/control",
+            "deadline_after_started",
+            json!({ "seconds": 1 }),
         ),
         set(plain, "", "core", json!({ "binary": true })),
     ];

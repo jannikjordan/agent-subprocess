@@ -1927,9 +1927,6 @@ mod schema_tests {
                     crate::hooks::EXIT_GATE,
                     format!("run:{}", gate.path().display()),
                 )
-                // Reuse the resolved fake so the child does not relink it
-                // while the other tests are starting it.
-                .env("AGENT_SUBPROCESS_FAKE_CLI", evidence::schema_fake_cli())
                 .output()
                 .unwrap();
             assert!(

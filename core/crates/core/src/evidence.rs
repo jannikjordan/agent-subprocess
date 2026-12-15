@@ -137,7 +137,7 @@ pub(crate) fn schema_fake_cli() -> &'static std::path::Path {
     FAKE.get_or_init(|| {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fake = fake_cli::executable::fake_cli(&workspace);
-        crate::platform::resolve(&fake).expect("resolve the test fake CLI")
+        crate::platform::resolve(fake).expect("resolve the test fake CLI")
     })
 }
 
