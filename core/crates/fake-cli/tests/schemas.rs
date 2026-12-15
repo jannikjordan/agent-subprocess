@@ -499,98 +499,121 @@ fn number_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Byte spans of number tokens in valid JSON, with their dotted paths.
-/// A repeated key replaces the earlier member, so the last one wins as in
-/// every decoder the SDKs use.
+fn number_start(byte: u8) -> bool {
+    matches!(byte, b'-' | b'0'..=b'9')
+}
+
+/// Byte spans of retained number tokens, in source order for replacement.
 fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
-    fn value(
-        bytes: &[u8],
-        mut i: usize,
+    fn visit(
+        raw: &RawValue,
+        base: usize,
         path: &mut Vec<String>,
         out: &mut Vec<(String, Range<usize>)>,
-    ) -> usize {
-        let skip = |mut i: usize| {
-            while bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            i
-        };
-        let string = |start: usize| {
-            let end = string_end(bytes, start);
-            // Keys compare decoded, so an escaped spelling names the same member.
-            let key = serde_json::from_slice::<String>(&bytes[start..end]).unwrap();
-            (key, end)
-        };
-        i = skip(i);
-        match bytes[i] {
-            b'{' | b'[' => {
-                let object = bytes[i] == b'{';
-                i = skip(i + 1);
-                let mut index = 0;
-                while bytes[i] != b'}' && bytes[i] != b']' {
-                    if object {
-                        let (key, next) = string(i);
-                        path.push(key);
-                        let member = path.join(".");
-                        out.retain(|(found, _)| {
-                            found != &member && !found.starts_with(&format!("{member}."))
-                        });
-                        i = skip(next) + 1;
-                    } else {
-                        path.push(index.to_string());
-                        index += 1;
-                    }
-                    i = skip(value(bytes, i, path, out));
+    ) {
+        match raw.get().as_bytes()[0] {
+            b'{' => {
+                let fields: BTreeMap<String, &RawValue> = raw_members(raw)
+                    .map(|(key, value)| (serde_json::from_str(key).unwrap(), value))
+                    .collect();
+                for (key, value) in fields {
+                    path.push(key);
+                    visit(value, base, path, out);
                     path.pop();
-                    if bytes[i] == b',' {
-                        i = skip(i + 1);
-                    }
                 }
-                i + 1
             }
-            b'"' => string_end(bytes, i),
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                i = number_end(bytes, start);
-                out.push((path.join("."), start..i));
-                i
-            }
-            _ => {
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    i += 1;
+            b'[' => {
+                for (index, value) in raw_items(raw).into_iter().enumerate() {
+                    path.push(index.to_string());
+                    visit(value, base, path, out);
+                    path.pop();
                 }
-                i
             }
+            byte if number_start(byte) => {
+                // RawValue borrows its original token from the source string.
+                let start = raw.get().as_ptr() as usize - base;
+                out.push((path.join("."), start..start + raw.get().len()));
+            }
+            _ => {}
         }
     }
+
     let mut out = Vec::new();
-    value(text.as_bytes(), 0, &mut Vec::new(), &mut out);
+    visit(
+        serde_json::from_str(text).unwrap(),
+        text.as_ptr() as usize,
+        &mut Vec::new(),
+        &mut out,
+    );
+    out.sort_unstable_by_key(|(_, span)| span.start);
     out
 }
 
-/// The exact value of an integral number token such as `1.0` or `1e2`, or
-/// None for a fraction or a value beyond 20 digits.
-fn integral(token: &str) -> Option<i128> {
-    let (negative, token) = token
-        .strip_prefix('-')
-        .map_or((false, token), |rest| (true, rest));
-    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{whole}{fraction}");
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some(0);
+struct DecimalToken {
+    negative: bool,
+    digits: String,
+    exponent: i64,
+}
+
+impl DecimalToken {
+    /// Decode a syntax-checked JSON number with the Python Decimal constructor's
+    /// exponent limits. The upper limit applies after adjusting for precision.
+    fn parse(token: &str) -> Option<Self> {
+        const MAX_ADJUSTED: i64 = 999_999_999_999_999_999;
+        const MIN_EXPONENT: i64 = -1_999_999_999_999_999_997;
+        let (negative, token) = token
+            .strip_prefix('-')
+            .map_or((false, token), |rest| (true, rest));
+        let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{whole}{fraction}");
+        let digits = digits.trim_start_matches('0');
+        let digits = if digits.is_empty() { "0" } else { digits };
+        let exponent = exponent
+            .parse::<i64>()
+            .ok()?
+            .checked_sub(i64::try_from(fraction.len()).ok()?)?;
+        let adjusted = exponent.checked_add(i64::try_from(digits.len() - 1).ok()?)?;
+        (exponent >= MIN_EXPONENT && adjusted <= MAX_ADJUSTED).then(|| Self {
+            negative,
+            digits: digits.to_owned(),
+            exponent,
+        })
     }
-    let trimmed = digits.trim_end_matches('0');
-    let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
-    let scale = exponent
-        .checked_sub(i64::try_from(fraction.len()).ok()?)?
-        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
-    if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
-        return None;
+
+    /// Get the exact integer if it fits a protocol field of at most 20 digits.
+    fn integral(&self) -> Option<i128> {
+        let trimmed = self.digits.trim_end_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        let scale = self.exponent + i64::try_from(self.digits.len() - trimmed.len()).ok()?;
+        if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
+            return None;
+        }
+        let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
+        Some(if self.negative { -value } else { value })
     }
-    let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
-    Some(if negative { -value } else { value })
+
+    /// Format like Python's str(Decimal), retaining the stored precision.
+    fn text(&self) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        let adjusted = self.exponent + i64::try_from(self.digits.len() - 1).unwrap();
+        if self.exponent == 0 {
+            return format!("{sign}{}", self.digits);
+        }
+        if self.exponent > 0 || adjusted < -6 {
+            let (first, rest) = self.digits.split_at(1);
+            let point = if rest.is_empty() { "" } else { "." };
+            return format!("{sign}{first}{point}{rest}E{adjusted:+}");
+        }
+        if adjusted < 0 {
+            let zeros = "0".repeat(usize::try_from(-adjusted - 1).unwrap());
+            return format!("{sign}0.{zeros}{}", self.digits);
+        }
+        let (whole, fraction) = self.digits.split_at(usize::try_from(adjusted + 1).unwrap());
+        format!("{sign}{whole}.{fraction}")
+    }
 }
 
 type ExactIntegers = Vec<(String, i128)>;
@@ -612,7 +635,8 @@ fn normalize_session_integers<'a>(
             _ => continue,
         };
         let token = &text[span.clone()];
-        let value = integral(token)
+        let value = DecimalToken::parse(token)
+            .and_then(|decimal| decimal.integral())
             .filter(|value| range.contains(value))
             .ok_or_else(|| format!("{path}: {token} is no exact integer in range"))?;
         normalized.push_str(&text[offset..span.start]);
@@ -631,6 +655,31 @@ const OUTBOUND_CAP: usize = 8 * 1024 * 1024;
 const INBOUND_CAP: usize = 32 * 1024 * 1024;
 const SEND_TEXT_CAP: usize = 1024 * 1024;
 
+/// Keep the serialized order so eagerly decoded duplicates can still fail.
+fn raw_members(raw: &RawValue) -> impl Iterator<Item = (&str, &RawValue)> {
+    let mut remaining = raw.get().strip_prefix('{').unwrap_or("}").trim_start();
+    std::iter::from_fn(move || {
+        if remaining.starts_with('}') {
+            return None;
+        }
+        let end = string_end(remaining.as_bytes(), 0);
+        let key = &remaining[..end];
+        remaining = remaining[end..].trim_start()[1..].trim_start();
+        let mut stream = serde_json::Deserializer::from_str(remaining).into_iter::<&RawValue>();
+        // The enclosing RawValue already established the JSON syntax.
+        let value = stream.next().unwrap().unwrap();
+        remaining = remaining[stream.byte_offset()..].trim_start();
+        if let Some(next) = remaining.strip_prefix(',') {
+            remaining = next.trim_start();
+        }
+        Some((key, value))
+    })
+}
+
+fn raw_items(raw: &RawValue) -> Vec<&RawValue> {
+    serde_json::from_str(raw.get()).unwrap()
+}
+
 /// Follow a protocol content path while retaining source byte spans.
 fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
     let mut nodes = vec![root];
@@ -639,7 +688,7 @@ fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
             .into_iter()
             .flat_map(|node| match node.get().as_bytes()[0] {
                 b'[' => {
-                    let entries: Vec<&RawValue> = serde_json::from_str(node.get()).unwrap();
+                    let entries = raw_items(node);
                     if member == "*" {
                         entries
                     } else {
@@ -651,9 +700,12 @@ fn raw_values<'a>(root: &'a RawValue, path: &str) -> Vec<&'a RawValue> {
                             .collect()
                     }
                 }
-                b'{' => serde_json::from_str::<BTreeMap<String, &RawValue>>(node.get())
-                    .ok()
-                    .and_then(|mut entries| entries.remove(member))
+                b'{' => raw_members(node)
+                    .filter(|(key, _)| {
+                        serde_json::from_str::<String>(key).is_ok_and(|key| key == member)
+                    })
+                    .last()
+                    .map(|(_, value)| value)
                     .into_iter()
                     .collect(),
                 _ => Vec::new(),
@@ -680,74 +732,189 @@ fn opaque_payload_paths(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Validate the scalars that need decoding within an opaque, syntax-checked value.
-fn validate_opaque_scalars(text: &str) -> Result<(), serde_json::Error> {
+/// Check the representation of a syntax-checked scalar.
+fn validate_scalar(text: &str) -> Result<(), String> {
+    let first = text.as_bytes()[0];
+    if first == b'"' {
+        serde_json::from_str::<String>(text).map_err(|error| error.to_string())?;
+    } else if number_start(first) && DecimalToken::parse(text).is_none() {
+        return Err("decimal number out of range".into());
+    }
+    Ok(())
+}
+
+/// Validate the scalars within an opaque value without recursing into containers.
+fn validate_opaque_scalars(text: &str) -> Result<(), String> {
     let bytes = text.as_bytes();
     let mut end = 0;
     while end < bytes.len() {
         let start = end;
         end = match bytes[start] {
             b'"' => string_end(bytes, start),
-            b'-' | b'0'..=b'9' => number_end(bytes, start),
+            byte if number_start(byte) => number_end(bytes, start),
             _ => {
                 end += 1;
                 continue;
             }
         };
-        serde_json::from_slice::<Value>(&bytes[start..end])?;
+        validate_scalar(&text[start..end])?;
     }
     Ok(())
 }
 
-/// Project the retained opaque members to their schema-visible types. Each
-/// enclosing object goes through a map so overwritten payloads stay skipped.
-fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>, String> {
+#[derive(Clone, Copy)]
+struct FrameShape<'a> {
+    document: &'a Value,
+    node: &'a Value,
+    common: &'a Value,
+}
+
+impl<'a> FrameShape<'a> {
+    fn lookup(self, pick: impl Fn(&'a Value) -> Option<&'a Value> + Copy) -> Option<Self> {
+        if let Some(node) = pick(self.node) {
+            return Some(Self { node, ..self });
+        }
+        if let Some(reference) = self.node["$ref"].as_str() {
+            let (file, pointer) = reference.split_once('#').unwrap();
+            let document = match file {
+                "" => self.document,
+                "common.schema.json" => self.common,
+                _ => panic!("unexpected session event schema reference {reference}"),
+            };
+            let node = document.pointer(pointer).unwrap();
+            if let Some(found) = (Self {
+                document,
+                node,
+                ..self
+            })
+            .lookup(pick)
+            {
+                return Some(found);
+            }
+        }
+        ["allOf", "oneOf"]
+            .iter()
+            .flat_map(|keyword| self.node[keyword].as_array().into_iter().flatten())
+            .find_map(|node| Self { node, ..self }.lookup(pick))
+    }
+}
+
+/// Decode eager members in order. Deferred members only use their retained span.
+fn project_members<'a, 'schema>(
+    raw: &'a RawValue,
+    shape: FrameShape<'schema>,
+    defer: impl Fn(&str) -> bool,
+    mut project: impl FnMut(&str, &'a RawValue, FrameShape<'schema>) -> Result<Cow<'a, str>, String>,
+) -> Result<Cow<'a, str>, String> {
+    let mut fields = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let additional = shape.lookup(|node| {
+        node.get("additionalProperties")
+            .filter(|schema| schema.is_object())
+    });
+    for (key, value) in raw_members(raw) {
+        let key: String = match serde_json::from_str(key) {
+            Ok(key) => key,
+            Err(error) if additional.is_some() => return Err(error.to_string()),
+            // A key with a lone surrogate can only name an unknown member.
+            Err(_) => continue,
+        };
+        let Some(member) = shape
+            .lookup(|node| node["properties"].get(&key))
+            .or(additional)
+        else {
+            continue;
+        };
+        if defer(&key) {
+            pending.insert(key, (value, member));
+        } else {
+            let value = project(&key, value, member)?;
+            fields.insert(key, value);
+        }
+    }
+    for (key, (value, member)) in pending {
+        let value = project(&key, value, member)?;
+        fields.insert(key, value);
+    }
+
+    let mut text = String::from("{");
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index != 0 {
+            text.push(',');
+        }
+        text.push_str(&serde_json::to_string(&key).unwrap());
+        text.push(':');
+        text.push_str(&value);
+    }
+    text.push('}');
+    Ok(text.into())
+}
+
+fn project_field<'a>(
+    raw: &'a RawValue,
+    shape: FrameShape<'_>,
+    path: &str,
+    budgeted: bool,
+    opaque: &[&str],
+) -> Result<Cow<'a, str>, String> {
     let text = raw.get();
-    if paths.contains(&"") {
-        validate_opaque_scalars(text).map_err(|error| error.to_string())?;
+    if opaque.contains(&path) {
+        validate_opaque_scalars(text)?;
+        // The schema still checks the payload type, while assertions use the original bytes.
         return Ok(match text.as_bytes()[0] {
             b'[' => "[]",
             b'{' => "{}",
+            byte if number_start(byte) => "0",
             _ => text,
         }
         .into());
     }
-    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
-        return Ok(text.into());
-    };
-    let mut projected = String::from("{");
-    for (index, (key, value)) in fields.into_iter().enumerate() {
-        if index != 0 {
-            projected.push(',');
+    match text.as_bytes()[0] {
+        b'{' => project_members(
+            raw,
+            shape,
+            |_| budgeted,
+            |key, value, member| {
+                project_field(value, member, &format!("{path}.{key}"), budgeted, opaque)
+            },
+        ),
+        b'[' => {
+            let Some(items) = shape.lookup(|node| node.get("items")) else {
+                return Ok("[]".into());
+            };
+            let objects = items.node["type"] == "object";
+            let projected = raw_items(raw)
+                .into_iter()
+                .map(|entry| {
+                    if objects && !entry.get().starts_with('{') {
+                        // Python syntax-skips entries where it expected an object.
+                        Ok("null".into())
+                    } else {
+                        project_field(entry, items, path, budgeted, opaque)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(format!("[{}]", projected.join(",")).into())
         }
-        projected.push_str(&serde_json::to_string(&key).unwrap());
-        projected.push(':');
-        let nested: Vec<_> = paths
-            .iter()
-            .filter_map(|path| {
-                let (head, tail) = path.split_once('.').unwrap_or((path, ""));
-                (head == key).then_some(tail)
-            })
-            .collect();
-        if nested.is_empty() {
-            projected.push_str(value.get());
-        } else {
-            projected.push_str(&project_opaque(value, &nested)?);
+        _ => {
+            validate_scalar(text)?;
+            Ok(text.into())
         }
     }
-    projected.push('}');
-    Ok(projected.into())
 }
 
-/// Check the cap on retained source spans before projecting the event for
-/// schema validation. Field assertions can still read the original spans.
+/// The event envelope decodes the retained data after it knows the event kind.
 fn project_session_event<'a>(
     frame: &'a RawValue,
     kind: &str,
-    spec: &Value,
+    schema: &Value,
+    common: &Value,
 ) -> Result<Cow<'a, str>, String> {
-    let fields = spec["fields"][kind].as_array().into_iter().flatten();
+    let spec = &schema["x-tool-data"];
+    let fields = spec["fields"][kind].as_array();
     let size: usize = fields
+        .into_iter()
+        .flatten()
         .flat_map(|path| raw_values(frame, &format!("data.{}", path.as_str().unwrap())))
         .map(|value| value.get().len())
         .sum();
@@ -755,18 +922,66 @@ fn project_session_event<'a>(
         return Err("over the tool data cap".into());
     }
 
-    let paths = opaque_payload_paths(kind);
-    if paths.is_empty() {
-        return Ok(frame.get().into());
+    let root = FrameShape {
+        document: schema,
+        node: schema,
+        common,
+    };
+    let data = schema["allOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["if"]["properties"]["kind"]["const"] == kind)
+        .map_or(&Value::Null, |rule| &rule["then"]["properties"]["data"]);
+    let data = FrameShape { node: data, ..root };
+    let mut saw_type = false;
+    project_members(
+        frame,
+        root,
+        |key| key == "data",
+        |key, value, shape| {
+            if key == "type" {
+                if saw_type {
+                    return Err("duplicate frame type".into());
+                }
+                saw_type = true;
+            }
+            if key == "data" {
+                return project_field(
+                    value,
+                    data,
+                    key,
+                    fields.is_some(),
+                    opaque_payload_paths(kind),
+                );
+            }
+            project_field(value, shape, key, false, &[])
+        },
+    )
+}
+
+/// Render a decoded scalar for an assertion, without rounding opaque numbers.
+fn field_text(raw: &RawValue) -> String {
+    let text = raw.get();
+    if number_start(text.as_bytes()[0]) {
+        // The SDK uses a Python int for short integer tokens.
+        if text.len() <= 18 && !text.contains(['.', 'e', 'E']) {
+            return text.parse::<i64>().unwrap().to_string();
+        }
+        return DecimalToken::parse(text).unwrap().text();
     }
-    project_opaque(frame, paths)
+    match serde_json::from_str::<Value>(text).unwrap() {
+        Value::String(text) => text,
+        value => value.to_string(),
+    }
 }
 
 /// A reference decoder for the codec vectors: the rules every SDK codec applies,
 /// written once so each vector's expectation is checked, rejections included.
 struct ReferenceCodec<'a> {
     frames: &'a jsonschema::Validator,
-    tool_data: &'a Value,
+    session_schema: &'a Value,
+    common_schema: &'a Value,
     context: Value,
     started: bool,
     sequence: i128,
@@ -790,7 +1005,7 @@ impl ReferenceCodec<'_> {
             if raw_string(raw, "type").as_deref() == Some("session_event") {
                 let kind = raw_string(raw, "kind").unwrap_or_default();
                 (projected, integers) = normalize_session_integers(
-                    project_session_event(raw, &kind, self.tool_data)?,
+                    project_session_event(raw, &kind, self.session_schema, self.common_schema)?,
                     &kind,
                 )?;
             }
@@ -872,6 +1087,7 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
     let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
+    let common_schema = read_json(&repository().join("protocol/schema/common.schema.json"));
     let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
     assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
     assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
@@ -892,7 +1108,8 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
             let outbound = vector["direction"] == "outbound";
             let mut codec = ReferenceCodec {
                 frames: &frames,
-                tool_data: &session_schema["x-tool-data"],
+                session_schema: &session_schema,
+                common_schema: &common_schema,
                 started: context["start"] != "before_hello",
                 context: context.clone(),
                 sequence: 0,
@@ -926,13 +1143,8 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                                 .next()
                                 .unwrap_or_else(|| panic!("{name}: no {field}"));
                             let exact = codec.integers.iter().find(|(path, _)| path == field);
-                            let text = exact.map_or_else(
-                                || match serde_json::from_str::<Value>(found.get()).unwrap() {
-                                    Value::String(text) => text,
-                                    value => value.to_string(),
-                                },
-                                |(_, value)| value.to_string(),
-                            );
+                            let text = exact
+                                .map_or_else(|| field_text(found), |(_, value)| value.to_string());
                             assert_eq!(json!(text), *value, "{name}: {field}");
                         }
                     }
@@ -991,7 +1203,14 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
         ("10e9223372036854775807", None),
         ("1e-1", None),
     ] {
-        assert_eq!(integral(token), value, "{token}");
+        assert_eq!(
+            DecimalToken::parse(token).and_then(|decimal| decimal.integral()),
+            value,
+            "{token}"
+        );
+    }
+    for token in ["10e999999999999999999", "1.0e-1999999999999999997"] {
+        assert!(DecimalToken::parse(token).is_none(), "{token}");
     }
     let tokens = |text: &'static str| {
         number_tokens(text)
